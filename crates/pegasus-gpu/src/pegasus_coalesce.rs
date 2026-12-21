@@ -111,21 +111,72 @@ pub(crate) fn can_merge_stream_effective(
     }
 }
 
+/// Zero-allocation iterator yielding ordered, non-overlapping sub-ranges for
+/// `ExecuteCommandLists` chunks, optionally using a `1 -> 2 -> 4 -> max_chunk`
+/// progressive kickoff ramp to start GPU rasterization immediately while
+/// subsequent chunks replay and close in parallel.
+#[derive(Debug, Clone)]
+pub(crate) struct ExecChunkIter {
+    cur: usize,
+    end: usize,
+    next_step: usize,
+    max_chunk: usize,
+}
+
+impl Iterator for ExecChunkIter {
+    type Item = std::ops::Range<usize>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur >= self.end {
+            return None;
+        }
+        let take = self.next_step.min(self.max_chunk);
+        let chunk_end = self.cur.saturating_add(take).min(self.end);
+        let out = self.cur..chunk_end;
+        self.cur = chunk_end;
+        if self.next_step < self.max_chunk {
+            self.next_step = self.next_step.saturating_mul(2).min(self.max_chunk);
+        }
+        Some(out)
+    }
+}
+
+/// Splits a `MainExec` list range into ordered, non-overlapping sub-ranges with zero
+/// heap allocation.
+///
+/// When `early_kick` is active and `range.len() > 2`, ramps chunk sizes progressively
+/// (`1 -> 2 -> 4 -> max_chunk`, clamped to `max_chunk`) so the opening host command list
+/// fires onto the GPU immediately while `pegasus-submit` + `ReplayPool` close chunks 2+.
+/// Otherwise emits uniform `max_chunk`-sized chunks with zero extra `ExecuteCommandLists` calls.
+#[inline]
+pub(crate) fn exec_chunks_ramp(
+    range: std::ops::Range<usize>,
+    max_chunk: usize,
+    early_kick: bool,
+) -> ExecChunkIter {
+    let step = max_chunk.max(1);
+    let next_step = if early_kick && range.len() > 2 && step > 1 {
+        1
+    } else {
+        step
+    };
+    ExecChunkIter {
+        cur: range.start,
+        end: range.end,
+        next_step,
+        max_chunk: step,
+    }
+}
+
 /// Splits a `MainExec` list range into ordered, non-overlapping sub-ranges of at most
 /// `max_chunk` lists so `pegasus-submit` feeds steady GPU work instead of lump bursts.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn exec_chunks(
     range: std::ops::Range<usize>,
     max_chunk: usize,
 ) -> Vec<std::ops::Range<usize>> {
-    let step = max_chunk.max(1);
-    let mut out = Vec::with_capacity(range.len().div_ceil(step));
-    let mut cur = range.start;
-    while cur < range.end {
-        let end = cur.saturating_add(step).min(range.end);
-        out.push(cur..end);
-        cur = end;
-    }
-    out
+    exec_chunks_ramp(range, max_chunk, false).collect()
 }
 
 /// Root-argument address kind mirrored from `draw::sent::Arg`.
@@ -714,6 +765,30 @@ impl CmdStream {
         if self.cmds.is_empty() {
             return;
         }
+        let mut scratch = ReplayScratch::take_tls();
+        self.replay_onto_with_scratch(
+            target,
+            tracker,
+            &mut scratch,
+            is_merged_segment,
+            has_prior_work,
+            has_following_work,
+        );
+        scratch.return_tls();
+    }
+
+    fn replay_onto_with_scratch(
+        &self,
+        target: &crate::host::HostList,
+        tracker: &mut ReplayTracker,
+        scratch: &mut ReplayScratch,
+        is_merged_segment: bool,
+        has_prior_work: bool,
+        has_following_work: bool,
+    ) {
+        if self.cmds.is_empty() {
+            return;
+        }
         let cmd = target.raw_d3d_list();
         let cmd_v7 = target.raw_d3d_list_v7();
         let compute_type = target.is_compute_type();
@@ -724,7 +799,6 @@ impl CmdStream {
             tracker.reset_om_boundary(cmd, cmd_v7, !self.sets_targets_before_draw);
         }
 
-        let mut scratch = ReplayScratch::default();
         let sanitize_barriers = has_prior_work || has_following_work;
 
         if pegasus_framegraph::dag_enabled() {
@@ -734,7 +808,7 @@ impl CmdStream {
                 cmd_v7,
                 compute_type,
                 tracker,
-                &mut scratch,
+                scratch,
                 is_merged_segment,
                 has_prior_work,
                 has_following_work,
@@ -750,7 +824,7 @@ impl CmdStream {
                 cmd,
                 cmd_v7,
                 tracker,
-                &mut scratch,
+                scratch,
                 is_merged_segment,
                 has_prior_work,
                 has_following_work,
@@ -1456,6 +1530,27 @@ impl CmdStream {
             }
         }
         coalesce_globals(&mut scratch.wave_globals, compute_type);
+        if crate::perf_flags::opt_prune_redundant_barriers() {
+            let dropped_b = barriers::prune_redundant_buffers(&mut scratch.buf_barriers);
+            barriers::record_pruned_noop_resource_barriers(dropped_b);
+            if scratch.buf_barriers.is_empty() {
+                let pruned = tracker
+                    .barrier_coalescer
+                    .push_globals(&scratch.wave_globals, |gs| {
+                        barriers::record_all_raw(cmd_v7, gs, &[], &[]);
+                    });
+                barriers::record_pruned_globals(pruned);
+                return;
+            }
+            let pruned =
+                tracker
+                    .barrier_coalescer
+                    .flush_with_combined(&scratch.wave_globals, false, |gs| {
+                        barriers::record_all_raw(cmd_v7, gs, &scratch.buf_barriers, &[])
+                    });
+            barriers::record_pruned_globals(pruned);
+            return;
+        }
         barriers::record_all_raw(cmd_v7, &scratch.wave_globals, &scratch.buf_barriers, &[]);
     }
 
@@ -1699,6 +1794,7 @@ impl CmdStream {
                 rect_count,
                 has_rects,
             } => {
+                tracker.on_gpu_work(cmd_v7);
                 tracker.invalidate_targets();
                 let Some(gpu) = crate::host::host() else {
                     return;
@@ -1721,6 +1817,7 @@ impl CmdStream {
                 rect_count,
                 has_rects,
             } => {
+                tracker.on_gpu_work(cmd_v7);
                 tracker.invalidate_targets();
                 let Some(gpu) = crate::host::host() else {
                     return;
@@ -1748,6 +1845,7 @@ impl CmdStream {
                 start_vtx,
                 start_inst,
             } => {
+                tracker.on_gpu_work(cmd_v7);
                 // SAFETY: `cmd` is open with draw state bound.
                 unsafe { cmd.DrawInstanced(vtx, inst, start_vtx, start_inst) };
             }
@@ -1758,14 +1856,17 @@ impl CmdStream {
                 base_vtx,
                 start_inst,
             } => {
+                tracker.on_gpu_work(cmd_v7);
                 // SAFETY: `cmd` is open with draw state bound.
                 unsafe { cmd.DrawIndexedInstanced(idx, inst, start_idx, base_vtx, start_inst) };
             }
             StreamCmd::Dispatch { x, y, z } => {
+                tracker.on_gpu_work(cmd_v7);
                 // SAFETY: `cmd` is open with compute state bound.
                 unsafe { cmd.Dispatch(x, y, z) };
             }
             StreamCmd::DispatchMesh { x, y, z } => {
+                tracker.on_gpu_work(cmd_v7);
                 let mesh_list = scratch
                     .mesh_iface
                     .get_or_insert_with(|| cmd.cast::<ID3D12GraphicsCommandList6>().unwrap());
@@ -1781,6 +1882,7 @@ impl CmdStream {
                 count_res_idx,
                 count_off,
             } => {
+                tracker.on_gpu_work(cmd_v7);
                 let sig = &self.sigs[sig_idx as usize];
                 let arg_buf = &self.resources[arg_res_idx as usize];
                 let cnt_buf =
@@ -1817,7 +1919,46 @@ impl CmdStream {
                         compute_type,
                     ));
                 }
-                if sanitize_barriers && !ts.is_empty() {
+                if crate::perf_flags::opt_prune_redundant_barriers() {
+                    let dropped_b = barriers::prune_redundant_buffers(&mut scratch.buf_barriers);
+                    barriers::record_pruned_noop_resource_barriers(dropped_b);
+                    let final_ts: &[TextureBarrier] = if !ts.is_empty() {
+                        scratch.tex_barriers.clear();
+                        scratch.tex_barriers.extend_from_slice(ts);
+                        if sanitize_barriers {
+                            for tb in &mut scratch.tex_barriers {
+                                tb.sanitize_for_merge(has_prior_work, has_following_work);
+                            }
+                        }
+                        let dropped_t =
+                            barriers::prune_redundant_textures(&mut scratch.tex_barriers);
+                        barriers::record_pruned_noop_resource_barriers(dropped_t);
+                        &scratch.tex_barriers
+                    } else {
+                        &[]
+                    };
+                    if scratch.buf_barriers.is_empty() && final_ts.is_empty() {
+                        let pruned = tracker.barrier_coalescer.push_globals(gs, |spill| {
+                            barriers::record_all_raw(cmd_v7, spill, &[], &[]);
+                        });
+                        barriers::record_pruned_globals(pruned);
+                    } else {
+                        let has_discard = final_ts.iter().any(TextureBarrier::has_discard);
+                        let pruned = tracker.barrier_coalescer.flush_with_combined(
+                            gs,
+                            has_discard,
+                            |combined_gs| {
+                                barriers::record_all_raw(
+                                    cmd_v7,
+                                    combined_gs,
+                                    &scratch.buf_barriers,
+                                    final_ts,
+                                );
+                            },
+                        );
+                        barriers::record_pruned_globals(pruned);
+                    }
+                } else if sanitize_barriers && !ts.is_empty() {
                     scratch.tex_barriers.clear();
                     scratch.tex_barriers.extend_from_slice(ts);
                     for tb in &mut scratch.tex_barriers {
@@ -1849,7 +1990,27 @@ impl CmdStream {
                         compute_type,
                     ));
                 }
-                barriers::record_buffers_raw(cmd_v7, &scratch.buf_barriers);
+                if crate::perf_flags::opt_prune_redundant_barriers() {
+                    let dropped_b = barriers::prune_redundant_buffers(&mut scratch.buf_barriers);
+                    barriers::record_pruned_noop_resource_barriers(dropped_b);
+                    if !scratch.buf_barriers.is_empty() {
+                        let pruned = tracker.barrier_coalescer.flush_with_combined(
+                            &[],
+                            false,
+                            |combined_gs| {
+                                barriers::record_all_raw(
+                                    cmd_v7,
+                                    combined_gs,
+                                    &scratch.buf_barriers,
+                                    &[],
+                                );
+                            },
+                        );
+                        barriers::record_pruned_globals(pruned);
+                    }
+                } else {
+                    barriers::record_buffers_raw(cmd_v7, &scratch.buf_barriers);
+                }
             }
             StreamCmd::CopyBufferRegion {
                 dst_idx,
@@ -1858,12 +2019,14 @@ impl CmdStream {
                 src_off,
                 bytes,
             } => {
+                tracker.on_gpu_work(cmd_v7);
                 let dst = &self.resources[dst_idx as usize];
                 let src = &self.resources[src_idx as usize];
                 // SAFETY: `cmd` is open and both buffers are refcounted in `self`.
                 unsafe { cmd.CopyBufferRegion(dst, dst_off, src, src_off, bytes) };
             }
             StreamCmd::CopyResource { dst_idx, src_idx } => {
+                tracker.on_gpu_work(cmd_v7);
                 tracker.invalidate_targets();
                 let dst = &self.resources[dst_idx as usize];
                 let src = &self.resources[src_idx as usize];
@@ -1877,6 +2040,7 @@ impl CmdStream {
                 if is_merged_segment && z.is_list_open {
                     return;
                 }
+                tracker.flush_pending_barriers(cmd_v7);
                 crate::cardzones::record_mark_raw(
                     cmd,
                     &target.card_zones,
@@ -2013,6 +2177,7 @@ impl CmdStream {
                     unsafe { cmd.SetComputeRoot32BitConstant(param, value, offset) };
                 }
                 StreamCmd::Dispatch { x, y, z } => {
+                    tracker.on_gpu_work(cmd_v7);
                     calls = calls.saturating_add(1);
                     // SAFETY: open compute command list with compute PSO/roots bound.
                     unsafe { cmd.Dispatch(x, y, z) };
@@ -2024,6 +2189,7 @@ impl CmdStream {
                     src_off,
                     bytes,
                 } => {
+                    tracker.on_gpu_work(cmd_v7);
                     let dst = &self.resources[dst_idx as usize];
                     let src = &self.resources[src_idx as usize];
                     // SAFETY: open compute command list (`CopyBufferRegion` is compute-legal).
@@ -2061,7 +2227,38 @@ impl CmdStream {
                     for &tb in ts {
                         cmp_textures.push(tb.for_compute());
                     }
-                    barriers::record_all_raw(cmd_v7, &cmp_globals, &cmp_buffers, &cmp_textures);
+                    if crate::perf_flags::opt_prune_redundant_barriers() {
+                        barriers::record_pruned_noop_resource_barriers(
+                            barriers::prune_redundant_buffers(&mut cmp_buffers)
+                                + barriers::prune_redundant_textures(&mut cmp_textures),
+                        );
+                        if cmp_buffers.is_empty() && cmp_textures.is_empty() {
+                            let pruned =
+                                tracker
+                                    .barrier_coalescer
+                                    .push_globals(&cmp_globals, |spill| {
+                                        barriers::record_all_raw(cmd_v7, spill, &[], &[]);
+                                    });
+                            barriers::record_pruned_globals(pruned);
+                        } else {
+                            let has_discard = cmp_textures.iter().any(TextureBarrier::has_discard);
+                            let pruned = tracker.barrier_coalescer.flush_with_combined(
+                                &cmp_globals,
+                                has_discard,
+                                |combined_gs| {
+                                    barriers::record_all_raw(
+                                        cmd_v7,
+                                        combined_gs,
+                                        &cmp_buffers,
+                                        &cmp_textures,
+                                    );
+                                },
+                            );
+                            barriers::record_pruned_globals(pruned);
+                        }
+                    } else {
+                        barriers::record_all_raw(cmd_v7, &cmp_globals, &cmp_buffers, &cmp_textures);
+                    }
                 }
                 StreamCmd::EnhancedBufferBarrier { b_first, b_count } => {
                     let bs = &self.buffer_barriers
@@ -2076,9 +2273,31 @@ impl CmdStream {
                             true,
                         ));
                     }
-                    barriers::record_buffers_raw(cmd_v7, &cmp_buffers);
+                    if crate::perf_flags::opt_prune_redundant_barriers() {
+                        barriers::record_pruned_noop_resource_barriers(
+                            barriers::prune_redundant_buffers(&mut cmp_buffers),
+                        );
+                        if !cmp_buffers.is_empty() {
+                            let pruned = tracker.barrier_coalescer.flush_with_combined(
+                                &[],
+                                false,
+                                |combined_gs| {
+                                    barriers::record_all_raw(
+                                        cmd_v7,
+                                        combined_gs,
+                                        &cmp_buffers,
+                                        &[],
+                                    );
+                                },
+                            );
+                            barriers::record_pruned_globals(pruned);
+                        }
+                    } else {
+                        barriers::record_buffers_raw(cmd_v7, &cmp_buffers);
+                    }
                 }
                 StreamCmd::CardZoneMark { idx } => {
+                    tracker.flush_pending_barriers(cmd_v7);
                     let z = &self.zones[idx as usize];
                     crate::cardzones::record_mark_raw(
                         cmd,
@@ -2092,6 +2311,7 @@ impl CmdStream {
                 _ => {}
             }
         }
+        tracker.flush_pending_barriers(cmd_v7);
 
         let mut touched: Vec<usize> = Vec::with_capacity(self.resources.len());
         for res in &self.resources {
@@ -2176,6 +2396,21 @@ fn clear_dsv_fingerprint(
     h | 1
 }
 
+/// Reusable per-thread POD barrier scratch vectors so `DeferredClose::finish_in_place`
+/// and `CmdStream::replay_onto` avoid per-segment heap allocations while never retaining
+/// COM interface references (`ID3D12GraphicsCommandList6`) in TLS across list lifetimes.
+#[derive(Default)]
+struct ReplayBarrierVecs {
+    tex_barriers: Vec<TextureBarrier>,
+    buf_barriers: Vec<BufferBarrier>,
+    wave_globals: Vec<GlobalBarrier>,
+}
+
+thread_local! {
+    static REPLAY_BARRIER_VECS: std::cell::RefCell<ReplayBarrierVecs> =
+        std::cell::RefCell::new(ReplayBarrierVecs::default());
+}
+
 #[derive(Default)]
 struct ReplayScratch {
     mesh_iface: Option<ID3D12GraphicsCommandList6>,
@@ -2183,6 +2418,46 @@ struct ReplayScratch {
     tex_barriers: Vec<TextureBarrier>,
     buf_barriers: Vec<BufferBarrier>,
     wave_globals: Vec<GlobalBarrier>,
+}
+
+impl ReplayScratch {
+    #[inline]
+    fn take_tls() -> Self {
+        let mut vecs = REPLAY_BARRIER_VECS
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut v| std::mem::take(&mut *v))
+                    .ok()
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        vecs.tex_barriers.clear();
+        vecs.buf_barriers.clear();
+        vecs.wave_globals.clear();
+        Self {
+            mesh_iface: None,
+            rtv_handles: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8],
+            tex_barriers: vecs.tex_barriers,
+            buf_barriers: vecs.buf_barriers,
+            wave_globals: vecs.wave_globals,
+        }
+    }
+
+    #[inline]
+    fn return_tls(mut self) {
+        self.mesh_iface = None;
+        self.tex_barriers.clear();
+        self.buf_barriers.clear();
+        self.wave_globals.clear();
+        let _ = REPLAY_BARRIER_VECS.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                slot.tex_barriers = self.tex_barriers;
+                slot.buf_barriers = self.buf_barriers;
+                slot.wave_globals = self.wave_globals;
+            }
+        });
+    }
 }
 
 /// Fingerprint of bound OM render-target + depth-stencil views for cross-list
@@ -2209,6 +2484,7 @@ pub(crate) struct ReplayTracker {
     dirty_blend: bool,
     dirty_stencil: bool,
     dirty_depth_bounds: bool,
+    barrier_coalescer: barriers::ZeroWorkGlobalCoalescer,
 }
 
 impl ReplayTracker {
@@ -2225,6 +2501,7 @@ impl ReplayTracker {
             dirty_blend: false,
             dirty_stencil: false,
             dirty_depth_bounds: false,
+            barrier_coalescer: barriers::ZeroWorkGlobalCoalescer::new(),
         }
     }
 
@@ -2242,7 +2519,27 @@ impl ReplayTracker {
             dirty_blend: true,
             dirty_stencil: true,
             dirty_depth_bounds: true,
+            barrier_coalescer: barriers::ZeroWorkGlobalCoalescer::new(),
         }
+    }
+
+    /// Emits any pending deferred zero-work global barriers strictly before a GPU work
+    /// command executes, then resets the zero-work subsumption tracker immediately.
+    #[inline]
+    fn on_gpu_work(&mut self, cmd_v7: &ID3D12GraphicsCommandList7) {
+        self.barrier_coalescer.on_gpu_work(|gs| {
+            barriers::record_all_raw(cmd_v7, gs, &[], &[]);
+        });
+    }
+
+    /// Emits any pending deferred zero-work global barriers (used before `CardZoneMark`
+    /// and right before `Close()` / stream materialization exit so trailing barriers
+    /// ordering subsequent lists are never lost).
+    #[inline]
+    fn flush_pending_barriers(&mut self, cmd_v7: &ID3D12GraphicsCommandList7) {
+        self.barrier_coalescer.flush_pending(|gs| {
+            barriers::record_all_raw(cmd_v7, gs, &[], &[]);
+        });
     }
 
     #[inline]
@@ -2465,9 +2762,11 @@ impl ListCoalesce {
         }
         let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         if !s.cmds.is_empty() {
+            target.invalidate_native_global_barrier();
             target.card_zones.reset_last_key();
             let mut tracker = ReplayTracker::fresh_empty();
             s.replay_onto(target, &mut tracker, false, false, false);
+            tracker.flush_pending_barriers(target.raw_d3d_list_v7());
             // Preserve every COM interface recorded onto `target` by `replay_onto` before
             // clearing `s`: unlike `replay_captured_onto` (whose stream stays alive until
             // GPU retirement), `materialize_into` clears `s` while `target` is still open.
@@ -2495,18 +2794,20 @@ impl ListCoalesce {
 
     /// Replays this list's captured stream onto `target` during `DeferredClose::finish`
     /// without clearing `stream` until `clear_recording` runs after flight completion.
-    pub(crate) fn replay_captured_onto(
+    fn replay_captured_onto_with_scratch(
         &self,
         target: &crate::host::HostList,
         tracker: &mut ReplayTracker,
+        scratch: &mut ReplayScratch,
         is_merged_segment: bool,
         has_prior_work: bool,
         has_following_work: bool,
     ) {
         let s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        s.replay_onto(
+        s.replay_onto_with_scratch(
             target,
             tracker,
+            scratch,
             is_merged_segment,
             has_prior_work,
             has_following_work,
@@ -3348,6 +3649,7 @@ impl DeferredClose {
             hl.card_zones.reset_last_key();
             ReplayTracker::fresh_empty()
         };
+        let mut scratch = ReplayScratch::take_tls();
         let seg_count = self.segments.len();
         let has_tail = !self.tail_barriers.is_empty();
         let mut has_prior_work = self.native_prefix;
@@ -3356,14 +3658,21 @@ impl DeferredClose {
             match seg {
                 ReplaySegment::Barriers(batch) => {
                     tracker.invalidate_targets();
-                    batch.flush_merged(hl, compute, has_prior_work, has_following_work);
+                    batch.flush_merged_with_tracker(
+                        hl,
+                        &mut tracker,
+                        compute,
+                        has_prior_work,
+                        has_following_work,
+                    );
                 }
                 ReplaySegment::Stream { source, merged } => {
                     // SAFETY: `source` lives inside `SentAhead::lists` until GPU fence landing.
                     let src = unsafe { &**source };
-                    src.coalesce.replay_captured_onto(
+                    src.coalesce.replay_captured_onto_with_scratch(
                         hl,
                         &mut tracker,
+                        &mut scratch,
                         *merged,
                         has_prior_work || *merged,
                         has_following_work,
@@ -3372,10 +3681,17 @@ impl DeferredClose {
                 }
             }
         }
+        scratch.return_tls();
         if has_tail {
-            self.tail_barriers
-                .flush_merged(hl, compute, has_prior_work, false);
+            self.tail_barriers.flush_merged_with_tracker(
+                hl,
+                &mut tracker,
+                compute,
+                has_prior_work,
+                false,
+            );
         }
+        tracker.flush_pending_barriers(hl.raw_d3d_list_v7());
         hl.finish_close();
     }
 
@@ -3496,9 +3812,10 @@ impl BarrierBatch {
     /// `ID3D12GraphicsCommandList7::Barrier` call onto `target_list`, keeping every
     /// buffer resource alive on `target_list` and promoting `SYNC_NONE` texture
     /// barriers when folded into a merged list.
-    pub(crate) fn flush_merged(
+    pub(crate) fn flush_merged_with_tracker(
         &mut self,
         target_list: &crate::host::HostList,
+        tracker: &mut ReplayTracker,
         compute: bool,
         has_prior_work: bool,
         has_following_work: bool,
@@ -3511,10 +3828,28 @@ impl BarrierBatch {
                 tb.sanitize_for_merge(has_prior_work, has_following_work);
             }
         }
+        let prune_22c = crate::perf_flags::opt_prune_redundant_barriers();
+        if prune_22c && !self.textures.is_empty() {
+            barriers::record_pruned_noop_resource_barriers(barriers::prune_redundant_textures(
+                &mut self.textures,
+            ));
+        }
         // Always deduplicate/merge same-resource buffer barriers to uphold `#1334`.
         coalesce_owned_buffers(&mut self.buffers, &mut self.globals, compute);
         if crate::perf_flags::opt_barrier_diet() {
             coalesce_globals(&mut self.globals, compute);
+        }
+        if prune_22c && self.buffers.is_empty() && self.textures.is_empty() {
+            let cmd_v7 = target_list.raw_d3d_list_v7();
+            let pruned = tracker
+                .barrier_coalescer
+                .push_globals(&self.globals, |spill| {
+                    barriers::record_all_raw(cmd_v7, spill, &[], &[]);
+                });
+            barriers::record_pruned_globals(pruned);
+            STATS[BARRIER_CALLS_EMITTED].fetch_add(1, Ordering::Relaxed);
+            self.globals.clear();
+            return;
         }
         thread_local! {
             static RAW_BUFFERS: std::cell::RefCell<Vec<BufferBarrier>> =
@@ -3526,12 +3861,28 @@ impl BarrierBatch {
                 target_list.keep_barrier_buffer(&entry.resource);
                 raw_buffers.push(BufferBarrier::from_desc(&entry.resource, entry.desc));
             }
-            barriers::record_all_raw(
-                target_list.raw_d3d_list_v7(),
-                &self.globals,
-                raw_buffers,
-                &self.textures,
-            );
+            if prune_22c {
+                barriers::record_pruned_noop_resource_barriers(barriers::prune_redundant_buffers(
+                    raw_buffers,
+                ));
+                let cmd_v7 = target_list.raw_d3d_list_v7();
+                let has_discard = self.textures.iter().any(TextureBarrier::has_discard);
+                let pruned = tracker.barrier_coalescer.flush_with_combined(
+                    &self.globals,
+                    has_discard,
+                    |combined_gs| {
+                        barriers::record_all_raw(cmd_v7, combined_gs, raw_buffers, &self.textures);
+                    },
+                );
+                barriers::record_pruned_globals(pruned);
+            } else {
+                barriers::record_all_raw(
+                    target_list.raw_d3d_list_v7(),
+                    &self.globals,
+                    raw_buffers,
+                    &self.textures,
+                );
+            }
             raw_buffers.clear();
         });
         STATS[BARRIER_CALLS_EMITTED].fetch_add(1, Ordering::Relaxed);
@@ -3612,7 +3963,8 @@ pub(crate) fn has_texture_overlap(a: &[TextureBarrier], b: &[TextureBarrier]) ->
 }
 
 /// Deduplicates and merges global barriers across folded command lists using D3D12-legal
-/// access combination rules (`GlobalBarrier::absorb`).
+/// access combination rules (`GlobalBarrier::try_union_zero_work` under
+/// `PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`, falling back to `GlobalBarrier::absorb` when disabled).
 pub(crate) fn coalesce_globals(globals: &mut Vec<GlobalBarrier>, compute: bool) {
     if globals.len() <= 1 {
         return;
@@ -3622,17 +3974,29 @@ pub(crate) fn coalesce_globals(globals: &mut Vec<GlobalBarrier>, compute: bool) 
     } else {
         barriers::FULL
     };
+    let prune_22c = crate::perf_flags::opt_prune_redundant_barriers();
     if globals.contains(&full) {
+        let dropped = (globals.len() - 1) as u64;
         globals.clear();
         globals.push(full);
+        if prune_22c {
+            barriers::record_pruned_globals(dropped);
+        }
         return;
     }
+    let before = globals.len();
     let mut out_len = 0usize;
     for i in 0..globals.len() {
         let g = globals[i];
         let mut merged = false;
         for prev in &mut globals[..out_len] {
-            if prev.absorb(g) {
+            if prune_22c {
+                if let Some(unioned) = prev.try_union_zero_work(g) {
+                    *prev = unioned;
+                    merged = true;
+                    break;
+                }
+            } else if prev.absorb(g) {
                 merged = true;
                 break;
             }
@@ -3642,7 +4006,29 @@ pub(crate) fn coalesce_globals(globals: &mut Vec<GlobalBarrier>, compute: bool) 
             out_len += 1;
         }
     }
+    if prune_22c && out_len >= 2 {
+        let mut compacted = 0usize;
+        for i in 0..out_len {
+            let g = globals[i];
+            let mut merged = false;
+            for prev in &mut globals[..compacted] {
+                if let Some(unioned) = prev.try_union_zero_work(g) {
+                    *prev = unioned;
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                globals[compacted] = g;
+                compacted += 1;
+            }
+        }
+        out_len = compacted;
+    }
     globals.truncate(out_len);
+    if prune_22c && before > out_len {
+        barriers::record_pruned_globals((before - out_len) as u64);
+    }
 }
 
 const FOLDED_BARRIER_LISTS: usize = 0;
@@ -3652,7 +4038,13 @@ const SUBMITTED_TITLE_LISTS: usize = 3;
 const MERGED_STREAM_LISTS: usize = 4;
 const STATE_CALLS_ELIDED: usize = 5;
 const STREAMS_MATERIALIZED: usize = 6;
-static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const EARLY_KICKS: usize = 7;
+static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+#[inline]
+pub(crate) fn note_early_kick() {
+    STATS[EARLY_KICKS].fetch_add(1, Ordering::Relaxed);
+}
 
 #[inline]
 pub(crate) fn note_folded_barrier_list() {
@@ -3716,6 +4108,7 @@ pub(crate) fn report_line(frame_count: f64) {
     let merged = STATS[MERGED_STREAM_LISTS].swap(0, Ordering::Relaxed);
     let elided = STATS[STATE_CALLS_ELIDED].swap(0, Ordering::Relaxed);
     let mat = STATS[STREAMS_MATERIALIZED].swap(0, Ordering::Relaxed);
+    let early_kicks = STATS[EARLY_KICKS].swap(0, Ordering::Relaxed);
     if folded == 0 && write_only == 0 && submitted == 0 && merged == 0 {
         return;
     }
@@ -3729,7 +4122,7 @@ pub(crate) fn report_line(frame_count: f64) {
         *last = [sub_f, mer_f, eli_f, mat_f, fol_f, wr_f];
     }
     tracing::info!(
-        "coalesce lists: {:.1} submitted/f, {:.1} stream-merged/f ({:.1} state elided/f, {:.1} materialized/f), {:.1} barrier-only folded/f ({:.1} fused Barrier calls/f), {:.1} write-only skipped/f",
+        "coalesce lists: {:.1} submitted/f, {:.1} stream-merged/f ({:.1} state elided/f, {:.1} materialized/f), {:.1} barrier-only folded/f ({:.1} fused Barrier calls/f), {:.1} write-only skipped/f, {:.1} early-kicks/f",
         sub_f,
         mer_f,
         eli_f,
@@ -3737,6 +4130,7 @@ pub(crate) fn report_line(frame_count: f64) {
         fol_f,
         emitted as f64 / frame_count,
         wr_f,
+        early_kicks as f64 / frame_count,
     );
 }
 
@@ -4040,6 +4434,66 @@ mod tests {
         assert_eq!(exec_chunks(3..12, 4), vec![3..7, 7..11, 11..12]);
         // Zero chunk size clamps to 1 rather than looping infinitely.
         assert_eq!(exec_chunks(4..7, 0), vec![4..5, 5..6, 6..7]);
+    }
+
+    #[test]
+    fn exec_chunks_ramp_progressively_kicks_opening_lists_and_preserves_gpu_bound_batches() {
+        // Empty, 1-list, and 2-list packets never pay an extra ExecuteCommandLists split.
+        assert_eq!(
+            exec_chunks_ramp(5..5, 4, true).collect::<Vec<_>>(),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        assert_eq!(
+            exec_chunks_ramp(2..3, 4, true).collect::<Vec<_>>(),
+            vec![2..3]
+        );
+        assert_eq!(
+            exec_chunks_ramp(2..4, 4, true).collect::<Vec<_>>(),
+            vec![2..4]
+        );
+
+        // CpuStarved (limit = 4) ramps 1 -> 2 -> 4 -> 4...
+        assert_eq!(
+            exec_chunks_ramp(0..3, 4, true).collect::<Vec<_>>(),
+            vec![0..1, 1..3]
+        );
+        assert_eq!(
+            exec_chunks_ramp(0..10, 4, true).collect::<Vec<_>>(),
+            vec![0..1, 1..3, 3..7, 7..10]
+        );
+
+        // Balanced post-idle (limit = 8) ramps 1 -> 2 -> 4 -> 8 -> 8...
+        assert_eq!(
+            exec_chunks_ramp(1..17, 8, true).collect::<Vec<_>>(),
+            vec![1..2, 2..4, 4..8, 8..16, 16..17]
+        );
+
+        // GpuBound / disabled early_kick (limit = 12) stays at full 12-list steady chunks.
+        assert_eq!(
+            exec_chunks_ramp(0..24, 12, false).collect::<Vec<_>>(),
+            vec![0..12, 12..24]
+        );
+
+        // Exhaustive contiguity + monotonicity + bound verification across range lengths and limits.
+        for start in [0usize, 3] {
+            for len in [0usize, 1, 2, 3, 5, 7, 10, 15, 20, 29] {
+                for limit in [0usize, 1, 2, 4, 8, 12] {
+                    for ramp in [false, true] {
+                        let range = start..start + len;
+                        let chunks: Vec<_> = exec_chunks_ramp(range.clone(), limit, ramp).collect();
+                        let mut cursor = range.start;
+                        let effective_max = limit.max(1);
+                        for c in &chunks {
+                            assert!(!c.is_empty());
+                            assert_eq!(c.start, cursor);
+                            assert!(c.len() <= effective_max);
+                            cursor = c.end;
+                        }
+                        assert_eq!(cursor, range.end);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

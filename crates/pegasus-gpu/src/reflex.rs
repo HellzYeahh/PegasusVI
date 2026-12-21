@@ -110,8 +110,15 @@ pub(crate) struct ReflexSleepPolicy {
 /// Pure parameter resolver for `NvAPI_D3D_SetSleepMode`: returns `(low_latency, boost, use_markers)`.
 ///
 /// - `Off`: disables all NVAPI low-latency sleep and boost clocks.
-/// - `On`: enables full NVAPI low-latency tick sleep & markers (`(true, false, true)`),
-///   keeping boost enabled only when explicitly requested via `Boost`.
+/// - `On` with `fg_active = false` (or `no_starve = false`): enables full NVAPI low-latency tick
+///   sleep & markers (`(true, false, true)`), keeping boost enabled only when explicitly requested
+///   via `Boost`.
+/// - `On` with `fg_active = true` and `no_starve = true`: disables NVAPI's `NvAPI_D3D_Sleep()` on
+///   `title-main` (`(false, false, false)`). While DLSS-G/Multi-FG emits `2x..6x` `Present()` calls
+///   per native frame asynchronously from `pegasus-frame-pacer` against 1 native marker set, driver
+///   tick sleep misreads the mismatched present cadence and starves RAGE's 3-stage pipeline by
+///   `~14 ms/frame`, inducing period-2 frame-time sawtooth oscillations; our DXGI waitable +
+///   per-frame GPU fence pacer already bounds latency without tick starvation.
 /// - `Boost` with `no_starve = true`: selects `(false, true, false)` so GPU clocks stay
 ///   boosted without calling `NvAPI_D3D_Sleep()` on RAGE's update thread (avoiding ~15 ms/f
 ///   3-stage pipeline starvation), while PegasusVI's unified DXGI waitable swapchain +
@@ -122,7 +129,7 @@ pub(crate) struct ReflexSleepPolicy {
 pub(crate) fn select_sleep_policy(
     requested: u8,
     no_starve: bool,
-    _fg_active: bool,
+    fg_active: bool,
 ) -> ReflexSleepPolicy {
     if requested == ReflexMode::Off as u8 {
         return ReflexSleepPolicy {
@@ -132,10 +139,10 @@ pub(crate) fn select_sleep_policy(
         };
     }
     let want_boost = requested == ReflexMode::Boost as u8;
-    if want_boost && no_starve {
+    if no_starve && (want_boost || fg_active) {
         ReflexSleepPolicy {
             low_latency: false,
-            boost: true,
+            boost: want_boost,
             use_markers: false,
         }
     } else {
@@ -314,11 +321,19 @@ fn apply_mode_change(want: u8, fg_now: bool) {
                 unsafe { (nv.set_sleep_mode)(nv.device_raw as *mut c_void, params) }
             });
             match status {
+                0 if enabled && !low_lat && boost_on => {
+                    tracing::info!(
+                        boost_clocks = boost_on,
+                        fg_active = fg_now,
+                        "pegasus reflex: Boost mode active without title-main sleep (starvation-free RAGE 3-stage pipeline + GPU fence pacer); Reflex=On (without FG) or PEGASUS_OPT_REFLEX_NO_STARVE=0 brings back the tick sleep"
+                    );
+                    (true, false)
+                }
                 0 if enabled && !low_lat => {
                     tracing::info!(
                         boost_clocks = boost_on,
                         fg_active = fg_now,
-                        "pegasus reflex: Boost mode active without title-main sleep (starvation-free RAGE 3-stage pipeline + GPU fence pacer); Reflex=On or PEGASUS_OPT_REFLEX_NO_STARVE=0 brings back the tick sleep"
+                        "pegasus reflex: title-main tick sleep bypassed while Frame Generation is active (PEGASUS_OPT_REFLEX_NO_STARVE=1 prevents mismatched multi-present Reflex starvation)"
                     );
                     (true, false)
                 }
@@ -697,13 +712,15 @@ mod tests {
                     use_markers: false,
                 }
             );
-            // Mode::On explicitly requests driver low-latency tick sleep + markers.
+            // Mode::On: without FG runs driver low-latency tick sleep + markers; with active
+            // Multi-FG + no_starve=true bypasses driver tick sleep so mismatched 2x..6x pacer
+            // presents cannot starve RAGE's 3-stage pipeline (opt-out with no_starve=false).
             assert_eq!(
                 select_sleep_policy(ReflexMode::On as u8, true, fg),
                 ReflexSleepPolicy {
-                    low_latency: true,
+                    low_latency: !fg,
                     boost: false,
-                    use_markers: true,
+                    use_markers: !fg,
                 }
             );
             assert_eq!(

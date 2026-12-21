@@ -260,6 +260,8 @@
     "setting.overlay_style.about": "选择 F2 面板的信息密度（游戏内按 Shift+F2 可实时切换）。",
     "setting.menu_transparency.label": "菜单透明度",
     "setting.menu_transparency.about": "调整透过菜单看到的游戏画面。设为 0% 时，菜单完全不透明。",
+    "setting.hud_transparency.label": "监控面板透明度",
+    "setting.hud_transparency.about": "调整透过 F2 监控面板看到的游戏画面。设为 0% 时，面板完全不透明。",
 
     "setting.upscaler.label": "超分辨率方案",
     "setting.upscaler.about": "超分后端：NVIDIA DLSS、AMD FSR、Intel XeSS 或关闭（游戏内置 TAAU）。",

@@ -7,7 +7,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::{
     DownloadApplyResult, GITHUB_API_RELEASES_URL, GTAHUB_API_RELEASES_URL, ReleaseAsset,
@@ -23,50 +23,141 @@ pub(super) const MAX_SUMS: u64 = 64 * 1024;
 const MAX_PACK: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Pack {
+pub(crate) enum PackDir {
+    Dlss,
+    Fsr,
+    Xess,
+}
+
+impl PackDir {
+    pub(crate) const fn subdir(self) -> &'static str {
+        match self {
+            Self::Dlss => "dlss",
+            Self::Fsr => "fsr",
+            Self::Xess => "xess",
+        }
+    }
+
+    pub(crate) const fn zip_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Dlss => b"bin/dlss/",
+            Self::Fsr => b"bin/fsr/",
+            Self::Xess => b"bin/xess/",
+        }
+    }
+
+    pub(crate) const fn allow_flat_root(self) -> bool {
+        matches!(self, Self::Fsr | Self::Xess)
+    }
+
+    pub(crate) fn allowed_dlls(self) -> &'static [&'static str] {
+        match self {
+            Self::Dlss => &[
+                "nvngx_dlss.dll",
+                "nvngx_dlssg.dll",
+                "nvngx_dlssd.dll",
+                "nvngx_dlssnr.dll",
+            ],
+            Self::Fsr => &[
+                "amd_fidelityfx_loader_dx12.dll",
+                "amd_fidelityfx_upscaler_dx12.dll",
+                "amd_fidelityfx_framegeneration_dx12.dll",
+            ],
+            Self::Xess => &["libxell.dll", "libxess.dll", "libxess_fg.dll"],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pack {
     SrFg,
     Rr,
     Nr,
+    AmdFsr,
+    IntelXess,
 }
 
 impl Pack {
-    const ALL: [Self; 3] = [Self::SrFg, Self::Rr, Self::Nr];
+    pub const ALL: [Self; 5] = [
+        Self::SrFg,
+        Self::Rr,
+        Self::Nr,
+        Self::AmdFsr,
+        Self::IntelXess,
+    ];
+    pub const DLSS: [Self; 3] = [Self::SrFg, Self::Rr, Self::Nr];
 
-    fn files(self) -> &'static [&'static str] {
+    pub(crate) const fn dir(self) -> PackDir {
+        match self {
+            Self::SrFg | Self::Rr | Self::Nr => PackDir::Dlss,
+            Self::AmdFsr => PackDir::Fsr,
+            Self::IntelXess => PackDir::Xess,
+        }
+    }
+
+    pub const fn subdir(self) -> &'static str {
+        self.dir().subdir()
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::SrFg => "NVIDIA DLSS SR+FG",
+            Self::Rr => "NVIDIA DLSS Ray Reconstruction",
+            Self::Nr => "NVIDIA DLSS 5 Neural Rendering",
+            Self::AmdFsr => "AMD FSR 3.1/4 + FG",
+            Self::IntelXess => "Intel XeSS 3.0.2",
+        }
+    }
+
+    pub fn files(self) -> &'static [&'static str] {
         match self {
             Self::SrFg => &["nvngx_dlss.dll", "nvngx_dlssg.dll"],
             Self::Rr => &["nvngx_dlssd.dll"],
             Self::Nr => &["nvngx_dlssnr.dll"],
+            Self::AmdFsr => &[
+                "amd_fidelityfx_loader_dx12.dll",
+                "amd_fidelityfx_upscaler_dx12.dll",
+                "amd_fidelityfx_framegeneration_dx12.dll",
+            ],
+            Self::IntelXess => &["libxell.dll", "libxess.dll", "libxess_fg.dll"],
         }
     }
 
-    pub(super) fn matches(self, tag: &str, name: &str) -> bool {
-        let suffix = match self {
-            Self::SrFg => "sr-fg",
-            Self::Rr => "rr",
-            Self::Nr => "nr",
-        };
-        name == format!("PegasusVI-{tag}-optional-dlss-{suffix}.zip")
-            || (self != Self::Nr && name == format!("PegasusVI-{tag}-nvidia-dlss-{suffix}.zip"))
+    pub fn matches(self, tag: &str, name: &str) -> bool {
+        match self {
+            Self::SrFg => {
+                name == format!("PegasusVI-{tag}-optional-dlss-sr-fg.zip")
+                    || name == format!("PegasusVI-{tag}-nvidia-dlss-sr-fg.zip")
+            }
+            Self::Rr => {
+                name == format!("PegasusVI-{tag}-optional-dlss-rr.zip")
+                    || name == format!("PegasusVI-{tag}-nvidia-dlss-rr.zip")
+            }
+            Self::Nr => name == format!("PegasusVI-{tag}-optional-dlss-nr.zip"),
+            Self::AmdFsr => name == format!("PegasusVI-{tag}-optional-amd-fsr.zip"),
+            Self::IntelXess => name == format!("PegasusVI-{tag}-optional-intel-xess.zip"),
+        }
     }
 }
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstallReport {
     pub sr_fg: bool,
     pub rr: bool,
     pub nr: bool,
+    pub amd_fsr: bool,
+    pub intel_xess: bool,
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     ensure!(
         !cancel.load(Ordering::Relaxed),
-        "DLSS installation cancelled."
+        "Upscaler pack installation cancelled."
     );
     Ok(())
 }
 
-// Packs carry NGX DLLs, not the core. Accept only canonical stable tags in
+// Packs carry optional vendor upscaler DLLs, not the core. Accept only canonical stable tags in
 // this launcher's major series, even if the API returns an unsorted list.
 fn compatible(release: &ReleaseInfo) -> Option<SemVer> {
     let v = parse_semver(&release.tag_name)?;
@@ -93,14 +184,14 @@ fn latest(releases: &[ReleaseInfo]) -> Result<&ReleaseInfo> {
         })
         .max_by_key(|(v, _)| *v)
         .map(|(_, r)| r)
-        .context("No compatible stable DLSS packs have been published.")?;
+        .context("No compatible stable upscaler packs have been published.")?;
     ensure!(
         releases
             .iter()
             .filter(|r| r.tag_name == release.tag_name)
             .count()
             == 1,
-        "Duplicate DLSS release metadata."
+        "Duplicate release metadata."
     );
     Ok(release)
 }
@@ -122,11 +213,11 @@ fn validate_asset(tag: &str, asset: &ReleaseAsset, max_bytes: u64) -> Result<()>
     let github_url = format!("{}/download/{tag}/{}", github_download_root(), asset.name);
     ensure!(
         asset.download_url == gtahub_url || asset.download_url == github_url,
-        "DLSS download does not match an official GTAHub or GitHub release URL."
+        "Pack download does not match an official GTAHub or GitHub release URL."
     );
     ensure!(
         (1..=max_bytes).contains(&asset.size),
-        "Invalid DLSS asset size."
+        "Invalid pack asset size."
     );
     Ok(())
 }
@@ -149,12 +240,12 @@ pub(super) fn checksum<'a>(manifest: &'a str, asset_name: &str) -> Result<&'a st
         if name.eq_ignore_ascii_case(asset_name) {
             ensure!(
                 name == asset_name && found.is_none(),
-                "Ambiguous DLSS checksum."
+                "Ambiguous pack checksum."
             );
             found = Some(hex);
         }
     }
-    found.context("Missing exact DLSS checksum in SHA256SUMS.txt.")
+    found.context("Missing exact pack checksum in SHA256SUMS.txt.")
 }
 
 struct HashingSink {
@@ -203,7 +294,7 @@ fn network_stream(
         );
         check_cancel(cancel)?;
         result.context(
-            "Official DLSS download failed. Check your connection or release availability.",
+            "Official upscaler pack download failed. Check your connection or release availability.",
         )
     }
 }
@@ -218,16 +309,27 @@ fn fetch_bytes_via_stream(
     Ok(data)
 }
 
-/// The only Easy Setup entry point. Missing packs are never inferred from existing files.
-pub fn install_latest(
+#[derive(Clone, Copy)]
+enum PackSelection<'a> {
+    Kinds(&'a [Pack]),
+    Asset {
+        asset: &'a ReleaseAsset,
+        expected_dest: Option<&'a Path>,
+    },
+}
+
+/// Easy Setup entry point for installing one or more vendor upscaler packs.
+/// Missing packs are never inferred from existing files.
+pub fn install_packs(
     root: &Path,
+    packs: &[Pack],
     cancel: &AtomicBool,
     mut progress: impl FnMut(&str, f32),
 ) -> Result<InstallReport> {
     install_streamed(
         root,
         None,
-        None,
+        PackSelection::Kinds(packs),
         cancel,
         &mut progress,
         &mut network_stream(cancel),
@@ -235,17 +337,31 @@ pub fn install_latest(
     .map(|(report, _)| report)
 }
 
+/// Compatibility Easy Setup entry point installing available NVIDIA DLSS packs.
+#[allow(dead_code)]
+pub fn install_latest(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: impl FnMut(&str, f32),
+) -> Result<InstallReport> {
+    install_packs(root, &Pack::DLSS, cancel, progress)
+}
+
 pub(super) fn install_one_with_releases(
     root: &Path,
     prefetched: Option<&[ReleaseInfo]>,
     asset: &ReleaseAsset,
+    dest_root: &Path,
     cancel: &AtomicBool,
     mut progress: impl FnMut(&str, f32),
 ) -> Result<DownloadApplyResult> {
     install_streamed(
         root,
         prefetched,
-        Some(asset),
+        PackSelection::Asset {
+            asset,
+            expected_dest: Some(dest_root),
+        },
         cancel,
         &mut progress,
         &mut network_stream(cancel),
@@ -261,7 +377,14 @@ fn install(
     progress: &mut Progress<'_>,
     fetch: &mut Fetch<'_>,
 ) -> Result<(InstallReport, DownloadApplyResult)> {
-    install_with_prefetched(root, None, single, cancel, progress, fetch)
+    let selection = match single {
+        Some(asset) => PackSelection::Asset {
+            asset,
+            expected_dest: None,
+        },
+        None => PackSelection::Kinds(&Pack::DLSS),
+    };
+    install_selected_with_prefetched(root, None, selection, cancel, progress, fetch)
 }
 
 #[cfg(test)]
@@ -273,13 +396,32 @@ fn install_with_prefetched(
     progress: &mut Progress<'_>,
     fetch: &mut Fetch<'_>,
 ) -> Result<(InstallReport, DownloadApplyResult)> {
+    let selection = match single {
+        Some(asset) => PackSelection::Asset {
+            asset,
+            expected_dest: None,
+        },
+        None => PackSelection::Kinds(&Pack::DLSS),
+    };
+    install_selected_with_prefetched(root, prefetched, selection, cancel, progress, fetch)
+}
+
+#[cfg(test)]
+fn install_selected_with_prefetched(
+    root: &Path,
+    prefetched: Option<&[ReleaseInfo]>,
+    selection: PackSelection<'_>,
+    cancel: &AtomicBool,
+    progress: &mut Progress<'_>,
+    fetch: &mut Fetch<'_>,
+) -> Result<(InstallReport, DownloadApplyResult)> {
     let mut adapter =
         |url: &str, max_bytes: u64, sink: &mut dyn Write, cb: &mut dyn FnMut(u64)| -> Result<u64> {
             let bytes = fetch(url, max_bytes, cb)?;
             sink.write_all(&bytes)?;
             Ok(bytes.len() as u64)
         };
-    install_streamed(root, prefetched, single, cancel, progress, &mut adapter)
+    install_streamed(root, prefetched, selection, cancel, progress, &mut adapter)
 }
 
 fn fetch_releases_with_fallback(
@@ -288,17 +430,17 @@ fn fetch_releases_with_fallback(
 ) -> Result<Vec<ReleaseInfo>> {
     match fetch_bytes_via_stream(fetch, GTAHUB_API_RELEASES_URL, MAX_RELEASES) {
         Ok(data) => parse_forgejo_releases(std::str::from_utf8(&data)?)
-            .context("Invalid DLSS release information."),
+            .context("Invalid release information."),
         Err(gtahub_err) => {
             check_cancel(cancel)?;
             let gh_data = fetch_bytes_via_stream(fetch, GITHUB_API_RELEASES_URL, MAX_RELEASES)
                 .map_err(|gh_err| {
                     anyhow::anyhow!(
-                        "Official DLSS release lookup failed on GTAHub ({gtahub_err}) and GitHub fallback ({gh_err})."
+                        "Official release lookup failed on GTAHub ({gtahub_err}) and GitHub fallback ({gh_err})."
                     )
                 })?;
             parse_forgejo_releases(std::str::from_utf8(&gh_data)?)
-                .context("Invalid GitHub DLSS release information.")
+                .context("Invalid GitHub release information.")
         }
     }
 }
@@ -306,7 +448,7 @@ fn fetch_releases_with_fallback(
 fn install_streamed(
     root: &Path,
     prefetched: Option<&[ReleaseInfo]>,
-    single: Option<&ReleaseAsset>,
+    selection: PackSelection<'_>,
     cancel: &AtomicBool,
     progress: &mut Progress<'_>,
     fetch: &mut StreamFetch<'_>,
@@ -316,7 +458,7 @@ fn install_streamed(
     let releases: &[ReleaseInfo] = match prefetched.filter(|r| !r.is_empty()) {
         Some(existing) => existing,
         None => {
-            progress("Looking for official DLSS packs...", 0.01);
+            progress("Looking for official upscaler packs...", 0.01);
             fetched_storage = fetch_releases_with_fallback(cancel, fetch)?;
             &fetched_storage
         }
@@ -326,10 +468,10 @@ fn install_streamed(
     let mut manifests = release.assets.iter().filter(|a| a.name == SUMS);
     let sums = manifests
         .next()
-        .context("Missing SHA256SUMS.txt in DLSS release.")?;
+        .context("Missing SHA256SUMS.txt in release.")?;
     ensure!(
         manifests.next().is_none(),
-        "Duplicate SHA256SUMS.txt in DLSS release."
+        "Duplicate SHA256SUMS.txt in release."
     );
     validate_asset(tag, sums, MAX_SUMS)?;
 
@@ -339,15 +481,38 @@ fn install_streamed(
         let Some(asset) = matches.next() else {
             continue;
         };
-        ensure!(matches.next().is_none(), "Duplicate DLSS packs in release.");
+        ensure!(
+            matches.next().is_none(),
+            "Duplicate upscaler packs in release."
+        );
         validate_asset(tag, asset, MAX_PACK)?;
-        if single.is_none_or(|s| s.name == asset.name && s.download_url == asset.download_url) {
+        let include = match selection {
+            PackSelection::Kinds(kinds) => kinds.contains(&kind),
+            PackSelection::Asset {
+                asset: single,
+                expected_dest,
+            } => {
+                if single.name == asset.name && single.download_url == asset.download_url {
+                    if let Some(dest) = expected_dest {
+                        ensure!(
+                            dest == root.join("bin").join(kind.subdir()),
+                            "Invalid destination for {}",
+                            kind.display_name()
+                        );
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if include {
             selected.push((kind, asset));
         }
     }
     ensure!(
         !selected.is_empty(),
-        "DLSS pack unavailable. Check for updates again."
+        "Selected upscaler pack unavailable in the latest release. Check for updates again."
     );
 
     check_cancel(cancel)?;
@@ -360,12 +525,29 @@ fn install_streamed(
     let manifest = std::str::from_utf8(&bytes).context("Invalid SHA256SUMS.txt.")?;
     let mut report = InstallReport::default();
     let mut last = None;
-    let mut tx =
-        Transaction::begin(root).context("Unsafe, busy or inaccessible DLSS directory.")?;
+
+    let mut transactions: Vec<(PackDir, Transaction)> = Vec::new();
+    for &(kind, _) in &selected {
+        let dir = kind.dir();
+        if !transactions.iter().any(|(d, _)| *d == dir) {
+            let tx = Transaction::begin(root, dir).with_context(|| {
+                format!(
+                    "Unsafe, busy or inaccessible bin\\{} directory.",
+                    dir.subdir()
+                )
+            })?;
+            transactions.push((dir, tx));
+        }
+    }
+
     for (i, &(kind, asset)) in selected.iter().enumerate() {
         check_cancel(cancel)?;
         let expected = checksum(manifest, &asset.name)?;
         let fraction = |part: f32| 0.1 + 0.8 * (i as f32 + part) / selected.len() as f32;
+        let dir = kind.dir();
+        let Some((_, tx)) = transactions.iter_mut().find(|(d, _)| *d == dir) else {
+            bail!("Missing staging transaction for bin\\{}", dir.subdir());
+        };
 
         // Stream directly to a temp file in staging with running SHA-256 (avoids buffering 112+ MiB in RAM).
         let (part_path, part_file) = tx.create_download_part()?;
@@ -375,14 +557,13 @@ fn install_streamed(
             hasher: Sha256Hasher::new()?,
             written: 0,
         };
+        let dl_msg = format!("Downloading {}...", kind.display_name());
         fetch(&asset.download_url, asset.size, &mut sink, &mut |got| {
-            progress(
-                "Downloading DLSS...",
-                fraction(0.8 * got as f32 / asset.size as f32),
-            );
+            progress(&dl_msg, fraction(0.8 * got as f32 / asset.size as f32));
         })?;
         check_cancel(cancel)?;
-        progress("Verifying DLSS archive...", fraction(0.85));
+        let verify_msg = format!("Verifying {} archive...", kind.display_name());
+        progress(&verify_msg, fraction(0.85));
         let HashingSink {
             mut file,
             hasher,
@@ -391,27 +572,32 @@ fn install_streamed(
         let sha256 = hasher.finalize_hex()?;
         ensure!(
             written == asset.size && sha256.eq_ignore_ascii_case(expected),
-            "DLSS pack failed SHA-256 verification."
+            "{} failed SHA-256 verification.",
+            kind.display_name()
         );
         file.flush()?;
         file.seek(SeekFrom::Start(0))?;
-        zip_extract::read_dlss_pack_reader(
+        zip_extract::read_upscaler_pack_reader(
             &mut file,
             written,
+            dir.zip_prefix(),
             kind.files(),
+            dir.allow_flat_root(),
             cancel,
             |name, write_payload| {
                 check_cancel(cancel)?;
                 tx.stage_streaming(name, write_payload)
             },
         )
-        .context("Could not verify or stage the DLSS payload.")?;
+        .with_context(|| format!("Could not verify or stage {}.", kind.display_name()))?;
         drop(file);
         drop(_part_cleanup);
         match kind {
             Pack::SrFg => report.sr_fg = true,
             Pack::Rr => report.rr = true,
             Pack::Nr => report.nr = true,
+            Pack::AmdFsr => report.amd_fsr = true,
+            Pack::IntelXess => report.intel_xess = true,
         }
         last = Some(DownloadApplyResult {
             asset_name: asset.name.clone(),
@@ -421,11 +607,13 @@ fn install_streamed(
             self_updated: false,
         });
     }
-    let last = last.context("No compatible DLSS packs.")?;
-    progress("Installing verified DLSS files...", 0.93);
+    let last = last.context("No compatible upscaler packs.")?;
+    progress("Installing verified upscaler files...", 0.93);
     check_cancel(cancel)?;
-    tx.commit(cancel)?;
-    progress("DLSS installation verified.", 1.0);
+    for (_, tx) in transactions {
+        tx.commit(cancel)?;
+    }
+    progress("Upscaler installation verified.", 1.0);
     Ok((report, last))
 }
 

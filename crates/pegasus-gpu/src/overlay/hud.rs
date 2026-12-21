@@ -367,3 +367,109 @@ pub(super) fn graph(
         prev = Some((x, y));
     }
 }
+
+#[cfg(test)]
+mod transparency_tests {
+    use super::super::{
+        ACCENT_MID, AnchorSlot, CARD_BG, GRAPH_BG, HEADER_BG, RowStyle, SurfaceFormat, blend, perf,
+        placement::Content, raster_panel, uploader,
+    };
+
+    const ALL_FORMATS: [SurfaceFormat; 5] = [
+        SurfaceFormat::Rgba8Unorm,
+        SurfaceFormat::Bgra8Unorm,
+        SurfaceFormat::Rgb10A2Unorm,
+        SurfaceFormat::Rgb10A2Pq(200f32.to_bits()),
+        SurfaceFormat::Rgba16Float,
+    ];
+
+    #[test]
+    fn hud_modes_lower_background_alpha_and_keep_foreground_crisp() {
+        let simple = perf::sample_card(perf::OverlayStyle::Simple);
+        let medium = perf::sample_card(perf::OverlayStyle::Medium);
+        let extended = perf::sample_card(perf::OverlayStyle::Extended);
+        let wrapped = match &simple.rows[0].look {
+            RowStyle::Pill(segs) => super::wrapped_pill(segs, 1.0, [500, 720]).0,
+            _ => unreachable!("Simple style must render a Pill row"),
+        };
+
+        let surfaces = [
+            ("Simple", raster_panel(&simple, 1.0)),
+            ("Simple-wrapped", wrapped),
+            ("Medium", raster_panel(&medium, 1.0)),
+            ("Extended", raster_panel(&extended, 1.0)),
+        ];
+
+        for fmt in ALL_FORMATS {
+            // Backing surfaces must become translucent while ink stays opaque.
+            for percent in [40u8, 70u8] {
+                let want_bg = 1.0 - f32::from(percent) / 100.0;
+                for bg in [CARD_BG, HEADER_BG, GRAPH_BG] {
+                    let a = blend::pixel_alpha(bg, fmt, percent);
+                    assert!(
+                        (a - want_bg).abs() < 1e-4,
+                        "{fmt:?} bg {bg:?} @ {percent}%: got {a}, expected {want_bg}"
+                    );
+                }
+                assert!(
+                    (blend::pixel_alpha(ACCENT_MID, fmt, percent) - 1.0).abs() < 1e-4,
+                    "{fmt:?} gold accent must remain opaque @ {percent}%"
+                );
+            }
+
+            for (name, pic) in &surfaces {
+                // At 0% transparency, every pixel is fully opaque.
+                assert!(
+                    pic.texels
+                        .iter()
+                        .all(|&px| (blend::pixel_alpha(px, fmt, 0) - 1.0).abs() < 1e-6),
+                    "{name} {fmt:?}: 0% must stay fully opaque"
+                );
+                assert_eq!(
+                    uploader::layer_transparency(AnchorSlot::TopLeft, Content::Card, 70, 0),
+                    0
+                );
+
+                // At > 0% transparency, panel backing lowers to 1 - t while bright glyphs/rails stay opaque.
+                for percent in [40u8, 70u8] {
+                    assert_eq!(
+                        uploader::layer_transparency(
+                            AnchorSlot::TopLeft,
+                            Content::Card,
+                            0,
+                            percent
+                        ),
+                        percent
+                    );
+                    let want_bg = 1.0 - f32::from(percent) / 100.0;
+                    let mut bg_pixels = 0usize;
+                    let mut bright_ink_pixels = 0usize;
+                    for &px in &pic.texels {
+                        let alpha = blend::pixel_alpha(px, fmt, percent);
+                        if px == CARD_BG || px == HEADER_BG || px == GRAPH_BG {
+                            assert!(
+                                (alpha - want_bg).abs() < 1e-4,
+                                "{name} {fmt:?} @ {percent}%: bg {px:?} got {alpha}, expected {want_bg}"
+                            );
+                            bg_pixels += 1;
+                        } else if px[0].max(px[1]).max(px[2]) >= 140 {
+                            assert!(
+                                alpha >= 0.999,
+                                "{name} {fmt:?} @ {percent}%: bright ink {px:?} lost opacity ({alpha})"
+                            );
+                            bright_ink_pixels += 1;
+                        }
+                    }
+                    assert!(
+                        bg_pixels > 100,
+                        "{name}: expected translucent background pixels"
+                    );
+                    assert!(
+                        bright_ink_pixels > 50,
+                        "{name}: expected crisp foreground text/rail/bar pixels"
+                    );
+                }
+            }
+        }
+    }
+}

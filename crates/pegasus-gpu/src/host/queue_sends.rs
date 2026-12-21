@@ -160,10 +160,16 @@ impl Host {
     /// then the strictly ordered `SubmitOp` stream (`MainExec`, `MainSignal`,
     /// `MainWaitRt`, `LaunchRt`). Every fence value was taken under the
     /// submission lock beforehand.
-    pub(crate) fn execute_async_packet(&self, packet: crate::pegasus_submit::SubmitPacket) {
+    pub(crate) fn execute_async_packet(
+        &self,
+        packet: crate::pegasus_submit::SubmitPacket,
+        after_idle: bool,
+    ) {
         let on = packet.queue;
         let mut deferred_closes = packet.deferred_closes;
         let mut close_cursor = 0usize;
+        let mut ramp_pending = crate::perf_flags::opt_early_kick()
+            && crate::chronos::should_early_kick(crate::chronos::current_regime(), after_idle);
         let put = crate::submitzones::host(|| -> HResult<()> {
             if packet.flush_wc {
                 crate::bar_memory::flush_wc();
@@ -189,9 +195,16 @@ impl Host {
                             // out `>= 2` disjoint `DeferredClose` items across `2..=4` persistent
                             // replay workers and joins before `ExecuteCommandLists` (preserving
                             // exact `0..N` command-list order).
-                            for chunk in crate::pegasus_coalesce::exec_chunks(
+                            let chunk_limit = crate::pegasus_coalesce::effective_exec_chunk_lists();
+                            let use_ramp = ramp_pending;
+                            if use_ramp && range.len() > 2 && chunk_limit > 1 {
+                                crate::pegasus_coalesce::note_early_kick();
+                            }
+                            ramp_pending = false;
+                            for chunk in crate::pegasus_coalesce::exec_chunks_ramp(
                                 range,
-                                crate::pegasus_coalesce::effective_exec_chunk_lists(),
+                                chunk_limit,
+                                use_ramp,
                             ) {
                                 crate::pegasus_coalesce::DeferredClose::finish_before(
                                     &mut deferred_closes,

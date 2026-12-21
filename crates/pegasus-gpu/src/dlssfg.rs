@@ -2157,8 +2157,7 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(prev_t) = sess.prev_present_at.replace(now) {
         sess.last_raw_step = now.duration_since(prev_t);
-        let bounded = clamp_frame_step(sess.last_raw_step);
-        sess.smoothed_interval = (sess.smoothed_interval + bounded) / 2;
+        sess.smoothed_interval = smooth_frame_interval(sess.smoothed_interval, sess.last_raw_step);
     }
 
     let inputs_opt = lock_unpoison(&READY_INPUTS).take().filter(|i| !i.xess);
@@ -2499,10 +2498,60 @@ fn clamp_frame_step(raw: Duration) -> Duration {
     raw.clamp(Duration::from_micros(4_000), Duration::from_micros(160_000))
 }
 
+/// Damped 12.5% EWMA (`7/8 prev + 1/8 bounded`) over native frame intervals.
+///
+/// Prevents a single fast/slow frame pair (`19 ms <-> 42 ms`) from violently swinging
+/// `smoothed_interval` and self-amplifying into a period-2 present-pacing limit cycle,
+/// while still converging cleanly within ~6-10 frames on genuine scene workload shifts.
+fn smooth_frame_interval(prev: Duration, raw: Duration) -> Duration {
+    let bounded = clamp_frame_step(raw);
+    let blended_ns = (prev.as_nanos().saturating_mul(7) + bounded.as_nanos()) / 8;
+    Duration::from_nanos(blended_ns.min(u128::from(u64::MAX)) as u64)
+}
+
+/// Minimum tail headroom left between the final paced `FrameSlot::Native` present and the
+/// expected arrival of the next native frame (`1/6` of native period, clamped to `2..6 ms`).
+///
+/// Guarantees `FrameSlot::Native` finishes presenting on `pegasus-frame-pacer` before the next
+/// native frame enters `dlssfg::present()`, eliminating `flush_remaining()` back-to-back
+/// `swap.Present(0, 0)` flip-queue stalls on non-tearing (`4K->1440p` / VSync) swapchains.
+fn tail_guard_for(interval: Duration) -> Duration {
+    (interval / 6).clamp(Duration::from_millis(2), Duration::from_millis(6))
+}
+
 fn anchor_wait_cap(interval: Duration, gen_cnt: u32) -> Duration {
     let slot = interval / (gen_cnt.max(1) + 1);
     let guard_margin = Duration::from_millis(1).min(slot / 4);
     slot.saturating_sub(guard_margin)
+}
+
+/// Re-spaces every pending paced slot (`Synth(1..gen_cnt)` + `Native`) after `Synth(0)` finishes
+/// on GPU at `anchor = started_at + elapsed`, strictly inside `[anchor, started_at + interval - tail_guard]`.
+///
+/// Unlike raw `*due_at += elapsed` (which added GPU latency ON TOP of `started_at + sub_step * gen_cnt`,
+/// pushing `Native` to `started_at + interval - 1 ms` and colliding with the next frame), this keeps
+/// remaining slots evenly spaced while ALWAYS preserving `tail_guard` before the next frame arrival.
+fn reschedule_anchored_presents(
+    started_at: Instant,
+    elapsed: Duration,
+    smoothed_interval: Duration,
+    pending: &mut VecDeque<(Instant, FrameSlot)>,
+) {
+    let remaining = pending.len() as u32;
+    if remaining == 0 {
+        return;
+    }
+    let anchor = started_at + elapsed;
+    let guard = tail_guard_for(smoothed_interval);
+    let max_last_due = started_at + smoothed_interval.saturating_sub(guard);
+    let ideal_step = smoothed_interval / (remaining + 1);
+    let step = match max_last_due.checked_duration_since(anchor) {
+        Some(avail) => (avail / remaining).min(ideal_step),
+        None => Duration::ZERO,
+    };
+    for (idx, (due_at, _)) in pending.iter_mut().enumerate() {
+        *due_at = anchor + step * (idx as u32 + 1);
+    }
 }
 
 fn pacer_thread_main() {
@@ -2522,9 +2571,12 @@ fn pacer_thread_main() {
             if gpu_done || elapsed >= max_shift {
                 sess.gen_anchor = None;
                 let delta = elapsed.min(max_shift);
-                for (due_at, _) in sess.pending_presents.iter_mut() {
-                    *due_at += delta;
-                }
+                reschedule_anchored_presents(
+                    started_at,
+                    delta,
+                    sess.smoothed_interval,
+                    &mut sess.pending_presents,
+                );
             } else {
                 let (next_guard, _) = PACER_WAKE
                     .wait_timeout(guard, Duration::from_micros(500))
@@ -2772,7 +2824,10 @@ mod movie_gate_tests {
 
 #[cfg(test)]
 mod frame_pacer_tests {
-    use super::{Duration, anchor_wait_cap, clamp_frame_step};
+    use super::{
+        Duration, FrameSlot, Instant, VecDeque, anchor_wait_cap, clamp_frame_step,
+        reschedule_anchored_presents, smooth_frame_interval, tail_guard_for,
+    };
 
     #[test]
     fn frame_step_clamping_handles_extremes() {
@@ -2804,6 +2859,67 @@ mod frame_pacer_tests {
             assert_eq!(
                 anchor_wait_cap(Duration::from_millis(ms), n),
                 Duration::from_millis(expect_ms)
+            );
+        }
+    }
+
+    #[test]
+    fn anchored_reschedule_never_collides_with_next_native_frame() {
+        let t0 = Instant::now();
+        for period_ms in [16u64, 28, 34, 48] {
+            let period = Duration::from_millis(period_ms);
+            let guard = tail_guard_for(period);
+            let deadline = t0 + period.saturating_sub(guard);
+            for gen_cnt in 1..=5u32 {
+                let max_shift = anchor_wait_cap(period, gen_cnt);
+                for elapsed in [
+                    Duration::ZERO,
+                    Duration::from_millis(2),
+                    max_shift / 2,
+                    max_shift,
+                ] {
+                    let mut pending = VecDeque::new();
+                    for k in 1..gen_cnt {
+                        pending.push_back((t0, FrameSlot::Synth(k as usize)));
+                    }
+                    pending.push_back((t0, FrameSlot::Native));
+                    reschedule_anchored_presents(t0, elapsed, period, &mut pending);
+
+                    // Monotonic non-decreasing spacing, anchored >= t0 + elapsed,
+                    // and final Native slot ALWAYS finishes >= tail_guard before next frame.
+                    let mut prev = t0 + elapsed;
+                    for &(due, _) in &pending {
+                        assert!(
+                            due >= prev,
+                            "non-monotonic due for {period_ms}ms {gen_cnt}x"
+                        );
+                        prev = due;
+                    }
+                    let last = pending.back().unwrap().0;
+                    assert!(
+                        last <= deadline + Duration::from_micros(5),
+                        "last={:?} exceeded deadline={:?} (period={period_ms}ms gen={gen_cnt} elapsed={elapsed:?})",
+                        last.saturating_duration_since(t0),
+                        deadline.saturating_duration_since(t0),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn smoothed_interval_damps_alternating_sawtooth_jitter() {
+        // Feed an alternating 19 ms <-> 45 ms sawtooth (32 ms average): damped EWMA must keep
+        // steady-state swing tightly bounded (<= 4 ms peak-to-peak, vs > 14 ms for 50/50 EWMA).
+        let mut smoothed = Duration::from_millis(32);
+        for _ in 0..20 {
+            smoothed = smooth_frame_interval(smoothed, Duration::from_millis(19));
+            let after_fast = smoothed;
+            smoothed = smooth_frame_interval(smoothed, Duration::from_millis(45));
+            let after_slow = smoothed;
+            assert!(
+                after_slow.abs_diff(after_fast) <= Duration::from_millis(4),
+                "swing too wide: fast={after_fast:?} slow={after_slow:?}"
             );
         }
     }

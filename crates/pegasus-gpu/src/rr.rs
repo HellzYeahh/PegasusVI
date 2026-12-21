@@ -108,6 +108,17 @@ pub(crate) fn touches_shader(shader_hash: &str) -> bool {
     is_spatial_filter(shader_hash)
 }
 
+/// Returns `true` when `shader_hash` matches any compute-dispatch RR hook
+/// (`before_compute`, `note_raytrace_vbuffer`, or `after_compute`).
+/// Precomputed once per [`crate::pipeline::host::HostPipeline`] so ~99% of
+/// compute dispatches skip all RR string checks with a single bool test.
+#[inline]
+pub(crate) fn any_compute_hook(shader_hash: &str) -> bool {
+    is_spatial_filter(shader_hash)
+        || is_temporal_resolve_opaque(shader_hash)
+        || raytrace_vbuffer_hit_dist_offset(shader_hash).is_some()
+}
+
 /// Filters `RaytraceVBuffer_*` dispatches by user-data word `u6` (`0 = Opaque`,
 /// `1 = Alpha`, `2 = Water`) so Alpha/Water never overwrite Opaque hit distance.
 #[inline]

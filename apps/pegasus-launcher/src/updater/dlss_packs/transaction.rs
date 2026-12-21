@@ -15,7 +15,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows_core::PCWSTR;
 
-use super::{Pack, check_cancel};
+use super::{PackDir, check_cancel};
 #[cfg(test)]
 use crate::crypto::sha256_bytes;
 use crate::crypto::{Sha256Hasher, sha256_file};
@@ -44,27 +44,25 @@ fn is_benign_explorer_metadata(name: &str) -> bool {
     name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("thumbs.db")
 }
 
-fn is_pack_dll_filename(name: &str) -> bool {
-    Pack::ALL.iter().any(|kind| {
-        kind.files()
-            .iter()
-            .any(|&dll| name.eq_ignore_ascii_case(dll))
-    })
+fn is_pack_dll_filename(dir: PackDir, name: &str) -> bool {
+    dir.allowed_dlls()
+        .iter()
+        .any(|&dll| name.eq_ignore_ascii_case(dll))
 }
 
-fn canonical_pack_dll_for_backup(name: &str) -> Option<&'static str> {
+fn canonical_pack_dll_for_backup(dir: PackDir, name: &str) -> Option<&'static str> {
     let stem = name.strip_suffix(".old").or_else(|| {
         (name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".old"))
             .then_some(&name[..name.len() - 4])
     })?;
-    Pack::ALL
+    dir.allowed_dlls()
         .iter()
-        .flat_map(|kind| kind.files().iter().copied())
+        .copied()
         .find(|&dll| stem.eq_ignore_ascii_case(dll))
 }
 
-fn is_allowed_dlss_filename(name: &str) -> bool {
-    name.eq_ignore_ascii_case("README.txt") || is_pack_dll_filename(name)
+fn is_allowed_pack_filename(dir: PackDir, name: &str) -> bool {
+    name.eq_ignore_ascii_case("README.txt") || is_pack_dll_filename(dir, name)
 }
 
 // Keep directories open without delete sharing so their names cannot be
@@ -106,7 +104,7 @@ fn pin_file(path: &Path) -> Result<File> {
 ///   still fails cleanly instead of having its staging directory touched.
 /// - Restores any `*.old` backups whose live DLL is missing.
 /// - Removes stale staged DLLs / temp download files / Explorer metadata and deletes the dir.
-fn recover_orphaned_staging(dest: &Path, staging: &Path) -> Result<()> {
+fn recover_orphaned_staging(dest: &Path, staging: &Path, dir: PackDir) -> Result<()> {
     match fs::symlink_metadata(staging) {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -117,7 +115,12 @@ fn recover_orphaned_staging(dest: &Path, staging: &Path) -> Result<()> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .share_mode(0)
         .open(staging)
-        .context("DLSS staging directory is busy or inaccessible")?;
+        .with_context(|| {
+            format!(
+                "bin\\{} staging directory is busy or inaccessible",
+                dir.subdir()
+            )
+        })?;
     let meta = exclusive.metadata()?;
     ensure!(
         meta.is_dir() && !handle_is_unsafe_reparse(&exclusive, &meta),
@@ -130,19 +133,23 @@ fn recover_orphaned_staging(dest: &Path, staging: &Path) -> Result<()> {
         let path = item.path();
         let name_os = item.file_name();
         let Some(name) = name_os.to_str() else {
-            bail!("Unexpected entry in orphaned DLSS staging directory");
+            bail!(
+                "Unexpected entry in orphaned bin\\{} staging directory",
+                dir.subdir()
+            );
         };
         let entry_meta = fs::symlink_metadata(&path)?;
         ensure!(
             entry_meta.is_file() && !path_is_unsafe_reparse(&path, &entry_meta),
-            "Unsafe entry in orphaned DLSS staging directory"
+            "Unsafe entry in orphaned bin\\{} staging directory",
+            dir.subdir()
         );
         if is_benign_explorer_metadata(name) {
             fs::remove_file(&path)?;
-        } else if name.eq_ignore_ascii_case(DOWNLOAD_PART_NAME) || is_pack_dll_filename(name) {
+        } else if name.eq_ignore_ascii_case(DOWNLOAD_PART_NAME) || is_pack_dll_filename(dir, name) {
             drop(pin_file(&path)?);
             fs::remove_file(&path)?;
-        } else if let Some(canonical_dll) = canonical_pack_dll_for_backup(name) {
+        } else if let Some(canonical_dll) = canonical_pack_dll_for_backup(dir, name) {
             drop(pin_file(&path)?);
             let live_path = dest.join(canonical_dll);
             match fs::symlink_metadata(&live_path) {
@@ -155,7 +162,10 @@ fn recover_orphaned_staging(dest: &Path, staging: &Path) -> Result<()> {
                 Err(e) => return Err(e.into()),
             }
         } else {
-            bail!("Unexpected file in orphaned DLSS staging directory");
+            bail!(
+                "Unexpected file in orphaned bin\\{} staging directory",
+                dir.subdir()
+            );
         }
     }
     fs::remove_dir(staging)?;
@@ -214,7 +224,7 @@ impl Entry {
         let guard = pin_file(path)?;
         ensure!(
             sha256_file(path)? == self.hash,
-            "DLSS file changed during installation"
+            "Upscaler file changed during installation"
         );
         Ok(guard)
     }
@@ -250,6 +260,7 @@ impl Entry {
 
 pub(super) struct Transaction {
     _runtime: Vec<File>,
+    dir: PackDir,
     dest: PathBuf,
     dest_pin: Option<File>,
     created_dest: bool,
@@ -260,9 +271,9 @@ pub(super) struct Transaction {
 }
 
 impl Transaction {
-    pub(super) fn begin(root: &Path) -> Result<Self> {
+    pub(super) fn begin(root: &Path, dir: PackDir) -> Result<Self> {
         let runtime = pin_runtime(root)?;
-        let dest = root.join("bin").join("dlss");
+        let dest = root.join("bin").join(dir.subdir());
         let created_dest = match fs::create_dir(&dest) {
             Ok(()) => true,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
@@ -270,9 +281,10 @@ impl Transaction {
         };
         let dest_pin = pin_directory(&dest)?;
         let staging = dest.join(".pegasus-install");
-        recover_orphaned_staging(&dest, &staging)?;
+        recover_orphaned_staging(&dest, &staging, dir)?;
         let mut tx = Self {
             _runtime: runtime,
+            dir,
             dest_pin: Some(dest_pin),
             created_dest,
             staging,
@@ -307,19 +319,21 @@ impl Transaction {
             }
             let name_os = item.file_name();
             let Some(name) = name_os.to_str() else {
-                bail!("Unexpected file in DLSS directory");
+                bail!("Unexpected file in bin\\{} directory", self.dir.subdir());
             };
             if is_benign_explorer_metadata(name) {
                 let meta = fs::symlink_metadata(&path)?;
                 ensure!(
                     meta.is_file() && !path_is_unsafe_reparse(&path, &meta),
-                    "Unexpected file in DLSS directory"
+                    "Unexpected file in bin\\{} directory",
+                    self.dir.subdir()
                 );
                 continue;
             }
             ensure!(
-                is_allowed_dlss_filename(name),
-                "Unexpected file in DLSS directory"
+                is_allowed_pack_filename(self.dir, name),
+                "Unexpected file in bin\\{} directory",
+                self.dir.subdir()
             );
             drop(pin_file(&path)?);
         }
@@ -419,10 +433,13 @@ impl Transaction {
                 failed |= entry.restore().is_err();
             }
             if failed {
-                bail!("DLSS rollback incomplete. Check backups in bin/dlss/.pegasus-install.");
+                bail!(
+                    "Upscaler rollback incomplete. Check backups in bin/{}/.pegasus-install.",
+                    self.dir.subdir()
+                );
             }
             check_cancel(cancel)?;
-            return Err(error).context("DLSS install failed. Previous files restored.");
+            return Err(error).context("Upscaler install failed. Previous files restored.");
         }
         self.committed = true;
         Ok(())

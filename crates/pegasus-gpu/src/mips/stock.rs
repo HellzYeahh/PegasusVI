@@ -276,23 +276,25 @@ impl Stock {
             self.shrink_to_ceiling(frame);
             return;
         };
-        let pressure = crate::resident::pressure();
+        let vram_pressure = crate::resident::vram_pressure();
+        let host_pressure = crate::resident::host_memory_pressure();
+        let avail_phys = crate::resident::last_avail_phys();
+        let commit_spare = crate::resident::last_commit_spare();
         let total_phys = crate::host::total_physical_ram().unwrap_or(0);
         self.ceiling = if crate::low_vram::is_active() {
             let base =
                 crate::low_vram::kept_mip_ceiling(card.budget_bytes, card.in_use, cap_from_env());
-            match pressure {
-                crate::resident::Pressure::EmergencyEvict => 0,
-                crate::resident::Pressure::PriorityDowngrade => base.min(256 << 20),
-                _ => base,
-            }
+            low_vram_ceiling_for_split(base, vram_pressure, avail_phys, commit_spare)
         } else {
-            ceiling_for(
+            ceiling_for_split(
                 card.working_ceiling(),
                 total_phys,
                 cap_from_env(),
                 crate::resident::is_active(),
-                pressure,
+                vram_pressure,
+                host_pressure,
+                avail_phys,
+                commit_spare,
             )
         };
         self.shrink_to_ceiling(frame);
@@ -352,11 +354,108 @@ pub(super) fn ceiling(target: u64, cap: Option<u64>) -> u64 {
     }
 }
 
-/// Effective kept-mip ceiling under unified VRAM, host-RAM, and Windows commit pressure.
+/// Low-VRAM (`< 10 GiB` VRAM) kept-mip ceiling: obeys `vram_pressure` strictly and only sheds
+/// for host memory under genuine critical/OOM host starvation.
+fn low_vram_ceiling_for_split(
+    base: u64,
+    vram_pressure: crate::resident::Pressure,
+    avail_phys: Option<u64>,
+    commit_spare: Option<u64>,
+) -> u64 {
+    let vram_cap = match vram_pressure {
+        crate::resident::Pressure::EmergencyEvict => 0,
+        crate::resident::Pressure::PriorityDowngrade => base.min(256 << 20),
+        _ => base,
+    };
+    if vram_cap == 0 {
+        return 0;
+    }
+    if avail_phys.is_some_and(|a| a < (768 << 20)) || commit_spare.is_some_and(|c| c < (256 << 20))
+    {
+        return 0;
+    }
+    if avail_phys.is_some_and(|a| a < (1536 << 20)) || commit_spare.is_some_and(|c| c < (512 << 20))
+    {
+        return vram_cap.min(128 << 20);
+    }
+    vram_cap
+}
+
+/// Effective kept-mip ceiling governed primarily by local GPU VRAM pressure (`kept_mips` live in
+/// `D3D12_HEAP_TYPE_DEFAULT` VRAM, with only compact Rust metadata in RAM).
 ///
-/// In Resident Mode, scales cleanly by RAM tier (`6 GiB` max on 32 GB RAM, `12 GiB` on 64+ GB)
-/// and steps down smoothly under `SoftCapped` -> `PriorityDowngrade` -> `EmergencyEvict`.
-/// Even outside Resident Mode, sheds idle textures under host commit/RAM pressure.
+/// - In Resident Mode (`>= 20 GiB` VRAM), delegates to `resident::kept_mip_ceiling_for_split`
+///   (retains `>= 2 GiB` floor whenever `vram_pressure == Normal` and host RAM >= `2 GiB`).
+/// - In Standard Mode (`12–32 GiB` VRAM), obeys `vram_pressure` strictly and applies only a
+///   gentle host damper while maintaining a `>= 256 MiB` floor when `vram_pressure == Normal`
+///   and `free_ram >= 2 GiB` (`commit_spare >= 512 MiB`).
+#[allow(clippy::too_many_arguments)]
+fn ceiling_for_split(
+    target: u64,
+    total_phys: u64,
+    cap: Option<u64>,
+    resident_active: bool,
+    vram_pressure: crate::resident::Pressure,
+    host_pressure: crate::resident::Pressure,
+    avail_phys: Option<u64>,
+    commit_spare: Option<u64>,
+) -> u64 {
+    if resident_active {
+        return crate::resident::kept_mip_ceiling_for_split(
+            target,
+            total_phys,
+            vram_pressure,
+            host_pressure,
+            avail_phys,
+            commit_spare,
+            cap,
+        );
+    }
+    let base = ceiling(target, cap);
+    let vram_cap = match vram_pressure {
+        crate::resident::Pressure::Normal => base,
+        crate::resident::Pressure::SoftCapped => base / 2,
+        crate::resident::Pressure::PriorityDowngrade => base.min(256 << 20),
+        crate::resident::Pressure::EmergencyEvict => 0,
+    };
+    if vram_cap == 0 {
+        return 0;
+    }
+    if avail_phys.is_some_and(|a| a < (768 << 20)) || commit_spare.is_some_and(|c| c < (256 << 20))
+    {
+        return 0;
+    }
+    if avail_phys.is_some_and(|a| a < (1536 << 20)) || commit_spare.is_some_and(|c| c < (512 << 20))
+    {
+        return vram_cap.min(128 << 20);
+    }
+    let ram_healthy = avail_phys.map_or(
+        host_pressure != crate::resident::Pressure::EmergencyEvict,
+        |a| a >= (2 << 30),
+    );
+    let commit_healthy = commit_spare.map_or(
+        host_pressure != crate::resident::Pressure::EmergencyEvict,
+        |c| c >= (512 << 20),
+    );
+    if vram_pressure == crate::resident::Pressure::Normal && ram_healthy && commit_healthy {
+        let floor = base.min(256 << 20);
+        match host_pressure {
+            crate::resident::Pressure::Normal => vram_cap,
+            crate::resident::Pressure::SoftCapped
+            | crate::resident::Pressure::PriorityDowngrade
+            | crate::resident::Pressure::EmergencyEvict => ((vram_cap * 3) / 4).max(floor),
+        }
+    } else {
+        match host_pressure {
+            crate::resident::Pressure::Normal => vram_cap,
+            crate::resident::Pressure::SoftCapped => (vram_cap * 3) / 4,
+            crate::resident::Pressure::PriorityDowngrade
+            | crate::resident::Pressure::EmergencyEvict => vram_cap.min(256 << 20),
+        }
+    }
+}
+
+#[cfg(test)]
 fn ceiling_for(
     target: u64,
     total_phys: u64,
@@ -364,17 +463,16 @@ fn ceiling_for(
     resident_active: bool,
     pressure: crate::resident::Pressure,
 ) -> u64 {
-    if resident_active {
-        crate::resident::kept_mip_ceiling_for(target, total_phys, pressure, cap)
-    } else {
-        let base = ceiling(target, cap);
-        match pressure {
-            crate::resident::Pressure::Normal => base,
-            crate::resident::Pressure::SoftCapped => base / 2,
-            crate::resident::Pressure::PriorityDowngrade => base.min(256 << 20),
-            crate::resident::Pressure::EmergencyEvict => 0,
-        }
-    }
+    ceiling_for_split(
+        target,
+        total_phys,
+        cap,
+        resident_active,
+        pressure,
+        crate::resident::Pressure::Normal,
+        None,
+        None,
+    )
 }
 
 /// `PEGASUS_KEPT_MIPS_MB=<n>`, read once.
@@ -528,6 +626,100 @@ mod tests {
         );
         assert_eq!(
             ceiling_for(14 * GIB, 16 * GIB, None, false, Pressure::EmergencyEvict),
+            0
+        );
+    }
+
+    #[test]
+    fn kept_mip_ceiling_split_matrix_across_vram_and_ram_tiers() {
+        let soft32 = crate::resident::soft_ceiling(32 * GIB);
+        let soft24 = crate::resident::soft_ceiling(24 * GIB);
+
+        // 1. 32 GB RTX 5090 + 32 GB RAM, VRAM Normal, host commit dip (1,938 MiB spare, 5.5 GiB RAM):
+        //    must NEVER slam kept_mip_cap to 0!
+        let cap_5090 = ceiling_for_split(
+            soft32,
+            32 * GIB,
+            None,
+            true,
+            Pressure::Normal,
+            Pressure::SoftCapped,
+            Some(5632 * MIB),
+            Some(1938 * MIB),
+        );
+        assert!(cap_5090 >= 4 * GIB, "got {} MiB", cap_5090 >> 20);
+
+        // 2. 24 GB VRAM + 16 GB RAM, Resident ON, VRAM Normal, host tight (2.2 GiB RAM, 700 MiB commit):
+        //    holds >= 2 GiB VRAM-backed floor.
+        let cap_24_16 = ceiling_for_split(
+            soft24,
+            16 * GIB,
+            None,
+            true,
+            Pressure::Normal,
+            Pressure::PriorityDowngrade,
+            Some(2252 * MIB),
+            Some(700 * MIB),
+        );
+        assert!(cap_24_16 >= 2 * GIB, "got {} MiB", cap_24_16 >> 20);
+
+        // 3. 12 GB VRAM + 16 GB RAM (Standard Mode), VRAM Normal, host tight (2.5 GiB RAM, 800 MiB commit):
+        //    holds healthy >= 256 MiB floor instead of slamming to 0.
+        let cap_12_16 = ceiling_for_split(
+            10 * GIB,
+            16 * GIB,
+            None,
+            false,
+            Pressure::Normal,
+            Pressure::PriorityDowngrade,
+            Some(2560 * MIB),
+            Some(800 * MIB),
+        );
+        assert!(cap_12_16 >= 256 * MIB, "got {} MiB", cap_12_16 >> 20);
+
+        // 4. 32 GB VRAM + 64 GB RAM, Resident ON, everything Normal -> full 12 GiB.
+        assert_eq!(
+            ceiling_for_split(
+                soft32,
+                64 * GIB,
+                None,
+                true,
+                Pressure::Normal,
+                Pressure::Normal,
+                Some(40 * GIB),
+                Some(40 * GIB),
+            ),
+            12 * GIB
+        );
+
+        // 5. 8 GB low_vram GPU: VRAM EmergencyEvict MUST immediately drop kept mips to 0 even
+        //    with plentiful host RAM, and VRAM PriorityDowngrade clamps to <= 256 MiB.
+        let base_8g = 384 * MIB;
+        assert_eq!(
+            low_vram_ceiling_for_split(base_8g, Pressure::Normal, Some(16 * GIB), Some(16 * GIB)),
+            base_8g
+        );
+        assert_eq!(
+            low_vram_ceiling_for_split(
+                base_8g,
+                Pressure::PriorityDowngrade,
+                Some(16 * GIB),
+                Some(16 * GIB)
+            ),
+            256 * MIB
+        );
+        assert_eq!(
+            low_vram_ceiling_for_split(
+                base_8g,
+                Pressure::EmergencyEvict,
+                Some(16 * GIB),
+                Some(16 * GIB)
+            ),
+            0
+        );
+        // Critical host OOM (< 256 MiB commit spare) still sheds low_vram kept mips to 0.
+        assert_eq!(
+            low_vram_ceiling_for_split(base_8g, Pressure::Normal, Some(4 * GIB), Some(200 * MIB)),
             0
         );
     }

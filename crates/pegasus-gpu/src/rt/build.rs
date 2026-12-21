@@ -854,13 +854,22 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             }
             return;
         }
+        let ring_max = setup
+            .omm_scratch_ring
+            .as_ref()
+            .map_or(super::superbatch::FALLBACK_MAX_BATCH_SCRATCH_BYTES, |r| {
+                r.max_single_alloc
+            });
+        let async_path_eligible = crate::perf_flags::opt_async_rt()
+            && !crate::pix::capturing()
+            && crate::pegasus_async::available()
+            && !tasks.iter().any(|t| !t.omm_bake_reqs.is_empty());
+        let max_scratch = super::superbatch::batch_scratch_cap_for_vram(
+            crate::resident::last_dedicated_vram(),
+            async_path_eligible,
+            ring_max,
+        );
         if tasks.iter().all(|t| !t.top) {
-            let max_scratch = setup
-                .omm_scratch_ring
-                .as_ref()
-                .map_or(super::superbatch::FALLBACK_MAX_BATCH_SCRATCH_BYTES, |r| {
-                    r.max_single_alloc
-                });
             match super::superbatch::try_queue_bottom_call(
                 title_list,
                 tasks,
@@ -886,12 +895,6 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             }
         }
         if tasks.iter().all(|t| t.top) {
-            let max_scratch = setup
-                .omm_scratch_ring
-                .as_ref()
-                .map_or(super::superbatch::FALLBACK_MAX_BATCH_SCRATCH_BYTES, |r| {
-                    r.max_single_alloc
-                });
             match super::superbatch::try_queue_top_call(
                 title_list,
                 tasks,
@@ -2064,14 +2067,16 @@ fn split_inline_omm_bakes_for_async(tasks: Vec<Job>) -> Result<(Vec<Job>, Vec<Jo
 /// copy only the exact active instance descriptors (~250 KB) instead of amplifying into multi-MB
 /// whole-buffer copies across distinct per-TLAS `Shadow` buffers.
 ///
-/// Returns `(unique_copies: Vec<(res_raw, src_off, len, dst_off)>, task_dst_offsets, total_bytes)`.
-fn plan_exact_inst_slices(
+/// Returns `(unique_copies: Vec<(res_raw, src_off, len, dst_off)>, rep_indices, task_dst_offsets, total_bytes)`,
+/// where `rep_indices[u]` is the first index in `slices` matching `unique_copies[u]` (O(1) rep lookup).
+fn plan_exact_inst_slices_with_reps(
     slices: &[(usize, u64, u64)],
-) -> (Vec<(usize, u64, u64, u64)>, Vec<u64>, u64) {
+) -> (Vec<(usize, u64, u64, u64)>, Vec<usize>, Vec<u64>, u64) {
     let mut unique: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(slices.len());
+    let mut rep_indices: Vec<usize> = Vec::with_capacity(slices.len());
     let mut task_offsets: Vec<u64> = Vec::with_capacity(slices.len());
     let mut cursor = 0u64;
-    for &(res_raw, src_off, len) in slices {
+    for (slice_idx, &(res_raw, src_off, len)) in slices.iter().enumerate() {
         if let Some(&(_, _, _, existing_dst)) = unique
             .iter()
             .find(|&&(r, o, l, _)| r == res_raw && o == src_off && l == len)
@@ -2080,11 +2085,20 @@ fn plan_exact_inst_slices(
         } else {
             let dst_off = cursor;
             unique.push((res_raw, src_off, len, dst_off));
+            rep_indices.push(slice_idx);
             task_offsets.push(dst_off);
             cursor = cursor.saturating_add(len.next_multiple_of(16));
         }
     }
-    (unique, task_offsets, cursor)
+    (unique, rep_indices, task_offsets, cursor)
+}
+
+#[cfg(test)]
+fn plan_exact_inst_slices(
+    slices: &[(usize, u64, u64)],
+) -> (Vec<(usize, u64, u64, u64)>, Vec<u64>, u64) {
+    let (unique, _reps, task_offsets, total) = plan_exact_inst_slices_with_reps(slices);
+    (unique, task_offsets, total)
 }
 
 fn record_batch(
@@ -2177,7 +2191,8 @@ fn record_batch(
                     }
                 }
             }
-            let (unique_copies, task_dst_offsets, total_snap) = plan_exact_inst_slices(&slice_reqs);
+            let (unique_copies, rep_indices, task_dst_offsets, total_snap) =
+                plan_exact_inst_slices_with_reps(&slice_reqs);
             if total_snap > 0 {
                 crate::list::with_recording(list as crate::object::This, |hl, _| {
                     if hl.is_compute() {
@@ -2188,17 +2203,16 @@ fn record_batch(
                     };
                     let mut snap_sources: Vec<ID3D12Resource> = Vec::new();
                     let mut snap_aliased = false;
-                    // Resolve one representative `(Shadow, descs)` per unique `(res_raw, src_off, len)`.
+                    // Resolve one representative `(Shadow, descs)` per unique `(res_raw, src_off, len)` in O(1).
                     let mut copy_ops: Vec<(Arc<Shadow>, u64, u64, u64, u64)> =
                         Vec::with_capacity(unique_copies.len());
-                    for &(res_raw, src_off, len, dst_off) in &unique_copies {
-                        if let Some((copy, descs)) = slice_tasks.iter().find_map(|&idx| {
-                            let (c, d, l) = tasks[idx].instance_copy.as_ref()?;
-                            (c.buffer.as_raw() as usize == res_raw
-                                && c.offset(*d) == src_off
-                                && *l == len)
-                                .then(|| (Arc::clone(c), *d))
-                        }) {
+                    for (&(_, src_off, len, dst_off), &rep_slice_idx) in
+                        unique_copies.iter().zip(&rep_indices)
+                    {
+                        let task_idx = slice_tasks[rep_slice_idx];
+                        if let Some((copy, descs, _)) = tasks[task_idx].instance_copy.as_ref() {
+                            let copy = Arc::clone(copy);
+                            let descs = *descs;
                             copy.refresh(hl, descs, len, Ask::sized(Asker::RtRange, len));
                             hl.keep(&copy.buffer);
                             snap_aliased |= copy.may_alias();
@@ -2221,24 +2235,46 @@ fn record_batch(
                     }
                     hl.keep(&snap.resource);
                     let raw_cmd = hl.d3d_list();
-                    for (copy, descs, src_off, len, dst_off) in &copy_ops {
-                        // SAFETY: open direct list; `snap` and `copy.buffer` are held by `hl`,
-                        // and `copy.left(descs) >= len` was verified in `job_from`.
-                        unsafe {
-                            raw_cmd.CopyBufferRegion(
-                                &snap.resource,
-                                *dst_off,
-                                &copy.buffer,
-                                *src_off,
+                    let batched_cl12 = if copy_ops.len() > 1 {
+                        crate::agility12::CommandList12::from_list(raw_cmd)
+                    } else {
+                        None
+                    };
+                    if let Some(fast) = batched_cl12.as_ref() {
+                        crate::agility12::with_buffer_batch(|batch| {
+                            for (copy, descs, src_off, len, dst_off) in &copy_ops {
+                                batch.push(&snap.resource, *dst_off, &copy.buffer, *src_off, *len);
+                                new_slice_snaps.push((
+                                    copy.buffer.as_raw() as usize,
+                                    *descs,
+                                    snap.gpu + *dst_off,
+                                    *len,
+                                ));
+                            }
+                            // SAFETY: open direct list; `snap` and every `copy.buffer` are held by `hl`,
+                            // and destination offsets `dst_off..dst_off+len` are strictly disjoint.
+                            unsafe { batch.flush(fast) };
+                        });
+                    } else {
+                        for (copy, descs, src_off, len, dst_off) in &copy_ops {
+                            // SAFETY: open direct list; `snap` and `copy.buffer` are held by `hl`,
+                            // and `copy.left(descs) >= len` was verified in `job_from`.
+                            unsafe {
+                                raw_cmd.CopyBufferRegion(
+                                    &snap.resource,
+                                    *dst_off,
+                                    &copy.buffer,
+                                    *src_off,
+                                    *len,
+                                );
+                            }
+                            new_slice_snaps.push((
+                                copy.buffer.as_raw() as usize,
+                                *descs,
+                                snap.gpu + *dst_off,
                                 *len,
-                            );
+                            ));
                         }
-                        new_slice_snaps.push((
-                            copy.buffer.as_raw() as usize,
-                            *descs,
-                            snap.gpu + *dst_off,
-                            *len,
-                        ));
                     }
                     for (&task_idx, &dst_off) in slice_tasks.iter().zip(&task_dst_offsets) {
                         tasks[task_idx].instance_copy = None;
@@ -4196,10 +4232,13 @@ mod cursor_tests {
             (0x100usize, 0x0u64, 198_912u64), // duplicate of slice 0 -> reused
             (0x300usize, 0x0u64, 72u64),      // 72 -> 80 aligned
         ];
-        let (unique, task_offs, total) = plan_exact_inst_slices(&slices);
+        let (unique, reps, task_offs, total) = super::plan_exact_inst_slices_with_reps(&slices);
         assert_eq!(unique.len(), 3);
+        assert_eq!(reps, vec![0, 1, 3]);
         assert_eq!(task_offs, vec![0, 198_912, 0, 198_976]);
         assert_eq!(total, 198_976 + 80);
+        let (u2, o2, t2) = plan_exact_inst_slices(&slices);
+        assert_eq!((u2, o2, t2), (unique, task_offs, total));
     }
 
     /// Walking the jobs in order finds each listed job's value and nothing for the others, and

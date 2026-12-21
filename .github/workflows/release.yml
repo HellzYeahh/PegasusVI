@@ -47,6 +47,8 @@ jobs:
             throw "Release tag must match canonical SemVer form 'vX.Y.Z' (got '$tag')."
           }
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $tempPosix = $env:RUNNER_TEMP.Replace('\', '/')
+          "RUNNER_TEMP_POSIX=$tempPosix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Resolved release tag: $tag"
 
       - name: Checkout repository
@@ -119,12 +121,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "pegasus.exe --help failed with exit code $LASTEXITCODE" }
           & (Join-Path $verifyDir "pegasus-launcher.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "pegasus-launcher.exe --version failed with exit code $LASTEXITCODE" }
-          if (Select-String -Path "apps\pegasus-launcher\src\updater\dlss_packs\tests.rs" -Pattern "const TAG: &str = `"$env:TAG`";" -SimpleMatch -Quiet) {
-            $env:PEGASUS_DLSS_FIXTURE_DIR = Join-Path $env:RUNNER_TEMP "release-assets"
-            & cargo test -p pegasus-launcher offline_v300_acceptance -- --ignored --nocapture
-            if ($LASTEXITCODE -ne 0) {
-              throw "offline_v300_acceptance failed with exit code $LASTEXITCODE"
-            }
+          $env:PEGASUS_DLSS_FIXTURE_DIR = Join-Path $env:RUNNER_TEMP "release-assets"
+          & cargo test -p pegasus-launcher offline_v300_acceptance -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) {
+            throw "offline_v300_acceptance failed with exit code $LASTEXITCODE"
           }
 
       - name: Attest compiled binaries (SLSA Build Provenance)
@@ -132,17 +132,17 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            ${{ runner.temp }}/pegasus-stage/pegasus-launcher.exe
-            ${{ runner.temp }}/pegasus-stage/bin/pegasus.exe
-            ${{ runner.temp }}/pegasus-stage/mods/pegasus_trainer.dll
+            ${{ env.RUNNER_TEMP_POSIX }}/pegasus-stage/pegasus-launcher.exe
+            ${{ env.RUNNER_TEMP_POSIX }}/pegasus-stage/bin/pegasus.exe
+            ${{ env.RUNNER_TEMP_POSIX }}/pegasus-stage/mods/pegasus_trainer.dll
 
       - name: Attest release archives and checksums (SLSA Build Provenance)
         if: ${{ inputs.dry_run != true }}
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            ${{ runner.temp }}/release-assets/*.zip
-            ${{ runner.temp }}/release-assets/SHA256SUMS.txt
+            ${{ env.RUNNER_TEMP_POSIX }}/release-assets/*.zip
+            ${{ env.RUNNER_TEMP_POSIX }}/release-assets/SHA256SUMS.txt
 
       - name: Prepare release notes with live CI SHA256SUMS
         if: ${{ inputs.dry_run != true }}

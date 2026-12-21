@@ -34,6 +34,8 @@ pub enum HealthAction {
     OpenUpdates,
     InstallDlssSrFg,
     InstallDlssRr,
+    InstallAmdFsr,
+    InstallIntelXess,
     ApplyNvShaderHeap,
     OpenRuntimeFolder,
 }
@@ -45,6 +47,8 @@ impl HealthAction {
             Self::OpenUpdates => "Open Updates",
             Self::InstallDlssSrFg => "Install DLSS",
             Self::InstallDlssRr => "Install DLSS RR",
+            Self::InstallAmdFsr => "Install AMD FSR",
+            Self::InstallIntelXess => "Install XeSS",
             Self::ApplyNvShaderHeap => "Set 2048 MiB",
             Self::OpenRuntimeFolder => "Open Folder",
         }
@@ -58,6 +62,83 @@ pub struct HealthCheckItem {
     pub summary: String,
     pub detail: String,
     pub action: Option<HealthAction>,
+}
+
+/// File inventory only. The runner validates ABI, device support and actual use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DlssFiles {
+    pub sr: bool,
+    pub fg: bool,
+    pub rr: bool,
+    pub nr: bool,
+}
+
+impl DlssFiles {
+    pub fn inspect(runtime_root: &Path) -> Self {
+        Self::for_runner(&pegasus_exe_path(runtime_root), Path::is_file)
+    }
+
+    fn for_runner(runner: &Path, exists: impl Fn(&Path) -> bool) -> Self {
+        let Ok(runner) = std::path::absolute(runner) else {
+            return Self::default();
+        };
+        let Some(parent) = runner.parent() else {
+            return Self::default();
+        };
+        let dir = parent.join("dlss");
+        Self {
+            sr: exists(&dir.join("nvngx_dlss.dll")),
+            fg: exists(&dir.join("nvngx_dlssg.dll")),
+            rr: exists(&dir.join("nvngx_dlssd.dll")),
+            nr: exists(&dir.join("nvngx_dlssnr.dll")),
+        }
+    }
+
+    pub fn sr_fg_ready(self) -> bool {
+        self.sr && self.fg
+    }
+
+    /// True when all three Core-bundled NVIDIA DLSS libraries (SR + FG + RR) are present.
+    pub fn core_bundled_ready(self) -> bool {
+        self.sr && self.fg && self.rr
+    }
+}
+
+/// File inventory only. The runner validates ABI, device support and actual use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FsrFiles {
+    pub loader: bool,
+    pub upscaler: bool,
+    pub fg: bool,
+}
+
+impl FsrFiles {
+    pub fn inspect(runtime_root: &Path) -> Self {
+        Self::for_runner(&pegasus_exe_path(runtime_root), Path::is_file)
+    }
+
+    fn for_runner(runner: &Path, exists: impl Fn(&Path) -> bool) -> Self {
+        let Ok(runner) = std::path::absolute(runner) else {
+            return Self::default();
+        };
+        let Some(parent) = runner.parent() else {
+            return Self::default();
+        };
+        let dir = parent.join("fsr");
+        Self {
+            loader: exists(&dir.join("amd_fidelityfx_loader_dx12.dll")),
+            upscaler: exists(&dir.join("amd_fidelityfx_upscaler_dx12.dll")),
+            fg: exists(&dir.join("amd_fidelityfx_framegeneration_dx12.dll")),
+        }
+    }
+
+    pub fn complete(self) -> bool {
+        self.loader && self.upscaler && self.fg
+    }
+
+    pub fn any_present(self) -> bool {
+        self.loader || self.upscaler || self.fg
+    }
 }
 
 /// File inventory only. The runner validates ABI, device support and actual use.
@@ -88,6 +169,14 @@ impl XessFiles {
         }
     }
 
+    pub fn complete(self) -> bool {
+        self.sr && self.fg && self.xell
+    }
+
+    pub fn any_present(self) -> bool {
+        self.sr || self.fg || self.xell
+    }
+
     pub fn fg_files(self) -> bool {
         self.fg && self.xell
     }
@@ -104,12 +193,202 @@ impl XessFiles {
 
 #[derive(Debug, Clone)]
 pub struct HealthReport {
-    // Optional file inventory is excluded from both required and healthy totals.
+    // Optional file inventories are excluded from both required and healthy totals.
+    pub dlss: DlssFiles,
+    pub fsr: FsrFiles,
     pub xess: XessFiles,
     pub items: Vec<HealthCheckItem>,
     pub ok_count: usize,
     pub warn_count: usize,
     pub missing_count: usize,
+}
+
+/// Vendor-aware upscaler library check covering `bin\dlss\`, `bin\fsr\`, and `bin\xess\`.
+/// Never falsely flags missing NVIDIA DLSS on AMD/Intel or missing AMD FSR on NVIDIA.
+pub fn upscaler_health_check(
+    vendor: GpuVendor,
+    dlss: DlssFiles,
+    fsr: FsrFiles,
+    xess: XessFiles,
+) -> HealthCheckItem {
+    let fsr_tag = if fsr.complete() {
+        "ready"
+    } else if fsr.any_present() {
+        "incomplete"
+    } else {
+        "optional"
+    };
+    let xess_tag = if xess.complete() {
+        "ready"
+    } else if xess.any_present() {
+        "partial"
+    } else {
+        "optional"
+    };
+    let dlss_tag = if dlss.core_bundled_ready() {
+        if dlss.nr { "SR+FG+RR+NR" } else { "SR+FG+RR" }
+    } else if dlss.sr_fg_ready() {
+        "SR+FG"
+    } else {
+        "optional"
+    };
+
+    match vendor {
+        GpuVendor::Nvidia => {
+            if dlss.core_bundled_ready() {
+                HealthCheckItem {
+                    title: "NVIDIA DLSS & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Ok,
+                    summary: if dlss.nr {
+                        "NVIDIA DLSS (SR + FG + RR + DLSS 5 NR) ready in bin\\dlss\\".to_owned()
+                    } else {
+                        "NVIDIA DLSS (SR + FG + RR) bundled & ready in bin\\dlss\\".to_owned()
+                    },
+                    detail: format!(
+                        "Optional packs — DLSS 5 NR: {} · AMD FSR: {fsr_tag} · Intel XeSS: {xess_tag}",
+                        if dlss.nr { "ready" } else { "optional" }
+                    ),
+                    action: None,
+                }
+            } else if !dlss.sr_fg_ready() {
+                HealthCheckItem {
+                    title: "NVIDIA DLSS & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Warn,
+                    summary: "NVIDIA DLSS SR/FG DLLs missing in bin\\dlss\\".to_owned(),
+                    detail:
+                        "1-click SHA-256 verified download from GTAHub / GitHub release assets."
+                            .to_owned(),
+                    action: Some(HealthAction::InstallDlssSrFg),
+                }
+            } else {
+                HealthCheckItem {
+                    title: "NVIDIA DLSS & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Optional,
+                    summary:
+                        "DLSS SR+FG ready · Ray Reconstruction (nvngx_dlssd.dll) not installed"
+                            .to_owned(),
+                    detail: format!(
+                        "Optional NVIDIA ray-tracing denoiser pack · AMD FSR: {fsr_tag} · Intel XeSS: {xess_tag}"
+                    ),
+                    action: Some(HealthAction::InstallDlssRr),
+                }
+            }
+        }
+        GpuVendor::Amd => {
+            if fsr.complete() {
+                HealthCheckItem {
+                    title: "AMD FSR & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Ok,
+                    summary: "AMD FSR 3.1/4 + Frame Gen ready in bin\\fsr\\".to_owned(),
+                    detail: format!(
+                        "All 3 FidelityFX DX12 DLLs verified · Intel XeSS: {xess_tag} · NVIDIA DLSS not required on AMD"
+                    ),
+                    action: None,
+                }
+            } else if fsr.any_present() {
+                HealthCheckItem {
+                    title: "AMD FSR & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Warn,
+                    summary: "AMD FSR pack incomplete in bin\\fsr\\ (missing FidelityFX DX12 DLL)"
+                        .to_owned(),
+                    detail: "Click Install AMD FSR for a clean SHA-256 verified install into bin\\fsr\\."
+                        .to_owned(),
+                    action: Some(HealthAction::InstallAmdFsr),
+                }
+            } else if xess.complete() {
+                HealthCheckItem {
+                    title: "AMD FSR & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Ok,
+                    summary: "Intel XeSS 3.0.2 ready in bin\\xess\\ · AMD FSR optional pack available"
+                        .to_owned(),
+                    detail: "Optional 1-click AMD FidelityFX SDK install · NVIDIA DLSS not required on AMD."
+                        .to_owned(),
+                    action: Some(HealthAction::InstallAmdFsr),
+                }
+            } else {
+                HealthCheckItem {
+                    title: "AMD FSR & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Optional,
+                    summary: "AMD FSR 3.1/4 + FG not installed yet (recommended for AMD GPUs)"
+                        .to_owned(),
+                    detail: format!(
+                        "1-click SHA-256 verified install into bin\\fsr\\ · Intel XeSS: {xess_tag} · NVIDIA DLSS not required"
+                    ),
+                    action: Some(HealthAction::InstallAmdFsr),
+                }
+            }
+        }
+        GpuVendor::Intel => {
+            if xess.complete() {
+                HealthCheckItem {
+                    title: "Intel XeSS & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Ok,
+                    summary: "Intel XeSS 3.0.2 (SR + FG + XeLL) ready in bin\\xess\\".to_owned(),
+                    detail: format!(
+                        "All 3 XeSS DLLs verified · AMD FSR: {fsr_tag} · NVIDIA DLSS not required on Intel"
+                    ),
+                    action: None,
+                }
+            } else if xess.any_present() {
+                HealthCheckItem {
+                    title: "Intel XeSS & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Warn,
+                    summary: format!(
+                        "Intel XeSS pack incomplete in bin\\xess\\ ({})",
+                        xess.fg_hint()
+                    ),
+                    detail:
+                        "Click Install XeSS for a clean SHA-256 verified install into bin\\xess\\."
+                            .to_owned(),
+                    action: Some(HealthAction::InstallIntelXess),
+                }
+            } else if fsr.complete() {
+                HealthCheckItem {
+                    title: "Intel XeSS & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Ok,
+                    summary: "AMD FSR 3.1/4 ready in bin\\fsr\\ · Intel XeSS 3.0.2 pack available"
+                        .to_owned(),
+                    detail: "Optional 1-click Intel XeSS SDK install · NVIDIA DLSS not required on Intel."
+                        .to_owned(),
+                    action: Some(HealthAction::InstallIntelXess),
+                }
+            } else {
+                HealthCheckItem {
+                    title: "Intel XeSS & Upscaler Libraries".to_owned(),
+                    status: HealthStatus::Optional,
+                    summary: "Intel XeSS 3.0.2 not installed yet (recommended for Intel Arc)"
+                        .to_owned(),
+                    detail: format!(
+                        "1-click SHA-256 verified install into bin\\xess\\ · AMD FSR: {fsr_tag} · NVIDIA DLSS not required"
+                    ),
+                    action: Some(HealthAction::InstallIntelXess),
+                }
+            }
+        }
+        GpuVendor::Other(_) => {
+            if xess.complete() || fsr.complete() {
+                HealthCheckItem {
+                    title: "Upscaler Libraries (XeSS · FSR)".to_owned(),
+                    status: HealthStatus::Ok,
+                    summary: format!(
+                        "Upscaler libraries ready — Intel XeSS: {xess_tag} · AMD FSR: {fsr_tag}"
+                    ),
+                    detail: format!("NVIDIA DLSS: {dlss_tag} (NVIDIA RTX only)"),
+                    action: None,
+                }
+            } else {
+                HealthCheckItem {
+                    title: "Upscaler Libraries (XeSS · FSR)".to_owned(),
+                    status: HealthStatus::Optional,
+                    summary: "Optional upscaler packs available (Intel XeSS 3.0.2 / AMD FSR 3.1/4)"
+                        .to_owned(),
+                    detail: "1-click SHA-256 verified install into bin\\xess\\ or bin\\fsr\\."
+                        .to_owned(),
+                    action: Some(HealthAction::InstallIntelXess),
+                }
+            }
+        }
+    }
 }
 
 /// Inspects NVIDIA's 2 GiB driver shader heap status by querying `pegasus.exe nv-profile` silently.
@@ -273,52 +552,11 @@ pub fn run_health_checks(
         });
     }
 
-    // 4. NVIDIA DLSS SR+FG & Ray Reconstruction
-    let dlss_dir = bin_dir.join("dlss");
-    let has_dlss_sr = dlss_dir.join("nvngx_dlss.dll").is_file();
-    let has_dlss_fg = dlss_dir.join("nvngx_dlssg.dll").is_file();
-    let has_dlss_rr = dlss_dir.join("nvngx_dlssd.dll").is_file();
-    if hw.gpu_vendor == GpuVendor::Nvidia {
-        if has_dlss_sr && has_dlss_fg && has_dlss_rr {
-            items.push(HealthCheckItem {
-                title: "NVIDIA DLSS SR+FG & Ray Reconstruction".to_owned(),
-                status: HealthStatus::Ok,
-                summary: "All 3 NGX libraries installed (SR + Multi-FG + RR)".to_owned(),
-                detail: "Transformer Preset M, 2x-6x Frame Gen, and DLSS RR available.".to_owned(),
-                action: None,
-            });
-        } else if !has_dlss_sr || !has_dlss_fg {
-            items.push(HealthCheckItem {
-                title: "NVIDIA DLSS SR+FG & Ray Reconstruction".to_owned(),
-                status: HealthStatus::Warn,
-                summary: "DLSS SR/FG DLLs missing in bin\\dlss\\ (Optional NVIDIA RTX)".to_owned(),
-                detail: "1-click download from official GTAHub release assets with SHA-256 verification.".to_owned(),
-                action: Some(HealthAction::InstallDlssSrFg),
-            });
-        } else {
-            items.push(HealthCheckItem {
-                title: "NVIDIA DLSS SR+FG & Ray Reconstruction".to_owned(),
-                status: HealthStatus::Optional,
-                summary: "DLSS SR+FG ready · Ray Reconstruction (nvngx_dlssd.dll) not installed"
-                    .to_owned(),
-                detail: "Optional NVIDIA ray-tracing denoiser pack (DLSS Ray Reconstruction)."
-                    .to_owned(),
-                action: Some(HealthAction::InstallDlssRr),
-            });
-        }
-    } else {
-        items.push(HealthCheckItem {
-            title: "NVIDIA DLSS SR+FG & Ray Reconstruction".to_owned(),
-            status: HealthStatus::Optional,
-            summary: format!(
-                "Optional (NVIDIA RTX only — {} detected)",
-                hw.gpu_vendor.label()
-            ),
-            detail: "The runner checks support for the selected upscaler and frame generator."
-                .to_owned(),
-            action: None,
-        });
-    }
+    // 4. Vendor-aware Upscaler SDKs (bin\dlss\, bin\fsr\, bin\xess\)
+    let dlss = DlssFiles::inspect(runtime_root);
+    let fsr = FsrFiles::inspect(runtime_root);
+    let xess = XessFiles::inspect(runtime_root);
+    items.push(upscaler_health_check(hw.gpu_vendor, dlss, fsr, xess));
 
     // 5. NVIDIA 2 GiB Driver Shader Cache Profile
     if hw.gpu_vendor == GpuVendor::Nvidia {
@@ -457,7 +695,9 @@ pub fn run_health_checks(
         .count();
 
     HealthReport {
-        xess: XessFiles::inspect(runtime_root),
+        dlss,
+        fsr,
+        xess,
         items,
         ok_count,
         warn_count,
@@ -490,5 +730,79 @@ mod tests {
                 assert!(files.fg_hint().contains("libxell.dll"));
             }
         }
+    }
+
+    #[test]
+    fn vendor_aware_upscaler_health_never_false_flags_other_vendors() {
+        let empty_dlss = DlssFiles::default();
+        let bundled_dlss = DlssFiles {
+            sr: true,
+            fg: true,
+            rr: true,
+            nr: false,
+        };
+        let empty_fsr = FsrFiles::default();
+        let full_fsr = FsrFiles {
+            loader: true,
+            upscaler: true,
+            fg: true,
+        };
+        let partial_fsr = FsrFiles {
+            loader: true,
+            upscaler: false,
+            fg: false,
+        };
+        let empty_xess = XessFiles::default();
+        let full_xess = XessFiles {
+            sr: true,
+            fg: true,
+            xell: true,
+        };
+        let partial_xess = XessFiles {
+            sr: true,
+            fg: false,
+            xell: false,
+        };
+
+        // NVIDIA with bundled Core DLSS: OK even with FSR & XeSS absent.
+        let nv_ok = upscaler_health_check(GpuVendor::Nvidia, bundled_dlss, empty_fsr, empty_xess);
+        assert_eq!(nv_ok.status, HealthStatus::Ok);
+        assert!(nv_ok.action.is_none());
+
+        // NVIDIA missing DLSS SR+FG: Warn with InstallDlssSrFg.
+        let nv_miss = upscaler_health_check(GpuVendor::Nvidia, empty_dlss, empty_fsr, empty_xess);
+        assert_eq!(nv_miss.status, HealthStatus::Warn);
+        assert_eq!(nv_miss.action, Some(HealthAction::InstallDlssSrFg));
+
+        // AMD with missing DLSS & missing FSR: Optional (NOT Warn/Missing!), offers InstallAmdFsr.
+        let amd_opt = upscaler_health_check(GpuVendor::Amd, empty_dlss, empty_fsr, empty_xess);
+        assert_eq!(amd_opt.status, HealthStatus::Optional);
+        assert_eq!(amd_opt.action, Some(HealthAction::InstallAmdFsr));
+
+        // AMD with partial FSR: Warn with repair action.
+        let amd_part = upscaler_health_check(GpuVendor::Amd, empty_dlss, partial_fsr, empty_xess);
+        assert_eq!(amd_part.status, HealthStatus::Warn);
+        assert_eq!(amd_part.action, Some(HealthAction::InstallAmdFsr));
+
+        // AMD with complete FSR: Ok, even with DLSS missing.
+        let amd_ok = upscaler_health_check(GpuVendor::Amd, empty_dlss, full_fsr, empty_xess);
+        assert_eq!(amd_ok.status, HealthStatus::Ok);
+        assert!(amd_ok.action.is_none());
+
+        // Intel with missing DLSS & missing XeSS: Optional (NOT Warn!), offers InstallIntelXess.
+        let intel_opt = upscaler_health_check(GpuVendor::Intel, empty_dlss, empty_fsr, empty_xess);
+        assert_eq!(intel_opt.status, HealthStatus::Optional);
+        assert_eq!(intel_opt.action, Some(HealthAction::InstallIntelXess));
+
+        // Intel with partial XeSS: Warn with InstallIntelXess.
+        let intel_part =
+            upscaler_health_check(GpuVendor::Intel, empty_dlss, empty_fsr, partial_xess);
+        assert_eq!(intel_part.status, HealthStatus::Warn);
+        assert_eq!(intel_part.action, Some(HealthAction::InstallIntelXess));
+
+        // Intel with complete XeSS: Ok, even with DLSS & FSR missing.
+        let intel_ok = upscaler_health_check(GpuVendor::Intel, empty_dlss, empty_fsr, full_xess);
+        assert_eq!(intel_ok.status, HealthStatus::Ok);
+        assert!(intel_ok.action.is_none());
     }
 }

@@ -83,6 +83,8 @@ pub enum SettingTarget {
     OverlayStyle, // layer-owned F2 HUD layout style
     /// Fraction of the scene visible through menus, in percentage points.
     MenuTransparency,
+    /// Fraction of the scene visible through the F2 performance HUD, in percentage points.
+    HudTransparency,
     /// HDR10 output (`pegasus_gpu::hdr`): 0 off (SDR, the Series X default), 1 on.
     Hdr10, // layer-owned HDR10 swap chain + two-plane composition
     /// UI / HUD paper white over the HDR10 world plane in nits (`pegasus_gpu::hdr`).
@@ -136,7 +138,7 @@ impl SettingTarget {
             Self::ConsoleProfile => Some("series-x"),
             Self::TextureDetail => Some("full"),
             Self::OverlayStyle => Some("extended"),
-            Self::MenuTransparency => Some("0"),
+            Self::MenuTransparency | Self::HudTransparency => Some("0"),
             Self::GameplayViewWidth => Some("100"),
             Self::HudSafeframe => Some("auto"),
             Self::Timecycle(_) => Some("console_default"),
@@ -1050,6 +1052,25 @@ pub const SETTINGS: &[OptionSpec] = &[
         "Menu transparency",
         "Show more of the scene through the menus. At 0% the panels are opaque.",
         SettingTarget::MenuTransparency,
+        &[
+            opt("0", 0.0),
+            opt("10", 10.0),
+            opt("20", 20.0),
+            opt("30", 30.0),
+            opt("40", 40.0),
+            opt("50", 50.0),
+            opt("60", 60.0),
+            opt("70", 70.0),
+        ],
+        ApplyTiming::Now,
+        None,
+    ),
+    make_opt(
+        MenuTab::Overlay,
+        "hud_transparency",
+        "Stats Overlay Transparency",
+        "Show more of the scene through the F2 stats overlay. At 0% the HUD is opaque.",
+        SettingTarget::HudTransparency,
         &[
             opt("0", 0.0),
             opt("10", 10.0),

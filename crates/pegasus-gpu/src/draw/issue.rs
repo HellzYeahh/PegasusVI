@@ -219,11 +219,13 @@ impl State {
             && self.targets.colour.len() == 1
             && self.targets.depth == 0;
         let expand = self.fixed.topology() == TOPOLOGY_RECTS && !self.completes_rects();
+        let host_opt = (!crate::pipeline::is_skipped(self.pipeline as This))
+            .then(|| crate::pipeline::host_pipeline(self.pipeline as This))
+            .flatten();
         if !hudless_composite
             && !expand
             && crate::mega_indirect::opt_fg_mega_indirect()
-            && !crate::pipeline::is_skipped(self.pipeline as This)
-            && let Some(host) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(host) = host_opt
             && !(host.rects && self.fixed.topology() != TOPOLOGY_RECTS)
         {
             let tail = crate::mega_indirect::MegaDrawTail::DirectDraw {
@@ -247,7 +249,10 @@ impl State {
                 return;
             }
         }
-        self.flush_pending_with(list, crate::mega_indirect::FlushReason::IneligibleDraw);
+        let incoming_opaque = !hudless_composite
+            && !expand
+            && host_opt.is_some_and(|h| !h.compute && h.is_strictly_opaque_reorderable());
+        self.flush_before_ineligible_draw(list, incoming_opaque);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         self.hudless_first(list, vertices == 3 && instances == 1);
@@ -305,11 +310,13 @@ impl State {
         // Nothing expands indexed rectangles on the CPU: only a pipeline
         // whose geometry stage completes them can draw them.
         let refused = self.fixed.topology() == TOPOLOGY_RECTS && !self.completes_rects();
+        let host_opt = (!crate::pipeline::is_skipped(self.pipeline as This))
+            .then(|| crate::pipeline::host_pipeline(self.pipeline as This))
+            .flatten();
         if !hudless_composite
             && !refused
             && crate::mega_indirect::opt_fg_mega_indirect()
-            && !crate::pipeline::is_skipped(self.pipeline as This)
-            && let Some(host) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(host) = host_opt
             && !(host.rects && self.fixed.topology() != TOPOLOGY_RECTS)
         {
             let tail = crate::mega_indirect::MegaDrawTail::DirectIndexed {
@@ -334,7 +341,10 @@ impl State {
                 return;
             }
         }
-        self.flush_pending_with(list, crate::mega_indirect::FlushReason::IneligibleDraw);
+        let incoming_opaque = !hudless_composite
+            && !refused
+            && host_opt.is_some_and(|h| !h.compute && h.is_strictly_opaque_reorderable());
+        self.flush_before_ineligible_draw(list, incoming_opaque);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if refused {
@@ -393,9 +403,11 @@ impl State {
                 )
             });
         }
+        let host_opt = (!crate::pipeline::is_skipped(self.pipeline as This))
+            .then(|| crate::pipeline::host_pipeline(self.pipeline as This))
+            .flatten();
         if crate::mega_indirect::opt_fg_mega_indirect()
-            && !crate::pipeline::is_skipped(self.pipeline as This)
-            && let Some(host) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(host) = host_opt
         {
             let tail = crate::mega_indirect::MegaDrawTail::DirectMesh {
                 x: groups,
@@ -417,7 +429,9 @@ impl State {
                 return;
             }
         }
-        self.flush_pending_with(list, crate::mega_indirect::FlushReason::IneligibleDraw);
+        let incoming_opaque =
+            host_opt.is_some_and(|h| !h.compute && h.is_strictly_opaque_reorderable());
+        self.flush_before_ineligible_draw(list, incoming_opaque);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", groups, 0);
         let ran = self.prepare(list, Feed::Mesh);
@@ -642,8 +656,10 @@ impl State {
             return;
         }
         self.flush_pending_with(list, crate::mega_indirect::FlushReason::ComputeDispatch);
+        let fast_indirect = crate::perf_flags::opt_fast_indirect();
         let program = host.stages.first().map(|stage| stage.shader.hash.as_str());
         if pegasus_framegraph::has_hooks()
+            && (!fast_indirect || host.has_rt_plugin_hook)
             && let Some(hash) = program
         {
             match crate::rt_plugins::before_compute_dispatch(self, host, hash) {
@@ -654,7 +670,9 @@ impl State {
                 }
             }
         }
-        if let Some(hash) = program {
+        if let Some(hash) = program
+            && (!fast_indirect || host.has_rr_hook)
+        {
             crate::rr::before_compute(list, self, hash);
         }
         if !self.bind(list, host, true) {
@@ -662,8 +680,12 @@ impl State {
             return;
         }
         if let Some(hash) = program {
-            crate::rr::note_raytrace_vbuffer(self, host, hash);
-            if crate::shadow_atlas::bypass_denoise_for_rr(list, self, hash) {
+            if !fast_indirect || host.has_rr_hook {
+                crate::rr::note_raytrace_vbuffer(self, host, hash);
+            }
+            if (!fast_indirect || host.has_shadow_atlas_hook)
+                && crate::shadow_atlas::bypass_denoise_for_rr(list, self, hash)
+            {
                 return;
             }
         }
@@ -686,7 +708,11 @@ impl State {
         };
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
-        let base_word = group_base(host);
+        let base_word = if fast_indirect {
+            host.compute_group_base
+        } else {
+            group_base(host)
+        };
         match base_word {
             Some((root, word)) if sliced(groups, crate::agility12::max_1d_dispatch_size) => {
                 // SAFETY: the list is open with the dispatch's state set; the
@@ -727,7 +753,9 @@ impl State {
             Self::recorded(list, &mut watched);
             self.settle(list, watched, None);
         }
-        if let Some(hash) = program {
+        if let Some(hash) = program
+            && (!fast_indirect || host.has_rr_hook)
+        {
             crate::rr::after_compute(list, self, hash);
         }
         self.counts.dispatches += 1;

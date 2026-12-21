@@ -302,12 +302,28 @@ pub(crate) fn read_dlss_pack(
     files: &[&'static str],
     mut stage: impl FnMut(&'static str, &[u8]) -> Result<()>,
 ) -> Result<()> {
+    read_upscaler_pack(zip, b"bin/dlss/", files, false, |name, data| {
+        stage(name, data)
+    })
+}
+
+/// Test helper exercising [`read_upscaler_pack_reader`] over an in-memory ZIP slice.
+#[cfg(test)]
+pub(crate) fn read_upscaler_pack(
+    zip: &[u8],
+    expected_prefix: &[u8],
+    files: &[&'static str],
+    allow_flat_root: bool,
+    mut stage: impl FnMut(&'static str, &[u8]) -> Result<()>,
+) -> Result<()> {
     let cancel = AtomicBool::new(false);
     let mut cursor = std::io::Cursor::new(zip);
-    read_dlss_pack_reader(
+    read_upscaler_pack_reader(
         &mut cursor,
         zip.len() as u64,
+        expected_prefix,
         files,
+        allow_flat_root,
         &cancel,
         |name, write_payload| {
             let mut buf = Vec::new();
@@ -354,7 +370,7 @@ fn stream_store_exact<R: Read>(
     let mut crc = 0u32;
     while remaining > 0 {
         if cancel.load(Ordering::Relaxed) {
-            bail!("DLSS installation cancelled.");
+            bail!("Upscaler pack installation cancelled.");
         }
         let to_read = remaining.min(buf.len());
         reader.read_exact(&mut buf[..to_read])?;
@@ -383,7 +399,7 @@ fn stream_deflate_exact<R: Read>(
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            bail!("DLSS installation cancelled.");
+            bail!("Upscaler pack installation cancelled.");
         }
         if in_pos == in_len && remaining_in > 0 {
             let to_read = remaining_in.min(in_buf.len());
@@ -422,7 +438,7 @@ fn stream_deflate_exact<R: Read>(
                         && state.total_in() as usize == compressed_len
                         && remaining_in == 0
                         && in_pos == in_len,
-                    "Trailing data or size mismatch in DLSS stream"
+                    "Trailing data or size mismatch in upscaler pack stream"
                 );
                 return Ok(crc);
             }
@@ -434,13 +450,19 @@ fn stream_deflate_exact<R: Read>(
     }
 }
 
-/// Streaming file-backed equivalent of [`read_dlss_pack`] that enforces identical
-/// lockstep central/local directory invariants without buffering the entire archive
-/// or decompressed DLL payloads in RAM.
-pub(crate) fn read_dlss_pack_reader<R, F>(
+/// Streaming file-backed pack reader enforcing lockstep central/local directory
+/// invariants without buffering the entire archive or decompressed DLL payloads in RAM.
+///
+/// When `allow_flat_root` is true (AMD FSR / Intel XeSS packs), every member in the archive
+/// must consistently use EITHER the exact `expected_prefix` (e.g. `bin/fsr/` or `bin/xess/`)
+/// OR a flat root filename with no directory separators, and `README.txt` is optional.
+/// Mixed layouts, unknown files, path traversal, symlinks, and non-x64 PE DLLs are rejected.
+pub(crate) fn read_upscaler_pack_reader<R, F>(
     reader: &mut R,
     total_len: u64,
+    expected_prefix: &[u8],
     files: &[&'static str],
+    allow_flat_root: bool,
     cancel: &AtomicBool,
     mut stage_member: F,
 ) -> Result<()>
@@ -450,32 +472,37 @@ where
 {
     const PE_HEADER_CAPTURE: usize = 64 * 1024;
     let total_usize =
-        usize::try_from(total_len).context("DLSS archive exceeds 32-bit ZIP limit")?;
+        usize::try_from(total_len).context("Upscaler archive exceeds 32-bit ZIP limit")?;
     ensure!(
         total_len <= u64::from(u32::MAX),
-        "ZIP64 DLSS packs are unsupported"
+        "ZIP64 upscaler packs are unsupported"
     );
     let end = total_usize.checked_sub(22).context("Missing ZIP trailer")?;
     reader.seek(SeekFrom::Start(end as u64))?;
     let mut eocd = [0u8; 22];
     reader.read_exact(&mut eocd)?;
 
-    let count = files.len() + 1;
+    let count = usize::from(read_u16_le(&eocd, 8)?);
+    let valid_count = if allow_flat_root {
+        count == files.len() || count == files.len() + 1
+    } else {
+        count == files.len() + 1
+    };
     let cd_size = read_u32_le(&eocd, 12)? as usize;
     let cd_offset = read_u32_le(&eocd, 16)? as usize;
     ensure!(
         read_u32_le(&eocd, 0)? == SIG_EOCD
             && read_u32_le(&eocd, 4)? == 0
-            && usize::from(read_u16_le(&eocd, 8)?) == count
+            && valid_count
             && usize::from(read_u16_le(&eocd, 10)?) == count
             && cd_offset.checked_add(cd_size) == Some(end)
             && read_u16_le(&eocd, 20)? == 0,
-        "Invalid DLSS pack directory"
+        "Invalid upscaler pack directory"
     );
 
     ensure!(
         cd_size <= 64 * 1024,
-        "DLSS central directory unexpectedly large"
+        "Upscaler central directory unexpectedly large"
     );
     reader.seek(SeekFrom::Start(cd_offset as u64))?;
     let mut cd_buf = vec![0u8; cd_size];
@@ -484,13 +511,16 @@ where
     let mut cd = cd_buf.as_slice();
     let mut expected_local_off = 0usize;
     let mut remaining = files.to_vec();
-    remaining.push("README.txt");
+    if count == files.len() + 1 {
+        remaining.push("README.txt");
+    }
+    let mut uses_prefix: Option<bool> = None;
 
     for _ in 0..count {
         if cancel.load(Ordering::Relaxed) {
-            bail!("DLSS installation cancelled.");
+            bail!("Upscaler pack installation cancelled.");
         }
-        ensure!(cd.len() >= 46, "Truncated DLSS central directory");
+        ensure!(cd.len() >= 46, "Truncated upscaler central directory");
         let method = read_u16_le(cd, 10)?;
         let flags = read_u16_le(cd, 8)?;
         let expected_crc = read_u32_le(cd, 16)?;
@@ -510,7 +540,7 @@ where
                 && read_u32_le(cd, 30)? == 0
                 && read_u16_le(cd, 34)? == 0
                 && local_off == expected_local_off,
-            "Unsupported DLSS ZIP record"
+            "Unsupported upscaler ZIP record"
         );
         let cd_name = cd.get(46..46 + name_len).context("Invalid pack filename")?;
 
@@ -518,33 +548,46 @@ where
             .checked_add(30)
             .and_then(|v| v.checked_add(name_len))
             .and_then(|v| v.checked_add(compressed))
-            .context("DLSS local entry overflow")?;
-        ensure!(local_end <= cd_offset, "Truncated DLSS pack");
+            .context("Upscaler local entry overflow")?;
+        ensure!(local_end <= cd_offset, "Truncated upscaler pack");
 
         reader.seek(SeekFrom::Start(expected_local_off as u64))?;
         let mut lfh = [0u8; 30];
         reader.read_exact(&mut lfh)?;
         ensure!(
             read_u32_le(&lfh, 0)? == SIG_LOCAL_HEADER && lfh.get(4..30) == cd.get(6..32),
-            "Unsupported DLSS ZIP record"
+            "Unsupported upscaler ZIP record"
         );
         let mut local_name = vec![0u8; name_len];
         reader.read_exact(&mut local_name)?;
         ensure!(local_name.as_slice() == cd_name, "Inconsistent ZIP names");
 
-        let filename = cd_name
-            .strip_prefix(b"bin/dlss/")
-            .context("Unexpected pack path")?;
+        let (entry_prefixed, filename) =
+            if let Some(stripped) = cd_name.strip_prefix(expected_prefix) {
+                (true, stripped)
+            } else if allow_flat_root && !cd_name.contains(&b'/') && !cd_name.contains(&b'\\') {
+                (false, cd_name)
+            } else {
+                bail!("Unexpected pack path");
+            };
+        match uses_prefix {
+            None => uses_prefix = Some(entry_prefixed),
+            Some(prev) => ensure!(prev == entry_prefixed, "Inconsistent pack member paths"),
+        }
+
         let index = remaining
             .iter()
             .position(|n| n.as_bytes() == filename)
-            .context("Unexpected or duplicate DLSS pack member")?;
+            .context("Unexpected or duplicate upscaler pack member")?;
         let dest = remaining.swap_remove(index);
         let readme = dest == "README.txt";
         let limit = if readme { 64 * 1024 } else { 256 * 1024 * 1024 };
-        ensure!((1..=limit).contains(&decoded), "Invalid DLSS member size");
+        ensure!(
+            (1..=limit).contains(&decoded),
+            "Invalid upscaler member size"
+        );
         if method == METHOD_STORE {
-            ensure!(compressed == decoded, "Corrupt DLSS pack member");
+            ensure!(compressed == decoded, "Corrupt upscaler pack member");
         }
 
         if readme {
@@ -553,7 +596,7 @@ where
             } else {
                 stream_store_exact(reader, decoded, cancel, |_| Ok(()))?
             };
-            ensure!(actual_crc == expected_crc, "Corrupt DLSS pack member");
+            ensure!(actual_crc == expected_crc, "Corrupt upscaler pack member");
         } else {
             let mut stream_err: Option<anyhow::Error> = None;
             stage_member(dest, &mut |sink: &mut dyn Write| {
@@ -573,13 +616,13 @@ where
                 };
                 match crc_res {
                     Ok(actual_crc) => {
-                        ensure!(actual_crc == expected_crc, "Corrupt DLSS pack member");
+                        ensure!(actual_crc == expected_crc, "Corrupt upscaler pack member");
                         validate_x64_dll_header(&head, decoded)?;
                         Ok(())
                     }
                     Err(e) => {
                         stream_err = Some(e);
-                        Err(anyhow::anyhow!("Corrupt DLSS pack member"))
+                        Err(anyhow::anyhow!("Corrupt upscaler pack member"))
                     }
                 }
             })
@@ -590,7 +633,7 @@ where
         cd = &cd[46 + name_len..];
     }
     ensure!(
-        cd.is_empty() && expected_local_off == cd_offset,
+        cd.is_empty() && expected_local_off == cd_offset && remaining.is_empty(),
         "Unexpected ZIP contents"
     );
     Ok(())

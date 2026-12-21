@@ -1,5 +1,6 @@
-//! F1 and F5 draw directly from the leased GENERIC_READ upload. No scene
-//! sampling, extra texture, descriptor table or GPU wait is needed.
+//! F1, F5, and the F2 performance HUD draw directly from the leased
+//! GENERIC_READ upload. No scene sampling, extra texture, descriptor table or
+//! GPU wait is needed.
 use super::{Rect, SurfaceFormat};
 use crate::host;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,6 +12,8 @@ use windows::core::{Result, s};
 
 const SOURCE: &str = include_str!("blend.hlsl");
 const CONSTANTS: u32 = 7;
+const BACKING_SRGB: f32 = 34.0;
+const INK_SRGB: f32 = 90.0;
 
 pub(super) struct Pipeline {
     root: ID3D12RootSignature,
@@ -132,6 +135,17 @@ impl Pipeline {
     }
 }
 
+fn encode_gray(fmt: SurfaceFormat, value: f32) -> f32 {
+    let srgb = value / 255.0;
+    match fmt {
+        SurfaceFormat::Rgb10A2Pq(bits) => crate::hdr_color::pq_encode_nits(
+            crate::hdr_color::srgb_to_linear(srgb) * f32::from_bits(bits),
+        ),
+        SurfaceFormat::Rgba16Float => crate::hdr_color::srgb_to_linear(srgb),
+        _ => srgb,
+    }
+}
+
 // The uploads are already encoded for their targets. Match the existing
 // plane compositor's blend space, including calibrated BT.2020 PQ for HDR10.
 fn parameters(
@@ -146,26 +160,71 @@ fn parameters(
         SurfaceFormat::Rgb10A2Unorm | SurfaceFormat::Rgb10A2Pq(_) => 2,
         SurfaceFormat::Rgba16Float => 3,
     };
-    let gray = |value: f32| {
-        let srgb = value / 255.0;
-        match fmt {
-            SurfaceFormat::Rgb10A2Pq(bits) => crate::hdr_color::pq_encode_nits(
-                crate::hdr_color::srgb_to_linear(srgb) * f32::from_bits(bits),
-            ),
-            SurfaceFormat::Rgba16Float => crate::hdr_color::srgb_to_linear(srgb),
-            _ => srgb,
-        }
-        .to_bits()
-    };
     [
         rect.x as u32,
         rect.y as u32,
         pitch,
         packing,
         (f32::from(percent) / 100.0).to_bits(),
-        gray(34.0),
-        gray(90.0),
+        encode_gray(fmt, BACKING_SRGB).to_bits(),
+        encode_gray(fmt, INK_SRGB).to_bits(),
     ]
+}
+
+/// Scalar reference for `ps_panel` in `blend.hlsl`, packing `rgb` into `fmt`
+/// through `pack_rgb_surface` so tests pin the exact blend alpha emitted per format.
+#[cfg(test)]
+pub(super) fn pixel_alpha(rgb: [u8; 3], fmt: SurfaceFormat, percent: u8) -> f32 {
+    if percent == 0 {
+        return 1.0;
+    }
+    let bmp = super::Bitmap {
+        width: 1,
+        height: 1,
+        texels: vec![rgb],
+    };
+    let mut bytes = [0u8; 8];
+    // SAFETY: `bytes` holds 8 bytes, covering every `SurfaceFormat` stride for a 1x1 surface.
+    unsafe { super::pack_rgb_surface(&bmp, fmt, bytes.as_mut_ptr(), 8) };
+    let lo = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let encoded = match fmt {
+        SurfaceFormat::Rgba8Unorm => [
+            (lo & 0xFF) as f32 / 255.0,
+            ((lo >> 8) & 0xFF) as f32 / 255.0,
+            ((lo >> 16) & 0xFF) as f32 / 255.0,
+        ],
+        SurfaceFormat::Bgra8Unorm => [
+            ((lo >> 16) & 0xFF) as f32 / 255.0,
+            ((lo >> 8) & 0xFF) as f32 / 255.0,
+            (lo & 0xFF) as f32 / 255.0,
+        ],
+        SurfaceFormat::Rgb10A2Unorm | SurfaceFormat::Rgb10A2Pq(_) => [
+            (lo & 1023) as f32 / 1023.0,
+            ((lo >> 10) & 1023) as f32 / 1023.0,
+            ((lo >> 20) & 1023) as f32 / 1023.0,
+        ],
+        SurfaceFormat::Rgba16Float => {
+            let hi = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let f16_to_f32 = |h: u32| -> f32 {
+                if h == 0 {
+                    0.0
+                } else {
+                    f32::from_bits((h << 13) + (112 << 23))
+                }
+            };
+            [
+                f16_to_f32(lo & 0xFFFF),
+                f16_to_f32(lo >> 16),
+                f16_to_f32(hi & 0xFFFF),
+            ]
+        }
+    };
+    let backing = encode_gray(fmt, BACKING_SRGB);
+    let ink = encode_gray(fmt, INK_SRGB);
+    let peak = encoded[0].max(encoded[1]).max(encoded[2]);
+    let t = ((peak - backing) / (ink - backing)).clamp(0.0, 1.0);
+    let coverage = t * t * (3.0 - 2.0 * t);
+    1.0 - (f32::from(percent) / 100.0) * (1.0 - coverage)
 }
 
 /// Called only with a bounded, 1:1 viewport and a matching upload footprint.

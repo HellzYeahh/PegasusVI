@@ -60,6 +60,7 @@ use crate::ui::motion::Motion;
 use crate::ui::render::{draw_launcher, fg_rates, generator_request, stored_xess_fg};
 use crate::ui::widgets::{TextStyles, create_dwrite_factory, load_embedded_logo_bitmap};
 use crate::ui::{ActionId, HitBox, LauncherState, Tab, ToastTone};
+use crate::updater::dlss_packs::Pack;
 use crate::updater::{self, DownloadApplyResult, ReleaseInfo, RollbackSnapshot};
 
 pub const WINDOW_CLASS_NAME: PCWSTR = w!("PegasusVILauncherWndClass_v2");
@@ -597,6 +598,13 @@ impl WindowApp {
                 );
                 self.invalidate();
             }
+            ActionId::SetHudTransparency(value) => {
+                self.persist_quick_setting(
+                    QuickEdit::HudTransparency(value),
+                    &format!("Stats HUD transparency {value}%"),
+                );
+                self.invalidate();
+            }
             ActionId::ToggleSkipIntro => {
                 self.state.invalidate_preparation();
                 self.state.config.skip_intro = !self.state.config.skip_intro;
@@ -647,6 +655,14 @@ impl WindowApp {
                 HealthAction::InstallDlssRr => {
                     self.state.active_tab = Tab::Updates;
                     self.handle_action(ActionId::InstallDlssRr);
+                }
+                HealthAction::InstallAmdFsr => {
+                    self.state.active_tab = Tab::Updates;
+                    self.handle_action(ActionId::InstallAmdFsr);
+                }
+                HealthAction::InstallIntelXess => {
+                    self.state.active_tab = Tab::Updates;
+                    self.handle_action(ActionId::InstallIntelXess);
                 }
                 HealthAction::ApplyNvShaderHeap => {
                     self.state.invalidate_preparation();
@@ -848,37 +864,11 @@ impl WindowApp {
                     self.spawn_asset_download("Core Update", asset, sums, dest, true, true);
                 }
             }
-            ActionId::InstallDlssSrFg => {
-                if let Some(asset) = self
-                    .state
-                    .latest_release()
-                    .and_then(|r| r.dlss_srfg_asset().cloned())
-                {
-                    let dest = self.state.runtime_root.join("bin").join("dlss");
-                    self.spawn_asset_download("DLSS SR+FG", asset, None, dest, false, true);
-                } else {
-                    self.spawn_update_check(Some("dlss_srfg"));
-                }
-            }
-            ActionId::InstallDlssRr => {
-                if let Some(asset) = self
-                    .state
-                    .latest_release()
-                    .and_then(|r| r.dlss_rr_asset().cloned())
-                {
-                    let dest = self.state.runtime_root.join("bin").join("dlss");
-                    self.spawn_asset_download(
-                        "DLSS Ray Reconstruction",
-                        asset,
-                        None,
-                        dest,
-                        false,
-                        true,
-                    );
-                } else {
-                    self.spawn_update_check(Some("dlss_rr"));
-                }
-            }
+            ActionId::InstallDlssSrFg => self.install_optional_pack(Pack::SrFg),
+            ActionId::InstallDlssRr => self.install_optional_pack(Pack::Rr),
+            ActionId::InstallDlssNr => self.install_optional_pack(Pack::Nr),
+            ActionId::InstallAmdFsr => self.install_optional_pack(Pack::AmdFsr),
+            ActionId::InstallIntelXess => self.install_optional_pack(Pack::IntelXess),
             ActionId::CancelUpdateJob => {
                 self.update_cancel.store(true, Ordering::Relaxed);
                 self.state
@@ -1096,7 +1086,20 @@ impl WindowApp {
         self.invalidate();
     }
 
-    fn spawn_update_check(&mut self, auto_dlss: Option<&'static str>) {
+    fn install_optional_pack(&mut self, pack: Pack) {
+        if let Some(asset) = self
+            .state
+            .latest_release()
+            .and_then(|r| r.pack_asset(pack).cloned())
+        {
+            let dest = self.state.runtime_root.join("bin").join(pack.subdir());
+            self.spawn_asset_download(pack.display_name(), asset, None, dest, false, true);
+        } else {
+            self.spawn_update_check(Some(pack));
+        }
+    }
+
+    fn spawn_update_check(&mut self, auto_pack: Option<Pack>) {
         if self.state.updates.checking || self.state.updates.downloading {
             return;
         }
@@ -1107,8 +1110,8 @@ impl WindowApp {
         let root = self.state.runtime_root.clone();
 
         self.state.updates.checking = true;
-        self.state.updates.downloading = auto_dlss.is_some();
-        if auto_dlss.is_some() {
+        self.state.updates.downloading = auto_pack.is_some();
+        if auto_pack.is_some() {
             self.state.invalidate_preparation();
         }
         self.state.updates.last_error = None;
@@ -1122,19 +1125,13 @@ impl WindowApp {
 
         self.spawn_background("launcher-update-check", move || {
             let res = updater::fetch_gtahub_releases(&cancel);
-            match (&res, auto_dlss) {
-                (Ok(releases), Some(dlss_kind)) => {
+            match (&res, auto_pack) {
+                (Ok(releases), Some(pack)) => {
                     let rel = updater::select_latest_release(releases);
-                    let asset = rel.and_then(|r| {
-                        if dlss_kind == "dlss_srfg" {
-                            r.dlss_srfg_asset().cloned()
-                        } else {
-                            r.dlss_rr_asset().cloned()
-                        }
-                    });
+                    let asset = rel.and_then(|r| r.pack_asset(pack).cloned());
                     let _ = tx.send(WorkerEvent::UpdateCheckDone(Ok(releases.clone())));
                     if let Some(a) = asset {
-                        let dest = root.join("bin").join("dlss");
+                        let dest = root.join("bin").join(pack.subdir());
                         let tx_p = tx.clone();
                         let apply_res = updater::download_and_apply_asset_with_context(
                             &root,
@@ -1162,20 +1159,16 @@ impl WindowApp {
                         )
                         .map_err(|e| e.to_string());
                         let _ = tx.send(WorkerEvent::UpdateApplyDone {
-                            kind: if dlss_kind == "dlss_srfg" {
-                                "DLSS SR+FG"
-                            } else {
-                                "DLSS Ray Reconstruction"
-                            },
+                            kind: pack.display_name(),
                             result: apply_res,
                         });
                     } else {
                         let _ = tx.send(WorkerEvent::UpdateApplyDone {
-                            kind: "DLSS Pack",
-                            result: Err(
-                                "No matching DLSS ZIP asset found in latest GTAHub release."
-                                    .to_owned(),
-                            ),
+                            kind: pack.display_name(),
+                            result: Err(format!(
+                                "No matching {} ZIP asset found in latest release.",
+                                pack.display_name()
+                            )),
                         });
                     }
                 }
@@ -1324,7 +1317,7 @@ impl WindowApp {
                     self.state.health = *health;
                     self.state.invalidate_preparation();
                     self.refresh_settings();
-                    self.state.refresh_dlss_flags();
+                    self.state.refresh_upscaler_flags();
                     self.state.set_toast(
                         ToastTone::Success,
                         format!(
@@ -1416,7 +1409,7 @@ impl WindowApp {
                     self.state.busy_label = None;
                     self.state.updates.snapshots =
                         updater::list_rollback_snapshots(&self.state.runtime_root);
-                    self.state.refresh_dlss_flags();
+                    self.state.refresh_upscaler_flags();
                     self.state.health = health::run_health_checks(
                         &self.state.runtime_root,
                         &self.state.config,

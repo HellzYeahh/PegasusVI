@@ -667,6 +667,15 @@ pub(super) mod tests {
                         .count(),
                     8
                 );
+                assert_eq!(
+                    frame
+                        .hits
+                        .iter()
+                        .filter(|hit| hit.enabled
+                            && matches!(hit.action, ActionId::SetHudTransparency(_)))
+                        .count(),
+                    8
+                );
                 state.active_tab = Tab::Health;
                 assert_eq!(state.current_scroll(), 0.0);
                 state.active_tab = Tab::Play;

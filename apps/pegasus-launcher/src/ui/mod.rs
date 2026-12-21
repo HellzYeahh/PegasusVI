@@ -59,7 +59,7 @@ impl Tab {
             Self::Shaders => "Prepare Game",
             Self::ModsSaves => "Save Migrator & Mod Manager",
             Self::CrashDoctor => "Plain-English Crash Doctor",
-            Self::Updates => "GTAHub Releases, DLSS & Rollback",
+            Self::Updates => "GTAHub Releases, Upscaler Packs & Rollback",
         }
     }
 
@@ -121,6 +121,7 @@ pub enum ActionId {
     ToggleHighVramResident,
     SetHudMode(HudMode),
     SetMenuTransparency(u8),
+    SetHudTransparency(u8),
     ToggleSkipIntro,
     ToggleD3d12Debug,
     RescanHealth,
@@ -147,6 +148,9 @@ pub enum ActionId {
     InstallLatestRelease,
     InstallDlssSrFg,
     InstallDlssRr,
+    InstallDlssNr,
+    InstallAmdFsr,
+    InstallIntelXess,
     CancelUpdateJob,
     CreateRollbackSnapshot,
     RestoreSnapshot(usize),
@@ -218,6 +222,9 @@ pub struct UpdateUiState {
     pub snapshots: Vec<RollbackSnapshot>,
     pub has_dlss_srfg: bool,
     pub has_dlss_rr: bool,
+    pub has_dlss_nr: bool,
+    pub has_amd_fsr: bool,
+    pub has_intel_xess: bool,
 }
 
 /// Complete immutable-friendly UI state rendered by Direct2D.
@@ -266,10 +273,11 @@ impl LauncherState {
         let doctor = crash_doctor::analyze_runtime_logs(&runtime_root, config.game_dir.as_deref());
         let snapshots = updater::list_rollback_snapshots(&runtime_root);
 
-        let dlss_dir = runtime_root.join("bin").join("dlss");
-        let has_dlss_srfg =
-            dlss_dir.join("nvngx_dlss.dll").is_file() && dlss_dir.join("nvngx_dlssg.dll").is_file();
-        let has_dlss_rr = dlss_dir.join("nvngx_dlssd.dll").is_file();
+        let has_dlss_srfg = health.dlss.sr_fg_ready();
+        let has_dlss_rr = health.dlss.rr;
+        let has_dlss_nr = health.dlss.nr;
+        let has_amd_fsr = health.fsr.complete();
+        let has_intel_xess = health.xess.complete();
 
         let last_chk = if config.last_update_check.is_empty() {
             None
@@ -285,6 +293,9 @@ impl LauncherState {
             snapshots,
             has_dlss_srfg,
             has_dlss_rr,
+            has_dlss_nr,
+            has_amd_fsr,
+            has_intel_xess,
             ..Default::default()
         };
 
@@ -430,11 +441,18 @@ impl LauncherState {
         self.toast_text = msg.into();
     }
 
-    pub fn refresh_dlss_flags(&mut self) {
-        let dlss_dir = self.runtime_root.join("bin").join("dlss");
-        self.updates.has_dlss_srfg =
-            dlss_dir.join("nvngx_dlss.dll").is_file() && dlss_dir.join("nvngx_dlssg.dll").is_file();
-        self.updates.has_dlss_rr = dlss_dir.join("nvngx_dlssd.dll").is_file();
+    pub fn refresh_upscaler_flags(&mut self) {
+        let dlss = health::DlssFiles::inspect(&self.runtime_root);
+        let fsr = health::FsrFiles::inspect(&self.runtime_root);
+        let xess = health::XessFiles::inspect(&self.runtime_root);
+        self.health.dlss = dlss;
+        self.health.fsr = fsr;
+        self.health.xess = xess;
+        self.updates.has_dlss_srfg = dlss.sr_fg_ready();
+        self.updates.has_dlss_rr = dlss.rr;
+        self.updates.has_dlss_nr = dlss.nr;
+        self.updates.has_amd_fsr = fsr.complete();
+        self.updates.has_intel_xess = xess.complete();
     }
 
     pub fn current_scroll(&self) -> f32 {
@@ -511,6 +529,9 @@ mod prepare_tests {
             InstallLatestRelease,
             InstallDlssSrFg,
             InstallDlssRr,
+            InstallDlssNr,
+            InstallAmdFsr,
+            InstallIntelXess,
             RestoreSnapshot(0),
             CreateRollbackSnapshot,
         ] {

@@ -49,6 +49,40 @@ pub(super) const MAX_PENDING_DECODE_BYTES: u64 = 16 << 20;
 /// Maximum combined 3x4 geometry transforms (`place_transforms`) per super-batch (`4096 * 48 B = 192 KiB`).
 pub(super) const MAX_PENDING_TRANSFORMS: usize = 4096;
 
+/// Resolves the per-super-batch scratch ceiling (`max_scratch_bytes`) for the active execution
+/// path and GPU VRAM tier:
+/// - Inline DIRECT path (`!async_rt_active`, or batches carrying inline OMM bakes): strictly
+///   bounded by `ring_max_single_alloc` (`8–16 MiB`) so `ScratchRing` allocations never overflow.
+/// - Hardware `ASYNC_RT` path (backed by pooled `pegasus_async::alloc_scratch` buffers): scales
+///   cleanly by dedicated VRAM (`64 MiB` on `>= 20 GiB`, `32 MiB` on `12..20 GiB`, and bounded
+///   to `ring_max_single_alloc.min(16 MiB)` on `< 12 GiB` / pre-probe GPUs) to eliminate
+///   excessive `cap=9.6/f` downtown super-batch flushes without risking OOM on 8–10 GB cards.
+#[inline]
+pub(super) const fn batch_scratch_cap_for_vram(
+    dedicated_vram_bytes: u64,
+    async_rt_active: bool,
+    ring_max_single_alloc: u64,
+) -> u64 {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    if !async_rt_active {
+        return if ring_max_single_alloc < HARD_MAX_BATCH_SCRATCH_BYTES {
+            ring_max_single_alloc
+        } else {
+            HARD_MAX_BATCH_SCRATCH_BYTES
+        };
+    }
+    if dedicated_vram_bytes >= 20 * GIB {
+        HARD_MAX_BATCH_SCRATCH_BYTES
+    } else if dedicated_vram_bytes >= 12 * GIB {
+        32 * MIB
+    } else if ring_max_single_alloc < 16 * MIB {
+        ring_max_single_alloc
+    } else {
+        16 * MIB
+    }
+}
+
 /// Limits matching `barriers/title.rs` for safe title barrier inspection.
 const MOST_BARRIER_GROUPS: u32 = 256;
 const MOST_BARRIER_ENTRIES: u32 = 1024;
@@ -1586,5 +1620,41 @@ mod tests {
             &read_spans,
             &batch.targets,
         ));
+    }
+
+    #[test]
+    fn batch_scratch_cap_scales_by_vram_tier_and_respects_inline_ring_limit() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // Hardware async RT scales cleanly: 8 GB -> <=16 MiB, 12-16 GB -> 32 MiB, 24-32 GB -> 64 MiB.
+        assert_eq!(batch_scratch_cap_for_vram(8 * GIB, true, 8 * MIB), 8 * MIB);
+        assert_eq!(
+            batch_scratch_cap_for_vram(8 * GIB, true, 16 * MIB),
+            16 * MIB
+        );
+        assert_eq!(
+            batch_scratch_cap_for_vram(12 * GIB, true, 16 * MIB),
+            32 * MIB
+        );
+        assert_eq!(
+            batch_scratch_cap_for_vram(16 * GIB, true, 16 * MIB),
+            32 * MIB
+        );
+        assert_eq!(
+            batch_scratch_cap_for_vram(24 * GIB, true, 16 * MIB),
+            64 * MIB
+        );
+        assert_eq!(
+            batch_scratch_cap_for_vram(32 * GIB, true, 16 * MIB),
+            64 * MIB
+        );
+        // Pre-probe (0 VRAM) stays conservative at <= 16 MiB.
+        assert_eq!(batch_scratch_cap_for_vram(0, true, 16 * MIB), 16 * MIB);
+        // Inline DIRECT or OMM-bake path ALWAYS stays strictly bounded by ScratchRing max_single_alloc.
+        assert_eq!(
+            batch_scratch_cap_for_vram(32 * GIB, false, 16 * MIB),
+            16 * MIB
+        );
+        assert_eq!(batch_scratch_cap_for_vram(8 * GIB, false, 8 * MIB), 8 * MIB);
     }
 }

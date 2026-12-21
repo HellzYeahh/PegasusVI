@@ -231,7 +231,12 @@ fn ranges_overlap(a: &[ResourceRange], b: &[ResourceRange]) -> bool {
 
 /// Inserts `(res, start, end)` into `ranges`, coalescing overlapping/adjacent spans
 /// on the same resource to keep the vector compact (typically < 16 entries).
-fn push_merged_range(ranges: &mut Vec<ResourceRange>, res: usize, start: usize, end: usize) {
+pub(crate) fn push_merged_range(
+    ranges: &mut Vec<ResourceRange>,
+    res: usize,
+    start: usize,
+    end: usize,
+) {
     if res == 0 || start >= end {
         return;
     }
@@ -938,6 +943,11 @@ struct AsyncRtEngine {
     fence: ID3D12Fence,
     idle_event: HANDLE,
     pending_atomic: AtomicU64,
+    /// Lock-free mirror of `!state.tracked_reads.is_empty()` updated strictly under `state`
+    /// mutex so `hazard_fence_for*` and `Host::copy_send_refs` skip mutex locks, COM
+    /// `GetCompletedValue()` calls, and 2,800-copy destination scans whenever no async-RT batch
+    /// is in flight.
+    has_tracked_reads: AtomicBool,
     state: Mutex<EngineState>,
 }
 
@@ -969,6 +979,7 @@ fn engine() -> Option<&'static AsyncRtEngine> {
                     fence,
                     idle_event,
                     pending_atomic: AtomicU64::new(0),
+                    has_tracked_reads: AtomicBool::new(false),
                     state: Mutex::new(EngineState::new()),
                 })
             };
@@ -993,6 +1004,16 @@ fn engine() -> Option<&'static AsyncRtEngine> {
 #[inline]
 pub(crate) fn is_active() -> bool {
     ENGINE.get().is_some_and(Option::is_some)
+}
+
+/// Fast lock-free check whether any in-flight or planned async-RT batch currently has tracked
+/// buffer read hazards. Avoids mutex locks, COM fence reads, and copy-destination scans when idle.
+#[inline]
+pub(crate) fn has_tracked_reads() -> bool {
+    ENGINE
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|eng| eng.has_tracked_reads.load(Ordering::Acquire))
 }
 
 /// Initializes (when `PEGASUS_OPT_ASYNC_RT` is enabled, default ON) and reports whether hardware
@@ -1126,7 +1147,11 @@ pub(crate) fn reclaim_completed() {
     let done = unsafe { eng.fence.GetCompletedValue() };
     let landed = {
         let mut st = eng.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.reclaim(done)
+        let landed = st.reclaim(done);
+        if st.tracked_reads.is_empty() {
+            eng.has_tracked_reads.store(false, Ordering::Release);
+        }
+        landed
     };
     if landed.is_empty() {
         return;
@@ -1279,6 +1304,9 @@ pub(crate) fn hazard_fence_for(written_resources: &[usize]) -> Option<u64> {
     let Some(Some(eng)) = ENGINE.get() else {
         return None;
     };
+    if !eng.has_tracked_reads.load(Ordering::Acquire) {
+        return None;
+    }
     // SAFETY: plain fence read.
     let done = unsafe { eng.fence.GetCompletedValue() };
     let mut st = eng.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1288,6 +1316,10 @@ pub(crate) fn hazard_fence_for(written_resources: &[usize]) -> Option<u64> {
         } else {
             break;
         }
+    }
+    if st.tracked_reads.is_empty() {
+        eng.has_tracked_reads.store(false, Ordering::Release);
+        return None;
     }
     let mut needed: u64 = 0;
     for (fence, reads, _) in &st.tracked_reads {
@@ -1309,6 +1341,9 @@ pub(crate) fn hazard_fence_for_ranges(written_ranges: &[ResourceRange]) -> Optio
     let Some(Some(eng)) = ENGINE.get() else {
         return None;
     };
+    if !eng.has_tracked_reads.load(Ordering::Acquire) {
+        return None;
+    }
     // SAFETY: plain fence read.
     let done = unsafe { eng.fence.GetCompletedValue() };
     let mut st = eng.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1318,6 +1353,10 @@ pub(crate) fn hazard_fence_for_ranges(written_ranges: &[ResourceRange]) -> Optio
         } else {
             break;
         }
+    }
+    if st.tracked_reads.is_empty() {
+        eng.has_tracked_reads.store(false, Ordering::Release);
+        return None;
     }
     let mut needed: u64 = 0;
     for (fence, _, read_ranges) in &st.tracked_reads {
@@ -1510,6 +1549,7 @@ pub(crate) fn plan_submission(
                 }
                 if !reads.is_empty() {
                     st.tracked_reads.push_back((*rt_fence, reads, ranges));
+                    eng.has_tracked_reads.store(true, Ordering::Release);
                 }
             }
         }

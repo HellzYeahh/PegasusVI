@@ -330,9 +330,12 @@ fn pick_to_dropdown_idx(choice: ChoicePick) -> usize {
     }
 }
 
-// The transparency scale has an explicit zero instead of a second "Default (0%)".
+// Transparency scales have an explicit zero instead of a second "Default (0%)".
 fn first_choice(spec: &Setting) -> usize {
-    usize::from(spec.target != Target::MenuTransparency)
+    usize::from(!matches!(
+        spec.target,
+        Target::MenuTransparency | Target::HudTransparency
+    ))
 }
 
 fn select_dropdown_item(rt: &mut SettingsRuntime, opt_idx: usize, idx: usize) {
@@ -414,6 +417,9 @@ fn selected_dropdown_index(opt: &SettingSlot, menu: &MenuState) -> usize {
         Target::OverlayStyle => pegasus_gpu::overlay::perf::style() as usize + 1,
         Target::MenuTransparency => opt
             .choice_for_value(overlay::menu_transparency() as f64)
+            .unwrap_or_default(),
+        Target::HudTransparency => opt
+            .choice_for_value(overlay::hud_transparency() as f64)
             .unwrap_or_default(),
         _ => pick_to_dropdown_idx(visible_pick(opt, menu)),
     }
@@ -1538,6 +1544,8 @@ fn reset_active_tab(s: &mut SettingsRuntime) {
             || s.slots[opt_idx].saved.is_some()
             || (s.slots[opt_idx].spec.target == Target::MenuTransparency
                 && overlay::menu_transparency() != 0)
+            || (s.slots[opt_idx].spec.target == Target::HudTransparency
+                && overlay::hud_transparency() != 0)
             || (s.slots[opt_idx].spec.target == Target::PerfOverlay
                 && pegasus_gpu::overlay::perf::is_shown())
             || (s.slots[opt_idx].spec.target == Target::OverlayStyle
@@ -1647,7 +1655,10 @@ fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: Ch
     let previous_env = slot.env_override.take();
     let live_override = matches!(
         slot.spec.target,
-        Target::PerfOverlay | Target::OverlayStyle | Target::MenuTransparency
+        Target::PerfOverlay
+            | Target::OverlayStyle
+            | Target::MenuTransparency
+            | Target::HudTransparency
     );
     if previous_env.is_none()
         && slot.saved == new_pick
@@ -1668,6 +1679,7 @@ fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: Ch
             | Target::FrameGenerator
             | Target::OutputSize { .. }
             | Target::MenuTransparency
+            | Target::HudTransparency
             | Target::GameplayViewWidth
             | Target::HudSafeframe
     )
@@ -1675,7 +1687,13 @@ fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: Ch
     slot.saved = new_pick;
     let ini_val = match new_pick {
         Some(idx) => spec.choices[idx].text,
-        None if spec.target == Target::MenuTransparency => "0",
+        None if matches!(
+            spec.target,
+            Target::MenuTransparency | Target::HudTransparency
+        ) =>
+        {
+            "0"
+        }
         None => "default",
     };
     rt.doc.upsert(spec.key, ini_val, spec.page);
@@ -1789,6 +1807,7 @@ fn live_display_text(opt: &SettingSlot, menu: &MenuState) -> String {
     }
     match opt.spec.target {
         Target::MenuTransparency => format!("{}%", overlay::menu_transparency()),
+        Target::HudTransparency => format!("{}%", overlay::hud_transparency()),
         Target::PerfOverlay => {
             let live = pegasus_gpu::overlay::perf::is_shown();
             super::display_choice(Target::PerfOverlay, if live { "on" } else { "off" })
@@ -3174,6 +3193,113 @@ mod unit_tests {
                 .contains("menu_transparency = 0\n")
         );
         overlay::set_menu_transparency(initial);
+        std::fs::remove_file(&s.path).unwrap();
+    }
+
+    #[test]
+    fn hud_transparency_round_trips_live_and_stays_independent_from_menu() {
+        use super::super::{
+            Console, TEST_STATE_SERIAL, activate_initial_slots, parse_setting_value,
+            populate_slots_from_ini,
+        };
+        let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        let initial_menu = overlay::menu_transparency();
+        let initial_hud = overlay::hud_transparency();
+        let saved = file::generate_default_ini();
+        assert!(saved.contains("hud_transparency = 0\n"));
+        s.doc = file::IniDoc::from_str("[overlay]\n; keep-hud\n");
+
+        let menu_idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.target == Target::MenuTransparency)
+            .unwrap();
+        let hud_idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.target == Target::HudTransparency)
+            .unwrap();
+        let overlay_rows = on_tab(&s, 1);
+        let menu_pos = overlay_rows.iter().position(|&i| i == menu_idx).unwrap();
+        let hud_pos = overlay_rows.iter().position(|&i| i == hud_idx).unwrap();
+        assert_eq!(
+            hud_pos,
+            menu_pos + 1,
+            "Stats Overlay Transparency must sit directly below Menu Transparency"
+        );
+
+        let spec = s.slots[hud_idx].spec;
+        assert_eq!(spec.key, "hud_transparency");
+        assert_eq!(spec.target.layer_default(), Some("0"));
+        assert_eq!(spec.when, When::Now);
+        for invalid in ["7", "10%", "80", "-10", "50.0"] {
+            assert!(parse_setting_value(spec, invalid).is_none());
+        }
+
+        // Seed menu transparency to verify strict independence in both directions.
+        overlay::set_menu_transparency(60);
+        apply_layer_target(spec.target, None);
+        assert_eq!(overlay::hud_transparency(), 0);
+        assert_eq!(overlay::menu_transparency(), 60);
+
+        handle_menu_actions(&mut s, NEXT_PAGE);
+        s.menu.cursor[1] = hud_pos;
+        handle_menu_actions(&mut s, CONFIRM);
+        let popup = build_view(&s).dropdown.unwrap();
+        assert_eq!(
+            popup.items,
+            ["0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%"]
+        );
+        assert_eq!(popup.selected_index, 0);
+        handle_menu_actions(&mut s, UP);
+        let layout = compute_layout(&build_view(&s));
+        let &(item, cell) = layout.dropdown_items.last().unwrap();
+        assert_eq!(item, 7);
+        assert!(apply_mouse_down(&mut s, cell.x + 5, cell.y + 5));
+        assert_eq!(overlay::hud_transparency(), 70);
+        assert_eq!(overlay::menu_transparency(), 60);
+
+        for step in 0..8 {
+            handle_menu_actions(&mut s, CONFIRM);
+            handle_menu_actions(&mut s, RIGHT);
+            handle_menu_actions(&mut s, CONFIRM);
+            assert_eq!(overlay::hud_transparency(), step * 10);
+            assert_eq!(overlay::menu_transparency(), 60);
+            assert_eq!(s.slots[hud_idx].active, Some(step as usize));
+            assert!(!restart_needed(&s));
+            let payload = std::fs::read_to_string(&s.path).unwrap();
+            assert!(payload.contains(&format!("hud_transparency = {}\n", step * 10)));
+            assert!(payload.contains("; keep-hud"));
+            let mut slots = [SettingSlot::new_empty(spec, None)];
+            populate_slots_from_ini(&s.path, &file::IniDoc::from_str(&payload), &mut slots);
+            overlay::set_hud_transparency(0);
+            activate_initial_slots(&mut slots, Console::SeriesX);
+            assert_eq!(overlay::hud_transparency(), step * 10);
+            assert_eq!(overlay::menu_transparency(), 60);
+        }
+
+        // Write failure must roll back cleanly without mutating live HUD transparency.
+        let path = s.path.clone();
+        s.path = path.join("missing.ini");
+        commit_setting_change(&mut s, hud_idx, Some(1));
+        assert_eq!(overlay::hud_transparency(), 70);
+        assert_eq!(s.slots[hud_idx].saved, Some(7));
+        assert!(s.doc.to_ini_string().contains("hud_transparency = 70"));
+        s.path = path;
+
+        // Resetting Overlay tab resets both transparency sliders cleanly to 0.
+        reset_active_tab(&mut s);
+        assert_eq!(overlay::hud_transparency(), 0);
+        assert_eq!(overlay::menu_transparency(), 0);
+        assert!(
+            std::fs::read_to_string(&s.path)
+                .unwrap()
+                .contains("hud_transparency = 0\n")
+        );
+
+        overlay::set_menu_transparency(initial_menu);
+        overlay::set_hud_transparency(initial_hud);
         std::fs::remove_file(&s.path).unwrap();
     }
 

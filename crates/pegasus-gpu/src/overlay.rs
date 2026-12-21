@@ -181,16 +181,30 @@ static LIVE_MOD_RECT: Mutex<Option<(i32, i32, u32, u32, u32, u32)>> = Mutex::new
 static TOAST_ACTIVE: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static TOAST_EXPIRES_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static MENU_TRANSPARENCY: atomic::AtomicU8 = atomic::AtomicU8::new(0);
+static HUD_TRANSPARENCY: atomic::AtomicU8 = atomic::AtomicU8::new(0);
+
+fn quantize_transparency(percent: u8) -> u8 {
+    (percent.min(70) + 5) / 10 * 10
+}
 
 /// Percentage of scene visible through the dark menu backing, in ten-point steps.
 pub fn set_menu_transparency(percent: u8) {
-    let step = (percent.min(70) + 5) / 10 * 10;
-    MENU_TRANSPARENCY.store(step, Ordering::Relaxed);
+    MENU_TRANSPARENCY.store(quantize_transparency(percent), Ordering::Relaxed);
 }
 
 /// Read at composition time, so opacity changes never invalidate the RGB raster.
 pub fn menu_transparency() -> u8 {
     MENU_TRANSPARENCY.load(Ordering::Relaxed)
+}
+
+/// Percentage of scene visible through the F2 performance HUD backing, in ten-point steps.
+pub fn set_hud_transparency(percent: u8) {
+    HUD_TRANSPARENCY.store(quantize_transparency(percent), Ordering::Relaxed);
+}
+
+/// Read at composition time, so opacity changes never invalidate the RGB raster.
+pub fn hud_transparency() -> u8 {
+    HUD_TRANSPARENCY.load(Ordering::Relaxed)
 }
 
 fn publish_layer(anchor: AnchorSlot, payload: OverlayPayload) {
@@ -988,6 +1002,7 @@ mod uploader {
     struct Prepared {
         hold: OverlayHold,
         footprint: d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        anchor: AnchorSlot,
         content: Content,
         dest: Rect,
         scale: f32,
@@ -1251,12 +1266,36 @@ mod uploader {
                 *corner = None;
             }
         }
-        let transparency = super::menu_transparency();
+        let menu_transparency = super::menu_transparency();
+        let hud_transparency = super::hud_transparency();
         let mut holds = Vec::new();
         for frame in layers.into_iter().flatten() {
-            holds.push(draw(frame, &host.device, cmd_list, back, fmt, transparency));
+            holds.push(draw(
+                frame,
+                &host.device,
+                cmd_list,
+                back,
+                fmt,
+                menu_transparency,
+                hud_transparency,
+            ));
         }
         (!holds.is_empty()).then_some(holds)
+    }
+
+    pub(super) fn layer_transparency(
+        anchor: AnchorSlot,
+        content: Content,
+        menu_transparency: u8,
+        hud_transparency: u8,
+    ) -> u8 {
+        if content.panel() {
+            menu_transparency
+        } else if anchor == AnchorSlot::TopLeft && matches!(content, Content::Card) {
+            hud_transparency
+        } else {
+            0
+        }
     }
 
     fn draw(
@@ -1265,9 +1304,16 @@ mod uploader {
         cmd_list: &d3d12::ID3D12GraphicsCommandList,
         back: &d3d12::ID3D12Resource,
         fmt: SurfaceFormat,
-        transparency: u8,
+        menu_transparency: u8,
+        hud_transparency: u8,
     ) -> OverlayHold {
-        if frame.content.panel() && transparency != 0 {
+        let transparency = layer_transparency(
+            frame.anchor,
+            frame.content,
+            menu_transparency,
+            hud_transparency,
+        );
+        if transparency != 0 {
             frame.hold.pipeline = blend::record(
                 device,
                 cmd_list,
@@ -1563,6 +1609,7 @@ mod uploader {
                 pipeline: None,
             },
             footprint,
+            anchor,
             content: surf.content,
             dest,
             scale: surf.ui_scale,

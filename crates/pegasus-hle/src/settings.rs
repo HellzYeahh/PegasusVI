@@ -672,7 +672,9 @@ fn parse_setting_value(spec: &SettingDef, raw: &str) -> Option<ChoicePick> {
 
     // Strict token handling for view-width, HUD safeframe, and DLSS NR aliases.
     match spec.target {
-        SettingTarget::GameplayViewWidth | SettingTarget::MenuTransparency => return None,
+        SettingTarget::GameplayViewWidth
+        | SettingTarget::MenuTransparency
+        | SettingTarget::HudTransparency => return None,
         SettingTarget::HudSafeframe => {
             let id = match trimmed.to_ascii_lowercase().as_str() {
                 "0" | "autoaspect" => 0.0,
@@ -868,7 +870,8 @@ fn parse_env_value(spec: &SettingDef, var_name: &str, trimmed: &str) -> Option<f
         SettingTarget::OutputSize { .. } => find_choice_by_text(spec, trimmed),
         SettingTarget::GameplayViewWidth
         | SettingTarget::HudSafeframe
-        | SettingTarget::MenuTransparency => None,
+        | SettingTarget::MenuTransparency
+        | SettingTarget::HudTransparency => None,
         SettingTarget::TextureDetail | SettingTarget::OverlayStyle => match trimmed {
             "0" | "1" | "2" => trimmed.parse::<f64>().ok(),
             other => find_choice_by_text(spec, other),
@@ -1008,6 +1011,9 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
         SettingTarget::MenuTransparency => {
             pegasus_gpu::overlay::set_menu_transparency(value.unwrap_or_default() as u8);
         }
+        SettingTarget::HudTransparency => {
+            pegasus_gpu::overlay::set_hud_transparency(value.unwrap_or_default() as u8);
+        }
         SettingTarget::PerfOverlay => {
             if let Some(v) = value {
                 pegasus_gpu::overlay::perf::set_shown(v >= 0.5);
@@ -1091,6 +1097,7 @@ pub(super) fn status_of(spec: &SettingDef) -> String {
         | SettingTarget::PerfOverlay
         | SettingTarget::OverlayStyle
         | SettingTarget::MenuTransparency
+        | SettingTarget::HudTransparency
         | SettingTarget::Field { .. }
         | SettingTarget::OutputSize { .. } => String::new(),
     }
@@ -1147,7 +1154,7 @@ fn lookup_choice_i18n_key(target: SettingTarget, token: &str) -> Option<String> 
 
 pub(super) fn display_choice(target: SettingTarget, text: &str) -> String {
     match target {
-        SettingTarget::MenuTransparency => format!("{text}%"),
+        SettingTarget::MenuTransparency | SettingTarget::HudTransparency => format!("{text}%"),
         SettingTarget::Language => {
             String::from(pegasus_core::i18n::language_name(text).unwrap_or(text))
         }

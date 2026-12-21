@@ -289,6 +289,7 @@ fn go_on_in(
     if ending.has_pending_indirect() {
         list.draw_state().flush_pending_indirect(ending);
     }
+    list.draw_state().transfer_counts_to_host(ending);
     // Queries the title has open carry on into the next part.
     let open_queries = crate::query::hand_over(ending);
     if at_write {

@@ -25,12 +25,14 @@ The `F1` menu's footer has two lines for a row's description, so the menu states
 - **NVIDIA Reflex (`reflex`):** the driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. `boost` also holds the card at its highest clock. NVIDIA cards only.
 - **Upscaler sharpening (`upscaler_sharpening`):** sharpening of the upscaled picture: FSR's own (RCAS) under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. The title's own sharpening never runs with an upscaler.
 - **Texture detail (`texture_detail`):** streamed textures one or two levels coarser than the title asks for, at every distance. Each level down takes about three quarters off the nearest textures' memory on the card. It is for a card whose memory fills (the VRAM row of the `F2` panel).
+- **Menu transparency (`[overlay] menu_transparency`, `0`–`70`):** adjusts the backdrop translucency of the in-game `F1` Settings Menu (`0%` opaque to `70%` translucent) live with zero restart.
+- **Stats overlay transparency (`[overlay] hud_transparency`, `0`–`70`):** adjusts the backdrop translucency of the in-game `F2` Performance HUD (`0%` opaque to `70%` translucent) live across `Simple`, `Medium`, and `Extended` styles in both SDR and HDR10. Configurable in `F1 → Overlay`, Launcher **Play**, or `settings.ini`.
 
 ---
 
 ## Upscaler & Frame Generation Libraries
 
-Official portable Core releases bundle verified signed **NVIDIA DLSS `v310.9.16`** (`bin\dlss\`) out of the box, while optional vendor packs supply **AMD FidelityFX SDK `v2.4.0`**, **Intel XeSS SDK `v3.0.2`**, and **NVIDIA DLSS 5 Neural Rendering `v310.8.0.0`** (source checkouts contain no `.dll` binaries):
+Official portable Core releases bundle verified signed **NVIDIA DLSS `v310.9.16`** (`bin\dlss\`) out of the box, while optional vendor packs supply **AMD FidelityFX SDK `v2.4.0`**, **Intel XeSS SDK `v3.0.2`**, and **NVIDIA DLSS 5 Neural Rendering `v310.8.0.0`** — all installable with 1-click SHA-256 verification from `pegasus-launcher.exe` (**Easy Setup**, **PC Health**, or **Updates**; source checkouts contain no `.dll` binaries):
 
 - **NVIDIA DLSS (`bin\dlss\` or `PEGASUS_DLSS_PATH`):**
   - `nvngx_dlss.dll` (Super Resolution — bundled in Core & `optional-dlss-sr-fg`)
@@ -99,6 +101,9 @@ Once present, select **Upscaler**, **Upscaler mode**, **Frame generation**, and 
 | `PEGASUS_DS_TRIGGERS` | `0` / `1` | Enable DualSense adaptive triggers |
 | `PEGASUS_DS_LIGHTBAR` | `RRGGBB` or `off` | DualSense / DualShock 4 lightbar color |
 | `PEGASUS_PIPELINE_WAIT_MS` | Milliseconds (e.g. `8`) | Cap per-frame wait when compiling new pipelines mid-play |
+| `PEGASUS_FAST_INDIRECT` | `1` / `0` (default `1`) | Fast-path `ExecuteIndirect` CPU recording diet (lock-free keep cache, inline `CmdSigCache`, precomputed PSO hook flags) |
+| `PEGASUS_PRUNE_REDUNDANT_BARRIERS` | `1` / `0` (default `1`) | D3D12-legal zero-work consecutive global barrier unioning and subsumption |
+| `PEGASUS_EARLY_KICK` | `0` / `1` (default `0`) | Opt-in progressive early `ExecuteCommandLists` kickoff (defaults off for lowest p99 jitter) |
 | `PEGASUS_NO_ADVISOR` | `0` / `1` | Silence startup hardware/driver checks |
 
 ---

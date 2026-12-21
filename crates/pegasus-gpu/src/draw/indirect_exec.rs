@@ -87,6 +87,182 @@ pub(super) struct LastIndirectMeta {
     dispatch: bool,
 }
 
+/// Inline 4-slot device-lifetime command signature cache stored directly on [`State`],
+/// avoiding per-call TLS `RefCell` borrows, linear scans, and COM `AddRef`/`Release` pairs.
+pub(super) struct CmdSigCache<T = ID3D12CommandSignature> {
+    slots: [Option<(u32, u32, T)>; 4],
+    next_evict: u8,
+}
+
+impl<T> Default for CmdSigCache<T> {
+    fn default() -> Self {
+        Self {
+            slots: [None, None, None, None],
+            next_evict: 0,
+        }
+    }
+}
+
+impl<T> CmdSigCache<T> {
+    #[inline]
+    pub(super) fn get(&self, kind: u32, stride: u32) -> Option<&T> {
+        for entry in self.slots.iter().flatten() {
+            if entry.0 == kind && entry.1 == stride {
+                return Some(&entry.2);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn ensure(
+        &mut self,
+        kind: u32,
+        stride: u32,
+        make: impl FnOnce() -> Option<T>,
+    ) -> bool {
+        self.get_or_insert_with(kind, stride, make).is_some()
+    }
+
+    #[inline]
+    pub(super) fn get_or_insert_with(
+        &mut self,
+        kind: u32,
+        stride: u32,
+        make: impl FnOnce() -> Option<T>,
+    ) -> Option<&T> {
+        for i in 0..self.slots.len() {
+            if let Some((k, s, _)) = &self.slots[i]
+                && *k == kind
+                && *s == stride
+            {
+                return self.slots[i].as_ref().map(|e| &e.2);
+            }
+        }
+        let fresh = make()?;
+        for i in 0..self.slots.len() {
+            if self.slots[i].is_none() {
+                self.slots[i] = Some((kind, stride, fresh));
+                return self.slots[i].as_ref().map(|e| &e.2);
+            }
+        }
+        let victim = usize::from(self.next_evict) % self.slots.len();
+        self.next_evict = self.next_evict.wrapping_add(1);
+        self.slots[victim] = Some((kind, stride, fresh));
+        self.slots[victim].as_ref().map(|e| &e.2)
+    }
+}
+
+/// Complete epoch validation stamp for zero-rebind consecutive `ExecuteIndirect` fast-path
+/// (`PEGASUS_FAST_INDIRECT=1`). Any mutation to title state, list resets, refreshes, texture
+/// uses/writes, staged descriptor moves, title descriptor/buffer mappings, frame index,
+/// buffer-object write locks, barriers/fences, pipeline, or feed kind invalidates the stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FastIndirectBindStamp {
+    pub(super) list_id: u64,
+    pub(super) state_epoch: u64,
+    pub(super) cuts: u64,
+    pub(super) refresh_epoch: u64,
+    pub(super) tex_write_turns: u64,
+    pub(super) tex_use_key: (u64, u64),
+    pub(super) stage_moves: u64,
+    pub(super) changes_told: u64,
+    pub(super) frame_index: u64,
+    pub(super) bufobj_lock_epoch: u64,
+    pub(super) fence_epoch: u64,
+    pub(super) pipeline: usize,
+    pub(super) dispatch: bool,
+    pub(super) feed_kind: u8,
+}
+
+impl FastIndirectBindStamp {
+    #[inline]
+    fn capture(
+        state: &State,
+        list: &HostList,
+        pipeline: usize,
+        dispatch: bool,
+        feed_kind: u8,
+    ) -> Self {
+        let (list_id, refresh_epoch) = list.refresh_epoch_key();
+        Self {
+            list_id,
+            state_epoch: state.state_epoch,
+            cuts: state.cuts,
+            refresh_epoch,
+            tex_write_turns: list.texture_write_turns(),
+            tex_use_key: list.texture_use_key(),
+            stage_moves: crate::descriptor::stage::move_count(),
+            changes_told: crate::descriptor::stage::changes_told(),
+            frame_index: crate::frame::frame_index(),
+            bufobj_lock_epoch: crate::bufobj::lock_epoch(),
+            fence_epoch: list.indirect_fence_epoch(),
+            pipeline,
+            dispatch,
+            feed_kind,
+        }
+    }
+}
+
+/// Zero-refcount borrow of a fed-heap `ID3D12Resource`, falling back to an owned clone
+/// only for non-fed shadow buffers (and still avoiding cross-thread `Arc<Shadow>` clones).
+enum IndirectBufRef {
+    Static(&'static ID3D12Resource),
+    Owned(ID3D12Resource),
+}
+
+impl IndirectBufRef {
+    #[inline]
+    fn as_res(&self) -> &ID3D12Resource {
+        match self {
+            Self::Static(r) => r,
+            Self::Owned(r) => r,
+        }
+    }
+}
+
+struct ResolvedIndirectBuf {
+    buf: IndirectBufRef,
+    offset: u64,
+    #[cfg(feature = "diagnostics")]
+    copy_id: u64,
+    #[cfg(feature = "diagnostics")]
+    copy_placement: &'static str,
+}
+
+#[inline]
+fn resolve_indirect_buf(
+    finds: &mut super::copies::FindAnswers,
+    list: &HostList,
+    address: u64,
+    span: u64,
+) -> Option<ResolvedIndirectBuf> {
+    let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, span);
+    if let Some(fed_copy) = crate::heapfeed::copy_holding(address, span) {
+        let offset = fed_copy.offset(address);
+        fed_copy.refresh(list, address, span, ask);
+        return Some(ResolvedIndirectBuf {
+            buf: IndirectBufRef::Static(&fed_copy.buffer),
+            offset,
+            #[cfg(feature = "diagnostics")]
+            copy_id: fed_copy.id(),
+            #[cfg(feature = "diagnostics")]
+            copy_placement: fed_copy.placement(),
+        });
+    }
+    let copy = finds.find_ref(address, span, Seeker::Indirect)?;
+    let offset = copy.offset(address);
+    copy.refresh(list, address, span, ask);
+    Some(ResolvedIndirectBuf {
+        buf: IndirectBufRef::Owned(copy.buffer.clone()),
+        offset,
+        #[cfg(feature = "diagnostics")]
+        copy_id: copy.id(),
+        #[cfg(feature = "diagnostics")]
+        copy_placement: copy.placement(),
+    })
+}
+
 /// Pending consecutive same-state `ExecuteIndirect` run accumulated on one `DrawState`.
 pub(super) struct PendingIndirect {
     list_id: u64,
@@ -326,6 +502,7 @@ impl State {
         reason: crate::mega_indirect::FlushReason,
     ) {
         self.last_indirect = None;
+        self.last_fast_indirect = None;
         let had_legacy = self.pending_indirect.is_some();
         let had_mega = !self.mega_collector.is_empty();
         if !had_legacy && !had_mega {
@@ -340,6 +517,45 @@ impl State {
             batch.flush_into_list(list, reason, self);
             self.mega_collector = batch;
         }
+    }
+
+    /// Flushes `pending_indirect` (if any) and, unless both the buffered `mega_collector` AND
+    /// the incoming graphics draw are strictly opaque reorderable with no open occlusion queries
+    /// on the same host list, flushes `mega_collector` as `FlushReason::IneligibleDraw`.
+    ///
+    /// Preserves exact rendering order for every translucent, blended, stencil-writing,
+    /// depth-biased, depth-read-only, UAV-writing, queried, or compute call while allowing
+    /// interleaved opaque `DispatchMesh` + opaque `ExecuteIndirect` draws inside the same depth
+    /// prepass / GBuffer pass to keep accumulating into larger `MegaIndirect` batches.
+    #[inline]
+    pub(super) fn flush_before_ineligible_draw(
+        &mut self,
+        list: &HostList,
+        incoming_opaque_reorderable: bool,
+    ) {
+        self.last_indirect = None;
+        self.last_fast_indirect = None;
+        let can_keep_mega = incoming_opaque_reorderable
+            && self.mega_collector.is_strictly_opaque_only()
+            && self.mega_collector.list_id() == list.id()
+            && !list.queries().any_open();
+        if !can_keep_mega {
+            self.flush_pending_with(list, crate::mega_indirect::FlushReason::IneligibleDraw);
+            return;
+        }
+        if let Some(p) = self.pending_indirect.take() {
+            self.emit_pending_indirect(list, p);
+        }
+        // Sync any deferred `OMSetStencilRef` onto `list` before the bypassed opaque draw runs
+        // (e.g. stencil-test read without stencil-write). Leave `has_pending_indirect` true so
+        // any later barrier, split, or close still flushes `mega_collector`.
+        if let Some(wanted) = self.fixed.stencil()
+            && self.host_stencil != Some(wanted)
+        {
+            super::fixed::stencil_ref(list, wanted);
+            self.host_stencil = Some(wanted);
+        }
+        crate::mega_indirect::note_noop_flush_elided();
     }
 
     #[cold]
@@ -473,7 +689,7 @@ impl State {
                 compute: host.compute,
                 mesh: host.mesh,
                 rect_stage: host.rects,
-                per_vertex: may_halve && host.inputs.iter().any(|input| !input.per_instance),
+                per_vertex: may_halve && host.has_per_vertex_inputs,
             };
             if runs_kind(class, rect_topology, shape)
                 && !first_triangle_only(class, rect_topology, shape)
@@ -512,9 +728,94 @@ impl State {
             }
         }
 
+        let fast_indirect = crate::perf_flags::opt_fast_indirect();
         let indirect_coalesce = crate::perf_flags::opt_indirect_coalesce();
         if indirect_coalesce {
             COALESCE_STATS[STAT_TOTAL_INDIRECT].fetch_add(1, Ordering::Relaxed);
+        }
+
+        let feed_kind: u8 = match class {
+            Some(Indirect::Dispatch) => 0,
+            Some(Indirect::Plain) => 1,
+            Some(Indirect::Indexed) => 2,
+            Some(Indirect::Mesh) => 3,
+            None => u8::MAX,
+        };
+
+        // Pass 22B fast same-state `ExecuteIndirect` path (`PEGASUS_FAST_INDIRECT=1`):
+        // When pipeline, roots, heaps, targets, fixed state, inputs, refresh/write epochs,
+        // descriptor moves, buffer-object locks, and barrier/fence epochs are 100% unchanged
+        // from the immediately preceding eligible indirect call, emit directly with zero
+        // re-bind, zero `Arc<Shadow>` clone, zero COM `AddRef`/`Release`, and lock-free `keep`.
+        if fast_indirect
+            && !indirect_coalesce
+            && feed_kind != u8::MAX
+            && self.pending_indirect.is_none()
+            && self.mega_collector.is_empty()
+            && !list.plane_pass_state_left()
+            && !crate::diag_snapshot::is_recording()
+            && let Some(prev) = self.last_fast_indirect
+            && prev
+                == FastIndirectBindStamp::capture(self, list, self.pipeline, dispatch, feed_kind)
+        {
+            let span = u64::from(stride) * u64::from(max.max(1));
+            let Some(resolved) = resolve_indirect_buf(&mut self.finds, list, first_record, span)
+            else {
+                self.last_fast_indirect = None;
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_why(format!(
+                    "indirect kind {kind}: arguments outside title buffers"
+                ));
+                return false;
+            };
+            let counter_resolved = match count {
+                None => None,
+                Some(count_at) => {
+                    let Some(c) = resolve_indirect_buf(&mut self.finds, list, count_at, 4) else {
+                        self.last_fast_indirect = None;
+                        #[cfg(feature = "diagnostics")]
+                        crate::pipeline::note_why(format!(
+                            "indirect kind {kind}: count outside title buffers"
+                        ));
+                        return false;
+                    };
+                    Some(c)
+                }
+            };
+            if !self
+                .indirect_sigs
+                .ensure(kind, stride, || command_signature(kind, stride))
+            {
+                self.last_fast_indirect = None;
+                return false;
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("indirect"));
+            let sig = self
+                .indirect_sigs
+                .get(kind, stride)
+                .expect("command signature ensured above");
+            let cnt_buf = counter_resolved.as_ref().map(|c| c.buf.as_res());
+            let cnt_off = counter_resolved.as_ref().map_or(0, |c| c.offset);
+            emit_execute_indirect(
+                list,
+                dispatch,
+                sig,
+                max,
+                resolved.buf.as_res(),
+                resolved.offset,
+                cnt_buf,
+                cnt_off,
+            );
+            if !dispatch {
+                self.counts.draws += 1;
+                return true;
+            }
+            self.counts.dispatches += 1;
+            if list.is_compute() {
+                crate::queues::record_hw_dispatch();
+            }
+            return true;
         }
 
         // Fast same-state continuation: append onto active `PendingIndirect` batch, OR
@@ -616,40 +917,41 @@ impl State {
             }
         }
 
-        // Starting a new state / incompatible indirect call: flush any prior batch first
-        // while the previous D3D12 state is still bound on `list`.
-        if indirect_coalesce {
-            if self
-                .last_indirect
-                .is_some_and(|prev| prev.state_epoch != self.state_epoch)
-            {
-                COALESCE_STATS[STAT_EPOCH_BREAKS].fetch_add(1, Ordering::Relaxed);
-            }
-            self.flush_pending_with(
-                list,
-                if dispatch {
-                    crate::mega_indirect::FlushReason::ComputeDispatch
-                } else {
-                    crate::mega_indirect::FlushReason::IneligibleDraw
-                },
-            );
-        } else if self.pending_indirect.is_some() || !self.mega_collector.is_empty() {
-            self.flush_pending_with(
-                list,
-                if dispatch {
-                    crate::mega_indirect::FlushReason::ComputeDispatch
-                } else {
-                    crate::mega_indirect::FlushReason::IneligibleDraw
-                },
-            );
-        }
-
         let refuse = |_why: std::fmt::Arguments| {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why(format!("indirect kind {kind}: {_why}"));
             false
         };
-        let Some(mut host) = crate::pipeline::host_pipeline(pipeline) else {
+        let host_opt = crate::pipeline::host_pipeline(pipeline);
+
+        // Starting a new state / incompatible indirect call: flush any prior batch first
+        // while the previous D3D12 state is still bound on `list`. Interleaved strictly-opaque
+        // graphics `ExecuteIndirect` calls (depth-write, no blend, no stencil-write, no UAV-write)
+        // keep a pure-opaque `mega_collector` open across the same depth/GBuffer render pass.
+        if indirect_coalesce
+            && self
+                .last_indirect
+                .is_some_and(|prev| prev.state_epoch != self.state_epoch)
+        {
+            COALESCE_STATS[STAT_EPOCH_BREAKS].fetch_add(1, Ordering::Relaxed);
+        }
+        if dispatch {
+            if indirect_coalesce
+                || self.pending_indirect.is_some()
+                || !self.mega_collector.is_empty()
+            {
+                self.flush_pending_with(list, crate::mega_indirect::FlushReason::ComputeDispatch);
+            }
+        } else if indirect_coalesce
+            || self.pending_indirect.is_some()
+            || !self.mega_collector.is_empty()
+        {
+            let incoming_opaque =
+                host_opt.is_some_and(|h| !h.compute && h.is_strictly_opaque_reorderable());
+            self.flush_before_ineligible_draw(list, incoming_opaque);
+        }
+
+        let Some(mut host) = host_opt else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(pipeline);
             return false;
@@ -663,7 +965,12 @@ impl State {
             compute: host.compute,
             mesh: host.mesh,
             rect_stage: host.rects,
-            per_vertex: may_halve && host.inputs.iter().any(|input| !input.per_instance),
+            per_vertex: may_halve
+                && if fast_indirect {
+                    host.has_per_vertex_inputs
+                } else {
+                    host.inputs.iter().any(|input| !input.per_instance)
+                },
         };
         if first_triangle_only(class, rect_topology, shape) {
             once!(
@@ -681,6 +988,7 @@ impl State {
         let mut fg_hook_swapped = false;
         if dispatch
             && pegasus_framegraph::has_hooks()
+            && (!fast_indirect || host.has_rt_plugin_hook)
             && let Some(hash) = host.stages.first().map(|stage| stage.shader.hash.as_str())
         {
             match crate::rt_plugins::before_compute_dispatch(self, host, hash) {
@@ -693,31 +1001,97 @@ impl State {
             }
         }
         let span = u64::from(stride) * u64::from(max.max(1));
-        let Some(records) = self.finds.find(first_record, span, Seeker::Indirect) else {
-            return refuse(format_args!("arguments outside title buffers"));
+        let resolved_records = if fast_indirect {
+            let Some(r) = resolve_indirect_buf(&mut self.finds, list, first_record, span) else {
+                return refuse(format_args!("arguments outside title buffers"));
+            };
+            r
+        } else {
+            let Some(records) = self.finds.find(first_record, span, Seeker::Indirect) else {
+                return refuse(format_args!("arguments outside title buffers"));
+            };
+            let offset = records.offset(first_record);
+            records.refresh(
+                list,
+                first_record,
+                span,
+                crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, span),
+            );
+            ResolvedIndirectBuf {
+                buf: IndirectBufRef::Owned(records.buffer.clone()),
+                offset,
+                #[cfg(feature = "diagnostics")]
+                copy_id: records.id(),
+                #[cfg(feature = "diagnostics")]
+                copy_placement: records.placement(),
+            }
         };
-        let counter = match count {
+        let resolved_counter = match count {
             None => None,
-            Some(count_at) => match self.finds.find(count_at, 4, Seeker::Indirect) {
-                Some(holder) => Some((holder, count_at)),
-                None => return refuse(format_args!("count outside title buffers")),
-            },
+            Some(count_at) => {
+                if fast_indirect {
+                    let Some(c) = resolve_indirect_buf(&mut self.finds, list, count_at, 4) else {
+                        return refuse(format_args!("count outside title buffers"));
+                    };
+                    Some(c)
+                } else {
+                    let Some(holder) = self.finds.find(count_at, 4, Seeker::Indirect) else {
+                        return refuse(format_args!("count outside title buffers"));
+                    };
+                    let offset = holder.offset(count_at);
+                    holder.refresh(
+                        list,
+                        count_at,
+                        4,
+                        crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, 4),
+                    );
+                    Some(ResolvedIndirectBuf {
+                        buf: IndirectBufRef::Owned(holder.buffer.clone()),
+                        offset,
+                        #[cfg(feature = "diagnostics")]
+                        copy_id: holder.id(),
+                        #[cfg(feature = "diagnostics")]
+                        copy_placement: holder.placement(),
+                    })
+                }
+            }
         };
-        let Some(records_signature) = command_signature(kind, stride) else {
-            return refuse(format_args!("no host signature"));
+        let owned_sig = if fast_indirect {
+            if !self
+                .indirect_sigs
+                .ensure(kind, stride, || command_signature(kind, stride))
+            {
+                return refuse(format_args!("no host signature"));
+            }
+            None
+        } else {
+            let Some(sig) = command_signature(kind, stride) else {
+                return refuse(format_args!("no host signature"));
+            };
+            Some(sig)
         };
-        let offset = records.offset(first_record);
+        let offset = resolved_records.offset;
         // One dispatch by a program that takes its first group's number:
         // executed as made when its count is known to stay inside the
         // host's limit (`crate::indirect::bounded`), else in parts.
         let based = match dispatch && max == 1 && count.is_none() {
-            true => group_base(host),
+            true => {
+                if fast_indirect {
+                    host.compute_group_base
+                } else {
+                    group_base(host)
+                }
+            }
             false => None,
         };
         let wide_1d = crate::agility12::wide_1d_dispatch_on();
-        let as_made_by = based
-            .and(host.stages.first())
-            .and_then(|first| crate::indirect::bounded(first.shader.hash.as_str()));
+        let as_made_by = if fast_indirect {
+            based.and(host.indirect_count_bound)
+        } else {
+            based
+                .and(host.stages.first())
+                .and_then(|first| crate::indirect::bounded(first.shader.hash.as_str()))
+        };
         let to_split = based.filter(|_| as_made_by.is_none());
         let parts = match wide_1d {
             true => {
@@ -731,28 +1105,18 @@ impl State {
                 crate::indirect::PART_BYTES as u32,
             )),
         };
-        records.refresh(
-            list,
-            first_record,
-            span,
-            crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, span),
-        );
-        if let Some((holder, at)) = &counter {
-            holder.refresh(
-                list,
-                *at,
-                4,
-                crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, 4),
-            );
-        }
-        let source = match parts {
-            Some(_) => crate::indirect::bound_split(list, (&records.buffer, offset)),
-            None => Some((records.buffer.clone(), offset)),
-        };
-        let Some((buffer, at)) = source else {
-            return refuse(format_args!(
-                "not bounded (no clamp, or arguments not 4-byte aligned)"
-            ));
+        let (buffer, at) = match parts {
+            Some(_) => {
+                match crate::indirect::bound_split(list, (resolved_records.buf.as_res(), offset)) {
+                    Some((buf, off)) => (IndirectBufRef::Owned(buf), off),
+                    None => {
+                        return refuse(format_args!(
+                            "not bounded (no clamp, or arguments not 4-byte aligned)"
+                        ));
+                    }
+                }
+            }
+            None => (resolved_records.buf, offset),
         };
         #[cfg(feature = "diagnostics")]
         note_based(as_made_by, parts.is_some().then_some(host));
@@ -762,7 +1126,7 @@ impl State {
                 .stages
                 .first()
                 .and_then(|stage| u32::from_str_radix(stage.shader.hash.get(..8)?, 16).ok());
-            crate::indirect::record_check(list, (&buffer, at), tag.unwrap_or(u32::MAX))
+            crate::indirect::record_check(list, (buffer.as_res(), at), tag.unwrap_or(u32::MAX))
         };
         #[cfg(not(feature = "diagnostics"))]
         let probed = false;
@@ -774,7 +1138,9 @@ impl State {
             true => host.stages.first().map(|stage| stage.shader.hash.as_str()),
             false => None,
         };
-        if let Some(hash) = program {
+        if let Some(hash) = program
+            && (!fast_indirect || host.has_rr_hook)
+        {
             crate::rr::before_compute(list, self, hash);
         }
         let prepared = match class {
@@ -785,14 +1151,20 @@ impl State {
             None => false,
         };
         if !prepared {
+            self.last_fast_indirect = None;
             return refuse(format_args!("prepare failed"));
         }
         if let Some(hash) = program {
-            crate::rr::note_raytrace_vbuffer(self, host, hash);
-            if crate::shadow_atlas::bypass_denoise_for_rr(list, self, hash) {
-                return true;
+            if !fast_indirect || host.has_rr_hook {
+                crate::rr::note_raytrace_vbuffer(self, host, hash);
             }
-            crate::shadow_atlas::restore_before_trace(list, self, hash);
+            if !fast_indirect || host.has_shadow_atlas_hook {
+                if crate::shadow_atlas::bypass_denoise_for_rr(list, self, hash) {
+                    self.last_fast_indirect = None;
+                    return true;
+                }
+                crate::shadow_atlas::restore_before_trace(list, self, hash);
+            }
         }
 
         // Eligible for zero-overhead speculative same-state continuation on call #2+?
@@ -800,11 +1172,16 @@ impl State {
         // call #2 arrives at identical `(list_id, state_epoch, fence_epoch, kind, stride)`
         // does `PendingIndirect` activate for zero-rebind Fast-path A/B coalescing.
         let special_compute = fg_hook_swapped
-            || program.is_some_and(|h| {
-                crate::shadow_atlas::touches_shader(h)
-                    || crate::rr::touches_shader(h)
-                    || (pegasus_framegraph::has_hooks() && crate::rt_plugins::touches_shader(h))
-            });
+            || if fast_indirect {
+                dispatch
+                    && (host.has_shadow_atlas_hook || host.has_rr_hook || host.has_rt_plugin_hook)
+            } else {
+                program.is_some_and(|h| {
+                    crate::shadow_atlas::touches_shader(h)
+                        || crate::rr::touches_shader(h)
+                        || (pegasus_framegraph::has_hooks() && crate::rt_plugins::touches_shader(h))
+                })
+            };
         #[cfg(feature = "diagnostics")]
         let diag_active = crate::passrec::is_recording()
             || crate::capture::bytes_wanted().is_some()
@@ -825,12 +1202,20 @@ impl State {
 
         if host.has_promoted {
             self.last_indirect = None;
+            self.last_fast_indirect = None;
         }
 
         if can_continue {
+            let sig_ref = match &owned_sig {
+                Some(sig) => sig,
+                None => self
+                    .indirect_sigs
+                    .get(kind, stride)
+                    .expect("command signature ensured above"),
+            };
             #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("indirect"));
-            emit_execute_indirect(list, dispatch, &records_signature, 1, &buffer, at, None, 0);
+            emit_execute_indirect(list, dispatch, sig_ref, 1, buffer.as_res(), at, None, 0);
             self.last_indirect = Some(LastIndirectMeta {
                 list_id: list.id(),
                 state_epoch: self.state_epoch,
@@ -853,15 +1238,17 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut watched = {
             let in_parts = parts.is_some();
+            let copy_id = resolved_records.copy_id;
+            let copy_placement = resolved_records.copy_placement;
             let bytes = || {
                 let host_read = match in_parts {
                     true => Err(String::from(
                         "clamped into the scratch buffer in parts: not read",
                     )),
                     false => Ok((
-                        buffer.clone(),
+                        buffer.as_res().clone(),
                         at,
-                        format!("copy {} {}", records.id(), records.placement()),
+                        format!("copy {copy_id} {copy_placement}"),
                         span,
                     )),
                 };
@@ -911,7 +1298,16 @@ impl State {
                         }
                     }
                     let record = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    emit_execute_indirect(list, true, part_signature, 1, &buffer, record, None, 0);
+                    emit_execute_indirect(
+                        list,
+                        true,
+                        part_signature,
+                        1,
+                        buffer.as_res(),
+                        record,
+                        None,
+                        0,
+                    );
                 }
                 if !list
                     .coalesce
@@ -923,16 +1319,21 @@ impl State {
                 self.on_list.forget(true, *root);
             }
             None => {
-                let count_buffer = counter.as_ref().map(|(holder, _)| &holder.buffer);
-                let count_offset = counter
-                    .as_ref()
-                    .map_or(0, |(holder, at)| holder.offset(*at));
+                let sig_ref = match &owned_sig {
+                    Some(sig) => sig,
+                    None => self
+                        .indirect_sigs
+                        .get(kind, stride)
+                        .expect("command signature ensured above"),
+                };
+                let count_buffer = resolved_counter.as_ref().map(|c| c.buf.as_res());
+                let count_offset = resolved_counter.as_ref().map_or(0, |c| c.offset);
                 emit_execute_indirect(
                     list,
                     dispatch,
-                    &records_signature,
+                    sig_ref,
                     max,
-                    &buffer,
+                    buffer.as_res(),
                     at,
                     count_buffer,
                     count_offset,
@@ -942,8 +1343,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         Self::recorded(list, &mut watched);
         if let Some(hash) = program {
-            crate::shadow_atlas::unpack_after_denoise(list, self, hash);
-            crate::rr::after_compute(list, self, hash);
+            if !fast_indirect || host.has_shadow_atlas_hook {
+                crate::shadow_atlas::unpack_after_denoise(list, self, hash);
+            }
+            if !fast_indirect || host.has_rr_hook {
+                crate::rr::after_compute(list, self, hash);
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -952,6 +1357,35 @@ impl State {
                 None => Some((first_record, span)),
             };
             self.settle(list, watched, Some(read));
+        }
+
+        // Record full-epoch stamp for Pass 22B zero-rebind fast path on the next matching call.
+        // Never stamp a compute pipeline that may require multi-part 1D splitting when `!wide_1d`.
+        let may_split_single = dispatch
+            && !wide_1d
+            && host.compute_group_base.is_some()
+            && host.indirect_count_bound.is_none();
+        if fast_indirect
+            && !indirect_coalesce
+            && feed_kind != u8::MAX
+            && !diag_active
+            && !host.has_promoted
+            && parts.is_none()
+            && !may_split_single
+            && !probed
+            && !special_compute
+            && !list.queries().any_open()
+            && !crate::host::dred_on()
+        {
+            self.last_fast_indirect = Some(FastIndirectBindStamp::capture(
+                self,
+                list,
+                self.pipeline,
+                dispatch,
+                feed_kind,
+            ));
+        } else {
+            self.last_fast_indirect = None;
         }
         if !dispatch {
             self.counts.draws += 1;
@@ -1213,5 +1647,83 @@ mod tests {
         assert_eq!(st.state_epoch, e3);
         st.set_view(false, 1, 0x2000, 64);
         assert_ne!(st.state_epoch, e3);
+    }
+
+    #[test]
+    fn cmd_sig_cache_hits_without_rebuilding_and_evicts_round_robin() {
+        let mut cache: CmdSigCache<u64> = CmdSigCache::default();
+        let builds = std::cell::Cell::new(0u32);
+        let fetch = |cache: &mut CmdSigCache<u64>, kind: u32, stride: u32| -> u64 {
+            *cache
+                .get_or_insert_with(kind, stride, || {
+                    builds.set(builds.get() + 1);
+                    Some(((u64::from(kind)) << 32) | u64::from(stride))
+                })
+                .unwrap()
+        };
+
+        // Fill all 4 slots.
+        assert_eq!(fetch(&mut cache, 0, 16), 16);
+        assert_eq!(fetch(&mut cache, 1, 20), (1 << 32) | 20);
+        assert_eq!(fetch(&mut cache, 2, 12), (2 << 32) | 12);
+        assert_eq!(fetch(&mut cache, 10, 12), (10 << 32) | 12);
+        assert_eq!(builds.get(), 4);
+
+        // Repeat hits never invoke builder.
+        for _ in 0..16 {
+            assert_eq!(fetch(&mut cache, 1, 20), (1 << 32) | 20);
+            assert_eq!(fetch(&mut cache, 2, 12), (2 << 32) | 12);
+            assert_eq!(cache.get(0, 16), Some(&16));
+        }
+        assert_eq!(builds.get(), 4);
+
+        // 5th distinct signature evicts slot 0 and caches cleanly.
+        assert_eq!(fetch(&mut cache, 1, 32), (1 << 32) | 32);
+        assert_eq!(builds.get(), 5);
+        assert!(cache.get(0, 16).is_none());
+        assert_eq!(cache.get(1, 32), Some(&((1 << 32) | 32)));
+        assert_eq!(cache.get(1, 20), Some(&((1 << 32) | 20)));
+    }
+
+    #[test]
+    fn fast_indirect_bind_stamp_invalidates_on_every_epoch_dimension() {
+        let base = FastIndirectBindStamp {
+            list_id: 10,
+            state_epoch: 100,
+            cuts: 1,
+            refresh_epoch: 2,
+            tex_write_turns: 3,
+            tex_use_key: (10, 4),
+            stage_moves: 5,
+            changes_told: 6,
+            frame_index: 7,
+            bufobj_lock_epoch: 8,
+            fence_epoch: 9,
+            pipeline: 0xdead_beef,
+            dispatch: false,
+            feed_kind: 2,
+        };
+        let mut mutated = [base; 14];
+        mutated[0].list_id += 1;
+        mutated[1].state_epoch += 1;
+        mutated[2].cuts += 1;
+        mutated[3].refresh_epoch += 1;
+        mutated[4].tex_write_turns += 1;
+        mutated[5].tex_use_key.1 += 1;
+        mutated[6].stage_moves += 1;
+        mutated[7].changes_told += 1;
+        mutated[8].frame_index += 1;
+        mutated[9].bufobj_lock_epoch += 1;
+        mutated[10].fence_epoch += 1;
+        mutated[11].pipeline += 8;
+        mutated[12].dispatch = true;
+        mutated[13].feed_kind = 1;
+
+        for (idx, m) in mutated.iter().enumerate() {
+            assert_ne!(
+                *m, base,
+                "dimension {idx} must invalidate FastIndirectBindStamp"
+            );
+        }
     }
 }

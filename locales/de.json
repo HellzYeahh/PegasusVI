@@ -260,6 +260,8 @@
     "setting.overlay_style.about": "Detailgrad des F2-Overlays (Shift+F2 schaltet im Spiel um).",
     "setting.menu_transparency.label": "Menütransparenz",
     "setting.menu_transparency.about": "Legt fest, wie viel von der Spielwelt durch die Menüs zu sehen ist. Bei 0 % sind sie undurchsichtig.",
+    "setting.hud_transparency.label": "HUD-Transparenz",
+    "setting.hud_transparency.about": "Legt fest, wie viel der Spielwelt durch das F2-HUD zu sehen ist. Bei 0 % ist es undurchsichtig.",
 
     "setting.upscaler.label": "Upscaling-Verfahren",
     "setting.upscaler.about": "Super-Resolution-Backend: NVIDIA DLSS, AMD FSR, Intel XeSS oder Aus (Spiel-TAAU).",

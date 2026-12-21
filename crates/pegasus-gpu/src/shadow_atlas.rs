@@ -86,6 +86,13 @@ pub(crate) fn touches_shader(shader_hash: &str) -> bool {
     Role::of(shader_hash).is_some()
 }
 
+/// Returns `true` when `shader_hash` matches any shadow-atlas compute hook
+/// (`restore_before_trace`, `unpack_after_denoise`, or `bypass_denoise_for_rr`).
+#[inline]
+pub(crate) fn any_compute_hook(shader_hash: &str) -> bool {
+    Role::of(shader_hash).is_some() || rr_bypass_kind(true, true, shader_hash).is_some()
+}
+
 /// The host texture behind the atlas view `role`'s shader is bound to, with its description.
 /// None unless it is a single-sample, single-slice 2D `R8_UINT` texture.
 fn bound_atlas(

@@ -80,11 +80,11 @@ fn drawn_retention_is_on_unless_refused_and_has_a_commit_floor() {
     assert!(under_floor(DRAWN_FLOOR - 1));
     assert!(!under_floor(DRAWN_FLOOR));
     assert!(!under_floor(16 << 30));
-    assert_eq!(drawn_floor_for(None), 4 << 30);
-    assert_eq!(drawn_floor_for(Some(16 << 30)), 4 << 30);
-    assert_eq!(drawn_floor_for(Some(24 << 30)), 4608 << 20);
-    assert_eq!(drawn_floor_for(Some(32 << 30)), 6 << 30);
-    assert_eq!(drawn_floor_for(Some(64 << 30)), 6 << 30);
+    assert_eq!(drawn_floor_for(None), 1 << 30);
+    assert_eq!(drawn_floor_for(Some(16 << 30)), 1 << 30);
+    assert_eq!(drawn_floor_for(Some(24 << 30)), 1 << 30);
+    assert_eq!(drawn_floor_for(Some(32 << 30)), 1 << 30);
+    assert_eq!(drawn_floor_for(Some(64 << 30)), 1280 << 20);
 }
 
 #[test]

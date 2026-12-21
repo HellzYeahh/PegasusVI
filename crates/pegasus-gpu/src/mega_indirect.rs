@@ -1409,6 +1409,13 @@ impl<K: Eq, M, D> MegaBatchScheduler<K, M, D> {
         self.draws.is_empty()
     }
 
+    /// True iff non-empty and 100% of buffered draws belong to one uninterrupted strictly-opaque
+    /// reorderable span (`TrailingSegment::OpaqueSpan(0)` with zero `OrderedRun` buckets).
+    #[inline]
+    pub(crate) fn is_pure_opaque_span(&self) -> bool {
+        !self.buckets.is_empty() && self.trailing == TrailingSegment::OpaqueSpan(0)
+    }
+
     #[inline]
     pub(crate) fn total_draws(&self) -> usize {
         self.draws.len()
@@ -2111,6 +2118,14 @@ impl MegaDrawCollector {
     #[inline]
     pub(crate) fn has_blended_draws(&self) -> bool {
         self.blended_draws > 0
+    }
+
+    /// True iff non-empty and every buffered draw is strictly opaque reorderable (depth-write,
+    /// monotonic depth test, no blend, no stencil write, no depth bias, no UAV write), allowing
+    /// an interleaved strictly-opaque bypassed draw to execute without flushing this collector.
+    #[inline]
+    pub(crate) fn is_strictly_opaque_only(&self) -> bool {
+        self.blended_draws == 0 && self.scheduler.is_pure_opaque_span()
     }
 
     #[inline]
@@ -3647,5 +3662,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             (0..16).map(|k| 100 + k * 4).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn pure_opaque_span_tracks_safe_interleaving_eligibility_strictly() {
+        let mut sched: MegaBatchScheduler<u32, (), u32> = MegaBatchScheduler::default();
+        // Empty scheduler is not an active opaque span.
+        assert!(!sched.is_pure_opaque_span());
+
+        // Strictly opaque draws across multiple keys stay in OpaqueSpan(0).
+        sched.push(1, true, || (), 10);
+        assert!(sched.is_pure_opaque_span());
+        sched.push(2, true, || (), 20);
+        sched.push(1, true, || (), 30);
+        assert!(sched.is_pure_opaque_span());
+        assert_eq!(sched.bucket_count(), 2);
+
+        // Any non-opaque / ordered draw (blend, stencil-write, UAV-write, depth-write-off)
+        // immediately breaks pure-opaque eligibility and forces strict flush ordering.
+        sched.push(3, false, || (), 40);
+        assert!(!sched.is_pure_opaque_span());
+
+        // Subsequent opaque draws open a later span (`OpaqueSpan(start > 0)`), so the collector
+        // still contains an earlier ordered segment and MUST NOT bypass flushes.
+        sched.push(1, true, || (), 50);
+        assert!(!sched.is_pure_opaque_span());
+
+        // After clear, fresh opaque draws are strictly opaque again.
+        sched.clear();
+        assert!(!sched.is_pure_opaque_span());
+        sched.push(7, true, || (), 60);
+        assert!(sched.is_pure_opaque_span());
     }
 }

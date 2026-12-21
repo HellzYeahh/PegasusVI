@@ -261,12 +261,17 @@ impl Host {
         if lent.is_empty() {
             return;
         }
-        if crate::pegasus_async::is_active() {
-            let mut dests: Vec<usize> = Vec::with_capacity(lent.len().min(16));
+        if crate::pegasus_async::has_tracked_reads() {
+            let mut dests: Vec<usize> = Vec::with_capacity(lent.len().min(32));
+            let mut seen = super::FastSet::default();
+            let mut last_raw = 0usize;
             for copy in lent {
                 let raw = copy.dest.as_raw() as usize;
-                if !dests.contains(&raw) {
-                    dests.push(raw);
+                if raw != last_raw {
+                    last_raw = raw;
+                    if seen.insert(raw) {
+                        dests.push(raw);
+                    }
                 }
             }
             crate::pegasus_async::copy_wait_for_writes(&self.copy_queue, &dests);
@@ -336,12 +341,17 @@ impl Host {
 
         self.graphics_send(SEND_COPIES, |_| false);
         let lent: Vec<_> = shared.iter().map(lend).collect();
-        if crate::pegasus_async::is_active() {
-            let mut targets = Vec::new();
+        if crate::pegasus_async::has_tracked_reads() {
+            let mut targets = Vec::with_capacity(lent.len().min(32));
+            let mut seen = super::FastSet::default();
+            let mut last_key = 0usize;
             for item in &lent {
                 let key = item.dest.as_raw() as usize;
-                if !targets.contains(&key) {
-                    targets.push(key);
+                if key != last_key {
+                    last_key = key;
+                    if seen.insert(key) {
+                        targets.push(key);
+                    }
                 }
             }
             if let Some(hazard) = crate::pegasus_async::hazard_fence_for(&targets) {
@@ -657,19 +667,22 @@ fn record_shared(list: &ID3D12GraphicsCommandList, lent: &[UploadCopyRef<'_>]) {
         batched: crate::perf_flags::opt_copy_batch(),
     };
     let fast = CommandList12::from_list(list);
-    let mut targets = Vec::new();
+    let mut seen_targets = super::FastSet::default();
     let mut barriers = Vec::new();
     for run in 0..plan.cuts.run_count() {
+        let mut last_raw = 0usize;
         plan.record(run, list, fast.as_ref(), |i, _| {
             let dest = lent[i].dest;
-            let raw = dest.as_raw();
-            if !targets.contains(&raw) {
-                targets.push(raw);
-                barriers.push(super::transition(
-                    dest,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COMMON,
-                ));
+            let raw = dest.as_raw() as usize;
+            if raw != last_raw {
+                last_raw = raw;
+                if seen_targets.insert(raw) {
+                    barriers.push(super::transition(
+                        dest,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ));
+                }
             }
         });
         if !barriers.is_empty() {
@@ -677,7 +690,7 @@ fn record_shared(list: &ID3D12GraphicsCommandList, lent: &[UploadCopyRef<'_>]) {
             // COPY_DEST. The submission holds every borrowed resource.
             unsafe { list.ResourceBarrier(&barriers) };
             barriers.clear();
-            targets.clear();
+            seen_targets.clear();
         }
     }
     crate::bar_memory::flush_wc();

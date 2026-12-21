@@ -192,6 +192,8 @@ pub(crate) fn second_framegraph(waves: f64, par_lists: f64, draws_saved: f64, rt
 }
 
 pub(crate) use telemetry::on_frame as frame;
+#[cfg(test)]
+pub(crate) use telemetry::sample_card;
 
 mod telemetry {
     use std::collections::VecDeque;
@@ -1520,11 +1522,16 @@ mod telemetry {
     }
 
     #[cfg(test)]
+    pub(crate) fn sample_card(style: OverlayStyle) -> Card {
+        build_panel(style, &tests::sample_snapshot())
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
         use crate::overlay::{self, panel_logical_size, raster_panel};
 
-        fn sample_snapshot() -> TelemetrySnapshot {
+        pub(super) fn sample_snapshot() -> TelemetrySnapshot {
             let wave = |base: f32, amp: f32, phase: f32| -> Vec<u8> {
                 (0..HISTORY_CAP)
                     .map(|i| {

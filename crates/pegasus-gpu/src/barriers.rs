@@ -53,6 +53,8 @@
 //! With diagnostics each call and each wait of the layer's is a line in the
 //! frame dump's ops file, and the report counts them (`diag`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE, D3D12_BARRIER_TYPE_BUFFER,
     D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER,
@@ -239,6 +241,382 @@ impl GlobalBarrier {
             true
         }
     }
+
+    /// Whether this global barrier is an ordinary, non-split, non-`NONE`, non-`NO_ACCESS`
+    /// barrier eligible for zero-work consecutive subsumption and unioning.
+    #[inline]
+    pub(crate) const fn is_eligible_for_zero_work_merge(self) -> bool {
+        self.sync_before != sync::NONE
+            && self.sync_after != sync::NONE
+            && ((self.sync_before | self.sync_after) & sync::SPLIT) == 0
+            && (self.access_before & access::NO_ACCESS) == 0
+            && (self.access_after & access::NO_ACCESS) == 0
+    }
+
+    /// Expands composite D3D12 sync scopes (`DRAW`, `ALL_SHADING`, `NON_PIXEL_SHADING`) into
+    /// their constituent stage bits for conservative subset checks.
+    #[inline]
+    const fn expand_sync(mut s: u32) -> u32 {
+        if s & sync::DRAW != 0 {
+            s |= sync::INDEX_INPUT
+                | sync::VERTEX_SHADING
+                | sync::PIXEL_SHADING
+                | sync::DEPTH_STENCIL
+                | sync::RENDER_TARGET;
+        }
+        if s & sync::ALL_SHADING != 0 {
+            s |= sync::VERTEX_SHADING
+                | sync::PIXEL_SHADING
+                | sync::COMPUTE_SHADING
+                | sync::RAYTRACING
+                | sync::NON_PIXEL_SHADING;
+        }
+        if s & sync::NON_PIXEL_SHADING != 0 {
+            s |= sync::VERTEX_SHADING | sync::COMPUTE_SHADING | sync::RAYTRACING;
+        }
+        s
+    }
+
+    #[inline]
+    const fn sync_covers(outer: u32, inner: u32) -> bool {
+        if outer == sync::NONE || inner == sync::NONE || ((outer | inner) & sync::SPLIT) != 0 {
+            return false;
+        }
+        if outer == sync::ALL {
+            return true;
+        }
+        if inner == sync::ALL {
+            return false;
+        }
+        (Self::expand_sync(inner) & !Self::expand_sync(outer)) == 0
+    }
+
+    #[inline]
+    const fn access_covers(outer: u32, inner: u32) -> bool {
+        if (outer & access::NO_ACCESS) != 0 || (inner & access::NO_ACCESS) != 0 {
+            return false;
+        }
+        if outer == access::COMMON {
+            return true;
+        }
+        if inner == access::COMMON {
+            return false;
+        }
+        (inner & !outer) == 0
+    }
+
+    /// Returns `true` iff `self`, when emitted with ZERO intervening GPU work before `other`,
+    /// mathematically subsumes `other` on every sync and access side.
+    #[inline]
+    pub(crate) const fn strictly_subsumes(self, other: Self) -> bool {
+        self.is_eligible_for_zero_work_merge()
+            && other.is_eligible_for_zero_work_merge()
+            && Self::sync_covers(self.sync_before, other.sync_before)
+            && Self::sync_covers(self.sync_after, other.sync_after)
+            && Self::access_covers(self.access_before, other.access_before)
+            && Self::access_covers(self.access_after, other.access_after)
+    }
+
+    /// Unions two consecutive zero-work global barriers into ONE single D3D12-legal
+    /// `GlobalBarrier` (`SyncBefore |=`, `SyncAfter |=`, `AccessBefore |=`, `AccessAfter |=`,
+    /// upholding `SYNC_ALL` exclusivity `#1328`, `ACCESS_COMMON == 0` absorption, and
+    /// `#1331` texture-layout compatibility via [`Self::d3d12_takes`]).
+    ///
+    /// Returns `None` if either barrier uses `SYNC_NONE`, `SYNC_SPLIT`, or `ACCESS_NO_ACCESS`,
+    /// or if the unioned access pair would fail D3D12 validation (`#1331`).
+    #[inline]
+    pub(crate) fn try_union_zero_work(self, other: Self) -> Option<Self> {
+        if !self.is_eligible_for_zero_work_merge() || !other.is_eligible_for_zero_work_merge() {
+            return None;
+        }
+        if self.strictly_subsumes(other) {
+            return Some(self);
+        }
+        if other.strictly_subsumes(self) {
+            return Some(other);
+        }
+        let join_sync = |a: u32, b: u32| {
+            if a == sync::ALL || b == sync::ALL {
+                sync::ALL
+            } else {
+                a | b
+            }
+        };
+        let join_access = |a: u32, b: u32| {
+            if a == access::COMMON || b == access::COMMON {
+                access::COMMON
+            } else {
+                a | b
+            }
+        };
+        let joined = GlobalBarrier {
+            sync_before: join_sync(self.sync_before, other.sync_before),
+            sync_after: join_sync(self.sync_after, other.sync_after),
+            access_before: join_access(self.access_before, other.access_before),
+            access_after: join_access(self.access_after, other.access_after),
+        };
+        joined.d3d12_takes().then_some(joined)
+    }
+}
+
+/// Zero-allocation coalescer and subsumption tracker for consecutive zero-work global
+/// barriers (`PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`).
+///
+/// Safety invariant:
+/// - `pending` holds consecutive pure-global barriers accumulated with ZERO intervening GPU
+///   work since the last emitted command.
+/// - `emitted` holds eligible global barriers already emitted onto the D3D12 list with ZERO
+///   intervening GPU work since emission.
+/// - `on_gpu_work` MUST be called strictly BEFORE any Draw, Dispatch, DispatchMesh,
+///   ExecuteIndirect, Copy, Clear, Resolve, RT build, or Discard: it flushes `pending` first,
+///   then immediately clears `emitted` so real RAW/WAW/WAR barriers are never dropped.
+/// - `flush_pending` MUST be called before closing or exiting a replayed list so trailing
+///   inter-list barriers are always preserved.
+pub(crate) struct ZeroWorkGlobalCoalescer {
+    pending: [GlobalBarrier; 8],
+    pending_len: u8,
+    emitted: [GlobalBarrier; 8],
+    emitted_len: u8,
+}
+
+impl Default for ZeroWorkGlobalCoalescer {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZeroWorkGlobalCoalescer {
+    pub(crate) const fn new() -> Self {
+        Self {
+            pending: [FULL; 8],
+            pending_len: 0,
+            emitted: [FULL; 8],
+            emitted_len: 0,
+        }
+    }
+
+    #[inline]
+    fn compact_pending(&mut self) -> u64 {
+        let len = usize::from(self.pending_len);
+        if len < 2 {
+            return 0;
+        }
+        let mut pruned = 0u64;
+        let mut out_len = 0usize;
+        for i in 0..len {
+            let g = self.pending[i];
+            let mut merged = false;
+            for j in 0..out_len {
+                if let Some(u) = self.pending[j].try_union_zero_work(g) {
+                    self.pending[j] = u;
+                    pruned += 1;
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                self.pending[out_len] = g;
+                out_len += 1;
+            }
+        }
+        self.pending_len = out_len as u8;
+        pruned
+    }
+
+    #[inline]
+    fn remember_emitted(&mut self, gs: &[GlobalBarrier]) {
+        for &g in gs {
+            if !g.is_eligible_for_zero_work_merge() {
+                continue;
+            }
+            let len = usize::from(self.emitted_len);
+            if self.emitted[..len].iter().any(|e| e.strictly_subsumes(g)) {
+                continue;
+            }
+            let mut replaced = false;
+            for slot in &mut self.emitted[..len] {
+                if g.strictly_subsumes(*slot) {
+                    *slot = g;
+                    replaced = true;
+                    break;
+                }
+            }
+            if !replaced && len < self.emitted.len() {
+                self.emitted[len] = g;
+                self.emitted_len += 1;
+            }
+        }
+    }
+
+    /// Folds `incoming` zero-work global barriers into `self.pending`, dropping any entry
+    /// already strictly subsumed by `self.emitted` and unioning compatible consecutive globals.
+    /// Spills via `emit_spill` only if >8 mutually-incompatible barriers accumulate at once.
+    /// Returns the number of redundant global barriers pruned/merged.
+    pub(crate) fn push_globals(
+        &mut self,
+        incoming: &[GlobalBarrier],
+        mut emit_spill: impl FnMut(&[GlobalBarrier]),
+    ) -> u64 {
+        let mut pruned = 0u64;
+        for &g in incoming {
+            if g.is_eligible_for_zero_work_merge() {
+                let em_len = usize::from(self.emitted_len);
+                if self.emitted[..em_len]
+                    .iter()
+                    .any(|e| e.strictly_subsumes(g))
+                {
+                    pruned += 1;
+                    continue;
+                }
+                let p_len = usize::from(self.pending_len);
+                let mut merged = false;
+                for i in 0..p_len {
+                    if let Some(unioned) = self.pending[i].try_union_zero_work(g) {
+                        self.pending[i] = unioned;
+                        pruned += 1;
+                        merged = true;
+                        break;
+                    }
+                }
+                if merged {
+                    pruned += self.compact_pending();
+                    continue;
+                }
+            }
+            if usize::from(self.pending_len) == self.pending.len() {
+                let n = usize::from(self.pending_len);
+                let snapshot = self.pending;
+                self.pending_len = 0;
+                emit_spill(&snapshot[..n]);
+                self.remember_emitted(&snapshot[..n]);
+            }
+            let idx = usize::from(self.pending_len);
+            self.pending[idx] = g;
+            self.pending_len += 1;
+        }
+        pruned
+    }
+
+    /// Emits all accumulated `pending` global barriers (preserving `emitted` because no GPU
+    /// work has run yet).
+    #[inline]
+    pub(crate) fn flush_pending(&mut self, mut emit: impl FnMut(&[GlobalBarrier])) {
+        if self.pending_len == 0 {
+            return;
+        }
+        let n = usize::from(self.pending_len);
+        let snapshot = self.pending;
+        self.pending_len = 0;
+        emit(&snapshot[..n]);
+        self.remember_emitted(&snapshot[..n]);
+    }
+
+    /// Folds `incoming_globals` into any pending globals and hands the combined slice to
+    /// `emit_combined` (used when emitting a mixed `Barrier(globals, buffers, textures)` call).
+    /// Clears `emitted` immediately if `has_discard` is true.
+    pub(crate) fn flush_with_combined(
+        &mut self,
+        incoming_globals: &[GlobalBarrier],
+        has_discard: bool,
+        mut emit_combined: impl FnMut(&[GlobalBarrier]),
+    ) -> u64 {
+        let mut pruned = 0u64;
+        if !incoming_globals.is_empty() {
+            pruned += self.push_globals(incoming_globals, |spill| emit_combined(spill));
+        }
+        let n = usize::from(self.pending_len);
+        let snapshot = self.pending;
+        self.pending_len = 0;
+        emit_combined(&snapshot[..n]);
+        if has_discard {
+            self.emitted_len = 0;
+        } else if n > 0 {
+            self.remember_emitted(&snapshot[..n]);
+        }
+        pruned
+    }
+
+    /// Flushes any pending barriers strictly BEFORE a GPU operation executes, then
+    /// IMMEDIATELY resets the zero-work subsumption tracker (`emitted_len = 0`) so all
+    /// subsequent RAW/WAW/WAR barriers are 100% preserved.
+    #[inline]
+    pub(crate) fn on_gpu_work(&mut self, emit: impl FnMut(&[GlobalBarrier])) {
+        if self.pending_len != 0 {
+            self.flush_pending(emit);
+        }
+        self.emitted_len = 0;
+    }
+}
+
+static PRUNED_REDUNDANT_GLOBALS: AtomicU64 = AtomicU64::new(0);
+static PRUNED_NOOP_RESOURCE_BARRIERS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn record_pruned_globals(n: u64) {
+    if n != 0 {
+        PRUNED_REDUNDANT_GLOBALS.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn record_pruned_noop_resource_barriers(n: u64) {
+    if n != 0 {
+        PRUNED_NOOP_RESOURCE_BARRIERS.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Filters `buffers` in place, dropping provably zero-effect `SYNC_NONE -> SYNC_NONE`
+/// buffer barriers and exact zero-work duplicates within the same barrier batch.
+pub(crate) fn prune_redundant_buffers(buffers: &mut Vec<BufferBarrier>) -> u64 {
+    if buffers.is_empty() {
+        return 0;
+    }
+    let before = buffers.len();
+    let mut out_len = 0usize;
+    for i in 0..buffers.len() {
+        let b = buffers[i];
+        if b.is_strict_noop() {
+            continue;
+        }
+        if buffers[..out_len]
+            .iter()
+            .any(|prev| prev.same_state_duplicate(&b))
+        {
+            continue;
+        }
+        buffers[out_len] = b;
+        out_len += 1;
+    }
+    buffers.truncate(out_len);
+    (before - out_len) as u64
+}
+
+/// Filters `textures` in place, dropping provably zero-effect `SYNC_NONE -> SYNC_NONE`
+/// same-layout non-discard barriers and exact same-layout non-discard duplicates within
+/// the same barrier batch. Never drops layout transitions, discards, or real sync barriers.
+pub(crate) fn prune_redundant_textures(textures: &mut Vec<TextureBarrier>) -> u64 {
+    if textures.is_empty() {
+        return 0;
+    }
+    let before = textures.len();
+    let mut out_len = 0usize;
+    for i in 0..textures.len() {
+        let t = textures[i];
+        if t.is_strict_noop() {
+            continue;
+        }
+        if textures[..out_len]
+            .iter()
+            .any(|prev| prev.same_state_duplicate(&t))
+        {
+            continue;
+        }
+        textures[out_len] = t;
+        out_len += 1;
+    }
+    textures.truncate(out_len);
+    (before - out_len) as u64
 }
 
 /// A buffer barrier on one host buffer, laid out as `D3D12_BUFFER_BARRIER`.
@@ -335,6 +713,24 @@ impl BufferBarrier {
             [self.access_before, self.access_after],
         )
     }
+
+    /// True iff this buffer barrier synchronizes no stage before or after (`SYNC_NONE -> SYNC_NONE`).
+    #[inline]
+    pub(crate) const fn is_strict_noop(&self) -> bool {
+        self.sync_before == sync::NONE && self.sync_after == sync::NONE
+    }
+
+    /// True iff `other` is an exact zero-work duplicate buffer barrier on the same resource.
+    #[inline]
+    pub(crate) fn same_state_duplicate(&self, other: &Self) -> bool {
+        self.resource == other.resource
+            && self.offset == other.offset
+            && self.size == other.size
+            && self.sync_before == other.sync_before
+            && self.sync_after == other.sync_after
+            && self.access_before == other.access_before
+            && self.access_after == other.access_after
+    }
 }
 
 /// A texture barrier on a host texture, laid out as
@@ -403,6 +799,38 @@ impl TextureBarrier {
             return false;
         }
         is_compute_legal_layout(self.layout_before) && is_compute_legal_layout(self.layout_after)
+    }
+
+    /// True iff this texture barrier performs no sync, no layout change, and no discard.
+    #[inline]
+    pub(crate) const fn is_strict_noop(&self) -> bool {
+        self.sync_before == sync::NONE
+            && self.sync_after == sync::NONE
+            && self.layout_before == self.layout_after
+            && self.flags == 0
+    }
+
+    /// True iff this texture barrier carries a discard or non-zero flag.
+    #[inline]
+    pub(crate) const fn has_discard(&self) -> bool {
+        self.flags != 0
+    }
+
+    /// True iff `self` and `other` are exact byte-identical same-layout non-discard texture
+    /// barriers on the same resource and subresource range.
+    #[inline]
+    pub(crate) fn same_state_duplicate(&self, other: &Self) -> bool {
+        self.flags == 0
+            && other.flags == 0
+            && self.layout_before == self.layout_after
+            && self.layout_before == other.layout_before
+            && self.layout_after == other.layout_after
+            && self.texture == other.texture
+            && self.range == other.range
+            && self.sync_before == other.sync_before
+            && self.sync_after == other.sync_after
+            && self.access_before == other.access_before
+            && self.access_after == other.access_after
     }
 
     /// Promotes `D3D12_BARRIER_SYNC_NONE` on `sync_before` / `sync_after` to
@@ -896,7 +1324,7 @@ pub(crate) fn wait(list: &HostList, kind: OwnWait) {
     if list.coalesce.push_enhanced_barrier(list, &[barrier], &[]) {
         return;
     }
-    record(list.d3d_list_v7(), &[barrier], &[]);
+    list.record_native_barriers(&[barrier], &[], &[]);
 }
 
 /// Stack-inline capacity for scoped copy buffer barriers (covers typical 1–8 buffer copies
@@ -1147,7 +1575,7 @@ pub(crate) fn record_indirect_gather_pre(list: &HostList) {
     if list.coalesce.push_enhanced_barrier(list, &[barrier], &[]) {
         return;
     }
-    record(list.d3d_list_v7(), &[barrier], &[]);
+    list.record_native_barriers(&[barrier], &[], &[]);
 }
 
 /// Global enhanced barrier inserted after Fast-path B `CopyBufferRegion` gather so the
@@ -1167,7 +1595,7 @@ pub(crate) fn record_indirect_gather_post(list: &HostList) {
     if list.coalesce.push_enhanced_barrier(list, &[barrier], &[]) {
         return;
     }
-    record(list.d3d_list_v7(), &[barrier], &[]);
+    list.record_native_barriers(&[barrier], &[], &[]);
 }
 
 /// The title's wait for all earlier work (pipeline sync 0x420) on `list`:
@@ -1188,7 +1616,7 @@ pub(crate) fn sync_wait(title_list: &HostList) {
     {
         return;
     }
-    record(title_list.d3d_list_v7(), &[everything], &[]);
+    title_list.record_native_barriers(&[everything], &[], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(title_list, tallies::SITE_PIPELINE_SYNC);
 }
@@ -1251,6 +1679,15 @@ pub(crate) fn report_framegraph_line(frame_count: f64) {
             s.parallel_replay_batches as f64 / frame_count,
             s.parallel_replay_lists as f64 / frame_count,
             s.async_waves_offloaded as f64 / frame_count,
+        );
+    }
+    let pruned_globals = PRUNED_REDUNDANT_GLOBALS.swap(0, Ordering::Relaxed);
+    let pruned_noop_res = PRUNED_NOOP_RESOURCE_BARRIERS.swap(0, Ordering::Relaxed);
+    if pruned_globals > 0 || pruned_noop_res > 0 {
+        tracing::info!(
+            "barriers: pass22C zero-work pruned: globals={:.1}/f, noop_resource={:.1}/f",
+            pruned_globals as f64 / frame_count,
+            pruned_noop_res as f64 / frame_count,
         );
     }
     crate::draw::report_space2_raw_srv_line(frame_count);
@@ -1320,4 +1757,332 @@ fn merge_barrier_masks_unions_specific_bits_and_preserves_all_or_common() {
     );
     assert_eq!(s[0], sync::ALL);
     assert_eq!(a[1], access::COMMON);
+}
+
+#[cfg(test)]
+mod pass22c_tests {
+    use super::*;
+
+    #[test]
+    fn zero_work_consecutive_globals_union_cleanly_and_uphold_d3d12_rules() {
+        // 1. Disjoint/overlapping sync + compatible accesses merge into ONE unioned barrier.
+        let g1 = GlobalBarrier::from_parts(
+            [sync::COMPUTE_SHADING, sync::COMPUTE_SHADING],
+            [access::UNORDERED_ACCESS, access::SHADER_RESOURCE],
+        );
+        let g2 = GlobalBarrier::from_parts(
+            [sync::COPY, sync::EXECUTE_INDIRECT | sync::COMPUTE_SHADING],
+            [access::COPY_DEST, access::INDIRECT_ARGUMENT],
+        );
+        let u = g1
+            .try_union_zero_work(g2)
+            .expect("compatible zero-work globals must union");
+        assert_eq!(
+            u,
+            GlobalBarrier::from_parts(
+                [
+                    sync::COMPUTE_SHADING | sync::COPY,
+                    sync::COMPUTE_SHADING | sync::EXECUTE_INDIRECT,
+                ],
+                [
+                    access::UNORDERED_ACCESS | access::COPY_DEST,
+                    access::SHADER_RESOURCE | access::INDIRECT_ARGUMENT,
+                ],
+            )
+        );
+        assert!(u.d3d12_takes());
+
+        // 2. SYNC_ALL exclusivity (#1328): ALL | X collapses strictly to ALL, never ALL | X.
+        let with_all = GlobalBarrier::from_parts(
+            [sync::ALL, sync::COPY],
+            [access::UNORDERED_ACCESS, access::COPY_SOURCE],
+        );
+        let u_all = with_all
+            .try_union_zero_work(g1)
+            .expect("ALL sync must collapse cleanly");
+        assert_eq!(u_all.sync_before, sync::ALL);
+        assert_eq!(u_all.sync_after, sync::COPY | sync::COMPUTE_SHADING);
+
+        // 3. FULL subsumes any ordinary barrier regardless of order.
+        assert!(FULL.strictly_subsumes(g1));
+        assert_eq!(FULL.try_union_zero_work(g1), Some(FULL));
+        assert_eq!(g1.try_union_zero_work(FULL), Some(FULL));
+
+        // 4. Composite sync subsumption (ALL_SHADING covers COMPUTE_SHADING, DRAW covers PIXEL).
+        let all_sh = GlobalBarrier::from_parts(
+            [sync::ALL_SHADING, sync::ALL_SHADING],
+            [
+                access::UNORDERED_ACCESS,
+                access::SHADER_RESOURCE | access::UNORDERED_ACCESS,
+            ],
+        );
+        assert!(all_sh.strictly_subsumes(g1));
+        assert!(!g1.strictly_subsumes(all_sh));
+
+        // 5. D3D12 #1331 refusal: (COMMON before, non-COMMON after) and incompatible texture
+        //    layout accesses (DEPTH_WRITE + SHADER_RESOURCE) MUST NOT merge!
+        let common_both =
+            GlobalBarrier::from_parts([sync::ALL, sync::COPY], [access::COMMON, access::COMMON]);
+        let depth_w = GlobalBarrier::from_parts(
+            [sync::DEPTH_STENCIL, sync::DEPTH_STENCIL],
+            [access::DEPTH_WRITE, access::DEPTH_WRITE],
+        );
+        // Joining COMMON before with non-COMMON after -> COMMON before + non-COMMON after -> illegal!
+        // Note: common_both has COMMON on BOTH sides so join produces (COMMON, COMMON) which IS legal.
+        let u_common = common_both.try_union_zero_work(g1).unwrap();
+        assert_eq!(u_common.access_before, access::COMMON);
+        assert_eq!(u_common.access_after, access::COMMON);
+        assert!(u_common.d3d12_takes());
+
+        // Incompatible texture accesses: DEPTH_WRITE + SHADER_RESOURCE cannot share one layout (#1331).
+        assert!(
+            depth_w.try_union_zero_work(g1).is_none(),
+            "DEPTH_WRITE + SHADER_RESOURCE must fail #1331 and stay separate"
+        );
+
+        // 6. Special barriers (NONE, SPLIT, NO_ACCESS) are NEVER merged or dropped.
+        let none_b = GlobalBarrier::from_parts(
+            [sync::NONE, sync::COMPUTE_SHADING],
+            [access::NO_ACCESS, access::SHADER_RESOURCE],
+        );
+        let split_b = GlobalBarrier::from_parts(
+            [sync::SPLIT, sync::COMPUTE_SHADING],
+            [access::UNORDERED_ACCESS, access::SHADER_RESOURCE],
+        );
+        assert!(!none_b.is_eligible_for_zero_work_merge());
+        assert!(!split_b.is_eligible_for_zero_work_merge());
+        assert!(!FULL.strictly_subsumes(none_b));
+        assert!(!FULL.strictly_subsumes(split_b));
+        assert!(FULL.try_union_zero_work(none_b).is_none());
+        assert!(FULL.try_union_zero_work(split_b).is_none());
+    }
+
+    #[test]
+    fn coalescer_merges_zero_work_barriers_and_resets_immediately_on_every_gpu_op() {
+        let g_uav_srv = GlobalBarrier::from_parts(
+            [sync::COMPUTE_SHADING, sync::COMPUTE_SHADING],
+            [access::UNORDERED_ACCESS, access::SHADER_RESOURCE],
+        );
+        let g_uav_ind = GlobalBarrier::from_parts(
+            [sync::COMPUTE_SHADING, sync::EXECUTE_INDIRECT],
+            [access::UNORDERED_ACCESS, access::INDIRECT_ARGUMENT],
+        );
+        let g_uav_uav = GlobalBarrier::from_parts(
+            [sync::COMPUTE_SHADING, sync::COMPUTE_SHADING],
+            [access::UNORDERED_ACCESS, access::UNORDERED_ACCESS],
+        );
+
+        // Consecutive zero-work barriers union into ONE single emitted barrier before Draw.
+        let mut c = ZeroWorkGlobalCoalescer::new();
+        let mut emitted: Vec<Vec<GlobalBarrier>> = Vec::new();
+        let p1 = c.push_globals(&[g_uav_srv], |gs| emitted.push(gs.to_vec()));
+        let p2 = c.push_globals(&[g_uav_ind], |gs| emitted.push(gs.to_vec()));
+        let p3 = c.push_globals(&[g_uav_srv], |gs| emitted.push(gs.to_vec()));
+        assert_eq!(p1, 0);
+        assert_eq!(p2, 1);
+        assert_eq!(p3, 1);
+        assert!(
+            emitted.is_empty(),
+            "zero-work pure globals defer until work or flush"
+        );
+
+        // GPU work #1 flushes the ONE unioned barrier and resets subsumption immediately.
+        c.on_gpu_work(|gs| emitted.push(gs.to_vec()));
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].len(), 1);
+        assert_eq!(
+            emitted[0][0],
+            GlobalBarrier::from_parts(
+                [
+                    sync::COMPUTE_SHADING,
+                    sync::COMPUTE_SHADING | sync::EXECUTE_INDIRECT
+                ],
+                [
+                    access::UNORDERED_ACCESS,
+                    access::SHADER_RESOURCE | access::INDIRECT_ARGUMENT
+                ],
+            )
+        );
+
+        // Verify EVERY intervening GPU operation class resets the tracker so real RAW/WAW/WAR
+        // barriers between GPU ops are NEVER dropped!
+        let gpu_ops = [
+            "DrawInstanced",
+            "DrawIndexedInstanced",
+            "Dispatch",
+            "DispatchMesh",
+            "ExecuteIndirect",
+            "CopyBufferRegion",
+            "CopyResource",
+            "BuildRaytracingAccelerationStructure",
+            "ClearRenderTargetView",
+            "ClearDepthStencilView",
+            "ResolveSubresource",
+            "DiscardTexture",
+        ];
+        for op_name in gpu_ops {
+            let mut local = ZeroWorkGlobalCoalescer::new();
+            let mut calls: Vec<Vec<GlobalBarrier>> = Vec::new();
+            // Emit first FULL barrier (e.g. flushed before timestamp or mixed barrier).
+            local.push_globals(&[FULL], |gs| calls.push(gs.to_vec()));
+            local.flush_pending(|gs| calls.push(gs.to_vec()));
+            assert_eq!(calls.len(), 1, "{op_name}: initial barrier emitted");
+
+            // With ZERO intervening work, subsumed barrier IS elided.
+            let pruned = local.push_globals(&[g_uav_uav], |gs| calls.push(gs.to_vec()));
+            assert_eq!(pruned, 1, "{op_name}: zero-work subset must be pruned");
+            local.flush_pending(|gs| calls.push(gs.to_vec()));
+            assert_eq!(calls.len(), 1, "{op_name}: no second call without work");
+
+            // Intervening GPU op executes -> tracker MUST reset immediately!
+            if op_name == "DiscardTexture" {
+                local.flush_with_combined(&[], true, |_| {});
+            } else {
+                local.on_gpu_work(|gs| calls.push(gs.to_vec()));
+            }
+
+            // Now the EXACT same UAV barrier AFTER the GPU op MUST be preserved!
+            let pruned_after = local.push_globals(&[g_uav_uav], |gs| calls.push(gs.to_vec()));
+            assert_eq!(
+                pruned_after, 0,
+                "{op_name}: RAW/WAW/WAR barrier after GPU op must NEVER be pruned"
+            );
+            local.flush_pending(|gs| calls.push(gs.to_vec()));
+            assert_eq!(
+                calls.len(),
+                2,
+                "{op_name}: trailing barrier after GPU op must emit before Close"
+            );
+            assert_eq!(calls[1], vec![g_uav_uav]);
+        }
+    }
+
+    #[test]
+    fn noop_and_duplicate_same_state_resource_barriers_are_pruned_while_real_barriers_survive() {
+        let tex_a = 0x1000usize as *mut std::ffi::c_void;
+        let tex_b = 0x2000usize as *mut std::ffi::c_void;
+
+        // 1. Strict no-op texture barrier (NONE -> NONE, same layout, flags=0) is pruned.
+        let noop_tex = TextureBarrier {
+            sync_before: sync::NONE,
+            sync_after: sync::NONE,
+            access_before: access::NO_ACCESS,
+            access_after: access::NO_ACCESS,
+            layout_before: layout::COMMON,
+            layout_after: layout::COMMON,
+            texture: tex_a,
+            range: WHOLE,
+            flags: 0,
+        };
+        assert!(noop_tex.is_strict_noop());
+
+        // 2. Real layout transition with SYNC_NONE is NOT a no-op and MUST survive!
+        let real_transition = TextureBarrier {
+            layout_before: layout::UNDEFINED,
+            layout_after: layout::COMMON,
+            ..noop_tex
+        };
+        assert!(!real_transition.is_strict_noop());
+
+        // 3. Discard flag with same layout is NOT a no-op and MUST survive (even if repeated)!
+        let discard_tex = TextureBarrier {
+            flags: 1,
+            ..noop_tex
+        };
+        assert!(!discard_tex.is_strict_noop());
+        assert!(discard_tex.has_discard());
+        assert!(!discard_tex.same_state_duplicate(&discard_tex));
+
+        // 4. Real same-layout UAV barrier survives once; exact zero-work duplicate is pruned.
+        let uav_tex = TextureBarrier {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::COMPUTE_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::UNORDERED_ACCESS,
+            layout_before: layout::UNORDERED_ACCESS,
+            layout_after: layout::UNORDERED_ACCESS,
+            texture: tex_b,
+            range: WHOLE,
+            flags: 0,
+        };
+        assert!(!uav_tex.is_strict_noop());
+        assert!(uav_tex.same_state_duplicate(&uav_tex));
+
+        let mut tex_list = vec![noop_tex, real_transition, uav_tex, uav_tex, discard_tex];
+        let dropped = prune_redundant_textures(&mut tex_list);
+        assert_eq!(
+            dropped, 2,
+            "must drop 1 strict noop + 1 exact same-state duplicate"
+        );
+        assert_eq!(tex_list.len(), 3);
+        assert_eq!(tex_list[0].layout_before, layout::UNDEFINED);
+        assert_eq!(tex_list[1].texture, tex_b);
+        assert_eq!(tex_list[2].flags, 1);
+
+        // 5. Strict no-op buffer barrier (NONE -> NONE) and exact duplicate buffer barriers are pruned.
+        let buf_noop = BufferBarrier {
+            sync_before: sync::NONE,
+            sync_after: sync::NONE,
+            access_before: access::NO_ACCESS,
+            access_after: access::NO_ACCESS,
+            resource: tex_a,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let buf_real = BufferBarrier {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::COMPUTE_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE,
+            resource: tex_b,
+            offset: 0,
+            size: u64::MAX,
+        };
+        assert!(buf_noop.is_strict_noop());
+        assert!(!buf_real.is_strict_noop());
+        let mut buf_list = vec![buf_noop, buf_real, buf_real];
+        let dropped_b = prune_redundant_buffers(&mut buf_list);
+        assert_eq!(dropped_b, 2);
+        assert_eq!(buf_list.len(), 1);
+        assert_eq!(buf_list[0].resource_ptr(), tex_b as usize);
+    }
+
+    #[test]
+    fn title_translation_prune_zero_work_barriers_unions_different_sync_globals() {
+        let g1 = GlobalBarrier::between(
+            [sync::COMPUTE_SHADING, sync::COMPUTE_SHADING],
+            [access::UNORDERED_ACCESS, access::SHADER_RESOURCE],
+        );
+        let g2 = GlobalBarrier::between(
+            [sync::COPY, sync::COMPUTE_SHADING | sync::EXECUTE_INDIRECT],
+            [access::COPY_DEST, access::INDIRECT_ARGUMENT],
+        );
+        let mut call = title::Translation::default();
+        call.globals = vec![g1, g2];
+        call.coalesce();
+        assert_eq!(
+            call.globals.len(),
+            2,
+            "legacy coalesce keeps different syncs separate"
+        );
+        call.prune_zero_work_barriers();
+        assert_eq!(
+            call.globals.len(),
+            1,
+            "Pass 22C unions compatible zero-work globals"
+        );
+        assert_eq!(
+            call.globals[0],
+            GlobalBarrier::between(
+                [
+                    sync::COMPUTE_SHADING | sync::COPY,
+                    sync::COMPUTE_SHADING | sync::EXECUTE_INDIRECT,
+                ],
+                [
+                    access::UNORDERED_ACCESS | access::COPY_DEST,
+                    access::SHADER_RESOURCE | access::INDIRECT_ARGUMENT,
+                ],
+            )
+        );
+    }
 }

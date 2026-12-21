@@ -110,9 +110,16 @@ mod tests {
         fs::create_dir_all(root.join("data/7952987A/saves")).unwrap();
         fs::create_dir_all(root.join("cache/pipelines/blobs")).unwrap();
         fs::create_dir_all(root.join("bin/dlss")).unwrap();
+        fs::create_dir_all(root.join("bin/fsr")).unwrap();
+        fs::create_dir_all(root.join("bin/xess")).unwrap();
         for f in [
             "bin/pegasus.exe",
             "bin/dlss/nvngx_dlss.dll",
+            "bin/dlss/nvngx_dlssg.dll",
+            "bin/dlss/nvngx_dlssd.dll",
+            "bin/dlss/README.txt",
+            "bin/fsr/README.txt",
+            "bin/xess/README.txt",
             "settings.example.ini",
             "game_scarlett_master.exe",
             "cache/pipelines/.keep",

@@ -6,42 +6,128 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use super::widgets::{DrawCtx, rect, rect_wh};
 use super::{ActionId, LauncherState, ToastTone};
 use crate::hardware::GpuVendor;
+use crate::health::{DlssFiles, FsrFiles, XessFiles};
 use crate::runtime::format_bytes;
 use crate::saves_mods::MigrationPreview;
 use crate::theme;
+use crate::updater::dlss_packs::Pack;
 
-struct DlssStepCopy {
-    skipped: bool,
-    title: &'static str,
-    detail: &'static str,
-    note: &'static str,
-    button_label: &'static str,
+pub(super) struct UpscalerStepPlan {
+    pub ready: bool,
+    pub title: &'static str,
+    pub detail: &'static str,
+    pub note: &'static str,
+    pub button_label: &'static str,
+    pub packs: &'static [Pack],
 }
 
-fn dlss_step_copy(vendor: GpuVendor, downloading: bool) -> DlssStepCopy {
-    if vendor == GpuVendor::Nvidia {
-        DlssStepCopy {
-            skipped: false,
-            title: "NVIDIA DLSS   ·   Optional",
-            detail: "Get the latest verified SR + FG, RR and DLSS 5 NR packs when available.",
-            note: "Installs SHA-256 verified NVIDIA NGX DLLs into bin\\dlss\\.",
-            button_label: if downloading {
-                "Cancel download"
+pub(super) fn upscaler_step_plan(
+    vendor: GpuVendor,
+    dlss: DlssFiles,
+    fsr: FsrFiles,
+    xess: XessFiles,
+    downloading: bool,
+) -> UpscalerStepPlan {
+    match vendor {
+        GpuVendor::Nvidia => {
+            if dlss.core_bundled_ready() && dlss.nr {
+                UpscalerStepPlan {
+                    ready: true,
+                    title: "NVIDIA DLSS   ·   Ready",
+                    detail: "NVIDIA DLSS (SR + FG + RR + DLSS 5 NR) Included — Ready",
+                    note: "All NVIDIA NGX libraries verified in bin\\dlss\\. Click to update or repair.",
+                    button_label: if downloading {
+                        "Cancel download"
+                    } else {
+                        "Update / repair"
+                    },
+                    packs: &Pack::DLSS,
+                }
+            } else if dlss.core_bundled_ready() {
+                UpscalerStepPlan {
+                    ready: true,
+                    title: "NVIDIA DLSS   ·   Included",
+                    detail: "NVIDIA DLSS (SR + FG + RR) Included — Ready",
+                    note: "Bundled with Core — no download needed. Optional: add DLSS 5 Neural Rendering.",
+                    button_label: if downloading {
+                        "Cancel download"
+                    } else {
+                        "Install DLSS 5 NR"
+                    },
+                    packs: &[Pack::Nr],
+                }
             } else {
-                "Download & install"
-            },
+                UpscalerStepPlan {
+                    ready: false,
+                    title: "NVIDIA DLSS   ·   Optional",
+                    detail: "Get the latest verified SR + FG, RR and DLSS 5 NR packs when available.",
+                    note: "Installs SHA-256 verified NVIDIA NGX DLLs into bin\\dlss\\.",
+                    button_label: if downloading {
+                        "Cancel download"
+                    } else {
+                        "Install DLSS"
+                    },
+                    packs: &Pack::DLSS,
+                }
+            }
         }
-    } else {
-        DlssStepCopy {
-            skipped: true,
-            title: "NVIDIA DLSS   ·   Skipped (Not Applicable)",
-            detail: "Skipped automatically on AMD and Intel GPUs — use FSR or XeSS in Play.",
-            note: "Manual override only if staging NVIDIA DLSS packs for another PC.",
-            button_label: if downloading {
-                "Cancel download"
+        GpuVendor::Amd => {
+            if fsr.complete() {
+                UpscalerStepPlan {
+                    ready: true,
+                    title: "AMD FSR 3.1/4   ·   Ready",
+                    detail: "AMD FSR 3.1/4 Ready",
+                    note: "FidelityFX Loader, Upscaler & Frame Gen verified in bin\\fsr\\.",
+                    button_label: if downloading {
+                        "Cancel download"
+                    } else {
+                        "Reinstall FSR"
+                    },
+                    packs: &[Pack::AmdFsr],
+                }
             } else {
-                "Install anyway"
-            },
+                UpscalerStepPlan {
+                    ready: false,
+                    title: "AMD FSR 3.1/4 + FG   ·   Recommended",
+                    detail: "1-click install official AMD FSR pack (optional-amd-fsr.zip).",
+                    note: "Installs SHA-256 verified FidelityFX DX12 DLLs into bin\\fsr\\.",
+                    button_label: if downloading {
+                        "Cancel download"
+                    } else {
+                        "Install AMD FSR"
+                    },
+                    packs: &[Pack::AmdFsr],
+                }
+            }
+        }
+        GpuVendor::Intel | GpuVendor::Other(_) => {
+            if xess.complete() {
+                UpscalerStepPlan {
+                    ready: true,
+                    title: "Intel XeSS 3.0.2   ·   Ready",
+                    detail: "Intel XeSS 3.0.2 Ready",
+                    note: "XeSS Super Resolution, Frame Gen & XeLL verified in bin\\xess\\.",
+                    button_label: if downloading {
+                        "Cancel download"
+                    } else {
+                        "Reinstall XeSS"
+                    },
+                    packs: &[Pack::IntelXess],
+                }
+            } else {
+                UpscalerStepPlan {
+                    ready: false,
+                    title: "Intel XeSS 3.0.2   ·   Recommended",
+                    detail: "1-click install official Intel XeSS pack (optional-intel-xess.zip).",
+                    note: "Installs SHA-256 verified XeSS SR + FG + XeLL DLLs into bin\\xess\\.",
+                    button_label: if downloading {
+                        "Cancel download"
+                    } else {
+                        "Install Intel XeSS"
+                    },
+                    packs: &[Pack::IntelXess],
+                }
+            }
         }
     }
 }
@@ -430,7 +516,13 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 format_bytes(state.saves.total_bytes)
             )
         };
-        let dlss_copy = dlss_step_copy(state.hardware.gpu_vendor, download);
+        let upscaler_plan = upscaler_step_plan(
+            state.hardware.gpu_vendor,
+            state.health.dlss,
+            state.health.fsr,
+            state.health.xess,
+            download,
+        );
         let rows = [
             (
                 "01",
@@ -447,20 +539,20 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                     "Locate game"
                 },
                 ActionId::LocateGame,
-                false,
+                located,
             ),
             (
                 "02",
-                dlss_copy.title,
-                dlss_copy.detail,
-                dlss_copy.note,
-                dlss_copy.button_label,
+                upscaler_plan.title,
+                upscaler_plan.detail,
+                upscaler_plan.note,
+                upscaler_plan.button_label,
                 ActionId::Setup(if download {
                     Action::Cancel
                 } else {
                     Action::Install
                 }),
-                dlss_copy.skipped,
+                upscaler_plan.ready,
             ),
             (
                 "03",
@@ -472,22 +564,37 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 false,
             ),
         ];
-        for (i, (number, title, detail, note, label, action, skipped)) in
-            rows.into_iter().enumerate()
+        for (i, (number, title, detail, note, label, action, ready)) in rows.into_iter().enumerate()
         {
             let r = rect_wh(left, top + (row_h + 10.0) * i as f32, right - left, row_h);
             let cy = (r.top + r.bottom) / 2.0;
             ctx.fill_rounded(r, 8.0, theme::CARD_INSET);
-            ctx.draw_text(
-                number,
-                rect_wh(left + 18.0, cy - 15.0, 32.0, 30.0),
-                &ctx.text.cta_center,
-                if skipped {
-                    theme::TEXT_MUTED
-                } else {
-                    theme::GOLD_BRIGHT
-                },
-            );
+            if ready {
+                ctx.draw_text(
+                    number,
+                    rect_wh(left + 18.0, cy - 22.0, 32.0, 24.0),
+                    &ctx.text.cta_center,
+                    theme::EMERALD,
+                );
+                let cx = left + 34.0;
+                let chk_y = cy + 12.0;
+                ctx.line(cx - 4.5, chk_y, cx - 1.0, chk_y + 3.5, theme::EMERALD, 1.8);
+                ctx.line(
+                    cx - 1.0,
+                    chk_y + 3.5,
+                    cx + 5.0,
+                    chk_y - 3.5,
+                    theme::EMERALD,
+                    1.8,
+                );
+            } else {
+                ctx.draw_text(
+                    number,
+                    rect_wh(left + 18.0, cy - 15.0, 32.0, 30.0),
+                    &ctx.text.cta_center,
+                    theme::GOLD_BRIGHT,
+                );
+            }
             ctx.line(
                 left + 56.5,
                 cy - 22.0,
@@ -502,17 +609,13 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 title,
                 rect_wh(tx, cy - 32.0, tw, 22.0),
                 &ctx.text.card_title,
-                if skipped {
-                    theme::TEXT_SECONDARY
-                } else {
-                    theme::TEXT_PRIMARY
-                },
+                theme::TEXT_PRIMARY,
             );
             ctx.draw_text(
                 detail,
                 rect_wh(tx, cy - 7.0, tw, 18.0),
                 &ctx.text.body_semi,
-                if i == 0 && located {
+                if ready {
                     theme::EMERALD
                 } else {
                     theme::TEXT_SECONDARY
@@ -532,11 +635,7 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                     note,
                     rect_wh(tx, cy + 12.0, tw, 18.0),
                     &ctx.text.caption,
-                    if skipped {
-                        theme::TEXT_MUTED
-                    } else {
-                        theme::TEXT_SECONDARY
-                    },
+                    theme::TEXT_SECONDARY,
                 );
             }
             let enabled = setup.allows(&action);
@@ -658,17 +757,85 @@ mod tests {
     }
 
     #[test]
-    fn step_two_marks_dlss_skipped_on_non_nvidia_and_keeps_nr_for_nvidia() {
-        let nv = dlss_step_copy(GpuVendor::Nvidia, false);
-        assert!(!nv.skipped);
-        assert!(nv.detail.contains("DLSS 5 NR"));
-        assert_eq!(nv.button_label, "Download & install");
+    fn step_two_routes_nvidia_bundled_amd_fsr_and_intel_xess_cleanly() {
+        let empty_dlss = DlssFiles::default();
+        let bundled_dlss = DlssFiles {
+            sr: true,
+            fg: true,
+            rr: true,
+            nr: false,
+        };
+        let full_dlss = DlssFiles {
+            nr: true,
+            ..bundled_dlss
+        };
+        let empty_fsr = FsrFiles::default();
+        let full_fsr = FsrFiles {
+            loader: true,
+            upscaler: true,
+            fg: true,
+        };
+        let empty_xess = XessFiles::default();
+        let full_xess = XessFiles {
+            sr: true,
+            fg: true,
+            xell: true,
+        };
 
-        for vendor in [GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Other(0)] {
-            let non_nv = dlss_step_copy(vendor, false);
-            assert!(non_nv.skipped);
-            assert!(non_nv.title.contains("Skipped"));
-            assert_eq!(non_nv.button_label, "Install anyway");
+        // NVIDIA with Core-bundled DLSS SR + FG + RR: ready immediately, offers optional DLSS 5 NR.
+        let nv_bundled = upscaler_step_plan(
+            GpuVendor::Nvidia,
+            bundled_dlss,
+            empty_fsr,
+            empty_xess,
+            false,
+        );
+        assert!(nv_bundled.ready);
+        assert_eq!(
+            nv_bundled.detail,
+            "NVIDIA DLSS (SR + FG + RR) Included — Ready"
+        );
+        assert_eq!(nv_bundled.button_label, "Install DLSS 5 NR");
+        assert_eq!(nv_bundled.packs, &[Pack::Nr]);
+
+        // NVIDIA with full DLSS + NR: ready, offers update/repair.
+        let nv_full =
+            upscaler_step_plan(GpuVendor::Nvidia, full_dlss, empty_fsr, empty_xess, false);
+        assert!(nv_full.ready);
+        assert!(nv_full.detail.contains("DLSS 5 NR"));
+
+        // NVIDIA missing DLSS DLLs: offers full DLSS pack repair.
+        let nv_missing =
+            upscaler_step_plan(GpuVendor::Nvidia, empty_dlss, empty_fsr, empty_xess, false);
+        assert!(!nv_missing.ready);
+        assert!(nv_missing.detail.contains("DLSS 5 NR"));
+        assert_eq!(nv_missing.packs, &Pack::DLSS);
+
+        // AMD without FSR: recommends 1-click AMD FSR pack.
+        let amd_missing =
+            upscaler_step_plan(GpuVendor::Amd, bundled_dlss, empty_fsr, empty_xess, false);
+        assert!(!amd_missing.ready);
+        assert!(amd_missing.detail.contains("optional-amd-fsr.zip"));
+        assert_eq!(amd_missing.button_label, "Install AMD FSR");
+        assert_eq!(amd_missing.packs, &[Pack::AmdFsr]);
+
+        // AMD with FSR installed: ready.
+        let amd_ready = upscaler_step_plan(GpuVendor::Amd, empty_dlss, full_fsr, empty_xess, false);
+        assert!(amd_ready.ready);
+        assert_eq!(amd_ready.detail, "AMD FSR 3.1/4 Ready");
+
+        // Intel & Other without XeSS: recommends 1-click Intel XeSS pack.
+        for vendor in [GpuVendor::Intel, GpuVendor::Other(0)] {
+            let intel_missing =
+                upscaler_step_plan(vendor, bundled_dlss, empty_fsr, empty_xess, false);
+            assert!(!intel_missing.ready);
+            assert!(intel_missing.detail.contains("optional-intel-xess.zip"));
+            assert_eq!(intel_missing.button_label, "Install Intel XeSS");
+            assert_eq!(intel_missing.packs, &[Pack::IntelXess]);
+
+            let intel_ready = upscaler_step_plan(vendor, empty_dlss, empty_fsr, full_xess, false);
+            assert!(intel_ready.ready);
+            assert_eq!(intel_ready.detail, "Intel XeSS 3.0.2 Ready");
         }
     }
 }

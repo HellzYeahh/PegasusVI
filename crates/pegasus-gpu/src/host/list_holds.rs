@@ -162,7 +162,22 @@ impl HostList {
 
     /// Holds COM object `object` until the reset, once per list: a pipeline
     /// and its root signature are named at every change of pipeline.
+    #[inline]
     pub(crate) fn keep(&self, object: &impl Interface) {
+        if crate::perf_flags::opt_fast_indirect() {
+            let key = object.as_raw() as usize;
+            if key != 0 {
+                let place = &self.kept_lately[(key >> 6) % HELD_LATELY];
+                if place.load(Relaxed) == key {
+                    return;
+                }
+                let mut work = self.deferred();
+                keep_once(&mut work, object);
+                // Stored while `deferred` is locked: `forget_recording` clears both under it.
+                place.store(key, Relaxed);
+                return;
+            }
+        }
         keep_once(&mut self.deferred(), object);
     }
 
@@ -185,7 +200,33 @@ impl HostList {
 
     /// [`HostList::keep`] of two objects (a pipeline and its root
     /// signature) under one lock.
+    #[inline]
     pub(crate) fn keep_pair(&self, one: &impl Interface, other: &impl Interface) {
+        if crate::perf_flags::opt_fast_indirect() {
+            let k1 = one.as_raw() as usize;
+            let k2 = other.as_raw() as usize;
+            let p1 = &self.kept_lately[(k1 >> 6) % HELD_LATELY];
+            let p2 = &self.kept_lately[(k2 >> 6) % HELD_LATELY];
+            let hit1 = k1 != 0 && p1.load(Relaxed) == k1;
+            let hit2 = k2 != 0 && p2.load(Relaxed) == k2;
+            if hit1 && hit2 {
+                return;
+            }
+            let mut work = self.deferred();
+            if !hit1 {
+                keep_once(&mut work, one);
+                if k1 != 0 {
+                    p1.store(k1, Relaxed);
+                }
+            }
+            if !hit2 {
+                keep_once(&mut work, other);
+                if k2 != 0 {
+                    p2.store(k2, Relaxed);
+                }
+            }
+            return;
+        }
         let mut work = self.deferred();
         keep_once(&mut work, one);
         keep_once(&mut work, other);

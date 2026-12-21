@@ -60,7 +60,7 @@ use sent::HeldArgs;
 use tables::CastTextures;
 
 pub(crate) use bake::BAKED_PIXEL_HASHES;
-pub(crate) use counts::{dispatched, drawn, drops_so_far, take_dropped};
+pub(crate) use counts::{dispatched, drawn, drops_so_far, record_submitted_counts, take_dropped};
 #[cfg(feature = "diagnostics")]
 pub(crate) use counts::{input_report, take_frame, window_report};
 pub(crate) use tables::{IRON_BIND_IDENTITY, report_space2_raw_srv_line};
@@ -228,6 +228,16 @@ pub(crate) struct State {
     /// or deferred flushes while consecutive same-state runs activate bind elision and
     /// Fast-path A/B coalescing immediately on call #2+.
     last_indirect: Option<indirect_exec::LastIndirectMeta>,
+    /// Per-state inline cache of device-lifetime `ID3D12CommandSignature`s (`PEGASUS_FAST_INDIRECT`),
+    /// eliminating per-call TLS `RefCell` borrows and COM `AddRef`/`Release` pairs across resets.
+    indirect_sigs: indirect_exec::CmdSigCache,
+    /// Full-epoch validation stamp of the last eligible `ExecuteIndirect` bind (`PEGASUS_FAST_INDIRECT`),
+    /// skipping redundant `prepare_with`/`bind` walks on consecutive identical-state indirect
+    /// draws and empty compute dispatches while keeping exact barrier/lock/descriptor soundness.
+    last_fast_indirect: Option<indirect_exec::FastIndirectBindStamp>,
+    /// Last `(list_id, compute_pso_raw)` whose static fail-closed framegraph metadata was pushed
+    /// onto `list.coalesce.stream`, avoiding repeat stream-mutex locks across identical compute binds.
+    last_fg_compute_bind: (u64, usize),
     /// Phase 4 PegasusVI Frame Graph multi-argument `MegaIndirect` draw collapser.
     mega_collector: crate::mega_indirect::MegaDrawCollector,
 }
@@ -369,6 +379,10 @@ impl State {
             state_epoch,
             pending_indirect,
             last_indirect,
+            // Device-lifetime command signatures stay warm across list resets.
+            indirect_sigs: _,
+            last_fast_indirect,
+            last_fg_compute_bind,
             mega_collector,
         } = self;
         *kept_list_id = 0;
@@ -376,6 +390,8 @@ impl State {
         *state_epoch = state_epoch.wrapping_add(1);
         *pending_indirect = None;
         *last_indirect = None;
+        *last_fast_indirect = None;
+        *last_fg_compute_bind = (0, 0);
         mega_collector.clear();
         unsent_counts.flush();
         for &(title_heap, from, slots) in borrowed_slots.iter() {
@@ -516,6 +532,8 @@ impl State {
     fn forget_host_state(&mut self, fresh: &HostList) {
         self.flush_pending_indirect(fresh);
         self.last_indirect = None;
+        self.last_fast_indirect = None;
+        self.last_fg_compute_bind = (0, 0);
         self.bump_state_epoch();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];

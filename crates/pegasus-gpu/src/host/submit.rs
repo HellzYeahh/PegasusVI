@@ -686,6 +686,8 @@ impl Host {
         let mut in_submit_rt_reads: Vec<crate::pegasus_async::ResourceRange> = Vec::new();
         let mut pending_auto_async_wait_at: Option<usize> = None;
         for (index, run) in runs.iter().enumerate() {
+            let (run_draws, run_dispatches) = run.take_recorded_counts();
+            crate::draw::record_submitted_counts(run_draws, run_dispatches);
             zones::to(Place::Steps);
             if fills_wait {
                 paused += fills_landed(index);
@@ -723,7 +725,14 @@ impl Host {
             }
             if let Some(rec) = async_rec {
                 pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
-                in_submit_rt_reads.extend_from_slice(&rec.read_ranges);
+                for &(res, start, end) in &rec.read_ranges {
+                    crate::pegasus_async::push_merged_range(
+                        &mut in_submit_rt_reads,
+                        res,
+                        start,
+                        end,
+                    );
+                }
                 bundle
                     .rt_events
                     .push(crate::pegasus_async::RtEvent::Launch {
@@ -1189,7 +1198,7 @@ impl Host {
             sent_slot: slot.clone(),
         };
         if let Err(refused) = crate::pegasus_submit::enqueue(packet) {
-            self.execute_async_packet(refused);
+            self.execute_async_packet(refused, false);
         }
         drop(queue_order);
         (

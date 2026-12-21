@@ -260,6 +260,8 @@
     "setting.overlay_style.about": "Selects F2 overlay layout density (Shift+F2 cycles layouts in-game).",
     "setting.menu_transparency.label": "Menu transparency",
     "setting.menu_transparency.about": "Show more of the scene through the menus. At 0% the panels are opaque.",
+    "setting.hud_transparency.label": "Stats Overlay Transparency",
+    "setting.hud_transparency.about": "Show more of the scene through the F2 stats overlay. At 0% the HUD is opaque.",
 
     "setting.upscaler.label": "Upscaling Method",
     "setting.upscaler.about": "Super-resolution provider: NVIDIA DLSS, AMD FSR, Intel XeSS, or Disabled (game TAAU).",

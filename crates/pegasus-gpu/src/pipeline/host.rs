@@ -701,6 +701,111 @@ pub(crate) fn classify_title_graphics(g: &TitleGraphics, has_uav_write: bool) ->
     }
 }
 
+/// Pure per-stage Phase 3 DAG hazard classification separating true opaque writes
+/// (`SLOT_MEMORY` write-by-address, `ResourceHeap` dynamic UAV writes, unresolved/override writes)
+/// from statically-enumerated UAV writes and pure read-only `SLOT_STRIDES` (`t255`) SRV reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StageFgHazardClass {
+    pub(crate) hard_opaque_write: bool,
+    pub(crate) dag_opaque_write: bool,
+    pub(crate) has_writes: bool,
+    pub(crate) reads_opaque: bool,
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_stage_fg_hazards(
+    reads_memory: bool,
+    traces_structures: bool,
+    walks_by_sites: bool,
+    heap_holds_structures: bool,
+    uses_slot_strides: bool,
+    writes_buffers: bool,
+    writes_by_address: bool,
+    writes_images: bool,
+    writes_resource_heap: bool,
+    from_override: bool,
+    has_enumerated_uav: bool,
+) -> StageFgHazardClass {
+    let has_writes = writes_buffers || writes_images;
+    let raw_addr_write = reads_memory && writes_buffers && writes_by_address;
+    let heap_pick_write = writes_resource_heap && has_writes;
+    let hard_opaque_write = raw_addr_write || heap_pick_write;
+    let unresolved_write = has_writes && (from_override || !has_enumerated_uav);
+    let dag_opaque_write = hard_opaque_write || unresolved_write;
+    let reads_opaque = reads_memory
+        || traces_structures
+        || walks_by_sites
+        || heap_holds_structures
+        || uses_slot_strides
+        || from_override;
+    StageFgHazardClass {
+        hard_opaque_write,
+        dag_opaque_write,
+        has_writes,
+        reads_opaque,
+    }
+}
+
+/// Static Phase 3/3C framegraph hazard summary precomputed once per [`HostPipeline`],
+/// eliminating per-draw/per-dispatch stage iteration, shader hash matching, and table scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FgPipelineStaticHazards {
+    pub(crate) tag: pegasus_framegraph::tags::FgPassTag,
+    pub(crate) hard_opaque_write: bool,
+    pub(crate) dag_opaque_write: bool,
+    pub(crate) has_writes: bool,
+    pub(crate) reads_opaque: bool,
+}
+
+impl FgPipelineStaticHazards {
+    pub(crate) fn from_stages(stages: &[Stage]) -> Self {
+        let mut tag = pegasus_framegraph::tags::FgPassTag::Unknown;
+        let mut hard_opaque_write = false;
+        let mut dag_opaque_write = false;
+        let mut has_writes = false;
+        let mut reads_opaque = false;
+        for stage in stages {
+            let code = stage.translated();
+            if tag == pegasus_framegraph::tags::FgPassTag::Unknown {
+                tag = pegasus_framegraph::tags::classify_shader_hash(&stage.shader.hash);
+            }
+            let has_enumerated_uav = !stage.root_uavs.is_empty()
+                || stage
+                    .bind_plan
+                    .table_entries
+                    .iter()
+                    .any(|u| u.kind == pegasus_shader::ResourceType::Uav);
+            let cls = classify_stage_fg_hazards(
+                stage.bind_plan.reads_memory,
+                stage.bind_plan.traces_structures,
+                stage.walks_by_sites,
+                stage.heap_holds_structures,
+                code.host
+                    .root_srvs
+                    .contains(&pegasus_shader::emit::SLOT_STRIDES),
+                code.writes,
+                code.writes_by_address,
+                code.writes_images,
+                code.host.writes_resource_heap,
+                code.from_override,
+                has_enumerated_uav,
+            );
+            hard_opaque_write |= cls.hard_opaque_write;
+            dag_opaque_write |= cls.dag_opaque_write;
+            has_writes |= cls.has_writes;
+            reads_opaque |= cls.reads_opaque;
+        }
+        Self {
+            tag,
+            hard_opaque_write,
+            dag_opaque_write,
+            has_writes,
+            reads_opaque,
+        }
+    }
+}
+
 /// Compiled host D3D12 PSO, root signature, stage plans, and metadata.
 pub(crate) struct HostPipeline {
     pub(crate) pso: ID3D12PipelineState,
@@ -726,6 +831,18 @@ pub(crate) struct HostPipeline {
     pub(crate) stencil_write: bool,
     pub(crate) depth_biased: bool,
     pub(crate) has_uav_write: bool,
+    /// Precomputed static Phase 3/3C framegraph hazards (computed once at PSO creation).
+    pub(crate) fg_static_hazards: FgPipelineStaticHazards,
+    /// Precomputed `(root_param, dword_index)` for compute `USER_GROUP_BASE` (avoids per-dispatch scan).
+    pub(crate) compute_group_base: Option<(u32, u32)>,
+    /// Precomputed `crate::indirect::bounded` match for compute stage 0 hash.
+    pub(crate) indirect_count_bound: Option<crate::indirect::CountBound>,
+    /// Precomputed per-PSO compute-hook presence flags (single bool test skips string matching on ~99% of dispatches).
+    pub(crate) has_rr_hook: bool,
+    pub(crate) has_shadow_atlas_hook: bool,
+    pub(crate) has_rt_plugin_hook: bool,
+    /// Precomputed `inputs.iter().any(|i| !i.per_instance)` (avoids per-indirect-draw scan).
+    pub(crate) has_per_vertex_inputs: bool,
     baseline_recipe: Option<Box<FallbackRecipe>>,
     baseline_fallback: Arc<OnceLock<Option<HostPipeline>>>,
     baseline_started: AtomicBool,
@@ -841,6 +958,33 @@ impl PipelineBuilder<'_> {
             },
         };
 
+        let fg_static_hazards = FgPipelineStaticHazards::from_stages(&self.stages);
+        let is_compute = gfx.is_none();
+        let compute_group_base = if is_compute {
+            self.stages.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let wanted = pegasus_shader::RootType::Other(pegasus_shader::emit::USER_GROUP_BASE);
+                let slot = stage
+                    .translated()
+                    .host
+                    .user_data
+                    .iter()
+                    .find(|word| word.root == wanted)?;
+                Some((param, slot.index))
+            })
+        } else {
+            None
+        };
+        let compute_hash = if is_compute {
+            self.stages.first().map(|stage| stage.shader.hash.as_str())
+        } else {
+            None
+        };
+        let indirect_count_bound = compute_hash.and_then(crate::indirect::bounded);
+        let has_rr_hook = compute_hash.is_some_and(crate::rr::any_compute_hook);
+        let has_shadow_atlas_hook = compute_hash.is_some_and(crate::shadow_atlas::any_compute_hook);
+        let has_rt_plugin_hook = compute_hash.is_some_and(crate::rt_plugins::touches_shader);
+
         HostPipeline {
             pso,
             root: self.root,
@@ -852,7 +996,7 @@ impl PipelineBuilder<'_> {
             slots: 0,
             title_samples,
             title_sample_mask,
-            compute: gfx.is_none(),
+            compute: is_compute,
             mesh: false,
             rects: false,
             pixel_stage_added: self.synthesized_pixel,
@@ -864,6 +1008,13 @@ impl PipelineBuilder<'_> {
             stencil_write: meta.stencil_write,
             depth_biased: meta.depth_biased,
             has_uav_write: meta.has_uav_write,
+            fg_static_hazards,
+            compute_group_base,
+            indirect_count_bound,
+            has_rr_hook,
+            has_shadow_atlas_hook,
+            has_rt_plugin_hook,
+            has_per_vertex_inputs: false,
             baseline_recipe: None,
             baseline_fallback: Arc::new(OnceLock::new()),
             baseline_started: AtomicBool::new(false),
@@ -1060,6 +1211,7 @@ impl PipelineBuilder<'_> {
         );
         built.slots = g.slots();
         built.inputs = g.elements();
+        built.has_per_vertex_inputs = built.inputs.iter().any(|input| !input.per_instance);
         built.rects = rect_gs.is_some();
         built.state = listing(g, depth_bounds);
         Some(built)

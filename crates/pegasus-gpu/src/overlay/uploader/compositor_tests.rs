@@ -12,7 +12,9 @@ use windows::core::Interface;
 
 #[test]
 fn transparency_steps_and_limit() {
-    let initial = overlay::menu_transparency();
+    let initial_menu = overlay::menu_transparency();
+    let initial_hud = overlay::hud_transparency();
+    overlay::set_hud_transparency(30);
     for (given, want) in [
         (0, 0),
         (4, 0),
@@ -25,8 +27,49 @@ fn transparency_steps_and_limit() {
     ] {
         overlay::set_menu_transparency(given);
         assert_eq!(overlay::menu_transparency(), want);
+        assert_eq!(overlay::hud_transparency(), 30);
     }
-    overlay::set_menu_transparency(initial);
+    overlay::set_menu_transparency(50);
+    for (given, want) in [
+        (0, 0),
+        (4, 0),
+        (5, 10),
+        (20, 20),
+        (64, 60),
+        (65, 70),
+        (70, 70),
+        (255, 70),
+    ] {
+        overlay::set_hud_transparency(given);
+        assert_eq!(overlay::hud_transparency(), want);
+        assert_eq!(overlay::menu_transparency(), 50);
+    }
+    assert_eq!(
+        layer_transparency(AnchorSlot::Center, Content::Menu, 50, 20),
+        50
+    );
+    assert_eq!(
+        layer_transparency(AnchorSlot::CustomMod, Content::Bitmap(4, 0, 0), 50, 20),
+        50
+    );
+    assert_eq!(
+        layer_transparency(AnchorSlot::CustomMod, Content::Bitmap(3, 0, 0), 50, 20),
+        0
+    );
+    assert_eq!(
+        layer_transparency(AnchorSlot::TopLeft, Content::Card, 50, 20),
+        20
+    );
+    assert_eq!(
+        layer_transparency(AnchorSlot::TopCenter, Content::Card, 50, 20),
+        0
+    );
+    assert_eq!(
+        layer_transparency(AnchorSlot::BottomCenter, Content::Card, 50, 20),
+        0
+    );
+    overlay::set_menu_transparency(initial_menu);
+    overlay::set_hud_transparency(initial_hud);
 }
 
 fn resource(device: &ID3D12Device, desc: D3D12_RESOURCE_DESC, upload: bool) -> ID3D12Resource {
@@ -54,6 +97,7 @@ fn frame(
     format: DXGI_FORMAT,
     fmt: SurfaceFormat,
     pic: &Bitmap,
+    anchor: AnchorSlot,
     content: Content,
     dest: Rect,
 ) -> Prepared {
@@ -98,6 +142,7 @@ fn frame(
                 RowPitch: pitch,
             },
         },
+        anchor,
         content,
         dest,
         scale: 1.0,
@@ -110,7 +155,7 @@ fn render(
     fmt: SurfaceFormat,
     background: &Bitmap,
     rt: bool,
-    layers: Vec<(Prepared, u8, bool)>,
+    layers: Vec<(Prepared, u8, u8, bool)>,
 ) -> Vec<u8> {
     let (w, h) = (background.width, background.height);
     let back = resource(
@@ -150,13 +195,14 @@ fn render(
             format,
             fmt,
             background,
+            AnchorSlot::TopCenter,
             Content::Card,
             Rect::new(0, 0, w as i32, h as i32),
         );
         emit_copy(&bg, &list, &back);
         let mut holds = Vec::new();
-        for (item, percent, expect_blend) in layers {
-            let hold = draw(item, device, &list, &back, fmt, percent);
+        for (item, menu_percent, hud_percent, expect_blend) in layers {
+            let hold = draw(item, device, &list, &back, fmt, menu_percent, hud_percent);
             assert_eq!(hold.pipeline.is_some(), expect_blend);
             holds.push(hold);
         }
@@ -224,16 +270,16 @@ fn offscreen_blend() {
     ] {
         wait_for(|| blend::pipeline(&device, format).is_some());
         let bg = Bitmap {
-            width: 13,
+            width: 19,
             height: 4,
-            texels: vec![[220, 160, 110]; 52],
+            texels: vec![[220, 160, 110]; 76],
         };
         let pic = Bitmap {
             width: 2,
             height: 2,
             texels: vec![[14, 16, 20], [229, 184, 105], [242, 244, 248], [5, 10, 25]],
         };
-        let tile = |x, c| frame(&device, format, fmt, &pic, c, Rect::new(x, 1, 2, 2));
+        let tile = |x, a, c| frame(&device, format, fmt, &pic, a, c, Rect::new(x, 1, 2, 2));
         let pixels = render(
             &device,
             format,
@@ -241,11 +287,27 @@ fn offscreen_blend() {
             &bg,
             true,
             vec![
-                (tile(1, Content::Menu), 0, false),
-                (tile(3, Content::Menu), 40, true),
-                (tile(5, Content::Bitmap(4, 5, 1)), 70, true),
-                (tile(7, Content::Bitmap(3, 7, 1)), 70, false),
-                (tile(9, Content::Card), 70, false),
+                (tile(1, AnchorSlot::Center, Content::Menu), 0, 0, false),
+                (tile(3, AnchorSlot::Center, Content::Menu), 40, 0, true),
+                (
+                    tile(5, AnchorSlot::CustomMod, Content::Bitmap(4, 5, 1)),
+                    70,
+                    0,
+                    true,
+                ),
+                (
+                    tile(7, AnchorSlot::CustomMod, Content::Bitmap(3, 7, 1)),
+                    70,
+                    70,
+                    false,
+                ),
+                // Non-HUD cards (top pipeline bar / bottom toast) stay opaque regardless of sliders.
+                (tile(9, AnchorSlot::TopCenter, Content::Card), 70, 70, false),
+                // F2 HUD stays opaque at 0% even when menu transparency is 70%.
+                (tile(11, AnchorSlot::TopLeft, Content::Card), 70, 0, false),
+                // F2 HUD blends independently at 40% and 70% even when menu transparency is 0%.
+                (tile(13, AnchorSlot::TopLeft, Content::Card), 0, 40, true),
+                (tile(15, AnchorSlot::TopLeft, Content::Card), 0, 70, true),
             ],
         );
         let fallback = render(
@@ -254,22 +316,31 @@ fn offscreen_blend() {
             fmt,
             &bg,
             false,
-            vec![(tile(1, Content::Menu), 70, false)],
+            vec![
+                (tile(1, AnchorSlot::Center, Content::Menu), 70, 0, false),
+                (tile(3, AnchorSlot::TopLeft, Content::Card), 0, 70, false),
+            ],
         );
         let stride = fmt.stride_bytes();
         let pixel = |x: usize, y: usize| {
-            let i = (y * 13 + x) * stride;
+            let i = (y * 19 + x) * stride;
             &pixels[i..i + stride]
         };
-        assert_eq!(pixel(0, 0), pixel(12, 3));
-        assert_eq!(pixel(1, 1), &fallback[14 * stride..15 * stride]);
-        for x in [3, 5, 7, 9] {
+        let fb_pixel = |x: usize, y: usize| {
+            let i = (y * 19 + x) * stride;
+            &fallback[i..i + stride]
+        };
+        assert_eq!(pixel(0, 0), pixel(18, 3));
+        assert_eq!(pixel(1, 1), fb_pixel(1, 1));
+        assert_eq!(pixel(1, 1), fb_pixel(3, 1));
+        for x in [3, 5, 7, 9, 11, 13, 15] {
             assert_eq!(pixel(x + 1, 1), pixel(2, 1), "gold");
             assert_eq!(pixel(x, 2), pixel(1, 2), "text");
             assert_eq!(pixel(x, 0), pixel(0, 0), "scissor");
         }
         assert_eq!(pixel(1, 1), pixel(7, 1));
         assert_eq!(pixel(1, 1), pixel(9, 1));
+        assert_eq!(pixel(1, 1), pixel(11, 1));
         let rgb = |bytes: &[u8]| -> [f32; 3] {
             match fmt {
                 SurfaceFormat::Rgba16Float => [0, 2, 4].map(|i| {
@@ -284,25 +355,128 @@ fn offscreen_blend() {
                 _ => [0, 1, 2].map(|i| bytes[i] as f32 / 255.),
             }
         };
-        for (x, t) in [(3, 0.4), (5, 0.7)] {
+        for (x, t) in [(3, 0.4), (5, 0.7), (13, 0.4), (15, 0.7)] {
             for (dx, y) in [(0, 1), (1, 2)] {
                 for i in 0..3 {
                     let expected = rgb(pixel(1 + dx, y))[i] * (1. - t) + rgb(pixel(0, 0))[i] * t;
                     let got = rgb(pixel(x + dx, y))[i];
                     assert!(
                         (expected - got).abs() < 0.005,
-                        "{fmt:?}: expected {expected}, got {got}"
+                        "{fmt:?} x={x}: expected {expected}, got {got}"
                     );
                 }
             }
         }
+        // Verify real rasterized Simple, Medium, and Extended F2 HUD cards blend cleanly on WARP.
+        for style in [
+            overlay::perf::OverlayStyle::Simple,
+            overlay::perf::OverlayStyle::Medium,
+            overlay::perf::OverlayStyle::Extended,
+        ] {
+            let hud_pic = raster_panel(&overlay::perf::sample_card(style), 0.75);
+            let scene_w = hud_pic.width + 4;
+            let scene_h = hud_pic.height + 4;
+            let scene = Bitmap {
+                width: scene_w,
+                height: scene_h,
+                texels: vec![[220, 160, 110]; (scene_w * scene_h) as usize],
+            };
+            let dest = Rect::new(2, 2, hud_pic.width as i32, hud_pic.height as i32);
+            let opaque = render(
+                &device,
+                format,
+                fmt,
+                &scene,
+                true,
+                vec![(
+                    frame(
+                        &device,
+                        format,
+                        fmt,
+                        &hud_pic,
+                        AnchorSlot::TopLeft,
+                        Content::Card,
+                        dest,
+                    ),
+                    0,
+                    0,
+                    false,
+                )],
+            );
+            let blended = render(
+                &device,
+                format,
+                fmt,
+                &scene,
+                true,
+                vec![(
+                    frame(
+                        &device,
+                        format,
+                        fmt,
+                        &hud_pic,
+                        AnchorSlot::TopLeft,
+                        Content::Card,
+                        dest,
+                    ),
+                    0,
+                    50,
+                    true,
+                )],
+            );
+            fn slice_at(buf: &[u8], scene_w: u32, stride: usize, x: u32, y: u32) -> &[u8] {
+                let i = ((y * scene_w + x) as usize) * stride;
+                &buf[i..i + stride]
+            }
+            // Border outside the scissor stays identical to scene background.
+            assert_eq!(
+                slice_at(&opaque, scene_w, stride, 0, 0),
+                slice_at(&blended, scene_w, stride, 0, 0)
+            );
+            let scene_rgb = rgb(slice_at(&opaque, scene_w, stride, 0, 0));
+            let mut checked_bg = 0usize;
+            let mut checked_ink = 0usize;
+            for y in 0..hud_pic.height {
+                for x in 0..hud_pic.width {
+                    let src = hud_pic.texels[(y * hud_pic.width + x) as usize];
+                    let op_rgb = rgb(slice_at(&opaque, scene_w, stride, x + 2, y + 2));
+                    let bl_rgb = rgb(slice_at(&blended, scene_w, stride, x + 2, y + 2));
+                    if src == overlay::CARD_BG
+                        || src == overlay::HEADER_BG
+                        || src == overlay::GRAPH_BG
+                    {
+                        for c in 0..3 {
+                            let want = op_rgb[c] * 0.5 + scene_rgb[c] * 0.5;
+                            assert!(
+                                (want - bl_rgb[c]).abs() < 0.006,
+                                "{fmt:?} {style:?} bg ({x},{y}) ch{c}: want {want}, got {}",
+                                bl_rgb[c]
+                            );
+                        }
+                        checked_bg += 1;
+                    } else if src[0].max(src[1]).max(src[2]) >= 140 {
+                        for c in 0..3 {
+                            assert!(
+                                (op_rgb[c] - bl_rgb[c]).abs() < 0.005,
+                                "{fmt:?} {style:?} ink ({x},{y}) ch{c}: opaque {} vs blended {}",
+                                op_rgb[c],
+                                bl_rgb[c]
+                            );
+                        }
+                        checked_ink += 1;
+                    }
+                }
+            }
+            assert!(checked_bg > 100 && checked_ink > 50, "{style:?} {fmt:?}");
+        }
         println!(
-            "{fmt:?}: scene {:?}, 0% {:?}, 40% {:?}, 70% {:?}, ink {:?}",
+            "{fmt:?}: scene {:?}, 0% {:?}, menu40 {:?}, hud40 {:?}, hud70 {:?}, ink {:?}",
             pixel(0, 0),
             pixel(1, 1),
             pixel(3, 1),
-            pixel(5, 1),
-            pixel(3, 2)
+            pixel(13, 1),
+            pixel(15, 1),
+            pixel(13, 2)
         );
     }
     if let Some(dir) = std::env::var_os("PEGASUS_COMPOSITOR_PROOF") {
@@ -400,13 +574,23 @@ fn previews(device: &ID3D12Device, dir: &std::path::Path) {
             true,
             vec![
                 (
-                    frame(device, format, fmt, &panel, content, r),
+                    frame(device, format, fmt, &panel, anchor, content, r),
                     percent,
+                    0,
                     true,
                 ),
                 (
-                    frame(device, format, fmt, &hud, Content::Card, moved),
+                    frame(
+                        device,
+                        format,
+                        fmt,
+                        &hud,
+                        AnchorSlot::TopLeft,
+                        Content::Card,
+                        moved,
+                    ),
                     percent,
+                    0,
                     false,
                 ),
             ],

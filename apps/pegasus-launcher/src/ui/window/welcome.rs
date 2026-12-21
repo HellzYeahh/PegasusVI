@@ -11,17 +11,18 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::{WM_APP_WORKER, WindowApp, WorkerEvent};
 use crate::first_run::{SetupStatus, reserve_runner};
+use crate::health;
 use crate::runtime::format_bytes;
 use crate::saves_mods::{self, MigrateReport, MigrationPreview};
-use crate::ui::setup::{Action, Job};
+use crate::ui::setup::{Action, Job, upscaler_step_plan};
 use crate::ui::{ActionId, LauncherState, Tab, ToastTone};
-use crate::updater::dlss_packs::{self, InstallReport};
+use crate::updater::dlss_packs::{self, InstallReport, Pack};
 
 pub(super) enum Event {
     Progress(String, f32),
     Review(Box<MigrationPreview>),
     Imported(MigrateReport),
-    Installed(InstallReport),
+    Installed(InstallReport, &'static [Pack]),
     Failed(String),
 }
 
@@ -29,7 +30,7 @@ impl LauncherState {
     pub(in crate::ui) fn open_setup(&mut self) {
         self.setup.open = true;
         self.set_toast(ToastTone::Info,
-            "“Download & install” gets official packages from GTAHub. Reopen Easy Setup anytime from the sidebar.");
+            "Step 02 installs verified upscaler packs from GTAHub when needed. Reopen Easy Setup anytime from the sidebar.");
     }
 
     pub(in crate::ui) fn focused_setup_action(&self) -> Option<ActionId> {
@@ -160,17 +161,27 @@ impl WindowApp {
             Action::Install => {
                 self.update_cancel.store(false, Ordering::Relaxed);
                 let cancel = Arc::clone(&self.update_cancel);
-                self.start_setup_job(
-                    Job::Download,
-                    "Checking the latest official DLSS packages…",
-                    move |root, send| {
-                        let _runner = reserve_runner(&root)?;
-                        dlss_packs::install_latest(&root, &cancel, |status, progress| {
-                            send(Event::Progress(status.to_owned(), progress));
-                        })
-                        .map(Event::Installed)
-                    },
+                let plan = upscaler_step_plan(
+                    self.state.hardware.gpu_vendor,
+                    self.state.health.dlss,
+                    self.state.health.fsr,
+                    self.state.health.xess,
+                    false,
                 );
+                let packs = plan.packs;
+                let intro = match packs {
+                    [Pack::AmdFsr] => "Checking official AMD FSR package…",
+                    [Pack::IntelXess] => "Checking official Intel XeSS package…",
+                    [Pack::Nr] => "Checking official DLSS 5 Neural Rendering package…",
+                    _ => "Checking the latest official upscaler packages…",
+                };
+                self.start_setup_job(Job::Download, intro, move |root, send| {
+                    let _runner = reserve_runner(&root)?;
+                    dlss_packs::install_packs(&root, packs, &cancel, |status, progress| {
+                        send(Event::Progress(status.to_owned(), progress));
+                    })
+                    .map(|report| Event::Installed(report, packs))
+                });
             }
             Action::Cancel => self.cancel_setup_download(),
         }
@@ -259,7 +270,12 @@ impl WindowApp {
         }
         let job = self.state.setup.job.take();
         if matches!(job, Some(Job::Download | Job::Cancelling)) {
-            self.state.refresh_dlss_flags();
+            self.state.refresh_upscaler_flags();
+            self.state.health = health::run_health_checks(
+                &self.state.runtime_root,
+                &self.state.config,
+                &self.state.hardware,
+            );
         } else if job == Some(Job::Import) {
             self.state.saves = saves_mods::inspect_saves(&self.state.runtime_root);
         }
@@ -285,9 +301,9 @@ impl WindowApp {
                     }
                 ),
             ),
-            Event::Installed(report) => self
+            Event::Installed(report, packs) => self
                 .state
-                .set_toast(ToastTone::Success, pack_status(report)),
+                .set_toast(ToastTone::Success, pack_status(report, packs)),
             Event::Failed(message) => self.state.set_toast(ToastTone::Error, message),
             Event::Progress(..) => unreachable!(),
         }
@@ -295,7 +311,7 @@ impl WindowApp {
     }
 }
 
-fn pack_status(report: InstallReport) -> String {
+fn pack_status(report: InstallReport, requested: &[Pack]) -> String {
     let status = |installed| {
         if installed {
             "installed"
@@ -303,12 +319,36 @@ fn pack_status(report: InstallReport) -> String {
             "not published"
         }
     };
-    format!(
-        "SR + FG {}   ·   RR {}   ·   DLSS 5 NR {}",
-        status(report.sr_fg),
-        status(report.rr),
-        status(report.nr)
-    )
+    match requested {
+        [Pack::AmdFsr] => {
+            if report.amd_fsr {
+                "AMD FSR 3.1/4 + FG installed & SHA-256 verified (bin\\fsr\\)".to_owned()
+            } else {
+                "AMD FSR pack not published in latest release".to_owned()
+            }
+        }
+        [Pack::IntelXess] => {
+            if report.intel_xess {
+                "Intel XeSS 3.0.2 (SR + FG + XeLL) installed & SHA-256 verified (bin\\xess\\)"
+                    .to_owned()
+            } else {
+                "Intel XeSS pack not published in latest release".to_owned()
+            }
+        }
+        [Pack::Nr] => {
+            if report.nr {
+                "NVIDIA DLSS 5 NR installed & SHA-256 verified (bin\\dlss\\)".to_owned()
+            } else {
+                "DLSS 5 NR not published in latest release".to_owned()
+            }
+        }
+        _ => format!(
+            "SR + FG {}   ·   RR {}   ·   DLSS 5 NR {}",
+            status(report.sr_fg),
+            status(report.rr),
+            status(report.nr)
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -317,14 +357,37 @@ mod tests {
 
     #[test]
     fn missing_nr_is_never_reported_as_installed() {
-        let status = pack_status(InstallReport {
-            sr_fg: true,
-            rr: true,
-            nr: false,
-        });
+        let status = pack_status(
+            InstallReport {
+                sr_fg: true,
+                rr: true,
+                nr: false,
+                amd_fsr: false,
+                intel_xess: false,
+            },
+            &Pack::DLSS,
+        );
         assert!(status.contains("SR + FG installed"));
         assert!(status.contains("RR installed"));
         assert!(status.contains("DLSS 5 NR not published"));
         assert!(!status.contains("NR installed"));
+
+        let fsr_ok = pack_status(
+            InstallReport {
+                amd_fsr: true,
+                ..Default::default()
+            },
+            &[Pack::AmdFsr],
+        );
+        assert!(fsr_ok.contains("AMD FSR 3.1/4 + FG installed"));
+
+        let xess_ok = pack_status(
+            InstallReport {
+                intel_xess: true,
+                ..Default::default()
+            },
+            &[Pack::IntelXess],
+        );
+        assert!(xess_ok.contains("Intel XeSS 3.0.2"));
     }
 }

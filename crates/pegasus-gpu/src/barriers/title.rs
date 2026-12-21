@@ -589,6 +589,61 @@ impl Translation {
         }
         list.truncate(distinct);
     }
+
+    /// Pass 22C (`PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`): collapses consecutive zero-work
+    /// globals across differing sync masks into ONE D3D12-legal unioned barrier and drops
+    /// provably zero-effect no-op / exact same-state duplicate texture barriers within a
+    /// single title `Barrier()` call.
+    pub(super) fn prune_zero_work_barriers(&mut self) {
+        if !self.textures.is_empty() {
+            let dropped = super::prune_redundant_textures(&mut self.textures);
+            super::record_pruned_noop_resource_barriers(dropped);
+        }
+        let list = &mut self.globals;
+        if list.len() < 2 {
+            return;
+        }
+        let before = list.len();
+        let mut distinct = 0usize;
+        for i in 0..list.len() {
+            let next = list[i];
+            let mut merged = false;
+            for earlier in &mut list[..distinct] {
+                if let Some(unioned) = earlier.try_union_zero_work(next) {
+                    *earlier = unioned;
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                list[distinct] = next;
+                distinct += 1;
+            }
+        }
+        if distinct >= 2 {
+            let mut compacted = 0usize;
+            for i in 0..distinct {
+                let g = list[i];
+                let mut merged = false;
+                for earlier in &mut list[..compacted] {
+                    if let Some(unioned) = earlier.try_union_zero_work(g) {
+                        *earlier = unioned;
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    list[compacted] = g;
+                    compacted += 1;
+                }
+            }
+            distinct = compacted;
+        }
+        list.truncate(distinct);
+        if before > distinct {
+            super::record_pruned_globals((before - distinct) as u64);
+        }
+    }
 }
 
 /// Reads title call `(count, at)` into `into`, emptied first. A call that
@@ -703,6 +758,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, at: *const u8) -> bool {
         if crate::perf_flags::opt_barrier_diet() {
             call.coalesce();
         }
+        if crate::perf_flags::opt_prune_redundant_barriers() {
+            call.prune_zero_work_barriers();
+        }
         #[cfg(feature = "diagnostics")]
         super::diag::title_call(list, count, at, call);
         for (barrier, &(place, writes)) in call.textures.iter_mut().zip(&call.tells) {
@@ -761,12 +819,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, at: *const u8) -> bool {
                 &call.textures,
                 bg_targets,
             ) {
-                super::record_all(
-                    list.d3d_list_v7(),
-                    &call.globals,
-                    &call.buffers,
-                    &call.textures,
-                );
+                list.record_native_barriers(&call.globals, &call.buffers, &call.textures);
             }
             #[cfg(feature = "diagnostics")]
             super::diag::recorded(list, super::diag::tallies::SITE_TITLE);

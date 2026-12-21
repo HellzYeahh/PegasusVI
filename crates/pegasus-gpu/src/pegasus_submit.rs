@@ -521,7 +521,7 @@ impl<T: Send + 'static> FifoWorker<T> {
     fn spawn(
         name: &str,
         max_depth: usize,
-        mut execute: impl FnMut(T) + Send + 'static,
+        mut execute: impl FnMut(T, bool) + Send + 'static,
     ) -> Option<Self> {
         // Probe Ring-3 support once before starting the worker thread.
         let wait_cfg = ring3_config();
@@ -556,7 +556,7 @@ impl<T: Send + 'static> FifoWorker<T> {
                     st.not_full.notify_one();
                     WAITER_STATS[STAT_IMMEDIATE_POPS].fetch_add(1, Ordering::Relaxed);
                     TOTAL_WAITER_STATS[STAT_IMMEDIATE_POPS].fetch_add(1, Ordering::Relaxed);
-                    Some(pkt)
+                    Some((pkt, false))
                 } else {
                     if guard.active {
                         guard.active = false;
@@ -605,7 +605,7 @@ impl<T: Send + 'static> FifoWorker<T> {
                                     TOTAL_WAITER_STATS[STAT_RING3_WAKES]
                                         .fetch_add(1, Ordering::Relaxed);
                                 }
-                                break Some(pkt);
+                                break Some((pkt, true));
                             }
                             if guard.shutdown {
                                 break None;
@@ -622,11 +622,11 @@ impl<T: Send + 'static> FifoWorker<T> {
                         }
                     }
                 };
-                let Some(pkt) = item else {
+                let Some((pkt, after_idle)) = item else {
                     break;
                 };
                 drop(guard);
-                execute(pkt);
+                execute(pkt, after_idle);
                 let remaining = inf.fetch_sub(1, Ordering::AcqRel) - 1;
                 guard = st.lock.lock().unwrap_or_else(|e| e.into_inner());
                 if remaining == 0 && guard.queue.is_empty() {
@@ -703,11 +703,15 @@ static WORKER: OnceLock<Option<FifoWorker<SubmitPacket>>> = OnceLock::new();
 fn worker() -> Option<&'static FifoWorker<SubmitPacket>> {
     WORKER
         .get_or_init(|| {
-            FifoWorker::spawn("pegasus-submit", MAX_QUEUED_PACKETS, |packet| {
-                if let Some(host) = crate::host::host() {
-                    host.execute_async_packet(packet);
-                }
-            })
+            FifoWorker::spawn(
+                "pegasus-submit",
+                MAX_QUEUED_PACKETS,
+                |packet, after_idle| {
+                    if let Some(host) = crate::host::host() {
+                        host.execute_async_packet(packet, after_idle);
+                    }
+                },
+            )
         })
         .as_ref()
 }
@@ -775,7 +779,7 @@ mod tests {
     fn fifo_queue_preserves_strict_order_and_drains_cleanly() {
         let log = Arc::new(Mutex::new(Vec::<usize>::new()));
         let log_w = log.clone();
-        let w = FifoWorker::spawn("test-submit-fifo", 8, move |n: usize| {
+        let w = FifoWorker::spawn("test-submit-fifo", 8, move |n: usize, _| {
             log_w.lock().unwrap().push(n);
         })
         .expect("spawn test worker");
@@ -804,7 +808,7 @@ mod tests {
     fn hybrid_waiter_wakes_across_both_hot_ring3_and_cold_condvar_gaps() {
         let count = Arc::new(AtomicUsize::new(0));
         let cnt_w = count.clone();
-        let w = FifoWorker::spawn("test-submit-hybrid", 8, move |_: u32| {
+        let w = FifoWorker::spawn("test-submit-hybrid", 8, move |_: u32, _| {
             cnt_w.fetch_add(1, Ordering::AcqRel);
         })
         .expect("spawn hybrid worker");
@@ -837,7 +841,7 @@ mod tests {
         let act_w = active.clone();
         let cnt_w = count.clone();
 
-        let w = FifoWorker::spawn("test-submit-bp", 4, move |_: u32| {
+        let w = FifoWorker::spawn("test-submit-bp", 4, move |_: u32, _| {
             let cur = act_w.fetch_add(1, Ordering::AcqRel) + 1;
             max_w.fetch_max(cur, Ordering::AcqRel);
             std::thread::sleep(std::time::Duration::from_micros(200));
@@ -864,7 +868,7 @@ mod tests {
     fn consecutive_burst_drains_preserve_order_without_lost_wakes() {
         let sum = Arc::new(AtomicU64::new(0));
         let sum_w = sum.clone();
-        let w = FifoWorker::spawn("test-submit-burst", 8, move |v: u64| {
+        let w = FifoWorker::spawn("test-submit-burst", 8, move |v: u64, _| {
             sum_w.fetch_add(v, Ordering::Relaxed);
         })
         .expect("spawn burst worker");
@@ -880,6 +884,58 @@ mod tests {
             assert_eq!(w.pending(), 0);
             assert_eq!(sum.load(Ordering::Acquire), expected);
         }
+        w.shutdown();
+    }
+
+    #[test]
+    fn fifo_worker_reports_after_idle_on_empty_wait_and_false_on_queued_backlog() {
+        let log = Arc::new(Mutex::new(Vec::<(u32, bool)>::new()));
+        let log_w = log.clone();
+        let w = FifoWorker::spawn("test-submit-idle-flag", 8, move |id: u32, after_idle| {
+            log_w.lock().unwrap().push((id, after_idle));
+            if id == 1 {
+                // Hold the worker long enough for packets 2 and 3 to queue up behind it.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+        .expect("spawn idle-flag worker");
+
+        // Let the worker park on empty queue first.
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        w.enqueue(1, 8);
+        // Enqueue 2 and 3 while packet 1 is executing so they hit the immediate-pop backlog path.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        w.enqueue(2, 8);
+        w.enqueue(3, 8);
+        w.drain();
+
+        // After draining and waiting briefly for the worker to park again, packet 4 wakes from idle.
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        w.enqueue(4, 8);
+        w.drain();
+
+        let seen = log.lock().unwrap().clone();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(
+            seen[0],
+            (1, true),
+            "first packet after park must report after_idle=true"
+        );
+        assert_eq!(
+            seen[1],
+            (2, false),
+            "queued follower must report after_idle=false"
+        );
+        assert_eq!(
+            seen[2],
+            (3, false),
+            "queued follower must report after_idle=false"
+        );
+        assert_eq!(
+            seen[3],
+            (4, true),
+            "packet after idle gap must report after_idle=true"
+        );
         w.shutdown();
     }
 }

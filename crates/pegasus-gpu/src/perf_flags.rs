@@ -252,6 +252,24 @@ perf_toggle!(
     "Tier-0 zero-VRAM FORCE_OPAQUE promotion for 100%-opaque alpha-tested geometries",
     on
 );
+perf_toggle!(
+    opt_early_kick,
+    "PEGASUS_EARLY_KICK",
+    "opt-in progressive ramp-up early ExecuteCommandLists kickoff after idle gaps or in CpuStarved regime (defaults off to avoid single-list p99 jitter)",
+    off
+);
+perf_toggle!(
+    opt_fast_indirect,
+    "PEGASUS_FAST_INDIRECT",
+    "fast-path ExecuteIndirect and empty-dispatch CPU recording diet",
+    on
+);
+perf_toggle!(
+    opt_prune_redundant_barriers,
+    "PEGASUS_PRUNE_REDUNDANT_BARRIERS",
+    "provably-redundant consecutive zero-work global barrier unioning and subsumption",
+    on
+);
 
 /// Returns `Some(true)` if `PEGASUS_RT_OMM` was explicitly enabled, `Some(false)` if explicitly
 /// disabled, or `None` when unset (auto hardware policy).
@@ -571,5 +589,31 @@ mod tests {
             false,
             Some(ffi::OsStr::new("1"))
         ));
+    }
+
+    #[test]
+    fn early_kick_defaults_off_and_pass22_winners_default_on() {
+        assert!(!evaluate_env(None, FlagDefault::OffByDefault));
+        assert!(evaluate_env(
+            Some(ffi::OsStr::new("1")),
+            FlagDefault::OffByDefault
+        ));
+        assert!(!evaluate_env(
+            Some(ffi::OsStr::new("0")),
+            FlagDefault::OffByDefault
+        ));
+        assert!(!evaluate_env(
+            Some(ffi::OsStr::new("off")),
+            FlagDefault::OffByDefault
+        ));
+        if pegasus_core::env::var_os("PEGASUS_EARLY_KICK").is_none() {
+            assert!(!super::opt_early_kick());
+        }
+        if pegasus_core::env::var_os("PEGASUS_FAST_INDIRECT").is_none() {
+            assert!(super::opt_fast_indirect());
+        }
+        if pegasus_core::env::var_os("PEGASUS_PRUNE_REDUNDANT_BARRIERS").is_none() {
+            assert!(super::opt_prune_redundant_barriers());
+        }
     }
 }

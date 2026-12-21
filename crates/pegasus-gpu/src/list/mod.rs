@@ -561,7 +561,7 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     with_state_no_blas_flush(this, |host, draw| {
         draw.flush_pending_with(host, crate::mega_indirect::FlushReason::ListClose);
-        draw.flush_counts();
+        draw.transfer_counts_to_host(host);
         host.close();
     });
     S_OK

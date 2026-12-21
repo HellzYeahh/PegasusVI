@@ -483,6 +483,27 @@ pub(crate) fn flush_chunk_limit() -> usize {
         .clamp(MIN_FLUSH_CHUNK_LISTS, MAX_FLUSH_CHUNK_LISTS)
 }
 
+/// Returns the current published Operation Chronos scheduling regime (`O(1)` lock-free).
+#[inline]
+pub(crate) fn current_regime() -> ChronosRegime {
+    ensure_initialized();
+    ChronosRegime::from_u8(PUBLISHED_REGIME.load(Ordering::Relaxed))
+}
+
+/// Returns whether a multi-list submission packet should use progressive ramp-up early kickoff
+/// (`1 -> 2 -> 4 -> chunk_limit`) to break pre-G-Buffer / inter-packet GPU starvation bubbles.
+///
+/// Strictly disabled in [`ChronosRegime::GpuBound`] so GPU-bound workloads keep full
+/// `12`-list chunks with zero extra `ExecuteCommandLists` calls.
+#[inline]
+pub(crate) const fn should_early_kick(regime: ChronosRegime, after_idle: bool) -> bool {
+    match regime {
+        ChronosRegime::GpuBound => false,
+        ChronosRegime::CpuStarved => true,
+        ChronosRegime::Balanced => after_idle,
+    }
+}
+
 /// Returns the current safe `pegasus_submit` Ring-3 wait window in microseconds
 /// (`O(1)` lock-free).
 #[inline]
@@ -586,6 +607,18 @@ mod tests {
         assert_eq!(snap.flush_chunk_limit, 8);
         assert_eq!(snap.hot_window_us, 1_500);
         assert_eq!(snap.transitions, 0);
+    }
+
+    #[test]
+    fn should_early_kick_gates_by_regime_and_idle_bubble() {
+        assert!(should_early_kick(ChronosRegime::CpuStarved, true));
+        assert!(should_early_kick(ChronosRegime::CpuStarved, false));
+        assert!(should_early_kick(ChronosRegime::Balanced, true));
+        assert!(!should_early_kick(ChronosRegime::Balanced, false));
+        assert!(!should_early_kick(ChronosRegime::GpuBound, true));
+        assert!(!should_early_kick(ChronosRegime::GpuBound, false));
+        // Lock-free published regime reader is always a valid variant.
+        let _ = current_regime().as_str();
     }
 
     #[test]

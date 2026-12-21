@@ -23,6 +23,7 @@ use crate::ui::motion::Motion;
 use crate::ui::widgets::{DrawCtx, TextStyles, mix, rect, rect_wh};
 use crate::ui::{ActionId, HitBox, LauncherState, Tab, ToastTone};
 use crate::updater;
+use crate::updater::dlss_packs::Pack;
 
 /// Returns the scroll limit in DIPs. Layout and hit testing share a fixed viewport.
 #[allow(clippy::too_many_arguments)]
@@ -431,7 +432,7 @@ fn console_profile_items(selected: ConsoleProfile) -> [(&'static str, ActionId, 
 }
 
 const PLAY_HERO_HEIGHT: f32 = 158.0;
-const QUICK_HEIGHT: f32 = 470.0;
+const QUICK_HEIGHT: f32 = 486.0;
 const PROVIDER_HEIGHT: f32 = 100.0;
 const PRESET_LABEL_WIDTH: f32 = 70.0;
 type Segment = (&'static str, ActionId, bool);
@@ -909,29 +910,29 @@ fn draw_play_tab(
     ctx.draw_segmented(rect_wh(qs_r.left + 20.0, ry, ctrl_w, 32.0), &hud_items);
 
     // RIGHT COLUMN: Hardware Telemetry & Readiness + Launch Flags
-    let hw_h = 230.0;
+    let hw_h = 214.0;
     let hw_r = rect_wh(right_x, y, right_col_w, hw_h);
     ctx.draw_card(hw_r, false);
 
     ctx.draw_text(
         "SYSTEM READINESS",
-        rect_wh(hw_r.left + 18.0, hw_r.top + 16.0, right_col_w - 36.0, 16.0),
+        rect_wh(hw_r.left + 18.0, hw_r.top + 14.0, right_col_w - 36.0, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
 
-    let mut hy = hw_r.top + 37.0;
+    let mut hy = hw_r.top + 34.0;
     let row_w = right_col_w - 36.0;
     let draw_kv = |ctx: &DrawCtx<'_>, yy: f32, k: &str, v: &str, vcol| {
         ctx.draw_text(
             k,
-            rect_wh(hw_r.left + 18.0, yy, 112.0, 20.0),
+            rect_wh(hw_r.left + 18.0, yy, 112.0, 18.0),
             &ctx.text.caption,
             theme::TEXT_MUTED,
         );
         ctx.draw_text(
             v,
-            rect_wh(hw_r.left + 130.0, yy, row_w - 112.0, 20.0),
+            rect_wh(hw_r.left + 130.0, yy, row_w - 112.0, 18.0),
             &ctx.text.body_right,
             vcol,
         );
@@ -944,7 +945,7 @@ fn draw_play_tab(
         &state.hardware.gpu_name,
         theme::TEXT_PRIMARY,
     );
-    hy += 23.0;
+    hy += 21.0;
     draw_kv(
         ctx,
         hy,
@@ -960,7 +961,7 @@ fn draw_play_tab(
         ),
         theme::GOLD_BRIGHT,
     );
-    hy += 23.0;
+    hy += 21.0;
     draw_kv(
         ctx,
         hy,
@@ -976,7 +977,7 @@ fn draw_play_tab(
         ),
         theme::TEXT_PRIMARY,
     );
-    hy += 23.0;
+    hy += 21.0;
     draw_kv(
         ctx,
         hy,
@@ -988,7 +989,7 @@ fn draw_play_tab(
         ),
         theme::TEXT_SECONDARY,
     );
-    hy += 23.0;
+    hy += 21.0;
     let (sh_txt, sh_col) = match state.shaders.freshness {
         _ if state.prepare.active() => ("In progress".to_owned(), theme::GOLD_BRIGHT),
         _ if play && state.prepare.outcome == Some(Outcome::Ready) => {
@@ -1005,7 +1006,7 @@ fn draw_play_tab(
         CacheFreshness::ColdMissing => ("Cold · Prepare Game".to_owned(), theme::AMBER),
     };
     draw_kv(ctx, hy, "Shader Cache", &sh_txt, sh_col);
-    hy += 23.0;
+    hy += 21.0;
     let health_col = if state.health.missing_count > 0 {
         theme::CRIMSON
     } else if state.health.warn_count > 0 {
@@ -1027,7 +1028,7 @@ fn draw_play_tab(
         health_col,
     );
 
-    let btn_y = hw_r.bottom - 44.0;
+    let btn_y = hw_r.bottom - 42.0;
     let half_w = (row_w - 10.0) * 0.5;
     ctx.draw_button(
         rect_wh(hw_r.left + 18.0, btn_y, half_w, 30.0),
@@ -1045,78 +1046,78 @@ fn draw_play_tab(
     );
 
     // Launch Flags Card (bottom-right)
-    let opt_y = y + hw_h + 18.0;
-    let opt_h = qs_h - hw_h - 18.0;
+    let opt_y = y + hw_h + 14.0;
+    let opt_h = qs_h - hw_h - 14.0;
     let opt_r = rect_wh(right_x, opt_y, right_col_w, opt_h);
     ctx.draw_card(opt_r, false);
 
     ctx.draw_text(
         "LAUNCH FLAGS & RUNTIME",
-        rect_wh(opt_r.left + 18.0, opt_r.top + 16.0, row_w, 16.0),
+        rect_wh(opt_r.left + 18.0, opt_r.top + 14.0, row_w, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
 
-    let f1_y = opt_r.top + 40.0;
+    let f1_y = opt_r.top + 36.0;
     ctx.draw_text(
         "Skip Intro Movies (-skipToIIS)",
-        rect_wh(opt_r.left + 18.0, f1_y, row_w - 64.0, 20.0),
+        rect_wh(opt_r.left + 18.0, f1_y, row_w - 64.0, 18.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
         "Go straight to the loading screen",
-        rect_wh(opt_r.left + 18.0, f1_y + 19.0, row_w - 64.0, 16.0),
+        rect_wh(opt_r.left + 18.0, f1_y + 18.0, row_w - 64.0, 15.0),
         &ctx.text.caption,
         theme::TEXT_MUTED,
     );
     ctx.draw_toggle(
         opt_r.right - 66.0,
-        f1_y + 16.0,
+        f1_y + 15.0,
         state.config.skip_intro,
         ActionId::ToggleSkipIntro,
         true,
     );
 
-    let f2_y = f1_y + 48.0;
+    let f2_y = f1_y + 42.0;
     ctx.draw_text(
         "D3D12 Debug Layer (Developers)",
-        rect_wh(opt_r.left + 18.0, f2_y, row_w - 64.0, 20.0),
+        rect_wh(opt_r.left + 18.0, f2_y, row_w - 64.0, 18.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
         "Enable D3D12 validation",
-        rect_wh(opt_r.left + 18.0, f2_y + 19.0, row_w - 64.0, 16.0),
+        rect_wh(opt_r.left + 18.0, f2_y + 18.0, row_w - 64.0, 15.0),
         &ctx.text.caption,
         theme::TEXT_MUTED,
     );
     ctx.draw_toggle(
         opt_r.right - 66.0,
-        f2_y + 16.0,
+        f2_y + 15.0,
         state.config.d3d12_debug,
         ActionId::ToggleD3d12Debug,
         true,
     );
 
-    let menu_y = opt_r.top + 146.0;
+    let menu_y = opt_r.top + 126.0;
     let menu_x = opt_r.left + 18.0;
     ctx.line(
         menu_x,
-        menu_y - 10.5,
+        menu_y - 6.5,
         opt_r.right - 18.0,
-        menu_y - 10.5,
+        menu_y - 6.5,
         theme::BORDER_SUBTLE,
         1.0,
     );
     ctx.draw_text(
         "Menu Transparency",
-        rect_wh(menu_x, menu_y, row_w, 20.0),
+        rect_wh(menu_x, menu_y, row_w, 18.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
     let labels = MENU_TRANSPARENCIES.map(|v| format!("{v}%"));
-    let items = std::array::from_fn::<_, { MENU_TRANSPARENCIES.len() }, _>(|i| {
+    let menu_items = std::array::from_fn::<_, { MENU_TRANSPARENCIES.len() }, _>(|i| {
         let value = MENU_TRANSPARENCIES[i];
         (
             labels[i].as_str(),
@@ -1124,7 +1125,24 @@ fn draw_play_tab(
             qs.menu_transparency == value,
         )
     });
-    ctx.draw_segmented(rect_wh(menu_x, menu_y + 24.0, row_w, 32.0), &items);
+    ctx.draw_segmented(rect_wh(menu_x, menu_y + 21.0, row_w, 30.0), &menu_items);
+
+    let hud_y = opt_r.top + 186.0;
+    ctx.draw_text(
+        "Stats HUD Transparency",
+        rect_wh(menu_x, hud_y, row_w, 18.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    let hud_items = std::array::from_fn::<_, { MENU_TRANSPARENCIES.len() }, _>(|i| {
+        let value = MENU_TRANSPARENCIES[i];
+        (
+            labels[i].as_str(),
+            ActionId::SetHudTransparency(value),
+            qs.hud_transparency == value,
+        )
+    });
+    ctx.draw_segmented(rect_wh(menu_x, hud_y + 21.0, row_w, 30.0), &hud_items);
 
     y + qs_h
 }
@@ -1217,34 +1235,54 @@ fn draw_health_tab(
 
     y += sum_h + 12.0;
 
-    // Keep the inventory separate from the seven scored checks.
-    let files = state.health.xess;
+    // Keep the multi-vendor upscaler file inventory separate from the seven scored checks.
+    let dlss = state.health.dlss;
+    let fsr = state.health.fsr;
+    let xess = state.health.xess;
     ctx.draw_card(rect_wh(x, y, w, 46.0), false);
     ctx.draw_text(
-        "Optional XeSS files",
-        rect_wh(x + 16.0, y, 156.0, 46.0),
+        "Upscaler libraries",
+        rect_wh(x + 16.0, y, 138.0, 46.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
-    let column = (w - 180.0) / 3.0;
-    for (index, (name, found)) in [
-        ("libxess.dll", files.sr),
-        ("libxess_fg.dll", files.fg),
-        ("libxell.dll", files.xell),
-    ]
-    .into_iter()
-    .enumerate()
+    let dlss_summary = if dlss.core_bundled_ready() && dlss.nr {
+        ("bin\\dlss\\ · SR+FG+RR+NR", theme::EMERALD)
+    } else if dlss.core_bundled_ready() {
+        ("bin\\dlss\\ · SR+FG+RR ready", theme::EMERALD)
+    } else if dlss.sr_fg_ready() {
+        ("bin\\dlss\\ · SR+FG ready", theme::TEXT_PRIMARY)
+    } else if state.hardware.gpu_vendor == GpuVendor::Nvidia {
+        ("bin\\dlss\\ · missing", theme::AMBER)
+    } else {
+        ("bin\\dlss\\ · optional", theme::TEXT_SECONDARY)
+    };
+    let fsr_summary = if fsr.complete() {
+        ("bin\\fsr\\ · FSR 3.1/4 + FG", theme::EMERALD)
+    } else if fsr.any_present() {
+        ("bin\\fsr\\ · incomplete", theme::AMBER)
+    } else {
+        ("bin\\fsr\\ · not installed", theme::TEXT_SECONDARY)
+    };
+    let xess_summary = if xess.complete() {
+        ("bin\\xess\\ · SR + FG + XeLL", theme::EMERALD)
+    } else if xess.sr && !xess.fg_files() {
+        ("bin\\xess\\ · SR only", theme::TEXT_PRIMARY)
+    } else if xess.any_present() {
+        ("bin\\xess\\ · incomplete", theme::AMBER)
+    } else {
+        ("bin\\xess\\ · not installed", theme::TEXT_SECONDARY)
+    };
+    let column = (w - 168.0) / 3.0;
+    for (index, (text, color)) in [dlss_summary, fsr_summary, xess_summary]
+        .into_iter()
+        .enumerate()
     {
-        let status = if found { "found" } else { "missing" };
         ctx.draw_text(
-            &format!("{name} · {status}"),
-            rect_wh(x + 172.0 + index as f32 * column, y, column, 46.0),
+            text,
+            rect_wh(x + 158.0 + index as f32 * column, y, column, 46.0),
             &ctx.text.caption,
-            if found {
-                theme::TEXT_PRIMARY
-            } else {
-                theme::TEXT_SECONDARY
-            },
+            color,
         );
     }
     y += 54.0;
@@ -2164,177 +2202,194 @@ fn draw_updates_tab(
 
     y += top_h + 18.0;
 
-    // Two-column lower section: Left = Optional DLSS Packs + Release Notes, Right = Atomic Rollback
+    // Two-column lower section: Left = Multi-Vendor Optional Upscaler Packs, Right = Atomic Rollback
     let gap = 18.0;
     let col_w = ((w - gap) * 0.5).round();
     let right_x = x + col_w + gap;
-    let lower_h = 432.0;
+    let lower_h = 458.0;
 
-    // LEFT: NVIDIA DLSS Packs & Changelog
+    // LEFT: Multi-Vendor Optional Upscaler Packs (AMD FSR, Intel XeSS, NVIDIA DLSS SR+FG / RR / NR)
     let lr = rect_wh(x, y, col_w, lower_h);
     ctx.draw_card(lr, false);
     ctx.draw_text(
-        "OPTIONAL NVIDIA DLSS PACKS (SHA-256 VERIFIED)",
+        "OPTIONAL UPSCALER PACKS (SHA-256 VERIFIED)",
         rect_wh(lr.left + 18.0, lr.top + 16.0, col_w - 36.0, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
 
-    // DLSS SR + FG Row (generous vertical padding so pill never touches text or border)
-    let r1 = rect_wh(lr.left + 18.0, lr.top + 42.0, col_w - 36.0, 96.0);
-    ctx.fill_rounded(r1, 8.0, theme::CARD_INSET);
-    ctx.stroke_rounded(r1, 8.0, theme::BORDER_SUBTLE, 1.0);
-    ctx.draw_text(
-        "DLSS Super Resolution + Multi-FG",
-        rect_wh(
-            r1.left + 14.0,
-            r1.top + 9.0,
-            r1.right - r1.left - 28.0,
-            20.0,
-        ),
-        &ctx.text.body_semi,
-        theme::TEXT_PRIMARY,
-    );
-    ctx.draw_text(
-        "nvngx_dlss.dll + nvngx_dlssg.dll -> bin\\dlss\\",
-        rect_wh(
-            r1.left + 14.0,
-            r1.top + 30.0,
-            r1.right - r1.left - 28.0,
-            16.0,
-        ),
-        &ctx.text.caption,
-        theme::TEXT_MUTED,
-    );
-    ctx.draw_pill(
-        rect_wh(r1.left + 14.0, r1.top + 59.0, 100.0, 20.0),
-        if state.updates.has_dlss_srfg {
-            "INSTALLED"
-        } else {
-            "NOT INSTALLED"
-        },
-        if state.updates.has_dlss_srfg {
-            theme::EMERALD_BG
-        } else {
-            theme::AMBER_BG
-        },
-        if state.updates.has_dlss_srfg {
-            theme::EMERALD_BORDER
-        } else {
-            theme::AMBER_BORDER
-        },
-        if state.updates.has_dlss_srfg {
-            theme::EMERALD
-        } else {
-            theme::AMBER
-        },
-    );
-    ctx.draw_button(
-        rect_wh(r1.right - 144.0, r1.top + 53.0, 130.0, 32.0),
-        if state.updates.has_dlss_srfg {
-            "Update SR+FG"
-        } else {
-            "Install SR+FG"
-        },
-        ActionId::InstallDlssSrFg,
-        !busy,
-        false,
-    );
+    let ordered_packs: [Pack; 5] = match state.hardware.gpu_vendor {
+        GpuVendor::Amd => [
+            Pack::AmdFsr,
+            Pack::IntelXess,
+            Pack::SrFg,
+            Pack::Rr,
+            Pack::Nr,
+        ],
+        GpuVendor::Intel | GpuVendor::Other(_) => [
+            Pack::IntelXess,
+            Pack::AmdFsr,
+            Pack::SrFg,
+            Pack::Rr,
+            Pack::Nr,
+        ],
+        GpuVendor::Nvidia => [
+            Pack::SrFg,
+            Pack::Rr,
+            Pack::Nr,
+            Pack::AmdFsr,
+            Pack::IntelXess,
+        ],
+    };
 
-    // DLSS RR Row
-    let r2 = rect_wh(lr.left + 18.0, lr.top + 148.0, col_w - 36.0, 96.0);
-    ctx.fill_rounded(r2, 8.0, theme::CARD_INSET);
-    ctx.stroke_rounded(r2, 8.0, theme::BORDER_SUBTLE, 1.0);
-    ctx.draw_text(
-        "DLSS Ray Reconstruction (RR)",
-        rect_wh(
-            r2.left + 14.0,
-            r2.top + 9.0,
-            r2.right - r2.left - 28.0,
-            20.0,
-        ),
-        &ctx.text.body_semi,
-        theme::TEXT_PRIMARY,
-    );
-    ctx.draw_text(
-        "nvngx_dlssd.dll -> bin\\dlss\\ (Ray Reconstruction denoiser)",
-        rect_wh(
-            r2.left + 14.0,
-            r2.top + 30.0,
-            r2.right - r2.left - 28.0,
-            16.0,
-        ),
-        &ctx.text.caption,
-        theme::TEXT_MUTED,
-    );
-    ctx.draw_pill(
-        rect_wh(r2.left + 14.0, r2.top + 59.0, 100.0, 20.0),
-        if state.updates.has_dlss_rr {
-            "INSTALLED"
-        } else {
-            "OPTIONAL"
-        },
-        if state.updates.has_dlss_rr {
-            theme::EMERALD_BG
-        } else {
-            theme::SLATE_PILL_BG
-        },
-        if state.updates.has_dlss_rr {
-            theme::EMERALD_BORDER
-        } else {
-            theme::SLATE_PILL_BORDER
-        },
-        if state.updates.has_dlss_rr {
-            theme::EMERALD
-        } else {
-            theme::TEXT_SECONDARY
-        },
-    );
-    ctx.draw_button(
-        rect_wh(r2.right - 144.0, r2.top + 53.0, 130.0, 32.0),
-        if state.updates.has_dlss_rr {
-            "Update RR"
-        } else {
-            "Install RR"
-        },
-        ActionId::InstallDlssRr,
-        !busy,
-        false,
-    );
-
-    // Changelog Preview Box
-    ctx.draw_text(
-        "RELEASE NOTES PREVIEW",
-        rect_wh(lr.left + 18.0, lr.top + 258.0, col_w - 36.0, 16.0),
-        &ctx.text.section_hdr,
-        theme::TEXT_MUTED,
-    );
-    let cl_box = rect_wh(
-        lr.left + 18.0,
-        lr.top + 280.0,
-        col_w - 36.0,
-        lower_h - 298.0,
-    );
-    ctx.fill_rounded(cl_box, 6.0, theme::CARD_INSET);
-    ctx.stroke_rounded(cl_box, 6.0, theme::BORDER_SUBTLE, 1.0);
-    let notes = state
-        .latest_release()
-        .map(|r| r.body.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(
-            "Click 'Check for Updates' above to fetch the latest GTAHub release notes, download links, and SHA-256 checksums.",
+    let release_checked = state.latest_release();
+    for (idx, pack) in ordered_packs.into_iter().enumerate() {
+        let row = rect_wh(
+            lr.left + 18.0,
+            lr.top + 42.0 + idx as f32 * 82.0,
+            col_w - 36.0,
+            74.0,
         );
-    ctx.draw_text(
-        notes,
-        rect(
-            cl_box.left + 12.0,
-            cl_box.top + 10.0,
-            cl_box.right - 12.0,
-            cl_box.bottom - 10.0,
-        ),
-        &ctx.text.caption_wrap,
-        theme::TEXT_SECONDARY,
-    );
+        ctx.fill_rounded(row, 8.0, theme::CARD_INSET);
+        ctx.stroke_rounded(row, 8.0, theme::BORDER_SUBTLE, 1.0);
+
+        let (title, subtitle, installed, recommended, action, install_lbl, update_lbl) = match pack
+        {
+            Pack::AmdFsr => (
+                "AMD FSR 3.1/4 + FG",
+                "bin\\fsr\\ · FidelityFX DX12 SDK",
+                state.updates.has_amd_fsr,
+                state.hardware.gpu_vendor == GpuVendor::Amd,
+                ActionId::InstallAmdFsr,
+                "Install FSR",
+                "Update FSR",
+            ),
+            Pack::IntelXess => (
+                "Intel XeSS 3.0.2 + FG",
+                "bin\\xess\\ · XeSS SR + FG + XeLL",
+                state.updates.has_intel_xess,
+                matches!(
+                    state.hardware.gpu_vendor,
+                    GpuVendor::Intel | GpuVendor::Other(_)
+                ),
+                ActionId::InstallIntelXess,
+                "Install XeSS",
+                "Update XeSS",
+            ),
+            Pack::SrFg => (
+                "NVIDIA DLSS SR + FG",
+                "bin\\dlss\\ · nvngx_dlss + dlssg",
+                state.updates.has_dlss_srfg,
+                state.hardware.gpu_vendor == GpuVendor::Nvidia,
+                ActionId::InstallDlssSrFg,
+                "Install SR+FG",
+                "Update SR+FG",
+            ),
+            Pack::Rr => (
+                "NVIDIA DLSS Ray Recon.",
+                "bin\\dlss\\ · nvngx_dlssd.dll",
+                state.updates.has_dlss_rr,
+                false,
+                ActionId::InstallDlssRr,
+                "Install RR",
+                "Update RR",
+            ),
+            Pack::Nr => (
+                "NVIDIA DLSS 5 Neural",
+                "bin\\dlss\\ · nvngx_dlssnr.dll",
+                state.updates.has_dlss_nr,
+                false,
+                ActionId::InstallDlssNr,
+                "Install NR",
+                "Update NR",
+            ),
+        };
+
+        let remote_asset = release_checked.and_then(|r| r.pack_asset(pack));
+        let unavailable_in_release = release_checked.is_some() && remote_asset.is_none();
+
+        let (pill_label, pbg, pbd, pfg) = if installed {
+            (
+                "INSTALLED",
+                theme::EMERALD_BG,
+                theme::EMERALD_BORDER,
+                theme::EMERALD,
+            )
+        } else if unavailable_in_release {
+            (
+                "NOT PUBLISHED",
+                theme::SLATE_PILL_BG,
+                theme::SLATE_PILL_BORDER,
+                theme::TEXT_MUTED,
+            )
+        } else if recommended {
+            (
+                "RECOMMENDED",
+                theme::GOLD_WASH,
+                theme::GOLD_DIM,
+                theme::GOLD_BRIGHT,
+            )
+        } else {
+            (
+                "OPTIONAL",
+                theme::SLATE_PILL_BG,
+                theme::SLATE_PILL_BORDER,
+                theme::TEXT_SECONDARY,
+            )
+        };
+
+        let pill_w = 102.0;
+        ctx.draw_text(
+            title,
+            rect_wh(
+                row.left + 12.0,
+                row.top + 8.0,
+                row.right - row.left - pill_w - 30.0,
+                20.0,
+            ),
+            &ctx.text.body_semi,
+            theme::TEXT_PRIMARY,
+        );
+        ctx.draw_pill(
+            rect_wh(row.right - pill_w - 12.0, row.top + 8.0, pill_w, 20.0),
+            pill_label,
+            pbg,
+            pbd,
+            pfg,
+        );
+
+        let sub_text = if let Some(asset) = remote_asset {
+            format!("{subtitle} · {}", format_bytes(asset.size))
+        } else {
+            subtitle.to_owned()
+        };
+        let btn_w = 118.0;
+        ctx.draw_text(
+            &sub_text,
+            rect_wh(
+                row.left + 12.0,
+                row.top + 41.0,
+                row.right - row.left - btn_w - 32.0,
+                20.0,
+            ),
+            &ctx.text.caption,
+            theme::TEXT_MUTED,
+        );
+        let btn_label = if unavailable_in_release {
+            "Unavailable"
+        } else if installed {
+            update_lbl
+        } else {
+            install_lbl
+        };
+        ctx.draw_button(
+            rect_wh(row.right - btn_w - 12.0, row.top + 37.0, btn_w, 28.0),
+            btn_label,
+            action,
+            !busy && !unavailable_in_release,
+            false,
+        );
+    }
 
     // RIGHT: Atomic Rollback Snapshots
     let rr = rect_wh(right_x, y, col_w, lower_h);
@@ -2388,7 +2443,7 @@ fn draw_updates_tab(
             theme::TEXT_MUTED,
         );
     } else {
-        for (idx, snap) in state.updates.snapshots.iter().take(4).enumerate() {
+        for (idx, snap) in state.updates.snapshots.iter().take(5).enumerate() {
             let row = rect_wh(rr.left + 18.0, sy, col_w - 36.0, 52.0);
             ctx.fill_rounded(row, 8.0, theme::CARD_INSET);
             ctx.stroke_rounded(row, 8.0, theme::BORDER_SUBTLE, 1.0);
@@ -2430,7 +2485,41 @@ fn draw_updates_tab(
         }
     }
 
-    y + lower_h
+    y += lower_h + 18.0;
+
+    // Full-width Release Notes Preview Card
+    let notes_h = 152.0;
+    let nr = rect_wh(x, y, w, notes_h);
+    ctx.draw_card(nr, false);
+    ctx.draw_text(
+        "RELEASE NOTES PREVIEW",
+        rect_wh(nr.left + 18.0, nr.top + 14.0, w - 36.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    let cl_box = rect_wh(nr.left + 18.0, nr.top + 38.0, w - 36.0, notes_h - 54.0);
+    ctx.fill_rounded(cl_box, 6.0, theme::CARD_INSET);
+    ctx.stroke_rounded(cl_box, 6.0, theme::BORDER_SUBTLE, 1.0);
+    let notes = state
+        .latest_release()
+        .map(|r| r.body.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(
+            "Click 'Check for Updates' above to fetch the latest GTAHub release notes, download links, and SHA-256 checksums.",
+        );
+    ctx.draw_text(
+        notes,
+        rect(
+            cl_box.left + 12.0,
+            cl_box.top + 10.0,
+            cl_box.right - 12.0,
+            cl_box.bottom - 10.0,
+        ),
+        &ctx.text.caption_wrap,
+        theme::TEXT_SECONDARY,
+    );
+
+    y + notes_h
 }
 
 pub(super) fn format_thousands(n: u64) -> String {

@@ -88,6 +88,16 @@ impl ReleaseInfo {
             .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
     }
 
+    pub fn pack_asset(&self, pack: dlss_packs::Pack) -> Option<&ReleaseAsset> {
+        match pack {
+            dlss_packs::Pack::SrFg => self.dlss_srfg_asset(),
+            dlss_packs::Pack::Rr => self.dlss_rr_asset(),
+            dlss_packs::Pack::Nr => self.dlss_nr_asset(),
+            dlss_packs::Pack::AmdFsr => self.fsr_pack_asset(),
+            dlss_packs::Pack::IntelXess => self.xess_pack_asset(),
+        }
+    }
+
     pub fn dlss_srfg_asset(&self) -> Option<&ReleaseAsset> {
         self.assets
             .iter()
@@ -98,6 +108,24 @@ impl ReleaseInfo {
         self.assets
             .iter()
             .find(|a| dlss_packs::Pack::Rr.matches(&self.tag_name, &a.name))
+    }
+
+    pub fn dlss_nr_asset(&self) -> Option<&ReleaseAsset> {
+        self.assets
+            .iter()
+            .find(|a| dlss_packs::Pack::Nr.matches(&self.tag_name, &a.name))
+    }
+
+    pub fn fsr_pack_asset(&self) -> Option<&ReleaseAsset> {
+        self.assets
+            .iter()
+            .find(|a| dlss_packs::Pack::AmdFsr.matches(&self.tag_name, &a.name))
+    }
+
+    pub fn xess_pack_asset(&self) -> Option<&ReleaseAsset> {
+        self.assets
+            .iter()
+            .find(|a| dlss_packs::Pack::IntelXess.matches(&self.tag_name, &a.name))
     }
 }
 
@@ -648,15 +676,16 @@ pub fn list_rollback_snapshots(runtime_root: &Path) -> Vec<RollbackSnapshot> {
     snaps.into_iter().map(|(_, s)| s).collect()
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, skip_top_subdir: Option<&str>) -> Result<usize> {
+fn copy_dir_recursive(src: &Path, dst: &Path, skip_top_subdirs: &[&str]) -> Result<usize> {
     if !src.is_dir() {
         return Ok(0);
     }
     let mut copied = 0usize;
     let iter = WalkDir::new(src).into_iter().filter_entry(|ent| {
         if ent.depth() == 1
-            && let Some(skip) = skip_top_subdir
-            && ent.file_name().to_string_lossy().eq_ignore_ascii_case(skip)
+            && skip_top_subdirs
+                .iter()
+                .any(|skip| ent.file_name().to_string_lossy().eq_ignore_ascii_case(skip))
         {
             return false;
         }
@@ -679,8 +708,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path, skip_top_subdir: Option<&str>) -> 
     Ok(copied)
 }
 
-/// Snapshots current `bin\` (excluding untouched `bin\dlss\`), `shaders\`, `locales\`,
-/// and `pegasus-launcher.exe` into `rollback\v<version>_<YYYYMMDD_HHMMSS>\` before an update.
+/// Snapshots current `bin\` (excluding untouched `bin\dlss\`, `bin\fsr\`, `bin\xess\`),
+/// `shaders\`, `locales\`, and `pegasus-launcher.exe` into `rollback\v<version>_<YYYYMMDD_HHMMSS>\`
+/// before an update.
 pub fn create_rollback_snapshot(runtime_root: &Path, label_ver: &str) -> Result<RollbackSnapshot> {
     let stamp = format_timestamp_compact(SystemTime::now());
     let clean_ver = label_ver.trim().trim_start_matches(['v', 'V']);
@@ -689,7 +719,11 @@ pub fn create_rollback_snapshot(runtime_root: &Path, label_ver: &str) -> Result<
     fs::create_dir_all(&dst)?;
 
     let mut file_count = 0usize;
-    for (sub, skip) in [("bin", Some("dlss")), ("shaders", None), ("locales", None)] {
+    for (sub, skip) in [
+        ("bin", &["dlss", "fsr", "xess"][..]),
+        ("shaders", &[][..]),
+        ("locales", &[][..]),
+    ] {
         let src = runtime_root.join(sub);
         if src.is_dir() {
             file_count += copy_dir_recursive(&src, &dst.join(sub), skip)?;
@@ -793,13 +827,16 @@ pub fn restore_rollback_snapshot(runtime_root: &Path, snapshot_id: &str) -> Resu
                 continue;
             };
             let mut comps = rel.components();
-            let under_dlss = comps
+            let under_upscaler_pack = comps
                 .next()
                 .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("bin"))
-                && comps
-                    .next()
-                    .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("dlss"));
-            if under_dlss || snap_dir.join(&rel).exists() {
+                && comps.next().is_some_and(|c| {
+                    let s = c.as_os_str();
+                    s.eq_ignore_ascii_case("dlss")
+                        || s.eq_ignore_ascii_case("fsr")
+                        || s.eq_ignore_ascii_case("xess")
+                });
+            if under_upscaler_pack || snap_dir.join(&rel).exists() {
                 continue;
             }
             let candidate = runtime_root.join(&rel);
@@ -948,22 +985,32 @@ pub fn download_and_apply_asset_with_context<F>(
 where
     F: FnMut(&str, f32),
 {
-    // The older single-pack buttons must use the same restricted installer.
+    // All optional upscaler pack actions must use the same restricted installer.
     // They never get the general ZIP writer or the core snapshot path.
     if !create_snapshot {
-        if dest_root != runtime_root.join("bin/dlss") {
-            bail!("Invalid DLSS destination");
+        let allowed_dest = dest_root == runtime_root.join("bin").join("dlss")
+            || dest_root == runtime_root.join("bin").join("fsr")
+            || dest_root == runtime_root.join("bin").join("xess");
+        if !allowed_dest {
+            bail!("Invalid upscaler pack destination");
         }
         return dlss_packs::install_one_with_releases(
             runtime_root,
             prefetched_releases,
             asset,
+            dest_root,
             cancel,
             on_progress,
         );
     }
 
-    if dest_root != runtime_root || asset.name.to_ascii_lowercase().contains("dlss") {
+    let lower_name = asset.name.to_ascii_lowercase();
+    if dest_root != runtime_root
+        || lower_name.contains("dlss")
+        || lower_name.contains("fsr")
+        || lower_name.contains("xess")
+        || lower_name.contains("optional")
+    {
         bail!("Invalid core update selection");
     }
 
@@ -1274,23 +1321,48 @@ mod tests {
     fn core_zip_asset_rejects_optional_and_xess_archives() {
         let payload = r#"[
           {
-            "tag_name": "v3.0.0",
-            "name": "PegasusVI v3.0.0",
-            "published_at": "2026-12-20T00:00:00Z",
+            "tag_name": "v3.1.0",
+            "name": "PegasusVI v3.1.0",
+            "published_at": "2026-12-21T00:00:00Z",
             "prerelease": false,
             "body": "",
             "assets": [
-              { "name": "PegasusVI-v3.0.0-optional-xess.zip", "size": 5000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.0.0/PegasusVI-v3.0.0-optional-xess.zip" },
-              { "name": "PegasusVI-v3.0.0-optional-extras.zip", "size": 5000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.0.0/PegasusVI-v3.0.0-optional-extras.zip" },
-              { "name": "PegasusVI-v3.0.0-xess-pack.zip", "size": 5000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.0.0/PegasusVI-v3.0.0-xess-pack.zip" },
-              { "name": "PegasusVI-v3.0.0-core-win64-portable.zip", "size": 10000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.0.0/PegasusVI-v3.0.0-core-win64-portable.zip" }
+              { "name": "PegasusVI-v3.1.0-optional-amd-fsr.zip", "size": 54514033, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.1.0/PegasusVI-v3.1.0-optional-amd-fsr.zip" },
+              { "name": "PegasusVI-v3.1.0-optional-intel-xess.zip", "size": 73123527, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.1.0/PegasusVI-v3.1.0-optional-intel-xess.zip" },
+              { "name": "PegasusVI-v3.1.0-optional-dlss-sr-fg.zip", "size": 34866268, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.1.0/PegasusVI-v3.1.0-optional-dlss-sr-fg.zip" },
+              { "name": "PegasusVI-v3.1.0-optional-dlss-rr.zip", "size": 21663276, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.1.0/PegasusVI-v3.1.0-optional-dlss-rr.zip" },
+              { "name": "PegasusVI-v3.1.0-optional-dlss-nr.zip", "size": 112791464, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.1.0/PegasusVI-v3.1.0-optional-dlss-nr.zip" },
+              { "name": "PegasusVI-v3.1.0-optional-extras.zip", "size": 5000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.1.0/PegasusVI-v3.1.0-optional-extras.zip" },
+              { "name": "PegasusVI-v3.1.0-xess-pack.zip", "size": 5000, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.1.0/PegasusVI-v3.1.0-xess-pack.zip" },
+              { "name": "PegasusVI-v3.1.0-core-win64-portable.zip", "size": 71858280, "browser_download_url": "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.1.0/PegasusVI-v3.1.0-core-win64-portable.zip" }
             ]
           }
         ]"#;
         let list = parse_forgejo_releases(payload).unwrap();
+        let rel = &list[0];
         assert_eq!(
-            list[0].core_zip_asset().unwrap().name,
-            "PegasusVI-v3.0.0-core-win64-portable.zip"
+            rel.core_zip_asset().unwrap().name,
+            "PegasusVI-v3.1.0-core-win64-portable.zip"
+        );
+        assert_eq!(
+            rel.fsr_pack_asset().unwrap().name,
+            "PegasusVI-v3.1.0-optional-amd-fsr.zip"
+        );
+        assert_eq!(
+            rel.xess_pack_asset().unwrap().name,
+            "PegasusVI-v3.1.0-optional-intel-xess.zip"
+        );
+        assert_eq!(
+            rel.dlss_srfg_asset().unwrap().name,
+            "PegasusVI-v3.1.0-optional-dlss-sr-fg.zip"
+        );
+        assert_eq!(
+            rel.dlss_rr_asset().unwrap().name,
+            "PegasusVI-v3.1.0-optional-dlss-rr.zip"
+        );
+        assert_eq!(
+            rel.dlss_nr_asset().unwrap().name,
+            "PegasusVI-v3.1.0-optional-dlss-nr.zip"
         );
     }
 
@@ -1365,17 +1437,22 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("bin/dlss")).unwrap();
+        fs::create_dir_all(root.join("bin/fsr")).unwrap();
+        fs::create_dir_all(root.join("bin/xess")).unwrap();
         fs::write(root.join("bin/pegasus.exe"), b"OLD_EXE").unwrap();
         fs::write(root.join("bin/dlss/nvngx_dlss.dll"), b"BIG_DLSS_UNTOUCHED").unwrap();
+        fs::write(
+            root.join("bin/fsr/amd_fidelityfx_upscaler_dx12.dll"),
+            b"BIG_FSR_UNTOUCHED",
+        )
+        .unwrap();
+        fs::write(root.join("bin/xess/libxess.dll"), b"BIG_XESS_UNTOUCHED").unwrap();
 
-        let snap = create_rollback_snapshot(&root, "3.0.0").unwrap();
+        let snap = create_rollback_snapshot(&root, "3.1.0").unwrap();
         assert_eq!(snap.file_count, 1);
-        assert!(
-            !rollback_root(&root)
-                .join(&snap.id)
-                .join("bin/dlss")
-                .exists()
-        );
+        for sub in ["bin/dlss", "bin/fsr", "bin/xess"] {
+            assert!(!rollback_root(&root).join(&snap.id).join(sub).exists());
+        }
 
         // Simulate upgrade overwriting pegasus.exe and adding a brand-new helper file.
         fs::write(root.join("bin/pegasus.exe"), b"NEW_EXE").unwrap();
@@ -1394,6 +1471,14 @@ mod tests {
         assert_eq!(
             fs::read(root.join("bin/dlss/nvngx_dlss.dll")).unwrap(),
             b"BIG_DLSS_UNTOUCHED"
+        );
+        assert_eq!(
+            fs::read(root.join("bin/fsr/amd_fidelityfx_upscaler_dx12.dll")).unwrap(),
+            b"BIG_FSR_UNTOUCHED"
+        );
+        assert_eq!(
+            fs::read(root.join("bin/xess/libxess.dll")).unwrap(),
+            b"BIG_XESS_UNTOUCHED"
         );
         assert!(!root.join("bin/extra/new_helper.dll").exists());
         assert!(!root.join("bin/extra").exists());

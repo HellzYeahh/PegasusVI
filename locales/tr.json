@@ -260,6 +260,8 @@
     "setting.overlay_style.about": "F2 panel bilgi yoğunluğunu seçer (oyunda Shift+F2 ile değişir).",
     "setting.menu_transparency.label": "Menü saydamlığı",
     "setting.menu_transparency.about": "Menülerin arkasındaki sahnenin ne kadar görüneceğini ayarlar. %0 değerinde paneller opaktır.",
+    "setting.hud_transparency.label": "Katman saydamlığı",
+    "setting.hud_transparency.about": "F2 panelinin arkasındaki sahnenin ne kadar görüneceğini ayarlar. %0 değerinde panel opaktır.",
 
     "setting.upscaler.label": "Ölçekleme Yöntemi",
     "setting.upscaler.about": "Süper çözünürlük motoru: NVIDIA DLSS, AMD FSR, Intel XeSS veya Kapalı.",

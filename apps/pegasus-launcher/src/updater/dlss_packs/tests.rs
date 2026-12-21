@@ -11,6 +11,8 @@ const TAG: &str = "v3.1.0";
 const SR: &str = "PegasusVI-v3.1.0-optional-dlss-sr-fg.zip";
 const RR: &str = "PegasusVI-v3.1.0-optional-dlss-rr.zip";
 const NR: &str = "PegasusVI-v3.1.0-optional-dlss-nr.zip";
+const FSR: &str = "PegasusVI-v3.1.0-optional-amd-fsr.zip";
+const XESS: &str = "PegasusVI-v3.1.0-optional-intel-xess.zip";
 const CORE: &str = "PegasusVI-v3.1.0-core-win64-portable.zip";
 const README: &str = "bin/dlss/README.txt";
 
@@ -30,7 +32,11 @@ impl Temp {
     }
 
     fn dest(&self) -> PathBuf {
-        self.0.join("bin/dlss")
+        self.dest_dir(PackDir::Dlss)
+    }
+
+    fn dest_dir(&self, dir: PackDir) -> PathBuf {
+        self.0.join("bin").join(dir.subdir())
     }
 
     fn contents(&self) -> Vec<String> {
@@ -86,18 +92,35 @@ fn fake_dll(id: u8) -> Vec<u8> {
 }
 
 fn pack(kind: Pack) -> Vec<u8> {
+    let prefix = format!("bin/{}/", kind.subdir());
+    let readme = format!("{prefix}README.txt");
     let files = kind
         .files()
         .iter()
         .enumerate()
-        .map(|(i, name)| (format!("bin/dlss/{name}"), fake_dll(i as u8)))
+        .map(|(i, name)| (format!("{prefix}{name}"), fake_dll(i as u8)))
         .collect::<Vec<_>>();
-    let mut entries = vec![(README, &b"fixture"[..], false)];
+    let mut entries = vec![(readme.as_str(), &b"fixture"[..], false)];
     entries.extend(
         files
             .iter()
             .map(|(n, bytes)| (n.as_str(), bytes.as_slice(), true)),
     );
+    build_test_zip(&entries)
+}
+
+fn flat_pack(kind: Pack, include_readme: bool) -> Vec<u8> {
+    let files = kind
+        .files()
+        .iter()
+        .enumerate()
+        .map(|(i, &name)| (name, fake_dll((i + 10) as u8)))
+        .collect::<Vec<_>>();
+    let mut entries: Vec<(&str, &[u8], bool)> = Vec::new();
+    if include_readme {
+        entries.push(("README.txt", &b"flat-readme"[..], false));
+    }
+    entries.extend(files.iter().map(|(n, bytes)| (*n, bytes.as_slice(), true)));
     build_test_zip(&entries)
 }
 
@@ -112,26 +135,34 @@ fn release(tag: &str, assets: &[(&str, usize)]) -> String {
 // The fixture transport has no network fallback. Unknown URLs (including any
 // attempt to fetch the portable archive or unrelated release) panic immediately.
 struct Fixture {
+    tag: String,
     api: String,
-    assets: HashMap<&'static str, Vec<u8>>,
+    assets: HashMap<String, Vec<u8>>,
 }
 
 impl Fixture {
-    fn new(mut assets: HashMap<&'static str, Vec<u8>>) -> Self {
+    fn new(assets: HashMap<&'static str, Vec<u8>>) -> Self {
+        let owned = assets.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        Self::for_tag(TAG, owned)
+    }
+
+    fn for_tag(tag: &str, mut assets: HashMap<String, Vec<u8>>) -> Self {
         if !assets.contains_key(SUMS) {
             let sums = assets
                 .iter()
                 .map(|(name, bytes)| format!("{}  {name}\r\n", sha256_bytes(bytes).unwrap()))
                 .collect::<String>();
-            assets.insert(SUMS, sums.into_bytes());
+            assets.insert(SUMS.to_owned(), sums.into_bytes());
         }
+        let core_name = format!("PegasusVI-{tag}-core-win64-portable.zip");
         let mut names = assets
             .iter()
-            .map(|(&name, bytes)| (name, bytes.len()))
+            .map(|(name, bytes)| (name.as_str(), bytes.len()))
             .collect::<Vec<_>>();
-        names.push((CORE, 100));
+        names.push((core_name.as_str(), 100));
         Self {
-            api: format!("[{}]", release(TAG, &names)),
+            tag: tag.to_owned(),
+            api: format!("[{}]", release(tag, &names)),
             assets,
         }
     }
@@ -142,11 +173,29 @@ impl Fixture {
         single: Option<&ReleaseAsset>,
         progress: &mut Progress<'_>,
     ) -> Result<(InstallReport, DownloadApplyResult)> {
+        let selection = match single {
+            Some(asset) => PackSelection::Asset {
+                asset,
+                expected_dest: None,
+            },
+            None => PackSelection::Kinds(&Pack::DLSS),
+        };
+        self.run_selection(root, selection, progress)
+    }
+
+    fn run_selection(
+        &mut self,
+        root: &Temp,
+        selection: PackSelection<'_>,
+        progress: &mut Progress<'_>,
+    ) -> Result<(InstallReport, DownloadApplyResult)> {
         let mut last = 0.0;
         let mut api_called = false;
-        let result = install(
+        let prefix = format!("{}/download/{}/", download_root(), self.tag);
+        let result = install_selected_with_prefetched(
             &root.0,
-            single,
+            None,
+            selection,
             &AtomicBool::new(false),
             &mut |s, f| {
                 assert!((last..=1.0).contains(&f));
@@ -159,9 +208,7 @@ impl Fixture {
                     api_called = true;
                     return Ok(self.api.as_bytes().to_vec());
                 }
-                let name = url
-                    .strip_prefix(&format!("{}/download/{TAG}/", download_root()))
-                    .unwrap();
+                let name = url.strip_prefix(&prefix).unwrap();
                 let data = self.assets.remove(name).expect("unexpected request");
                 assert_eq!(data.len() as u64, limit);
                 cb(limit);
@@ -192,7 +239,9 @@ fn installs_exact_set_in_one_click_and_preserves_unrelated_files() {
         InstallReport {
             sr_fg: true,
             rr: true,
-            nr: true
+            nr: true,
+            amd_fsr: false,
+            intel_xess: false,
         }
     );
     assert!(fx.assets.is_empty());
@@ -297,6 +346,7 @@ fn ambiguous_assets_and_invalid_sizes_fail_before_download() {
         vec![(CORE, 1), (SUMS, 1)],
     ] {
         let mut fx = Fixture {
+            tag: TAG.to_owned(),
             api: format!("[{}]", release(TAG, &entries)),
             assets: HashMap::new(),
         };
@@ -436,8 +486,8 @@ fn cancel_after_staging_preserves_old_files() {
     fs::create_dir(root.dest()).unwrap();
     let path = root.dest().join("nvngx_dlssd.dll");
     fs::write(&path, b"old").unwrap();
-    let mut tx = Transaction::begin(&root.0).unwrap();
-    assert!(Transaction::begin(&root.0).is_err());
+    let mut tx = Transaction::begin(&root.0, PackDir::Dlss).unwrap();
+    assert!(Transaction::begin(&root.0, PackDir::Dlss).is_err());
     tx.stage("nvngx_dlssd.dll", &fake_dll(1)).unwrap();
     assert!(tx.commit(&AtomicBool::new(true)).is_err());
     assert_eq!(fs::read(path).unwrap(), b"old");
@@ -447,12 +497,12 @@ fn cancel_after_staging_preserves_old_files() {
 #[test]
 fn rejects_foreign_destinations_and_unexpected_files() {
     let root = Temp::new();
-    assert!(Transaction::begin(Path::new("relative")).is_err());
-    assert!(Transaction::begin(&root.0.join("bin/..")).is_err());
+    assert!(Transaction::begin(Path::new("relative"), PackDir::Dlss).is_err());
+    assert!(Transaction::begin(&root.0.join("bin/.."), PackDir::Dlss).is_err());
     fs::create_dir(root.dest()).unwrap();
     let unknown = root.dest().join("proxy.dll");
     fs::write(&unknown, b"unexpected").unwrap();
-    assert!(Transaction::begin(&root.0).is_err());
+    assert!(Transaction::begin(&root.0, PackDir::Dlss).is_err());
 }
 
 #[test]
@@ -470,7 +520,7 @@ fn recovers_orphaned_staging_dir_and_restores_missing_dll_from_old_backup() {
     fs::write(staging.join("nvngx_dlssd.dll.old"), b"stale-rr-old").unwrap();
 
     // Begin cleanly recovers backup, strips orphan dir, and allows a fresh transaction.
-    let tx = Transaction::begin(&root.0).unwrap();
+    let tx = Transaction::begin(&root.0, PackDir::Dlss).unwrap();
     drop(tx);
     assert_eq!(
         fs::read(dest.join("nvngx_dlss.dll")).unwrap(),
@@ -573,7 +623,7 @@ fn rejects_hard_linked_dll() {
     let target = root.0.join("other.dat");
     fs::write(&target, b"other").unwrap();
     fs::hard_link(&target, root.dest().join("nvngx_dlss.dll")).unwrap();
-    assert!(Transaction::begin(&root.0).is_err());
+    assert!(Transaction::begin(&root.0, PackDir::Dlss).is_err());
     assert_eq!(fs::read(target).unwrap(), b"other");
 }
 
@@ -584,7 +634,7 @@ fn rejects_reparse_points_in_dest_and_ancestors() {
     let real = root.0.join("actual");
     fs::create_dir(&real).unwrap();
     std::os::windows::fs::symlink_dir(&real, root.dest()).unwrap();
-    let refused = Transaction::begin(&root.0).is_err();
+    let refused = Transaction::begin(&root.0, PackDir::Dlss).is_err();
     fs::remove_dir(root.dest()).unwrap();
     assert!(refused);
     assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
@@ -592,7 +642,7 @@ fn rejects_reparse_points_in_dest_and_ancestors() {
     let alias = root.0.join("alias");
     fs::create_dir(real.join("bin")).unwrap();
     std::os::windows::fs::symlink_dir(&real, &alias).unwrap();
-    let refused = Transaction::begin(&alias).is_err();
+    let refused = Transaction::begin(&alias, PackDir::Dlss).is_err();
     fs::remove_dir(alias).unwrap();
     assert!(refused);
     assert!(!real.join("bin/dlss").exists());
@@ -653,48 +703,303 @@ fn rejects_crc_mismatch_oversized_encrypted_linked_or_inconsistent_entries() {
 }
 
 #[test]
-#[ignore = "requires an explicit read-only offline v3.1.0 release fixture directory"]
-fn offline_v300_acceptance() {
-    let source = PathBuf::from(std::env::var_os("PEGASUS_DLSS_FIXTURE_DIR").unwrap());
+fn installs_amd_fsr_and_intel_xess_prefixed_and_flat_with_fail_closed_security() {
+    let valid = fake_dll(7);
+
+    // 1. Prefixed bin/fsr/ and bin/xess/ install atomically into their exact directories.
     let root = Temp::new();
-    let mut fx = Fixture::new(
-        [SR, RR, NR, SUMS]
-            .map(|name| (name, fs::read(source.join(name)).unwrap()))
-            .into(),
-    );
-    let (report, _) = fx.run(&root, None, &mut |_, _| {}).unwrap();
-    assert_eq!(
-        report,
-        InstallReport {
-            sr_fg: true,
-            rr: true,
-            nr: true
-        }
-    );
-    assert!(fx.assets.is_empty());
+    let mut fx = Fixture::new(HashMap::from([
+        (FSR, pack(Pack::AmdFsr)),
+        (XESS, pack(Pack::IntelXess)),
+    ]));
+    let (rep_fsr, info_fsr) = fx
+        .run_selection(&root, PackSelection::Kinds(&[Pack::AmdFsr]), &mut |_, _| {})
+        .unwrap();
+    assert!(rep_fsr.amd_fsr && !rep_fsr.intel_xess && !rep_fsr.sr_fg);
+    assert_eq!(info_fsr.files_extracted, 3);
+    assert!(fx.assets.contains_key(XESS));
+
+    let mut fx_xess = Fixture::new(HashMap::from([
+        (FSR, pack(Pack::AmdFsr)),
+        (XESS, pack(Pack::IntelXess)),
+    ]));
+    let (rep_xess, info_xess) = fx_xess
+        .run_selection(
+            &root,
+            PackSelection::Kinds(&[Pack::IntelXess]),
+            &mut |_, _| {},
+        )
+        .unwrap();
+    assert!(rep_xess.intel_xess && !rep_xess.amd_fsr);
+    assert!(fx_xess.assets.contains_key(FSR));
+    assert_eq!(info_xess.files_extracted, 3);
     assert_eq!(
         root.contents(),
         [
             "bin",
-            "bin/dlss",
-            "bin/dlss/nvngx_dlss.dll",
-            "bin/dlss/nvngx_dlssd.dll",
-            "bin/dlss/nvngx_dlssg.dll",
-            "bin/dlss/nvngx_dlssnr.dll"
+            "bin/fsr",
+            "bin/fsr/amd_fidelityfx_framegeneration_dx12.dll",
+            "bin/fsr/amd_fidelityfx_loader_dx12.dll",
+            "bin/fsr/amd_fidelityfx_upscaler_dx12.dll",
+            "bin/xess",
+            "bin/xess/libxell.dll",
+            "bin/xess/libxess.dll",
+            "bin/xess/libxess_fg.dll",
         ]
     );
-    for dll in Pack::SrFg
-        .files()
-        .iter()
-        .chain(Pack::Rr.files())
-        .chain(Pack::Nr.files())
-    {
-        let path = root.dest().join(dll);
-        println!(
-            "{dll} {} {}",
-            fs::metadata(&path).unwrap().len(),
-            sha256_file(&path).unwrap()
+
+    // 2. Flat root DLL archives (with and without README.txt) work for FSR and XeSS.
+    for include_readme in [false, true] {
+        let flat_root = Temp::new();
+        let mut flat_fx = Fixture::new(HashMap::from([
+            (FSR, flat_pack(Pack::AmdFsr, include_readme)),
+            (XESS, flat_pack(Pack::IntelXess, include_readme)),
+        ]));
+        let (rep, _) = flat_fx
+            .run_selection(
+                &flat_root,
+                PackSelection::Kinds(&[Pack::AmdFsr, Pack::IntelXess]),
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert!(rep.amd_fsr && rep.intel_xess);
+        assert_eq!(
+            fs::read(
+                flat_root
+                    .dest_dir(PackDir::Fsr)
+                    .join("amd_fidelityfx_loader_dx12.dll")
+            )
+            .unwrap(),
+            fake_dll(10)
+        );
+        assert_eq!(
+            fs::read(flat_root.dest_dir(PackDir::Xess).join("libxell.dll")).unwrap(),
+            fake_dll(10)
         );
     }
-    println!("{report:?}");
+
+    // 3. Tampered SHA-256 on FSR or XeSS leaves destination untouched.
+    let bad_root = Temp::new();
+    let mut bad_fx = Fixture::new(HashMap::from([(FSR, pack(Pack::AmdFsr))]));
+    bad_fx.assets.get_mut(FSR).unwrap()[25] ^= 1;
+    let err = bad_fx
+        .run_selection(
+            &bad_root,
+            PackSelection::Kinds(&[Pack::AmdFsr]),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("SHA-256"));
+    assert_eq!(bad_root.contents(), ["bin"]);
+
+    // 4. Fail-closed path traversal, mixed prefix/flat, wrong directory, and unexpected files.
+    let fsr_files = Pack::AmdFsr.files();
+    for bad_zip in [
+        // Mixed prefixed + flat
+        build_test_zip(&[
+            ("bin/fsr/amd_fidelityfx_loader_dx12.dll", &valid, false),
+            ("amd_fidelityfx_upscaler_dx12.dll", &valid, false),
+            (
+                "bin/fsr/amd_fidelityfx_framegeneration_dx12.dll",
+                &valid,
+                false,
+            ),
+        ]),
+        // Path traversal
+        build_test_zip(&[
+            ("../amd_fidelityfx_loader_dx12.dll", &valid, false),
+            ("bin/fsr/amd_fidelityfx_upscaler_dx12.dll", &valid, false),
+            (
+                "bin/fsr/amd_fidelityfx_framegeneration_dx12.dll",
+                &valid,
+                false,
+            ),
+        ]),
+        // Wrong subdir prefix (bin/xess inside FSR pack)
+        build_test_zip(&[
+            ("bin/xess/amd_fidelityfx_loader_dx12.dll", &valid, false),
+            ("bin/xess/amd_fidelityfx_upscaler_dx12.dll", &valid, false),
+            (
+                "bin/xess/amd_fidelityfx_framegeneration_dx12.dll",
+                &valid,
+                false,
+            ),
+        ]),
+        // Unexpected filename inside bin/fsr
+        build_test_zip(&[
+            ("bin/fsr/amd_fidelityfx_loader_dx12.dll", &valid, false),
+            ("bin/fsr/amd_fidelityfx_upscaler_dx12.dll", &valid, false),
+            ("bin/fsr/evil.dll", &valid, false),
+        ]),
+        // Missing one required DLL
+        build_test_zip(&[
+            ("bin/fsr/amd_fidelityfx_loader_dx12.dll", &valid, false),
+            ("bin/fsr/amd_fidelityfx_upscaler_dx12.dll", &valid, false),
+        ]),
+    ] {
+        assert!(
+            zip_extract::read_upscaler_pack(&bad_zip, b"bin/fsr/", fsr_files, true, |_, _| Ok(()))
+                .is_err()
+        );
+    }
+
+    let xess_files = Pack::IntelXess.files();
+    for bad_zip in [
+        build_test_zip(&[
+            ("bin/xess/../pegasus.exe", &valid, false),
+            ("bin/xess/libxess.dll", &valid, false),
+            ("bin/xess/libxess_fg.dll", &valid, false),
+        ]),
+        build_test_zip(&[
+            ("bin/xess/libxell.dll", &valid, false),
+            ("libxess.dll", &valid, false),
+            ("bin/xess/libxess_fg.dll", &valid, false),
+        ]),
+        build_test_zip(&[
+            ("bin/xess/libxell.dll", &valid, false),
+            ("bin/xess/libxess.dll", &valid, false),
+            ("bin/xess/libxess_fg.dll", b"not-a-pe-dll", false),
+        ]),
+    ] {
+        assert!(
+            zip_extract::read_upscaler_pack(
+                &bad_zip,
+                b"bin/xess/",
+                xess_files,
+                true,
+                |_, _| Ok(())
+            )
+            .is_err()
+        );
+    }
+
+    // 5. Rejects mismatched destination subdir (e.g. FSR asset targeted at bin/dlss).
+    let mismatch_root = Temp::new();
+    let mut mismatch_fx = Fixture::new(HashMap::from([(FSR, pack(Pack::AmdFsr))]));
+    let parsed = parse_forgejo_releases(&mismatch_fx.api).unwrap();
+    let fsr_asset = parsed[0].fsr_pack_asset().unwrap();
+    let wrong_dest = mismatch_root.dest_dir(PackDir::Dlss);
+    assert!(
+        mismatch_fx
+            .run_selection(
+                &mismatch_root,
+                PackSelection::Asset {
+                    asset: fsr_asset,
+                    expected_dest: Some(&wrong_dest),
+                },
+                &mut |_, _| {},
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn recovers_interrupted_fsr_and_xess_transactions_atomically() {
+    for (dir, dll_a, dll_b, dll_c) in [
+        (
+            PackDir::Fsr,
+            "amd_fidelityfx_loader_dx12.dll",
+            "amd_fidelityfx_upscaler_dx12.dll",
+            "amd_fidelityfx_framegeneration_dx12.dll",
+        ),
+        (
+            PackDir::Xess,
+            "libxell.dll",
+            "libxess.dll",
+            "libxess_fg.dll",
+        ),
+    ] {
+        let root = Temp::new();
+        let dest = root.dest_dir(dir);
+        let staging = dest.join(".pegasus-install");
+        fs::create_dir_all(&staging).unwrap();
+        // Simulate crash mid-publish: dll_a missing live with .old backup; dll_b staged; .download.part left over.
+        fs::write(staging.join(format!("{dll_a}.old")), b"recovered-a").unwrap();
+        fs::write(staging.join(dll_b), b"partial-b").unwrap();
+        fs::write(staging.join(".download.part"), b"partial-zip").unwrap();
+        fs::write(dest.join(dll_c), b"live-c").unwrap();
+        fs::write(staging.join(format!("{dll_c}.old")), b"stale-c-old").unwrap();
+
+        let mut tx = Transaction::begin(&root.0, dir).unwrap();
+        // Confirm orphan backup was restored and staging was recreated cleanly.
+        assert_eq!(fs::read(dest.join(dll_a)).unwrap(), b"recovered-a");
+        assert_eq!(fs::read(dest.join(dll_c)).unwrap(), b"live-c");
+        assert!(!dest.join(dll_b).exists());
+
+        // Cancel during commit preserves existing live files and rolls back staged entries.
+        tx.stage(dll_a, &fake_dll(5)).unwrap();
+        assert!(tx.commit(&AtomicBool::new(true)).is_err());
+        assert_eq!(fs::read(dest.join(dll_a)).unwrap(), b"recovered-a");
+        assert!(!staging.exists());
+
+        // Rejects foreign DLL placed inside bin/fsr or bin/xess.
+        fs::write(dest.join("nvngx_dlss.dll"), b"wrong-vendor").unwrap();
+        assert!(Transaction::begin(&root.0, dir).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires an explicit read-only offline release fixture directory (v3.0.1 or v3.1.0+)"]
+fn offline_v300_acceptance() {
+    let source = PathBuf::from(std::env::var_os("PEGASUS_DLSS_FIXTURE_DIR").unwrap());
+    let sums_bytes = fs::read(source.join(SUMS)).unwrap();
+    let sums_text = std::str::from_utf8(&sums_bytes).unwrap();
+    // Detect release tag dynamically from SHA256SUMS.txt (supports v3.0.1 and v3.1.0+).
+    let tag = sums_text
+        .lines()
+        .filter_map(|line| line.split_once("  ").map(|(_, name)| name.trim()))
+        .find_map(|name| {
+            let rest = name.strip_prefix("PegasusVI-")?;
+            let end = rest.find('-')?;
+            Some(rest[..end].to_owned())
+        })
+        .expect("could not detect PegasusVI release tag from SHA256SUMS.txt");
+
+    let mut asset_map: HashMap<String, Vec<u8>> = HashMap::from([(SUMS.to_owned(), sums_bytes)]);
+    let mut expected_packs = Vec::new();
+    for kind in Pack::ALL {
+        let candidate = match kind {
+            Pack::SrFg => format!("PegasusVI-{tag}-optional-dlss-sr-fg.zip"),
+            Pack::Rr => format!("PegasusVI-{tag}-optional-dlss-rr.zip"),
+            Pack::Nr => format!("PegasusVI-{tag}-optional-dlss-nr.zip"),
+            Pack::AmdFsr => format!("PegasusVI-{tag}-optional-amd-fsr.zip"),
+            Pack::IntelXess => format!("PegasusVI-{tag}-optional-intel-xess.zip"),
+        };
+        let path = source.join(&candidate);
+        if path.is_file() {
+            asset_map.insert(candidate, fs::read(&path).unwrap());
+            expected_packs.push(kind);
+        }
+    }
+    assert!(
+        expected_packs.len() >= 3,
+        "expected at least 3 optional packs in {}",
+        source.display()
+    );
+
+    let root = Temp::new();
+    let mut fx = Fixture::for_tag(&tag, asset_map);
+    let (report, _) = fx
+        .run_selection(&root, PackSelection::Kinds(&Pack::ALL), &mut |_, _| {})
+        .unwrap();
+    assert_eq!(report.sr_fg, expected_packs.contains(&Pack::SrFg));
+    assert_eq!(report.rr, expected_packs.contains(&Pack::Rr));
+    assert_eq!(report.nr, expected_packs.contains(&Pack::Nr));
+    assert_eq!(report.amd_fsr, expected_packs.contains(&Pack::AmdFsr));
+    assert_eq!(report.intel_xess, expected_packs.contains(&Pack::IntelXess));
+    assert!(fx.assets.is_empty());
+
+    for kind in &expected_packs {
+        for dll in kind.files() {
+            let path = root.dest_dir(kind.dir()).join(dll);
+            assert!(path.is_file(), "missing extracted {}", path.display());
+            println!(
+                "bin/{}/{dll} {} {}",
+                kind.subdir(),
+                fs::metadata(&path).unwrap().len(),
+                sha256_file(&path).unwrap()
+            );
+        }
+    }
+    println!("{tag}: {report:?}");
 }

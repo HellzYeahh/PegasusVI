@@ -347,6 +347,9 @@ impl HostList {
         if !anything {
             return (false, false);
         }
+        // Check once per list whether `CARD_PLAN` has any entries so thousands of `Step::Refresh`,
+        // `UploadFill`, and `TitleCopy` steps avoid per-step TLS HashMap lookups when empty.
+        let has_card_plan = CARD_PLAN.with(|plan| !plan.borrow().is_empty());
         // The step lock stays held across every step.
         let queued = self.deferred();
         for step in queued.copies.iter() {
@@ -355,13 +358,13 @@ impl HostList {
             let micros = || timer.map_or(0, |at| at.elapsed().as_micros() as u64);
             let cpu_bytes = match step {
                 &Step::TitleCopy(into, from, bytes, kind) => {
-                    self.title_copy(step, into, from, bytes, kind, batch)
+                    self.title_copy(step, into, from, bytes, kind, batch, has_card_plan)
                 }
                 &Step::UploadFill(into, from, bytes, kind) => {
-                    self.upload_fill(step, into, from, bytes, kind, batch)
+                    self.upload_fill(step, into, from, bytes, kind, batch, has_card_plan)
                 }
                 Step::Refresh(copy, address, bytes, ask) => {
-                    self.refresh_step(step, copy, *address, *bytes, *ask, batch);
+                    self.refresh_step(step, copy, *address, *bytes, *ask, batch, has_card_plan);
                     None
                 }
                 Step::Exact(copy, address, bytes, ask) => {
@@ -424,6 +427,7 @@ impl HostList {
     /// A title buffer copy. Moved to the card behind the flights when the
     /// plan says so (`copies_on_card`), else done now through the kernel after
     /// the gathered refreshes. The bytes copied on the CPU, if it was.
+    #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "diagnostics"), expect(unused_variables))]
     fn title_copy(
         &self,
@@ -433,15 +437,20 @@ impl HostList {
         len: usize,
         kind: StepSource,
         refreshes: &mut Batch,
+        has_card_plan: bool,
     ) -> Option<usize> {
         #[cfg(feature = "diagnostics")]
         count_copy(len);
-        let on_card = plan_for(step, |planned| match planned {
-            Some(Planned::Copy(origin, target, _, _, others)) => {
-                Some((origin.clone(), target.clone(), others.clone()))
-            }
-            _ => None,
-        });
+        let on_card = if has_card_plan {
+            plan_for(step, |planned| match planned {
+                Some(Planned::Copy(origin, target, _, _, others)) => {
+                    Some((origin.clone(), target.clone(), others.clone()))
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         if let Some((origin, target, others)) = on_card {
             self.copy_on_card(&origin, &target, into, from, len, refreshes);
             bump(&CARD_ORDER[0], 1);
@@ -479,6 +488,7 @@ impl HostList {
     /// card in the list's prelude when the plan says so (`fills_on_card`),
     /// after the copy's title bytes go up; else copied now. The bytes
     /// copied on the CPU, if it was.
+    #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "diagnostics"), expect(unused_variables))]
     fn upload_fill(
         &self,
@@ -488,15 +498,20 @@ impl HostList {
         len: usize,
         kind: StepSource,
         refreshes: &mut Batch,
+        has_card_plan: bool,
     ) -> Option<usize> {
         #[cfg(feature = "diagnostics")]
         count_copy(len);
-        let on_card = plan_for(step, |planned| match planned {
-            Some(Planned::Fill(copy, chunk, offset, from, ..)) => {
-                Some((copy.clone(), chunk.clone(), *offset, *from))
-            }
-            _ => None,
-        });
+        let on_card = if has_card_plan {
+            plan_for(step, |planned| match planned {
+                Some(Planned::Fill(copy, chunk, offset, from, ..)) => {
+                    Some((copy.clone(), chunk.clone(), *offset, *from))
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         if let Some((copy, chunk, offset, at)) = on_card {
             // The title's bytes there go up first (the refresh leaves what
             // shaders are writing alone), ahead of the lists.
@@ -523,6 +538,7 @@ impl HostList {
     /// other copies' shader writes copied into it on the card
     /// (`refreshes_on_card`), those bytes are first closed to this copy's
     /// refreshes until the flight lands, and the card copies are queued.
+    #[allow(clippy::too_many_arguments)]
     fn refresh_step(
         &self,
         step: &Step,
@@ -531,40 +547,43 @@ impl HostList {
         bytes: usize,
         asked: Ask,
         refreshes: &mut Batch,
+        has_card_plan: bool,
     ) {
         #[cfg(feature = "diagnostics")]
         count_refresh(bytes);
-        plan_for(step, |planned| {
-            let Some(Planned::Refresh(pieces)) = planned else {
-                return;
-            };
-            for (writer, low, high) in pieces {
-                let (Some(from), Some(to)) =
-                    (writer.offset_in(*low as u64), copy.offset_in(*low as u64))
-                else {
-                    continue;
+        if has_card_plan {
+            plan_for(step, |planned| {
+                let Some(Planned::Refresh(pieces)) = planned else {
+                    return;
                 };
-                let piece = high - low;
-                {
-                    let _phase = phase(SubmitPhase::Declaring);
-                    copy.closing(*low, piece);
+                for (writer, low, high) in pieces {
+                    let (Some(from), Some(to)) =
+                        (writer.offset_in(*low as u64), copy.offset_in(*low as u64))
+                    else {
+                        continue;
+                    };
+                    let piece = high - low;
+                    {
+                        let _phase = phase(SubmitPhase::Declaring);
+                        copy.closing(*low, piece);
+                    }
+                    locked(&self.card_closed).push((copy.clone(), *low, piece, writer.clone()));
+                    let queued = CardCopy {
+                        src: writer.clone(),
+                        from,
+                        dst: copy.clone(),
+                        to,
+                        len: piece as u64,
+                    };
+                    CARD_COPIES.with(|copies| copies.borrow_mut().push(queued));
+                    bump(&CARD_ORDER[4], piece as u64);
                 }
-                locked(&self.card_closed).push((copy.clone(), *low, piece, writer.clone()));
-                let queued = CardCopy {
-                    src: writer.clone(),
-                    from,
-                    dst: copy.clone(),
-                    to,
-                    len: piece as u64,
-                };
-                CARD_COPIES.with(|copies| copies.borrow_mut().push(queued));
-                bump(&CARD_ORDER[4], piece as u64);
-            }
-            bump(&CARD_ORDER[3], 1);
-            if !copy.carded() {
-                bump(&CARD_ORDER[9], 1);
-            }
-        });
+                bump(&CARD_ORDER[3], 1);
+                if !copy.carded() {
+                    bump(&CARD_ORDER[9], 1);
+                }
+            });
+        }
         refreshes.add(copy, address, bytes, asked);
     }
 }

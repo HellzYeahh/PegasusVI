@@ -259,6 +259,7 @@ impl HostList {
     /// ([`HostList::budget_back_at_close`]).
     fn record_budget_zeroing(&self, card: &ID3D12Resource) {
         self.materialize_stream();
+        self.invalidate_native_global_barrier();
         let writer = &self.list_v7;
         // SAFETY: the buffer is alive.
         let base = unsafe { card.GetGPUVirtualAddress() };

@@ -31,6 +31,18 @@ pub(crate) fn dispatched() -> u64 {
     TOTALS.dispatches.load(Relaxed)
 }
 
+/// Attributes `draws` and `dispatches` from one submitted `HostList` into the shared frame-ordered
+/// totals inside `Host::gather()` (eliminating async worker record-ahead sawtooth attribution).
+#[inline]
+pub(crate) fn record_submitted_counts(draws: u64, dispatches: u64) {
+    if draws != 0 {
+        TOTALS.draws.fetch_add(draws, Relaxed);
+    }
+    if dispatches != 0 {
+        TOTALS.dispatches.fetch_add(dispatches, Relaxed);
+    }
+}
+
 /// Commands not run since the last call; starts the next count at zero.
 pub(crate) fn take_dropped() -> u64 {
     TOTALS.not_run.swap(0, Relaxed)
@@ -57,28 +69,41 @@ pub(super) struct ListCounts {
 }
 
 impl ListCounts {
-    /// Adds the counts to the totals and starts again from zero. A count
-    /// of zero costs no atomic operation.
+    /// Transfers draw/dispatch counts onto `host` so they are attributed strictly when `host` is
+    /// submitted in frame order (`Host::gather`), while flushing `constants_in_place` immediately.
+    #[inline]
+    pub(super) fn transfer_to_host(&mut self, host: &crate::host::HostList) {
+        let draws = std::mem::take(&mut self.draws);
+        let dispatches = std::mem::take(&mut self.dispatches);
+        host.add_recorded_counts(draws, dispatches);
+        let in_place = std::mem::take(&mut self.constants_in_place);
+        if in_place != 0 {
+            crate::host::CONSTANTS_IN_PLACE.fetch_add(in_place, Relaxed);
+        }
+    }
+
+    /// Flushes non-draw recording counters and clears any unsubmitted draw/dispatch counts
+    /// (called on `TitleList::reset()` / `Drop` after `close()` already transferred submitted
+    /// counts onto `HostList`, so aborted/unsubmitted lists never skew submitted frame totals).
     #[inline]
     pub(super) fn flush(&mut self) {
-        let pending = [
-            (&TOTALS.draws, std::mem::take(&mut self.draws)),
-            (&TOTALS.dispatches, std::mem::take(&mut self.dispatches)),
-            (
-                &crate::host::CONSTANTS_IN_PLACE,
-                std::mem::take(&mut self.constants_in_place),
-            ),
-        ];
-        for (total, add) in pending {
-            if add != 0 {
-                total.fetch_add(add, Relaxed);
-            }
+        self.draws = 0;
+        self.dispatches = 0;
+        let in_place = std::mem::take(&mut self.constants_in_place);
+        if in_place != 0 {
+            crate::host::CONSTANTS_IN_PLACE.fetch_add(in_place, Relaxed);
         }
     }
 }
 
 impl super::State {
-    /// Adds this list's counts to the totals now.
+    /// Transfers this list's draw/dispatch counts onto `host` for frame-ordered submit attribution.
+    #[inline]
+    pub(crate) fn transfer_counts_to_host(&mut self, host: &crate::host::HostList) {
+        self.counts.transfer_to_host(host);
+    }
+
+    /// Flushes non-draw counters and clears any unsubmitted counts on reset/drop.
     #[inline]
     pub(crate) fn flush_counts(&mut self) {
         self.counts.flush();
@@ -170,4 +195,33 @@ pub(crate) fn window_report(frame_count: f64) {
         views as f64 / frame_count,
         bytes as f64 / 1e6 / frame_count,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListCounts, dispatched, drawn, record_submitted_counts};
+
+    #[test]
+    fn unsubmitted_worker_list_counts_do_not_bleed_into_frame_totals() {
+        let draws_before = drawn();
+        let dispatches_before = dispatched();
+
+        // Worker closes/resets a list without submitting -> `flush()` drops unsubmitted counts
+        // so Frame N's draw attribution is never polluted by unsubmitted or aborted work.
+        let mut unsubmitted = ListCounts {
+            draws: 8_400,
+            dispatches: 120,
+            constants_in_place: 0,
+        };
+        unsubmitted.flush();
+        assert_eq!(unsubmitted.draws, 0);
+        assert_eq!(unsubmitted.dispatches, 0);
+        assert_eq!(drawn(), draws_before);
+        assert_eq!(dispatched(), dispatches_before);
+
+        // Submitting in `Host::gather()` attributes exact draws & dispatches once.
+        record_submitted_counts(9_123, 456);
+        assert_eq!(drawn(), draws_before + 9_123);
+        assert_eq!(dispatched(), dispatches_before + 456);
+    }
 }

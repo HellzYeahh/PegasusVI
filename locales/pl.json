@@ -260,6 +260,8 @@
     "setting.overlay_style.about": "Zakres informacji panelu F2 (Shift+F2 przełącza układ w grze).",
     "setting.menu_transparency.label": "Przezroczystość menu",
     "setting.menu_transparency.about": "Określa, jak dużo świata gry widać przez menu. Przy 0% panele są nieprzezroczyste.",
+    "setting.hud_transparency.label": "Przezroczystość nakładki",
+    "setting.hud_transparency.about": "Określa, jak dużo świata gry widać przez panel F2. Przy 0% nakładka jest nieprzezroczysta.",
 
     "setting.upscaler.label": "Metoda skalowania",
     "setting.upscaler.about": "Silnik super-rozdzielczości: NVIDIA DLSS, AMD FSR, Intel XeSS lub Wyłączone.",

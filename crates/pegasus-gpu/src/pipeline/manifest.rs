@@ -39,7 +39,7 @@ const ENTRY_BYTES: usize = 32;
 /// Our environment variables, named after their `PEGASUS_` prefix, that
 /// change only scheduling, logging or the interface: never translated DXIL,
 /// root signatures or cached pipeline blob names.
-const RUNTIME_ONLY_KNOBS: [&str; 73] = [
+const RUNTIME_ONLY_KNOBS: [&str; 76] = [
     "PRELOAD",
     "KEEP_GRAPHICS_PIPELINES",
     "KEEP_DRAWN_PIPELINES",
@@ -113,6 +113,9 @@ const RUNTIME_ONLY_KNOBS: [&str; 73] = [
     "BAR_UPLOAD",
     "RAGE_HOOKS",
     "CHRONOS",
+    "EARLY_KICK",
+    "FAST_INDIRECT",
+    "PRUNE_REDUNDANT_BARRIERS",
 ];
 
 /// Families of such variables, by what follows `PEGASUS_`.
@@ -1129,5 +1132,23 @@ mod tests {
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         );
         assert_eq!(base_env, with_sim);
+    }
+
+    #[test]
+    fn pass22_runtime_knobs_never_invalidate_manifest() {
+        for var in [
+            "PEGASUS_EARLY_KICK",
+            "PEGASUS_FAST_INDIRECT",
+            "PEGASUS_PRUNE_REDUNDANT_BARRIERS",
+        ] {
+            assert!(
+                runtime_only(var),
+                "{var} must be classified as runtime_only"
+            );
+            assert!(
+                !env_key_affects_pso_blobs(OsStr::new(var)),
+                "{var} must never invalidate PEGMAN02"
+            );
+        }
     }
 }

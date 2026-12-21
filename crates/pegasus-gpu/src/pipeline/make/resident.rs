@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 const STARTUP_WARNING: u64 = 64 << 30;
 /// Headroom under which a running resident session warns.
 const RUNNING_WARNING: u64 = 8 << 30;
-/// Headroom under which drawn-pipeline and quad-variant retention pauses.
-pub(super) const DRAWN_FLOOR: u64 = 4 << 30;
+/// Headroom under which drawn-pipeline and quad-variant retention pauses (`1 GiB` minimum).
+pub(super) const DRAWN_FLOOR: u64 = 1 << 30;
 /// Kept pipelines between two looks at the commit headroom.
 pub(super) const LOOK_EVERY: u64 = 64;
 const LOOK_PERIOD: Duration = Duration::from_secs(30);
@@ -104,7 +104,7 @@ impl Commit {
 }
 
 /// Proportional commit floor for drawn-pipeline retention aligned with the unified
-/// `resident::commit_downgrade_floor`: `4 GiB` on 16 GB RAM, `4.5 GiB` on 24 GB, `6 GiB` on 32+ GB.
+/// `resident::commit_downgrade_floor`: `1 GiB` on 16–32 GB RAM, `1.25 GiB` on 48–64+ GB.
 pub(super) fn drawn_floor_for(total_phys_bytes: Option<u64>) -> u64 {
     let dynamic = total_phys_bytes.map_or(DRAWN_FLOOR, crate::resident::commit_downgrade_floor);
     dynamic.max(DRAWN_FLOOR)

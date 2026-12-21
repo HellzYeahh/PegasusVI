@@ -61,6 +61,11 @@ pub(crate) struct HostList {
     /// holding one again takes no lock. Written and emptied only with
     /// `deferred` locked: a copy found here is held.
     pub(super) held_lately: [AtomicUsize; HELD_LATELY],
+    /// Direct-mapped lock-free cache of COM object raw pointers already kept in
+    /// `Deferred::kept_ids` / `Deferred::objects` since the last reset (0 = empty).
+    /// Written and cleared strictly under `deferred` lock so hits guarantee liveness
+    /// with zero mutex contention on repeat `ExecuteIndirect` / bind calls.
+    pub(super) kept_lately: [AtomicUsize; HELD_LATELY],
     /// Chunks of upload memory the list's draws fill (expanded vertices and
     /// the like), kept for the next recording.
     pub(super) scratch: Mutex<Scratch>,
@@ -93,6 +98,13 @@ pub(crate) struct HostList {
     /// submission must not leave such a list out
     /// (`HostList::skippable_after_steps`).
     pub(super) has_barrier: AtomicBool,
+    /// Lock-free tracker of the most recent eligible native `GlobalBarrier` emitted directly
+    /// onto `list_v7` with ZERO intervening native commands (`PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`).
+    /// Immediately cleared by `d3d_list()`, `d3d_list_v7()`, `record_budget_zeroing()`,
+    /// `materialize_into()`, and `forget_recording()`.
+    pub(super) native_global_active: AtomicBool,
+    pub(super) native_global_syncs: AtomicU64,
+    pub(super) native_global_accesses: AtomicU64,
     /// The list belongs to a title command list (`crate::list`). The
     /// layer's own lists (`present`, `rt`, `capture`, `passrec`) record
     /// straight into the command list, with nothing deferred.
@@ -200,6 +212,11 @@ pub(crate) struct HostList {
     /// Monotonic counter bumped whenever a non-draw command (`host_list` / barrier / copy /
     /// clear / query / RT hook) executes on this list, invalidating speculative `LastIndirectMeta`.
     pub(crate) indirect_fence_epoch: AtomicU64,
+    /// Draws and compute dispatches recorded into this host list, transferred at `TitleList::close`
+    /// or split and consumed once in frame order during `Host::gather()` so async worker
+    /// pre-recording of Frame N+1 never skews Frame N's per-frame draw count.
+    pub(super) recorded_draws: AtomicU64,
+    pub(super) recorded_dispatches: AtomicU64,
     /// Clean-room Strike 7B hardware async-compute RT recording and hazard tracking.
     pub(crate) async_rt: crate::pegasus_async::ListAsyncRt,
     /// With `PEGASUS_GPU_TIMING`: a timestamp before each noted command

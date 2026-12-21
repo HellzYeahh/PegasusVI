@@ -175,7 +175,9 @@ pub(super) fn generate_default_ini() -> String {
         out.push('\n');
         let heading = match tab {
             TabPage::Display => "; Display, resolution, upscaling, frame generation, and pacing.\n",
-            TabPage::Overlay => "; Performance HUD (F2), menu transparency and display language.\n",
+            TabPage::Overlay => {
+                "; Performance HUD (F2), overlay transparency, and display language.\n"
+            }
             TabPage::Graphics => "; Core visual quality settings (low, medium, high, ultra).\n",
             TabPage::Advanced => "; Fine-grained engine, ray-tracing, shadow, and LOD tunables.\n",
         };
@@ -194,7 +196,11 @@ pub(super) fn generate_default_ini() -> String {
             } else {
                 let _ = writeln!(out, "; Values: {allowed}. {timing}");
             }
-            let seed = if spec.target == pegasus_game::settings::Target::MenuTransparency {
+            let seed = if matches!(
+                spec.target,
+                pegasus_game::settings::Target::MenuTransparency
+                    | pegasus_game::settings::Target::HudTransparency
+            ) {
                 "0"
             } else {
                 "default"
@@ -279,5 +285,25 @@ mod ini_file_tests {
         let doc = IniDoc::from_str("[display]\ngood = 1\nbroken_line\n# comment\n[unclosed\n");
         let bad: Vec<usize> = doc.invalid_lines().collect();
         assert_eq!(bad, vec![3, 5]);
+    }
+
+    #[test]
+    fn default_ini_seeds_hud_transparency_under_menu_transparency() {
+        let generated = super::generate_default_ini();
+        let menu_pos = generated
+            .find("menu_transparency = 0\n")
+            .expect("menu_transparency seeded");
+        let hud_pos = generated
+            .find("hud_transparency = 0\n")
+            .expect("hud_transparency seeded");
+        let lang_pos = generated
+            .find("language = default\n")
+            .expect("language seeded");
+        assert!(menu_pos < hud_pos && hud_pos < lang_pos);
+
+        let mut doc = IniDoc::from_str("[overlay]\n; keep\nmenu_transparency = 30\n");
+        doc.upsert("hud_transparency", "50", TabPage::Overlay);
+        let serialized = doc.to_ini_string();
+        assert!(serialized.contains("; keep\nmenu_transparency = 30\nhud_transparency = 50\n"));
     }
 }

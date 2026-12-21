@@ -31,6 +31,8 @@ use crate::mega_indirect::{
     MegaSourceMode, SmallVbViews,
 };
 use crate::object::This;
+#[cfg(test)]
+use crate::pipeline::host::classify_stage_fg_hazards;
 use crate::pipeline::host::{HostPipeline, PromotedTablePlan, Stage};
 use crate::shadow::{self, Shadow};
 use crate::{cardzones, rt};
@@ -475,52 +477,6 @@ fn resolve_fg_view(
     }
 }
 
-/// Pure per-stage Phase 3 DAG hazard classification separating true opaque writes
-/// (`SLOT_MEMORY` write-by-address, `ResourceHeap` dynamic UAV writes, unresolved/override writes)
-/// from statically-enumerated UAV writes and pure read-only `SLOT_STRIDES` (`t255`) SRV reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StageFgHazardClass {
-    hard_opaque_write: bool,
-    dag_opaque_write: bool,
-    has_writes: bool,
-    reads_opaque: bool,
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn classify_stage_fg_hazards(
-    reads_memory: bool,
-    traces_structures: bool,
-    walks_by_sites: bool,
-    heap_holds_structures: bool,
-    uses_slot_strides: bool,
-    writes_buffers: bool,
-    writes_by_address: bool,
-    writes_images: bool,
-    writes_resource_heap: bool,
-    from_override: bool,
-    has_enumerated_uav: bool,
-) -> StageFgHazardClass {
-    let has_writes = writes_buffers || writes_images;
-    let raw_addr_write = reads_memory && writes_buffers && writes_by_address;
-    let heap_pick_write = writes_resource_heap && has_writes;
-    let hard_opaque_write = raw_addr_write || heap_pick_write;
-    let unresolved_write = has_writes && (from_override || !has_enumerated_uav);
-    let dag_opaque_write = hard_opaque_write || unresolved_write;
-    let reads_opaque = reads_memory
-        || traces_structures
-        || walks_by_sites
-        || heap_holds_structures
-        || uses_slot_strides
-        || from_override;
-    StageFgHazardClass {
-        hard_opaque_write,
-        dag_opaque_write,
-        has_writes,
-        reads_opaque,
-    }
-}
-
 /// Records Phase 3/3C `OpaqueWriteFence`, opaque-read, semantic `FgPassTag`, and (for compute
 /// dispatches when `PEGASUS_FG_DAG_WAVE_PACK` is ON) exact alias-sound per-dispatch SRV/UAV/CBV
 /// resource accesses onto `list`'s captured `CmdStream`.
@@ -536,48 +492,35 @@ fn note_framegraph_bind(
         return;
     }
 
-    // Graphics draws and `PEGASUS_FG_DAG_WAVE_PACK=0`: exact zero-overhead Phase 3 fast path
-    // with zero stack scratch and zero descriptor-table touches inside `State::bind`.
-    let mut tag = pegasus_framegraph::tags::FgPassTag::Unknown;
-    let mut hard_opaque_write = false;
-    let mut dag_opaque_write = false;
-    let mut has_writes = false;
-    let mut reads_opaque = false;
-    for stage in &pipeline.stages {
-        let code = stage.translated();
-        if tag == pegasus_framegraph::tags::FgPassTag::Unknown {
-            tag = pegasus_framegraph::tags::classify_shader_hash(&stage.shader.hash);
+    if crate::perf_flags::opt_fast_indirect() {
+        let key = (list.id(), pipeline.pso.as_raw() as usize);
+        if compute && state.last_fg_compute_bind == key {
+            return;
         }
-        let has_enumerated_uav = !stage.root_uavs.is_empty()
-            || stage
-                .bind_plan
-                .table_entries
-                .iter()
-                .any(|u| u.kind == ResourceType::Uav);
-        let cls = classify_stage_fg_hazards(
-            stage.bind_plan.reads_memory,
-            stage.bind_plan.traces_structures,
-            stage.walks_by_sites,
-            stage.heap_holds_structures,
-            code.host.root_srvs.contains(&emit::SLOT_STRIDES),
-            code.writes,
-            code.writes_by_address,
-            code.writes_images,
-            code.host.writes_resource_heap,
-            code.from_override,
-            has_enumerated_uav,
+        let haz = pipeline.fg_static_hazards;
+        list.coalesce.note_fg_bind_with_accesses(
+            haz.tag,
+            haz.hard_opaque_write,
+            haz.dag_opaque_write,
+            haz.has_writes,
+            haz.reads_opaque,
+            false,
+            &[],
         );
-        hard_opaque_write |= cls.hard_opaque_write;
-        dag_opaque_write |= cls.dag_opaque_write;
-        has_writes |= cls.has_writes;
-        reads_opaque |= cls.reads_opaque;
+        if compute {
+            state.last_fg_compute_bind = key;
+        }
+        return;
     }
+
+    // Legacy fallback when `PEGASUS_FAST_INDIRECT=0`.
+    let haz = crate::pipeline::host::FgPipelineStaticHazards::from_stages(&pipeline.stages);
     list.coalesce.note_fg_bind_with_accesses(
-        tag,
-        hard_opaque_write,
-        dag_opaque_write,
-        has_writes,
-        reads_opaque,
+        haz.tag,
+        haz.hard_opaque_write,
+        haz.dag_opaque_write,
+        haz.has_writes,
+        haz.reads_opaque,
         false,
         &[],
     );
@@ -598,50 +541,23 @@ fn note_framegraph_bind_wave_pack(state: &mut State, list: &HostList, pipeline: 
             const { std::cell::RefCell::new([FgResAccess::buffer(0, false, 0, 0); MAX_FG_NODE_ACCESSES]) };
     }
 
-    let mut tag = pegasus_framegraph::tags::FgPassTag::Unknown;
-    let mut hard_opaque_write = false;
-    let mut dag_opaque_write = false;
-    let mut reads_opaque = false;
-    let mut accesses_complete = true;
-    let mut any_stage_writes = false;
-
-    // Fast zero-touch pre-scan: most GTA VI compute shaders fail closed via raw memory reads,
-    // RTAS tracing, bindless site walks, or hand-authored overrides — bail out before touching
-    // view heaps, fed-heap bounds, or scratch storage.
-    for stage in &pipeline.stages {
-        let code = stage.translated();
-        if tag == pegasus_framegraph::tags::FgPassTag::Unknown {
-            tag = pegasus_framegraph::tags::classify_shader_hash(&stage.shader.hash);
-        }
-        let has_enumerated_uav = !stage.root_uavs.is_empty()
-            || stage
-                .bind_plan
-                .table_entries
-                .iter()
-                .any(|u| u.kind == ResourceType::Uav);
-        let cls = classify_stage_fg_hazards(
-            stage.bind_plan.reads_memory,
-            stage.bind_plan.traces_structures,
-            stage.walks_by_sites,
-            stage.heap_holds_structures,
-            code.host.root_srvs.contains(&emit::SLOT_STRIDES),
-            code.writes,
-            code.writes_by_address,
-            code.writes_images,
-            code.host.writes_resource_heap,
-            code.from_override,
-            has_enumerated_uav,
-        );
-        any_stage_writes |= cls.has_writes;
-        hard_opaque_write |= cls.hard_opaque_write;
-        dag_opaque_write |= cls.dag_opaque_write;
-        reads_opaque |= cls.reads_opaque;
-        if cls.dag_opaque_write || cls.reads_opaque {
-            accesses_complete = false;
-        }
-    }
+    let haz = if crate::perf_flags::opt_fast_indirect() {
+        pipeline.fg_static_hazards
+    } else {
+        crate::pipeline::host::FgPipelineStaticHazards::from_stages(&pipeline.stages)
+    };
+    let tag = haz.tag;
+    let hard_opaque_write = haz.hard_opaque_write;
+    let mut dag_opaque_write = haz.dag_opaque_write;
+    let mut reads_opaque = haz.reads_opaque;
+    let mut accesses_complete = !(dag_opaque_write || reads_opaque);
+    let any_stage_writes = haz.has_writes;
 
     if !accesses_complete {
+        let key = (list.id(), pipeline.pso.as_raw() as usize);
+        if crate::perf_flags::opt_fast_indirect() && state.last_fg_compute_bind == key {
+            return;
+        }
         list.coalesce.note_fg_bind_with_accesses(
             tag,
             hard_opaque_write,
@@ -651,8 +567,10 @@ fn note_framegraph_bind_wave_pack(state: &mut State, list: &HostList, pipeline: 
             false,
             &[],
         );
+        state.last_fg_compute_bind = key;
         return;
     }
+    state.last_fg_compute_bind = (0, 0);
 
     let State {
         heaps,
@@ -1206,7 +1124,11 @@ impl State {
         if CAST_USE.with_borrow(|cast| cast.read_and_written) {
             crate::formatviews::both_ways(&pipeline.name);
         }
-        if (pegasus_framegraph::dag_enabled() || pegasus_framegraph::auto_async_enabled())
+        // Graphics draws never read `CmdStream::fg_*` metadata, and `is_auto_async_compute_eligible`
+        // already excludes any stream containing graphics commands (`has_graphics`). Under
+        // `PEGASUS_FAST_INDIRECT=1`, skip the per-draw stream mutex lock on graphics binds completely.
+        if (compute || !crate::perf_flags::opt_fast_indirect())
+            && (pegasus_framegraph::dag_enabled() || pegasus_framegraph::auto_async_enabled())
             && list.coalesce.is_stream_capturing()
         {
             note_framegraph_bind(self, list, pipeline, compute);
@@ -2529,6 +2451,7 @@ impl State {
             self.flush_pending_with(list, FlushReason::IneligibleDraw);
         }
         self.last_indirect = None;
+        self.last_fast_indirect = None;
         if !self.mega_collector.is_empty() && self.mega_collector.list_id() != list.id() {
             self.flush_pending_with(list, FlushReason::Barrier);
         }
