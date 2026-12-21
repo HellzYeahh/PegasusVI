@@ -81,11 +81,33 @@ mod tests {
     use super::*;
     use crate::runtime::LauncherConfig;
 
-    fn fixture(name: &str) -> std::path::PathBuf {
-        let root =
+    struct IsolatedRoot {
+        outer: std::path::PathBuf,
+        runtime: std::path::PathBuf,
+    }
+
+    impl std::ops::Deref for IsolatedRoot {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.runtime
+        }
+    }
+
+    impl Drop for IsolatedRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.outer);
+        }
+    }
+
+    /// Isolates `runtime` inside its own parent directory so `auto_detect_game_dir`'s
+    /// sibling scan never discovers parallel test fixtures placed directly in `%TEMP%`.
+    fn fixture(name: &str) -> IsolatedRoot {
+        let outer =
             std::env::temp_dir().join(format!("launcher-welcome-{name}-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        root
+        let runtime = outer.join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        IsolatedRoot { outer, runtime }
     }
 
     #[test]
@@ -101,7 +123,6 @@ mod tests {
         drop(lease);
         assert!(reserve_runner(&root).unwrap().is_some());
         assert_eq!(fs::read(exe).unwrap(), b"fixture only");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -132,7 +153,6 @@ mod tests {
         assert!(cfg.title_exe().is_some());
         assert!(!root.join("pegasus-launcher.ini").exists());
         assert!(!root.join("game-dir.txt").exists());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -163,7 +183,6 @@ mod tests {
             fs::remove_file(file).unwrap();
         }
         assert_eq!(LauncherConfig::load(&root).setup, SetupStatus::New);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -181,6 +200,5 @@ mod tests {
             loaded.save(&root).unwrap();
             assert_eq!(LauncherConfig::load(&root), loaded);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 }
