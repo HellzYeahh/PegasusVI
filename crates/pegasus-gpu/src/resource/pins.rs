@@ -574,13 +574,13 @@ fn fnv_expected_custom() -> u64 {
 
 const CUSTOM_HEAPS_FNV: u64 = 15167707985034924579;
 
-/// The host description of every kind of title texture, on this card or,
-/// with `PEGASUS_UAV_DEPTH=0`, as on a card without native unordered access
-/// to depth.
+/// The host description of every kind of title texture, on a card that
+/// refuses stand-in formats (with or without native unordered access to depth).
 #[test]
 fn pin_host_descriptions_on_both_kinds_of_card() {
     for (native, want) in [(false, HOST_DESCS_TWIN_FNV), (true, HOST_DESCS_NATIVE_FNV)] {
         let text = on_card(native, || {
+            layout::STAND_IN_REFUSED_OVERRIDE.with(|c| c.set(Some([true, true, true])));
             let mut text = String::new();
             for dimension in [2u32, 3, 4] {
                 for title_format in [
@@ -596,9 +596,10 @@ fn pin_host_descriptions_on_both_kinds_of_card() {
                     }
                 }
             }
+            layout::STAND_IN_REFUSED_OVERRIDE.with(|c| c.set(None));
             text
         });
-        assert_eq!(fnv(&text), want, "native {native}: {text}");
+        assert_eq!(fnv(&text), want, "native {native} (len={})", text.len());
     }
 }
 

@@ -301,6 +301,12 @@ fn host_refuses(asked_format: u32) -> bool {
     answer.is_err() || asked.Support1.0 & wanted != wanted
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static STAND_IN_REFUSED_OVERRIDE: std::cell::Cell<Option<[bool; 3]>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The format of a texture the host renders to or writes as unordered
 /// access for the title's `format`: the format itself, or what stands in for
 /// it where the host refuses it ([`STAND_INS`]). The title's pipelines and
@@ -313,6 +319,14 @@ pub(crate) fn target_format(format: u32) -> u32 {
     let Some(slot) = STAND_INS.iter().position(|s| s.0 == format) else {
         return format;
     };
+    #[cfg(test)]
+    if let Some(forced) = STAND_IN_REFUSED_OVERRIDE.with(std::cell::Cell::get) {
+        return if forced[slot] {
+            STAND_INS[slot].1
+        } else {
+            format
+        };
+    }
     let refused = REFUSED.get_or_init(|| {
         STAND_INS.map(|(own, stand_in)| {
             let refuses = host_refuses(own);

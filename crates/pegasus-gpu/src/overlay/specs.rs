@@ -69,9 +69,7 @@ pub(crate) fn lines(columns: usize) -> [String; 4] {
         None => format!("RAM {:.0} GB", s.ram_gb),
     };
     let gpu = match &s.gpu {
-        Some((name, vram)) => {
-            format!("GPU {name}  {:.0} GB", *vram as f64 / f64::from(1u32 << 30))
-        }
+        Some((name, vram)) => format_gpu_line(name, *vram, columns),
         None => "GPU UNKNOWN".to_owned(),
     };
     let mut out = [format!("CPU {}", s.cpu_brand), cpu_clock, ram, gpu];
@@ -116,6 +114,18 @@ fn short_cpu(name: &str) -> String {
         s.truncate(at);
     }
     drawable(&s)
+}
+
+fn format_gpu_line(name: &str, vram_bytes: u64, columns: usize) -> String {
+    let suffix = format!("  {:.0} GB", vram_bytes as f64 / f64::from(1u32 << 30));
+    let prefix = "GPU ";
+    let budget = columns.saturating_sub(prefix.len() + suffix.len());
+    if name.chars().count() > budget && budget > 0 {
+        let short_name: String = name.chars().take(budget).collect();
+        format!("{prefix}{}{suffix}", short_name.trim_end())
+    } else {
+        format!("{prefix}{name}{suffix}")
+    }
 }
 
 fn short_gpu(name: &str) -> String {
@@ -370,5 +380,13 @@ mod tests {
             "gpu line: {:?}",
             out[3]
         );
+    }
+
+    #[test]
+    fn long_gpu_name_preserves_vram_gb_within_columns() {
+        let line = format_gpu_line("MICROSOFT BASIC RENDER DRIVER", 0, 38);
+        assert!(line.starts_with("GPU "), "line={line:?}");
+        assert!(line.ends_with("  0 GB"), "line={line:?}");
+        assert!(line.chars().count() <= 38, "line={line:?}");
     }
 }
