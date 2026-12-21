@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -1057,6 +1057,28 @@ fn compute_queue_gaps(agg: &mut QueueAggregator, late_window_ticks: u64) -> Queu
     report
 }
 
+/// Latest `CARD_TIMES` MAIN-queue per-frame breakdown published lock-free for
+/// Operation Chronos (`unsent_idle_ms`, `all_gaps_ms`, `gpu_active_ms` as `f64::to_bits()`).
+static CHRONOS_MAIN_UNSENT_BITS: AtomicU64 = AtomicU64::new(0);
+static CHRONOS_MAIN_GAPS_BITS: AtomicU64 = AtomicU64::new(0);
+static CHRONOS_MAIN_ACTIVE_BITS: AtomicU64 = AtomicU64::new(0);
+static CHRONOS_MAIN_PUBLISHED: AtomicBool = AtomicBool::new(false);
+
+/// Returns the most recent `CARD_TIMES` MAIN-queue per-frame timing
+/// `(not_yet_sent_ms, between_lists_ms, gpu_active_ms)` when `PEGASUS_CARD_TIMES=1`
+/// has published at least one window; `None` otherwise.
+#[inline]
+pub(crate) fn latest_chronos_timing() -> Option<(f64, f64, f64)> {
+    if !CHRONOS_MAIN_PUBLISHED.load(Ordering::Acquire) {
+        return None;
+    }
+    Some((
+        f64::from_bits(CHRONOS_MAIN_UNSENT_BITS.load(Ordering::Relaxed)),
+        f64::from_bits(CHRONOS_MAIN_GAPS_BITS.load(Ordering::Relaxed)),
+        f64::from_bits(CHRONOS_MAIN_ACTIVE_BITS.load(Ordering::Relaxed)),
+    ))
+}
+
 /// Logs the `PEGASUS_CARD_TIMES` breakdown across graphics and compute queues.
 pub(crate) use emit_card_times_report as report;
 
@@ -1199,6 +1221,14 @@ pub(crate) fn emit_card_times_report() {
         );
 
         if queue_idx == crate::queues::MAIN {
+            let unsent_ms = to_ms(gaps.unsent_idle.sum_ticks) / frames;
+            let all_gaps_ms = to_ms(gaps.all_gaps.sum_ticks) / frames;
+            let gpu_active_ms = (queue_total_ms - all_gaps_ms).max(0.0);
+            CHRONOS_MAIN_UNSENT_BITS.store(unsent_ms.to_bits(), Ordering::Relaxed);
+            CHRONOS_MAIN_GAPS_BITS.store(all_gaps_ms.to_bits(), Ordering::Relaxed);
+            CHRONOS_MAIN_ACTIVE_BITS.store(gpu_active_ms.to_bits(), Ordering::Relaxed);
+            CHRONOS_MAIN_PUBLISHED.store(true, Ordering::Release);
+
             let mut predecessors: Vec<(String, SpanAccumulator)> =
                 gaps.after_zone.into_iter().collect();
             predecessors.sort_by_key(|(_, acc)| Reverse(acc.sum_ticks));

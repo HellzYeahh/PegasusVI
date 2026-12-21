@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -31,17 +32,18 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_ESCAPE, VK_RETURN, VK_TAB,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_END,
+    VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
     FindWindowW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDC_HAND,
-    IMAGE_ICON, LR_DEFAULTSIZE, LoadCursorW, LoadImageW, MINMAXINFO, MSG, PostMessageW,
+    IMAGE_ICON, KillTimer, LR_DEFAULTSIZE, LoadCursorW, LoadImageW, MINMAXINFO, MSG, PostMessageW,
     PostQuitMessage, RegisterClassExW, SW_RESTORE, SW_SHOW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATEAPP, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATEAPP,
+    WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows_core::{Interface, PCWSTR, w};
 
@@ -54,15 +56,16 @@ use crate::settings_io::{self, FrameGenPreset, Provider, QuickEdit};
 use crate::shaders::prepare::{Control, Outcome, Progress};
 use crate::shaders::{self, PrewarmProgress, ShaderCacheStats};
 use crate::theme;
-use crate::ui::render::{
-    draw_launcher_with_generator, fg_rates, generator_request, stored_xess_fg,
-};
+use crate::ui::motion::Motion;
+use crate::ui::render::{draw_launcher, fg_rates, generator_request, stored_xess_fg};
 use crate::ui::widgets::{TextStyles, create_dwrite_factory, load_embedded_logo_bitmap};
 use crate::ui::{ActionId, HitBox, LauncherState, Tab, ToastTone};
 use crate::updater::{self, DownloadApplyResult, ReleaseInfo, RollbackSnapshot};
 
 pub const WINDOW_CLASS_NAME: PCWSTR = w!("PegasusVILauncherWndClass_v2");
 const WM_APP_WORKER: u32 = WM_APP + 1;
+const MOTION_TIMER: usize = 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const D2DERR_RECREATE_TARGET_HR: i32 = 0x8899_000Cu32 as i32;
 
 /// Non-blocking messages sent from background worker threads back to the UI HWND.
@@ -106,6 +109,9 @@ struct WindowApp {
     // Resolve numeric aliases when settings change, never during WM_PAINT.
     generator_request: Provider,
     hits: Vec<HitBox>,
+    motion: Motion,
+    ticking: bool,
+    pointer: Option<(i32, i32)>,
 
     tx: mpsc::Sender<WorkerEvent>,
     rx: mpsc::Receiver<WorkerEvent>,
@@ -141,6 +147,8 @@ impl WindowApp {
         let styles = TextStyles::new(&dwrite)?;
         let (tx, rx) = mpsc::channel();
         let mut state = LauncherState::load_initial(runtime_root);
+        let mut motion = Motion::default();
+        motion.begin(&state, Instant::now());
         if state.config.setup == crate::first_run::SetupStatus::New {
             state.open_setup();
         }
@@ -156,6 +164,9 @@ impl WindowApp {
             generator_request: generator_request(&state),
             state,
             hits: Vec::with_capacity(64),
+            motion,
+            ticking: false,
+            pointer: None,
             tx,
             rx,
             prewarm_cancel: Arc::new(AtomicBool::new(false)),
@@ -221,8 +232,24 @@ impl WindowApp {
         }
     }
 
+    fn animate(&mut self, active: bool) {
+        if self.ticking == active {
+            return;
+        }
+        // SAFETY: UI thread only. No callback and no worker or busy loop while idle.
+        unsafe {
+            if active {
+                self.ticking = SetTimer(Some(self.hwnd), MOTION_TIMER, 16, None) != 0;
+            } else {
+                let _ = KillTimer(Some(self.hwnd), MOTION_TIMER);
+                self.ticking = false;
+            }
+        }
+    }
+
     fn render(&mut self) {
         if self.ensure_target().is_err() {
+            self.animate(false);
             return;
         }
         let Some(rt_hwnd) = self.rt.clone() else {
@@ -239,26 +266,38 @@ impl WindowApp {
         let w = size.width.max(640.0);
         let h = size.height.max(480.0);
 
+        let now = Instant::now();
         unsafe { rt_base.BeginDraw() };
-        let max_scroll = draw_launcher_with_generator(
-            &self.d2d,
-            &rt_base,
-            &self.styles,
-            &brush,
-            self.logo.as_ref(),
-            &self.state,
-            self.generator_request,
-            w,
-            h,
-            &mut self.hits,
-        );
-        if !self.state.setup.visible() {
+        // Repaint in this same frame if a resize or data refresh shortened a scrolled page.
+        for _ in 0..2 {
+            self.motion.begin(&self.state, now);
+            let max_scroll = draw_launcher(
+                &self.d2d,
+                &rt_base,
+                &self.styles,
+                &brush,
+                self.logo.as_ref(),
+                &self.state,
+                self.generator_request,
+                w,
+                h,
+                &mut self.hits,
+                &mut self.motion,
+            );
+            if self.state.setup.visible() {
+                break;
+            }
             let idx = self.state.active_tab.index();
             self.state.max_scroll_y[idx] = max_scroll;
-            self.state.scroll_y[idx] = self.state.scroll_y[idx].min(max_scroll);
+            if self.state.scroll_y[idx] <= max_scroll {
+                break;
+            }
+            self.state.scroll_y[idx] = max_scroll;
         }
 
         let res = unsafe { rt_base.EndDraw(None, None) };
+        self.animate(self.motion.active && res.is_ok());
+        self.update_hover();
         if let Err(err) = res {
             if err.code().0 == D2DERR_RECREATE_TARGET_HR {
                 self.discard_target();
@@ -268,7 +307,9 @@ impl WindowApp {
     }
 
     fn on_resize(&mut self, phys_w: u32, phys_h: u32) {
+        self.hits.clear();
         if phys_w == 0 || phys_h == 0 {
+            self.animate(false);
             return;
         }
         if let Some(rt) = &self.rt {
@@ -283,43 +324,68 @@ impl WindowApp {
         self.invalidate();
     }
 
-    fn client_px_to_dip(&self, x_px: i32, y_px: i32) -> (f32, f32) {
-        let scale = (self.dpi / 96.0).max(1.0);
-        (x_px as f32 / scale, y_px as f32 / scale)
+    fn update_hover(&mut self) {
+        let next = self
+            .pointer
+            .and_then(|point| HitBox::pick(&self.hits, point, self.dpi));
+        if next != self.motion.hover {
+            self.motion.hover = next;
+            self.invalidate();
+        }
     }
 
     fn on_mouse_move(&mut self, x_px: i32, y_px: i32) {
-        let (x, y) = self.client_px_to_dip(x_px, y_px);
-        let next = self
-            .hits
-            .iter()
-            .rev()
-            .find(|h| h.contains(x, y))
-            .map(|h| h.action.clone());
-        if next != self.state.hovered_action {
-            self.state.hovered_action = next;
+        if self.pointer.is_none() {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                ..Default::default()
+            };
+            // SAFETY: track is initialized for this window and copied by USER32.
+            unsafe {
+                let _ = TrackMouseEvent(&mut track);
+            }
+        }
+        self.pointer = Some((x_px, y_px));
+        self.update_hover();
+    }
+
+    fn cancel_pointer(&mut self) {
+        self.pointer = None;
+        self.pressed = None;
+        self.motion.down = None;
+        self.update_hover();
+    }
+
+    fn scroll(&mut self, delta: f32) {
+        let before = self.state.current_scroll();
+        self.state.scroll_by(delta);
+        if self.state.current_scroll() != before {
+            self.hits.clear();
             self.invalidate();
         }
     }
 
     fn on_button(&mut self, x_px: i32, y_px: i32, down: bool) {
-        let (x, y) = self.client_px_to_dip(x_px, y_px);
-        let hit = self
-            .hits
-            .iter()
-            .rev()
-            .find(|h| h.contains(x, y))
-            .map(|h| h.action.clone());
+        self.on_mouse_move(x_px, y_px);
+        let slot = self.motion.hover;
+        let hit = slot.map(|i| self.hits[i].action.clone());
         // A completed worker or dismissed modal may reveal another button under
         // the mouse. A release alone can never activate the newly exposed action.
         if down {
             self.pressed = hit;
+            self.motion.down = slot;
+            self.invalidate();
             return;
         }
-        if self.pressed.take() != hit {
+        let pressed = self.pressed.take();
+        self.invalidate();
+        if self.motion.down.take() != slot || pressed != hit {
             return;
         }
-        if let Some(action) = hit {
+        if let (Some(action), Some(i)) = (hit, slot) {
+            self.motion.tap(i, Instant::now());
             self.handle_action(action);
         }
     }
@@ -389,6 +455,9 @@ impl WindowApp {
             }
             ActionId::Setup(a) => self.handle_setup(a),
             ActionId::SelectTab(tab) => {
+                if self.state.active_tab != tab {
+                    self.hits.clear();
+                }
                 self.state.active_tab = tab;
                 self.invalidate();
             }
@@ -518,6 +587,13 @@ impl WindowApp {
                 self.persist_quick_setting(
                     QuickEdit::Hud(mode),
                     &format!("F2 HUD {}", mode.label()),
+                );
+                self.invalidate();
+            }
+            ActionId::SetMenuTransparency(value) => {
+                self.persist_quick_setting(
+                    QuickEdit::MenuTransparency(value),
+                    &format!("Menu transparency {value}%"),
                 );
                 self.invalidate();
             }
@@ -682,7 +758,7 @@ impl WindowApp {
                                 format!(
                                     "{} '{}' (moved cleanly to {})",
                                     if now_on { "Enabled" } else { "Disabled" },
-                                    m.name,
+                                    m.display_name,
                                     if now_on { "mods\\" } else { "mods_disabled\\" }
                                 ),
                             );
@@ -1616,6 +1692,22 @@ unsafe extern "system" fn wnd_proc(
     if !ptr.is_null() {
         let cell = unsafe { &*ptr };
         match msg {
+            WM_TIMER if wparam.0 == MOTION_TIMER => {
+                if let Ok(app) = cell.try_borrow()
+                    && app.ticking
+                {
+                    app.invalidate();
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE | WM_CANCELMODE => {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.cancel_pointer();
+                }
+                if msg == WM_MOUSELEAVE {
+                    return LRESULT(0);
+                }
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 unsafe { BeginPaint(hwnd, &mut ps) };
@@ -1672,7 +1764,7 @@ unsafe extern "system" fn wnd_proc(
                 if (lparam.0 & 0xFFFF) == 1 {
                     let is_hand = cell
                         .try_borrow()
-                        .map(|a| a.state.hovered_action.is_some())
+                        .map(|a| a.motion.hover.is_some())
                         .unwrap_or(false);
                     unsafe {
                         if let Ok(cur) =
@@ -1698,8 +1790,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut app) = cell.try_borrow_mut()
                     && !app.state.setup.visible()
                 {
-                    app.state.scroll_by(delta);
-                    app.invalidate();
+                    app.scroll(delta);
                 }
                 return LRESULT(0);
             }
@@ -1716,6 +1807,16 @@ unsafe extern "system" fn wnd_proc(
                         return LRESULT(0);
                     }
                     match vk {
+                        x if x == VK_HOME.0 => app.scroll(-f32::MAX),
+                        x if x == VK_END.0 => app.scroll(f32::MAX),
+                        x if x == VK_PRIOR.0 || x == VK_NEXT.0 => {
+                            if let Some(rt) = &app.rt {
+                                let height = unsafe { rt.GetSize() }.height;
+                                let step =
+                                    (height - theme::TOPBAR_H - theme::TOAST_H - 56.0).max(56.0);
+                                app.scroll(if x == VK_NEXT.0 { step } else { -step });
+                            }
+                        }
                         x if x == VK_1.0 => app.handle_action(ActionId::SelectTab(Tab::Play)),
                         x if x == VK_2.0 => app.handle_action(ActionId::SelectTab(Tab::Health)),
                         x if x == VK_3.0 => app.handle_action(ActionId::SelectTab(Tab::Shaders)),
@@ -1734,6 +1835,11 @@ unsafe extern "system" fn wnd_proc(
                             && app.state.active_tab == Tab::Play =>
                         {
                             if app.state.config.title_exe().is_some() {
+                                if let Some(i) = app.hits.iter().rposition(|hit| {
+                                    hit.enabled && hit.action == ActionId::LaunchGame
+                                }) {
+                                    app.motion.tap(i, Instant::now());
+                                }
                                 app.handle_action(ActionId::LaunchGame);
                             }
                         }
@@ -1753,6 +1859,11 @@ unsafe extern "system" fn wnd_proc(
                     app.drain_worker_events();
                 }
                 return LRESULT(0);
+            }
+            WM_ACTIVATEAPP if wparam.0 == 0 => {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.cancel_pointer();
+                }
             }
             WM_ACTIVATEAPP if wparam.0 != 0 => {
                 if let Ok(mut app) = cell.try_borrow_mut()
@@ -1781,6 +1892,7 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_DESTROY => {
                 if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.animate(false);
                     app.control_prepare(Control::Cancel);
                     app.prewarm_cancel.store(true, Ordering::Relaxed);
                     app.update_cancel.store(true, Ordering::Relaxed);

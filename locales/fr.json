@@ -15,7 +15,7 @@
     "menu.badge.live": "DIRECT",
     "menu.badge.restart": "RELANCE",
     "menu.badge.bind": "TOUCHE",
-    "menu.hints.browse": "Clic / Haut-Bas choisir   Molette défiler   Tab/LB/RB onglet   F5/Y relancer   Échap/F1 fermer",
+    "menu.hints.browse": "Clic / Haut-Bas choisir   Molette défiler   Tab/LB/RB onglet   F3/Y relancer   Échap/F1 fermer",
     "menu.hints.edit": "Clic / Haut-Bas choisir   Entrée/A valider   Échap/B retour",
     "menu.hints.rebind": "Appuyez sur une touche ou bouton   Suppr effacer   Échap retour",
     "menu.page.picture": "Vérifié",
@@ -258,6 +258,8 @@
     "setting.perf_overlay.about": "Affiche le panneau de télémétrie F2 dans le coin supérieur gauche.",
     "setting.overlay_style.label": "Style de l'overlay",
     "setting.overlay_style.about": "Densité des mesures du panneau F2 (Maj+F2 bascule en jeu).",
+    "setting.menu_transparency.label": "Transparence des menus",
+    "setting.menu_transparency.about": "Rend la scène visible à travers les menus. À 0 %, les panneaux sont opaques.",
 
     "setting.upscaler.label": "Méthode d'upscaling",
     "setting.upscaler.about": "Super-résolution : NVIDIA DLSS, AMD FSR, Intel XeSS ou Désactivé (TAAU du jeu).",

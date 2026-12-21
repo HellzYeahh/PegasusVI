@@ -221,12 +221,12 @@ impl State {
         let expand = self.fixed.topology() == TOPOLOGY_RECTS && !self.completes_rects();
         if !hudless_composite
             && !expand
-            && crate::omnissiah_mega_indirect::opt_fg_mega_indirect()
+            && crate::mega_indirect::opt_fg_mega_indirect()
             && !crate::pipeline::is_skipped(self.pipeline as This)
             && let Some(host) = crate::pipeline::host_pipeline(self.pipeline as This)
             && !(host.rects && self.fixed.topology() != TOPOLOGY_RECTS)
         {
-            let tail = crate::omnissiah_mega_indirect::MegaDrawTail::DirectDraw {
+            let tail = crate::mega_indirect::MegaDrawTail::DirectDraw {
                 vtx: vertices,
                 inst: instances,
                 start_vtx: first,
@@ -236,8 +236,8 @@ impl State {
                 .capture_mega_draw(
                     list,
                     host,
-                    crate::omnissiah_mega_indirect::MegaDrawKind::Draw,
-                    crate::omnissiah_mega_indirect::MegaSourceMode::DirectCpu,
+                    crate::mega_indirect::MegaDrawKind::Draw,
+                    crate::mega_indirect::MegaSourceMode::DirectCpu,
                     tail,
                 )
                 .is_some()
@@ -247,10 +247,7 @@ impl State {
                 return;
             }
         }
-        self.flush_pending_with(
-            list,
-            crate::omnissiah_mega_indirect::FlushReason::IneligibleDraw,
-        );
+        self.flush_pending_with(list, crate::mega_indirect::FlushReason::IneligibleDraw);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         self.hudless_first(list, vertices == 3 && instances == 1);
@@ -310,12 +307,12 @@ impl State {
         let refused = self.fixed.topology() == TOPOLOGY_RECTS && !self.completes_rects();
         if !hudless_composite
             && !refused
-            && crate::omnissiah_mega_indirect::opt_fg_mega_indirect()
+            && crate::mega_indirect::opt_fg_mega_indirect()
             && !crate::pipeline::is_skipped(self.pipeline as This)
             && let Some(host) = crate::pipeline::host_pipeline(self.pipeline as This)
             && !(host.rects && self.fixed.topology() != TOPOLOGY_RECTS)
         {
-            let tail = crate::omnissiah_mega_indirect::MegaDrawTail::DirectIndexed {
+            let tail = crate::mega_indirect::MegaDrawTail::DirectIndexed {
                 idx: indices,
                 inst: instances,
                 start_idx: first,
@@ -326,8 +323,8 @@ impl State {
                 .capture_mega_draw(
                     list,
                     host,
-                    crate::omnissiah_mega_indirect::MegaDrawKind::DrawIndexed,
-                    crate::omnissiah_mega_indirect::MegaSourceMode::DirectCpu,
+                    crate::mega_indirect::MegaDrawKind::DrawIndexed,
+                    crate::mega_indirect::MegaSourceMode::DirectCpu,
                     tail,
                 )
                 .is_some()
@@ -337,10 +334,7 @@ impl State {
                 return;
             }
         }
-        self.flush_pending_with(
-            list,
-            crate::omnissiah_mega_indirect::FlushReason::IneligibleDraw,
-        );
+        self.flush_pending_with(list, crate::mega_indirect::FlushReason::IneligibleDraw);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if refused {
@@ -399,11 +393,11 @@ impl State {
                 )
             });
         }
-        if crate::omnissiah_mega_indirect::opt_fg_mega_indirect()
+        if crate::mega_indirect::opt_fg_mega_indirect()
             && !crate::pipeline::is_skipped(self.pipeline as This)
             && let Some(host) = crate::pipeline::host_pipeline(self.pipeline as This)
         {
-            let tail = crate::omnissiah_mega_indirect::MegaDrawTail::DirectMesh {
+            let tail = crate::mega_indirect::MegaDrawTail::DirectMesh {
                 x: groups,
                 y: 1,
                 z: 1,
@@ -412,8 +406,8 @@ impl State {
                 .capture_mega_draw(
                     list,
                     host,
-                    crate::omnissiah_mega_indirect::MegaDrawKind::DispatchMesh,
-                    crate::omnissiah_mega_indirect::MegaSourceMode::DirectCpu,
+                    crate::mega_indirect::MegaDrawKind::DispatchMesh,
+                    crate::mega_indirect::MegaSourceMode::DirectCpu,
                     tail,
                 )
                 .is_some()
@@ -423,10 +417,7 @@ impl State {
                 return;
             }
         }
-        self.flush_pending_with(
-            list,
-            crate::omnissiah_mega_indirect::FlushReason::IneligibleDraw,
-        );
+        self.flush_pending_with(list, crate::mega_indirect::FlushReason::IneligibleDraw);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", groups, 0);
         let ran = self.prepare(list, Feed::Mesh);
@@ -650,18 +641,15 @@ impl State {
             once!("dispatch: dropped, the bound pipeline is a graphics one");
             return;
         }
-        self.flush_pending_with(
-            list,
-            crate::omnissiah_mega_indirect::FlushReason::ComputeDispatch,
-        );
+        self.flush_pending_with(list, crate::mega_indirect::FlushReason::ComputeDispatch);
         let program = host.stages.first().map(|stage| stage.shader.hash.as_str());
         if pegasus_framegraph::has_hooks()
             && let Some(hash) = program
         {
-            match crate::omnissiah_rt_plugins::before_compute_dispatch(self, host, hash) {
-                crate::omnissiah_rt_plugins::DispatchHookOutcome::Keep => {}
-                crate::omnissiah_rt_plugins::DispatchHookOutcome::Suppress => return,
-                crate::omnissiah_rt_plugins::DispatchHookOutcome::SwapPipeline(alt) => {
+            match crate::rt_plugins::before_compute_dispatch(self, host, hash) {
+                crate::rt_plugins::DispatchHookOutcome::Keep => {}
+                crate::rt_plugins::DispatchHookOutcome::Suppress => return,
+                crate::rt_plugins::DispatchHookOutcome::SwapPipeline(alt) => {
                     host = alt;
                 }
             }

@@ -1140,7 +1140,7 @@ pub(crate) fn apply_full_rt_variant(
                 file_path = %pair.heap_1m.source_path.display(),
                 probed_limit = limit,
                 reason = %reason,
-                "omnissiah rt plugin: refused full-rt variant for host heap layout; keeping stock"
+                "Frame-Graph RT plugin: refused full-rt variant for host heap layout; keeping stock"
             );
             return None;
         }
@@ -1152,7 +1152,7 @@ pub(crate) fn apply_full_rt_variant(
             stage = stage_tag,
             file_path = %binary.source_path.display(),
             reason = %reason,
-            "omnissiah rt plugin: refused full-rt variant; keeping stock"
+            "Frame-Graph RT plugin: refused full-rt variant; keeping stock"
         );
         return None;
     }
@@ -1163,7 +1163,7 @@ pub(crate) fn apply_full_rt_variant(
         file_path = %binary.source_path.display(),
         heap_variant = heap_tag,
         bytes = binary.container_bytes.len(),
-        "omnissiah rt plugin: bound live full-rt dual-heap variant"
+        "Frame-Graph RT plugin: bound live full-rt dual-heap variant"
     );
     Some(binary.source_path.as_path())
 }
@@ -1931,10 +1931,11 @@ mod shader_replace_unit_tests {
         if built_dir.join("002e93a6cc2aa355.compute.dxil").is_file() {
             mirror_dir(&built_dir, root);
         } else {
-            const V300_BUNDLES: [(&str, &str, bool); 15] = [
+            const V300_BUNDLES: [(&str, &str, bool); 17] = [
                 ("002e93a6cc2aa355", "compute", true),
                 ("07c93bfb77fecebb", "compute", true),
                 ("0e64f14fae060d04", "compute", true),
+                ("1f1fbd86759b3da2", "compute", false),
                 ("34fb51b8a0312e82", "compute", false),
                 ("4e9b58cc637d9272", "compute", false),
                 ("65de113e23fa4fdd", "compute", false),
@@ -1946,6 +1947,7 @@ mod shader_replace_unit_tests {
                 ("b8f3f7979d6bbc50", "compute", false),
                 ("c07823591d4c66c0", "compute", false),
                 ("dbdbf36298727135", "compute", true),
+                ("e4a9f58e3acfcf7b", "compute", false),
                 ("eae3498e6553afa8", "compute", false),
             ];
             for (hex, stg, sidecars) in V300_BUNDLES {
@@ -1993,7 +1995,7 @@ mod shader_replace_unit_tests {
         assert_eq!(hash_replacement_tree(root, false), baseline_fp);
 
         let clean = scan_catalog_dir(root, false).unwrap();
-        assert_eq!(clean.entries.len(), 15);
+        assert_eq!(clean.entries.len(), 17);
         assert_eq!(clean.refused, 0);
         assert_eq!(clean.retired_ignored, retired_files.len() as u64);
         assert_eq!(
@@ -2002,7 +2004,7 @@ mod shader_replace_unit_tests {
                 .values()
                 .filter(|e| e.primary.heap_2m.is_some())
                 .count(),
-            15
+            17
         );
         assert_eq!(
             clean
@@ -2031,7 +2033,7 @@ mod shader_replace_unit_tests {
         std::fs::write(root.join("deadbeefcafebabe.compute.dxil"), &cs_dxil).unwrap();
         std::fs::write(heap_2m.join("deadbeefcafebabe.compute.dxil"), &cs_dxil).unwrap();
         let with_mod = scan_catalog_dir(root, false).unwrap();
-        assert_eq!(with_mod.entries.len(), 16);
+        assert_eq!(with_mod.entries.len(), 18);
         assert_eq!(with_mod.refused, 0);
         assert_eq!(with_mod.retired_ignored, retired_files.len() as u64);
         assert!(

@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -30,12 +31,50 @@ use windows_core::PCWSTR;
 
 use crate::runtime::to_wide_null;
 use crate::theme;
-use crate::ui::render::draw_launcher;
+use crate::ui::motion::Motion;
+use crate::ui::render::{draw_launcher, generator_request};
 use crate::ui::widgets::{TextStyles, create_dwrite_factory, load_embedded_logo_bitmap};
 use crate::ui::{HitBox, LauncherState, Tab};
 
 const STGM_WRITE: u32 = 0x0000_0001;
 const STGM_CREATE: u32 = 0x0000_1000;
+
+pub fn load_state(root: PathBuf) -> LauncherState {
+    // Local debug screenshots can use a synthetic adapter and a disposable runtime.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("PEGASUS_PREVIEW_SAMPLE").is_some() {
+        let mut state = sample(root);
+        if std::env::var_os("PEGASUS_PREVIEW_SETUP").is_some() {
+            state.open_setup();
+        }
+        return state;
+    }
+    LauncherState::load_initial(root)
+}
+
+#[cfg(any(test, debug_assertions))]
+fn sample(root: PathBuf) -> LauncherState {
+    use crate::hardware::{GpuVendor, HardwareProfile, VramTier};
+    let hardware = HardwareProfile {
+        gpu_name: "NVIDIA GeForce RTX 4090".into(),
+        gpu_vendor: GpuVendor::Nvidia,
+        vram_total_bytes: 24 << 30,
+        vram_budget_bytes: 22 << 30,
+        vram_usage_bytes: 2 << 30,
+        rebar_gpu_upload: Some(true),
+        vram_tier: VramTier::HighVramResident24G,
+        cpu_vendor: "AMD".into(),
+        cpu_brand: "AMD Ryzen 9 7900X 12-Core Processor".into(),
+        cpu_threads: 24,
+        has_avx512: true,
+        has_clzero: true,
+        ram_total_bytes: 64 << 30,
+        ram_avail_bytes: 42 << 30,
+        pagefile_total_bytes: 96 << 30,
+        disk_free_bytes: 312 << 30,
+    };
+    LauncherState::with_hardware(root, hardware)
+}
 
 /// Renders all 6 launcher tabs offscreen at `width x height` (logical DIPs scaled by `dpi / 96.0`)
 /// directly to PNG files inside `out_dir`, returning the generated PNG paths.
@@ -46,7 +85,24 @@ pub fn render_all_tab_previews(
     logical_h: u32,
     dpi: f32,
 ) -> Result<Vec<PathBuf>> {
-    render_tabs(out_dir, state, logical_w, logical_h, dpi, &Tab::ALL)
+    render_tabs(out_dir, state, logical_w, logical_h, dpi, &Tab::ALL, None)
+}
+
+// Stills settle independently. A replay retains the exact live animation and hit slots.
+struct Frame {
+    now: Instant,
+    motion: Motion,
+    hits: Vec<HitBox>,
+}
+
+impl Frame {
+    fn new() -> Self {
+        Self {
+            now: Instant::now(),
+            motion: Motion::default(),
+            hits: Vec::new(),
+        }
+    }
 }
 
 fn render_tabs(
@@ -56,6 +112,7 @@ fn render_tabs(
     logical_h: u32,
     dpi: f32,
     tabs: &[Tab],
+    mut replay: Option<&mut Frame>,
 ) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("creating preview output dir {}", out_dir.display()))?;
@@ -110,8 +167,9 @@ fn render_tabs(
 
             let brush = rt.CreateSolidColorBrush(&theme::TEXT_PRIMARY, None)?;
             let logo = load_embedded_logo_bitmap(&rt);
-            let mut hits: Vec<HitBox> = Vec::new();
-
+            let mut still = Frame::new();
+            let frame = replay.as_deref_mut().unwrap_or(&mut still);
+            frame.motion.begin(state, frame.now);
             rt.BeginDraw();
             let _max_scroll = draw_launcher(
                 &d2d,
@@ -120,19 +178,27 @@ fn render_tabs(
                 &brush,
                 logo.as_ref(),
                 state,
+                generator_request(state),
                 logical_w as f32,
                 logical_h as f32,
-                &mut hits,
+                &mut frame.hits,
+                &mut frame.motion,
             );
             rt.EndDraw(None, None)
                 .context("ID2D1RenderTarget::EndDraw")?;
 
             #[cfg(test)]
-            if modal {
-                tests::check_modal_hits(state, &hits, logical_w, logical_h);
-            } else if tabs.len() == 1 {
-                state.max_scroll_y[tab.index()] = _max_scroll;
-                tests::check_prepare_hits(state, &hits, logical_w, logical_h);
+            {
+                let hits = &frame.hits;
+                tests::check_geometry(hits, logical_w, logical_h, scale);
+                if modal {
+                    tests::check_modal_hits(state, hits, logical_w, logical_h);
+                } else {
+                    state.max_scroll_y[tab.index()] = _max_scroll;
+                    if tabs.len() == 1 && matches!(tab, Tab::Play | Tab::Shaders) {
+                        tests::check_prepare_hits(state, hits, logical_w, logical_h);
+                    }
+                }
             }
             let file_name = match tab {
                 _ if state.setup.file_page == Some(0) => "save-files.png",
@@ -228,6 +294,36 @@ pub(super) mod tests {
             disk_free_bytes: 100 << 30,
         };
         LauncherState::with_hardware(root, hardware)
+    }
+
+    pub(super) fn check_geometry(hits: &[HitBox], w: u32, h: u32, scale: f32) {
+        for (i, hit) in hits.iter().enumerate().filter(|(_, hit)| hit.enabled) {
+            let r = hit.rect;
+            assert!(
+                r.left >= 0.0 && r.right <= w as f32 && r.top >= 0.0 && r.bottom <= h as f32,
+                "{hit:?}"
+            );
+            assert!(r.left < r.right && r.top < r.bottom);
+            for other in hits[..i].iter().filter(|other| other.enabled) {
+                let p = other.rect;
+                assert!(
+                    r.left >= p.right
+                        || r.right <= p.left
+                        || r.top >= p.bottom
+                        || r.bottom <= p.top,
+                    "overlapping controls {hit:?} / {other:?}"
+                );
+            }
+            if r.bottom - r.top >= 2.0 {
+                let px = ((r.left + r.right) * 0.5 * scale).round() as i32;
+                let py = ((r.top + r.bottom) * 0.5 * scale).round() as i32;
+                assert_eq!(
+                    HitBox::pick(hits, (px, py), 96.0 * scale),
+                    Some(i),
+                    "{hit:?}"
+                );
+            }
+        }
     }
 
     pub(super) fn check_modal_hits(state: &LauncherState, hits: &[HitBox], w: u32, h: u32) {
@@ -432,7 +528,7 @@ pub(super) mod tests {
             let mut state = fixture(rt.clone());
             assert_eq!(state.config.setup, SetupStatus::New);
             let render = |state: &mut LauncherState, tab, name: &str| {
-                let files = render_tabs(&out, state, w, h, dpi as f32, &[tab]).unwrap();
+                let files = render_tabs(&out, state, w, h, dpi as f32, &[tab], None).unwrap();
                 fs::rename(&files[0], out.join(name)).unwrap();
             };
 
@@ -526,6 +622,146 @@ pub(super) mod tests {
             render(&mut state, Tab::Play, "playing.png");
         }
         if std::env::var_os("PEGASUS_KEEP_SETUP_PREVIEWS").is_none() {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn compact_viewports_clip_hits_and_clamp_per_tab_scroll() {
+        let root = std::env::temp_dir().join(format!("launcher-layout-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let rt = root.join("runtime");
+        fs::create_dir(&rt).unwrap();
+        fs::write(rt.join("game_scarlett_master.exe"), b"fixture").unwrap();
+        let mut state = sample(rt);
+        for (w, h, dpi) in [
+            (1056, 648, 96),
+            (1080, 700, 120),
+            (1280, 800, 144),
+            (1720, 720, 192),
+        ] {
+            let out = root.join(dpi.to_string());
+            render_all_tab_previews(&out, &mut state, w, h, dpi as f32).unwrap();
+            assert_eq!(state.current_scroll(), 0.0);
+            if h < 720 {
+                state.scroll_by(f32::MAX);
+                assert!(state.current_scroll() > 0.0);
+                assert_eq!(state.current_scroll(), state.max_scroll_y[0]);
+                let mut frame = Frame::new();
+                render_tabs(
+                    &out.join("end"),
+                    &mut state,
+                    w,
+                    h,
+                    dpi as f32,
+                    &[Tab::Play],
+                    Some(&mut frame),
+                )
+                .unwrap();
+                assert_eq!(
+                    frame
+                        .hits
+                        .iter()
+                        .filter(|hit| hit.enabled
+                            && matches!(hit.action, ActionId::SetMenuTransparency(_)))
+                        .count(),
+                    8
+                );
+                state.active_tab = Tab::Health;
+                assert_eq!(state.current_scroll(), 0.0);
+                state.active_tab = Tab::Play;
+                state.scroll_by(-f32::MAX);
+                assert_eq!(state.current_scroll(), 0.0);
+            }
+        }
+        if std::env::var_os("PEGASUS_KEEP_SETUP_PREVIEWS").is_none() {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn motion_keeps_controls_stationary_and_goes_idle() {
+        use ActionId::*;
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!("launcher-motion-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let rt = root.join("runtime");
+        fs::create_dir(&rt).unwrap();
+        fs::write(rt.join("game_scarlett_master.exe"), b"fixture").unwrap();
+        let mut state = sample(rt);
+        state.config.skip_intro = false;
+        state.quick_settings.menu_transparency = 20;
+        let mut frame = Frame::new();
+        let start = frame.now;
+        let keep = std::env::var_os("PEGASUS_KEEP_MOTION_PREVIEWS").is_some();
+        let mut previous = Vec::new();
+        let mut page = None;
+        // At 60 Hz, sample the press, release, transition and resting frame of each gesture.
+        for n in 0..=324 {
+            if !keep && n % 3 != 0 {
+                continue;
+            }
+            frame.now = start + Duration::from_secs_f64(n as f64 / 60.0);
+            let hot = match n {
+                18..=39 => Some(SetMenuTransparency(50)),
+                54..=75 => Some(ToggleSkipIntro),
+                90..=114 => Some(SelectTab(Tab::Shaders)),
+                144..=165 => Some(PrepareGame),
+                186..=200 => Some(EasySetup),
+                246..=260 => Some(Setup(Action::Finish)),
+                285..=309 => Some(SelectTab(Tab::Play)),
+                _ => None,
+            };
+            frame.motion.hover = hot.map(|a| {
+                frame
+                    .hits
+                    .iter()
+                    .position(|h| h.enabled && h.action == a)
+                    .unwrap()
+            });
+            match n {
+                27 | 63 | 99 | 153 | 195 | 255 | 294 => frame.motion.down = frame.motion.hover,
+                33 | 69 | 105 | 159 | 201 | 261 | 300 => {
+                    let slot = frame.motion.down.take().unwrap();
+                    frame.motion.tap(slot, frame.now);
+                    match n {
+                        33 => state.quick_settings.menu_transparency = 50,
+                        69 => state.config.skip_intro = true,
+                        105 => state.active_tab = Tab::Shaders,
+                        201 => state.open_setup(),
+                        261 => state.setup = Default::default(),
+                        300 => state.active_tab = Tab::Play,
+                        _ => {}
+                    }
+                }
+                225 => state.setup.focus = Some(Setup(Action::Finish)),
+                _ => {}
+            }
+            let tab = state.active_tab;
+            let files =
+                render_tabs(&root, &mut state, 1280, 800, 96.0, &[tab], Some(&mut frame)).unwrap();
+            let current_page = (tab, state.setup.visible());
+            let geometry = frame
+                .hits
+                .iter()
+                .map(|h| (h.action.clone(), h.rect, h.enabled))
+                .collect::<Vec<_>>();
+            if page == Some(current_page) {
+                assert_eq!(previous, geometry);
+            }
+            page = Some(current_page);
+            previous = geometry;
+            if matches!(n, 30 | 36 | 72 | 108 | 156 | 204 | 264 | 303) {
+                assert!(frame.motion.active, "frame {n}");
+            }
+            if matches!(n, 0 | 51 | 87 | 135 | 180 | 240 | 279 | 324) {
+                assert!(!frame.motion.active, "frame {n}");
+            }
+            if keep {
+                fs::rename(&files[0], root.join(format!("frame-{n:03}.png"))).unwrap();
+            }
+        }
+        if !keep {
             fs::remove_dir_all(root).unwrap();
         }
     }

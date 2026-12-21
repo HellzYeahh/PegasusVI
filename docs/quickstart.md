@@ -2,25 +2,28 @@
 
 ## 1. Release Folder Layout
 
-Extract or build the PegasusVI release directory (`pegasus-public\`) so it looks like this:
+Extract or build the PegasusVI portable release directory so it looks like this:
 
 ```text
-pegasus-public\
-├── configure.cmd            Interactive first-time setup
-├── play.cmd                 Main launcher
+PegasusVI\
+├── pegasus-launcher.exe     Pure-Rust Direct2D launcher (Easy Setup, Prepare Game, Mods & Saves, Updates)
 ├── settings.example.ini     Example graphics & overlay settings
-├── controls.example.ini     Optional custom Mouse & Keyboard bindings
 ├── LICENSE
 ├── NOTICE
 ├── README.md
+├── docs\                    User documentation & controls.example.ini
+├── mods\
+│   └── pegasus_trainer.dll  Built-in F5 Cheat & Director Menu (toggleable ON/OFF in Launcher -> Mods & Saves)
 └── bin\
     ├── pegasus.exe          PegasusVI runtime & CLI
-    ├── SDL3.dll             Optional gamepad runtime (DualSense / DualShock / XInput)
+    ├── prepare.recipes      Portable offline shader & pipeline catalog for Prepare Game
+    ├── SDL3.dll             Gamepad runtime (DualSense / DualShock / XInput)
     ├── D3D12\
-    │   └── D3D12Core.dll    DirectX 12 Agility SDK runtime
-    ├── shader-replace\      Pre-compiled replacement shaders (*.dxil, *.views, *.interface)
-    ├── dlss\                (Optional) Drop nvngx_dlss.dll / nvngx_dlssg.dll here
-    └── fsr\                 (Optional) Drop amd_fidelityfx_*_dx12.dll here
+    │   └── D3D12Core.dll    DirectX 12 Agility SDK 1.621.0 runtime
+    ├── shader-replace\      17 clean-room dual-heap replacement shaders (40 compiled .dxil variants)
+    ├── dlss\                NVIDIA DLSS v310.9.16 (SR/FG/RR bundled in Core; optional NR pack)
+    ├── fsr\                 (Optional) Extract optional-amd-fsr pack (AMD FidelityFX SDK v2.4.0) here
+    └── xess\                (Optional) Extract optional-intel-xess pack (Intel XeSS SDK v3.0.2) here
 ```
 
 > **Note:** Keep your game files, caches (`cache\`), and save data (`data\`) outside any source checkout containing `.pegasus-root`.
@@ -29,45 +32,48 @@ pegasus-public\
 
 ## 2. First-Time Setup
 
-1. Run **`configure.cmd`** and enter the path to your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files). This saves the path to `game-dir.txt`.
-2. **NVIDIA GPUs:** Open **PowerShell as Administrator** inside `pegasus-public\` and increase the NVIDIA driver shader heap once (prevents `0x887A0005` Device Removed crashes):
+1. Launch **`pegasus-launcher.exe`** and follow **Easy Setup** to point PegasusVI to your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files), optionally import existing saves, and optionally run **Prepare Game** to pre-compile shaders and GPU pipelines offline.
+2. **AMD / Intel Upscaling (Optional):** Extract `PegasusVI-v3.1.0-optional-amd-fsr.zip` (AMD FidelityFX SDK `v2.4.0`) or `PegasusVI-v3.1.0-optional-intel-xess.zip` (Intel XeSS SDK `v3.0.2`) into your PegasusVI root folder. Official signed NVIDIA DLSS `v310.9.16` (SR/FG/RR) is already bundled in Core.
+3. **NVIDIA GPUs:** Use **PC Health → Auto-Fix** in the launcher (or run once from an **Administrator PowerShell** prompt) to raise the NVIDIA driver shader heap and prevent `0x887A0005` Device Removed crashes:
    ```powershell
    .\bin\pegasus.exe nv-profile --mb 2048
    ```
    *(For 8 GB VRAM cards, use `--mb 1024` instead.)*
-3. **Laptops / Multi-GPU Systems:** Open **Windows Settings → System → Display → Graphics**, add `bin\pegasus.exe`, and assign it to **High Performance** (your dedicated GPU).
+4. **Laptops / Multi-GPU Systems:** Open **Windows Settings → System → Display → Graphics**, add `bin\pegasus.exe`, and assign it to **High Performance** (your dedicated GPU).
 
 ---
 
 ## 3. Choosing a Console Profile
 
-Set `console` in `options.ini` or pass `PEGASUS_CONSOLE`:
+Select your console profile in `pegasus-launcher.exe` or the in-game `F1` Settings Menu (or pass `PEGASUS_CONSOLE`):
 
 | Profile | Recommended VRAM | Behavior |
 |---|---|---|
 | `series-s` | 8–12 GB VRAM | Lower console streaming memory targets for tighter VRAM budgets |
-| `series-x` | 16 GB+ VRAM | Full console streaming budgets and higher default fidelity |
+| `series-x` | 16 GB+ VRAM | Pure Xbox Series X defaults (default profile) |
+| `ps5-pro` | 16 GB+ VRAM | Enhanced console quality targets |
 
 ---
 
-## 4. Launching & First-Boot Shader Compilation
+## 4. Launching & In-Game Controls
 
-Run **`play.cmd`**.
+Click **Play** in **`pegasus-launcher.exe`** (or launch `bin\pegasus.exe run --execute "<game_dir>\game_scarlett_master.exe"` from CLI).
 
-On first launch (or after a GPU driver update), a progress pill appears at the top center of the window while Direct3D 12 pipelines compile and cache into `cache\`. **Input is intentionally paused until compilation completes** so the title loads smoothly into the world. Subsequent launches reuse the on-disk cache and boot much faster.
+On first launch without **Prepare Game** (or after a GPU driver update), a progress pill appears at the top center of the window while Direct3D 12 pipelines compile and cache into `cache\`. **Input is intentionally paused until compilation completes** so the title loads smoothly into the world. Subsequent launches reuse the on-disk cache and boot much faster.
 
 Once in-game:
-- Press **`F1`** to open the interactive **PegasusVI Settings Menu** (mouse-clickable tabs and dropdowns).
+- Press **`F1`** to open the frosted translucent left-panel **PegasusVI Settings Menu** (press **`F3`** or **`Y`** inside `F1` to Save & Restart).
 - Press **`F2`** to toggle the **Performance HUD** (`Shift + F2` cycles `Simple`, `Medium`, and `Extended`).
+- Press **`F5`** to open the built-in **Cheat & Director Menu** (toggle ON/OFF anytime in **Launcher → Mods & Saves**).
 - Press **`Alt + Enter`** to switch between windowed and borderless fullscreen mode.
 
 ---
 
 ## 5. Saves & Settings Location
 
-Persistent title data lives inside `data\<TitleID>\` (relative to `PEGASUS_DATA_DIR`, defaulting to `pegasus-public\data\` when launched via `play.cmd`):
+Persistent title data lives inside `data\<TitleID>\` (relative to `PEGASUS_DATA_DIR`, defaulting to `<PegasusVI>\data\`):
 
 - `data\<TitleID>\saves\` — Title save slots
 - `data\<TitleID>\storage\` — Title persistent storage
-- `data\<TitleID>\settings.ini` — Live settings written by the `F1` menu
-- `data\<TitleID>\crashes.log` — Crash & exception log (if any occur)
+- `data\<TitleID>\settings.ini` — Live settings written by the launcher and `F1` menu
+- `logs\crashes.log` — Crash, exception, and `[SILENT_EXIT]` Crash Doctor log

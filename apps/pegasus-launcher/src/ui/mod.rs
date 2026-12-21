@@ -1,5 +1,6 @@
 //! Shared launcher UI state model, navigation tabs, hit-tested actions, and rendering modules.
 
+mod motion;
 pub mod preview;
 pub mod render;
 mod setup;
@@ -119,6 +120,7 @@ pub enum ActionId {
     SetFrameGen(FrameGenPreset),
     ToggleHighVramResident,
     SetHudMode(HudMode),
+    SetMenuTransparency(u8),
     ToggleSkipIntro,
     ToggleD3d12Debug,
     RescanHealth,
@@ -189,6 +191,12 @@ pub struct HitBox {
 }
 
 impl HitBox {
+    fn pick(hits: &[Self], (px, py): (i32, i32), dpi: f32) -> Option<usize> {
+        let scale = (dpi / 96.0).max(1.0);
+        hits.iter()
+            .rposition(|hit| hit.contains(px as f32 / scale, py as f32 / scale))
+    }
+
     pub fn contains(&self, x: f32, y: f32) -> bool {
         self.enabled
             && x >= self.rect.left
@@ -216,7 +224,6 @@ pub struct UpdateUiState {
 pub struct LauncherState {
     pub runtime_root: PathBuf,
     pub active_tab: Tab,
-    pub hovered_action: Option<ActionId>,
     pub scroll_y: [f32; 6],
     pub max_scroll_y: [f32; 6],
 
@@ -292,7 +299,6 @@ impl LauncherState {
             runtime_root,
             setup: setup::Setup::default(),
             active_tab: Tab::Play,
-            hovered_action: None,
             scroll_y: [0.0; 6],
             max_scroll_y: [0.0; 6],
             config,

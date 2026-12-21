@@ -1,4 +1,4 @@
-//! PegasusVI Espresso & Gold performance HUD overlay (`Simple`, `Medium`, `Extended`).
+//! PegasusVI Obsidian & Gold performance HUD overlay (`Simple`, `Medium`, `Extended`).
 //!
 //! Toggled live via `F2` (`PEGASUS_PERF_OVERLAY=1`), cycled via `Shift+F2`
 //! (`PEGASUS_OVERLAY_STYLE=simple|medium|extended`), and configurable from the
@@ -772,7 +772,7 @@ mod telemetry {
         } else {
             format!("{ms:.0}")
         };
-        format!("{:>3.0} FPS {ms_str:>5} MS", 1000.0 / ms.max(0.001))
+        format!("{:>3.0} FPS {ms_str:>5} ms", 1000.0 / ms.max(0.001))
     }
 
     fn hero_fps_row(cols: u16, snap: &TelemetrySnapshot) -> Line {
@@ -1037,16 +1037,14 @@ mod telemetry {
 
         for (name, bytes, colour, is_dim) in shown {
             let label = name.to_ascii_uppercase();
-            let t = if is_dim {
-                Shade::Dim
-            } else {
-                Shade::Rgb(colour)
-            };
-            rows.push(plain_row(vec![
-                make_span(0, label, t),
+            // The inline meter carries the pool colour. Keep small labels readable
+            // even for low-contrast pools, and keep the stack above at full width.
+            let mut row = mk_bar(vec![(frac_u16(bytes), colour)], None, 3);
+            row.pieces = vec![
+                make_span(0, label, if is_dim { Shade::Dim } else { Shade::Text }),
                 right_span(cols, size_label(bytes), Shade::Text),
-            ]));
-            rows.push(mk_bar(vec![(frac_u16(bytes), colour)], None, 2));
+            ];
+            rows.push(row);
         }
     }
 
@@ -1070,15 +1068,17 @@ mod telemetry {
             value: fps_val,
             value_tone: Shade::Value,
         });
-        if let Some(fg_name) = snap.fg_generator
-            && snap.fg_each > 0
-        {
-            segments.push(PillSegment {
-                label: "FG".to_owned(),
-                value: format!("{}x {fg_name}", snap.fg_each + 1),
-                value_tone: Shade::Active,
-            });
-        }
+        // Keep FG's slot through provider changes and the first presentation window.
+        let (value, value_tone) = match (snap.fg_generator, snap.fg_each) {
+            (_, 0) => ("OFF".to_owned(), Shade::Dim),
+            (Some(name), count) => (format!("{}x {name}", count + 1), Shade::Active),
+            (None, _) => ("-".to_owned(), Shade::Dim),
+        };
+        segments.push(PillSegment {
+            label: "FG".to_owned(),
+            value,
+            value_tone,
+        });
         segments.push(PillSegment {
             label: "FRAME".to_owned(),
             value: snap
@@ -1136,7 +1136,7 @@ mod telemetry {
             cols,
             "FRAME",
             snap.frame_time_ms
-                .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} MS")),
+                .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} ms")),
             Shade::Text,
         ));
         rows.push(kv_row(
@@ -1293,7 +1293,7 @@ mod telemetry {
             cols,
             "FRAME",
             snap.frame_time_ms
-                .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} MS")),
+                .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} ms")),
             Shade::Text,
         ));
         rows.push(kv_row(
@@ -1522,7 +1522,7 @@ mod telemetry {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::path::Path;
+        use crate::overlay::{self, panel_logical_size, raster_panel};
 
         fn sample_snapshot() -> TelemetrySnapshot {
             let wave = |base: f32, amp: f32, phase: f32| -> Vec<u8> {
@@ -1611,7 +1611,13 @@ mod telemetry {
                 pipelines_ready: 90556,
                 pipelines_making: 0,
                 pipelines_waiting: 0,
-                specs: crate::overlay::specs::lines(COLS_EXTENDED as usize),
+                // Reproducible offscreen proofs without probing the host or recording its identity.
+                specs: [
+                    "CPU EXAMPLE 12-CORE PROCESSOR".to_owned(),
+                    "CPU 3.60 GHZ  24 THREADS".to_owned(),
+                    "RAM 64 GB  5600 MT/S  2 STICKS".to_owned(),
+                    "GPU EXAMPLE GRAPHICS  32 GB".to_owned(),
+                ],
                 fps_ceiling: 60,
                 hist_fps: wave(0.70, 0.08, 0.0),
                 hist_cpu: wave(0.56, 0.10, 1.1),
@@ -1723,19 +1729,176 @@ mod telemetry {
                     && has_text(&extended, "DXR 1.2 ON")
             );
 
-            let proof_dir =
-                std::env::var_os("PEGASUS_VISUAL_PROOF_DIR").map(std::path::PathBuf::from);
-            let write_png = |name: &str, panel: &Card| {
-                let bytes = crate::overlay::encode_png(panel, 1.25);
-                assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-                if let Some(dir) = &proof_dir {
-                    std::fs::create_dir_all(dir).expect("create visual proof dir");
-                    std::fs::write(Path::new(dir).join(name), &bytes).expect("write visual png");
+            write_png("hud_simple.png", &simple, 1.25);
+            write_png("hud_medium.png", &medium, 1.25);
+            write_png("hud_extended.png", &extended, 1.25);
+        }
+
+        fn write_png(name: &str, panel: &Card, scale: f32) {
+            let bytes = overlay::encode_png(panel, scale);
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            if let Some(dir) = std::env::var_os("PEGASUS_VISUAL_PROOF_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).expect("create visual proof dir");
+                std::fs::write(dir.join(name), &bytes).expect("write visual png");
+            }
+        }
+
+        #[test]
+        fn simple_columns_stay_put_through_fg_warmup_and_digit_changes() {
+            let mut snap = sample_snapshot();
+            let live = build_simple(&snap);
+            snap.fg_shown_fps = None;
+            snap.fps = None;
+            snap.frame_time_ms = None;
+            snap.gpu_busy = None;
+            snap.vram_used = None;
+            let warm = build_simple(&snap);
+            snap.fg_generator = None;
+            snap.fg_each = 0;
+            snap.fps = Some(9.9);
+            let off = build_simple(&snap);
+            snap.fps = Some(120.0);
+            snap.fg_generator = Some("XeSS");
+            snap.fg_each = 3;
+            snap.fg_shown_fps = Some(480.0);
+            snap.frame_time_ms = Some(100.0);
+            snap.gpu_busy = Some(100.0);
+            snap.cpu_game_pct = 100.0;
+            snap.vram_used = Some(30 << 30);
+            let high = build_simple(&snap);
+            for scale in [0.65, 0.75, 1.0, 1.125, 1.25, 1.5, 2.0, 2.25] {
+                let geometry = |panel| {
+                    let img = raster_panel(panel, scale);
+                    let row = img
+                        .texels
+                        .chunks_exact(img.width as usize)
+                        .nth(img.height as usize / 2)
+                        .unwrap();
+                    let rules: Vec<_> = row
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(x, &rgb)| (rgb == overlay::RULE).then_some(x))
+                        .collect();
+                    assert!(rules.len() >= 6);
+                    (img.width, img.height, rules)
+                };
+                let expected = geometry(&live);
+                for panel in [&warm, &off, &high] {
+                    assert_eq!(geometry(panel), expected, "column shift at scale {scale}");
                 }
-            };
-            write_png("hud_simple.png", &simple);
-            write_png("hud_medium.png", &medium);
-            write_png("hud_extended.png", &extended);
+            }
+        }
+
+        #[test]
+        fn extended_graphs_align_and_keep_single_sample_peaks() {
+            let mut panel = build_extended(&sample_snapshot());
+            let peaks = [0, HISTORY_CAP / 2, HISTORY_CAP - 1];
+            let mut colors = Vec::new();
+            for row in &mut panel.rows {
+                if let RowStyle::StripGraph {
+                    samples, colour, ..
+                } = &mut row.look
+                {
+                    assert_eq!(samples.len(), HISTORY_CAP);
+                    samples.fill(0);
+                    for peak in peaks {
+                        samples[peak] = 255;
+                    }
+                    colors.push(*colour);
+                }
+            }
+            assert_eq!(colors.len(), 4);
+            for scale in [0.65_f32, 0.75, 1.0, 1.25, 1.5, 2.25] {
+                let pic = raster_panel(&panel, scale);
+                let px = |x: i32| (x as f32 * scale).round() as usize;
+                let w = pic.width as usize;
+                let x0 = 1 + px(overlay::HUD_PAD_X) + px(68) + 2;
+                let x1 = w - 1 - px(overlay::HUD_PAD_X) - 3;
+                assert!(x1 - x0 + 1 >= HISTORY_CAP);
+                let start = panel_logical_size(&panel).1 - overlay::HUD_PAD_Y - 4 * 32;
+                for (i, color) in colors.iter().enumerate() {
+                    let y = px(start + i as i32 * 32) + px(1) + 3;
+                    for peak in peaks {
+                        let x = x0 + peak * (x1 - x0) / (HISTORY_CAP - 1);
+                        let top = &pic.texels[y * w + x - 1..=y * w + x + 1];
+                        assert!(
+                            top.iter()
+                                .any(|rgb| rgb[0] > color[0] / 2 && rgb[1] > color[1] / 2),
+                            "missing peak {peak} in strip {i} at scale {scale}"
+                        );
+                    }
+                }
+            }
+            if std::env::var_os("PEGASUS_VISUAL_PROOF_DIR").is_some() {
+                write_png("hud_spikes.png", &panel, 1.0);
+            }
+        }
+
+        #[test]
+        fn busiest_hud_fits_supported_outputs() {
+            let mut snap = sample_snapshot();
+            snap.resident_hud = Some(("BACK-OFF (28.3G CAP)".into(), true));
+            snap.pipelines_waiting = 2000;
+            snap.pipelines_making = 12;
+            snap.fg_each = 3;
+            snap.fps = Some(120.0);
+            snap.fg_shown_fps = Some(480.0);
+            snap.frame_time_ms = Some(8.33);
+            snap.fps_ceiling = 120;
+            snap.dropped = Some(12.0);
+            snap.copyback_mb = Some(6.2);
+            snap.fg_draws_saved = Some(9999.0);
+            snap.fg_waves = Some(450.0);
+            for mode in [
+                OverlayStyle::Simple,
+                OverlayStyle::Medium,
+                OverlayStyle::Extended,
+            ] {
+                let card = build_panel(mode, &snap);
+                let logical = panel_logical_size(&card);
+                for (w, h, requested) in [
+                    (1280, 720, 1.0_f32),
+                    (1280, 720, 2.25),
+                    (1920, 1080, 1.0),
+                    (2560, 1440, 1.25),
+                    (3440, 1440, 1.5),
+                    (3840, 2160, 2.0),
+                    (3840, 2160, 2.25),
+                    (5120, 1440, 1.5),
+                ] {
+                    let menu_width = (overlay::menu_ui::LOGICAL_W as f32
+                        * overlay::menu_scale(w, h))
+                    .round() as i32;
+                    let menu = overlay::Rect::new(0, 0, menu_width, h as i32);
+                    let budget = overlay::placement::hud_width(w, Some(menu));
+                    let scale = overlay::placement::card_scale(requested, [budget, h], logical);
+                    let pic = raster_panel(&card, scale);
+                    let margin = (overlay::uploader::CORNER_MARGIN * scale).round() as u32;
+                    let hud = overlay::placement::Content::Card
+                        .destination(
+                            overlay::AnchorSlot::TopLeft,
+                            [w, h],
+                            [pic.width, pic.height],
+                            margin,
+                        )
+                        .unwrap();
+                    let moved =
+                        overlay::placement::clear_panels(hud, [w, h], [Some(menu), None]).unwrap();
+                    assert!(
+                        moved.x >= menu.right()
+                            && moved.right() <= w as i32
+                            && moved.bottom() <= h as i32
+                    );
+                    if h == 720
+                        && requested == 1.0
+                        && mode == OverlayStyle::Extended
+                        && std::env::var_os("PEGASUS_VISUAL_PROOF_DIR").is_some()
+                    {
+                        write_png("hud_extended_720p.png", &card, scale);
+                    }
+                }
+            }
         }
 
         #[test]

@@ -106,10 +106,11 @@ pub(crate) struct CapturedState {
     pub(crate) framegraph_mega_indirect_gpu: bool,
     pub(crate) framegraph_rt_superbatch: bool,
     pub(crate) framegraph_stats: pegasus_framegraph::TelemetrySnapshot,
-    pub(crate) framegraph_mega_stats: crate::omnissiah_mega_indirect::MegaTelemetrySnapshot,
+    pub(crate) framegraph_mega_stats: crate::mega_indirect::MegaTelemetrySnapshot,
     pub(crate) framegraph_rt_superbatch_stats: rt::SuperBatchSnapshot,
-    pub(crate) framegraph_rt_plugins: crate::omnissiah_rt_plugins::RtPluginsTelemetrySnapshot,
+    pub(crate) framegraph_rt_plugins: crate::rt_plugins::RtPluginsTelemetrySnapshot,
     pub(crate) submit_stats: crate::pegasus_submit::SubmitWaiterSnapshot,
+    pub(crate) chronos: crate::chronos::ChronosSnapshot,
     pub(crate) upscaler_backend: &'static str,
     pub(crate) upscaler_scale: f32,
     pub(crate) fsr_version: Option<String>,
@@ -340,13 +341,14 @@ pub(crate) fn capture_state(frame_idx: u64, pix_wpix: Option<String>) -> Capture
         framegraph_parallel_replay: pegasus_framegraph::parallel_replay_enabled(),
         framegraph_auto_async: pegasus_framegraph::auto_async_enabled(),
         framegraph_mega_indirect: pegasus_framegraph::mega_indirect_enabled(),
-        framegraph_mega_indirect_gpu: crate::omnissiah_mega_indirect::opt_fg_mega_indirect_gpu(),
+        framegraph_mega_indirect_gpu: crate::mega_indirect::opt_fg_mega_indirect_gpu(),
         framegraph_rt_superbatch: crate::perf_flags::opt_fg_rt_superbatch(),
         framegraph_stats: pegasus_framegraph::snapshot_cumulative(),
-        framegraph_mega_stats: crate::omnissiah_mega_indirect::cumulative_telemetry_snapshot(),
+        framegraph_mega_stats: crate::mega_indirect::cumulative_telemetry_snapshot(),
         framegraph_rt_superbatch_stats: rt::superbatch_telemetry_snapshot(),
-        framegraph_rt_plugins: crate::omnissiah_rt_plugins::telemetry_snapshot(),
+        framegraph_rt_plugins: crate::rt_plugins::telemetry_snapshot(),
         submit_stats: crate::pegasus_submit::snapshot(),
+        chronos: crate::chronos::snapshot(),
         upscaler_backend,
         upscaler_scale: dlss::active_scale(),
         fsr_version: crate::fsr::runtime_version(),
@@ -803,6 +805,16 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     );
     w.end_object();
 
+    w.key_object("chronos");
+    w.key_bool("enabled", st.chronos.enabled);
+    w.key_str("regime", st.chronos.regime);
+    w.key_u64("flush_chunk_limit", st.chronos.flush_chunk_limit as u64);
+    w.key_u64("hot_window_us", st.chronos.hot_window_us);
+    w.key_u64("transitions", st.chronos.transitions);
+    w.key_f64("ema_unsent_ms", st.chronos.ema_unsent_ms);
+    w.key_f64("ema_gpu_active_ms", st.chronos.ema_gpu_active_ms);
+    w.end_object();
+
     w.key_object("scaleform_prompts");
     w.key_str("preference", &st.hle.prompt_preference);
     w.key_str("context", &st.hle.prompt_context);
@@ -1004,6 +1016,14 @@ mod tests {
             "\"has_gbuffer\":",
             "\"has_water_targets\":",
             "\"has_light_buffer\":",
+            "\"chronos\": {",
+            "\"enabled\":",
+            "\"regime\":",
+            "\"flush_chunk_limit\":",
+            "\"hot_window_us\":",
+            "\"transitions\":",
+            "\"ema_unsent_ms\":",
+            "\"ema_gpu_active_ms\":",
         ] {
             assert!(json.contains(needle), "missing {needle} in:\n{json}");
         }

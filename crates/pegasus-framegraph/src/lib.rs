@@ -1,4 +1,4 @@
-//! Omnissiah Frame Graph (`pegasus-framegraph`).
+//! PegasusVI Frame Graph (`pegasus-framegraph`).
 //!
 //! Provides the master/per-phase runtime switchboard, lock-free telemetry
 //! counters, D3D12 Enhanced Barrier validation & hazard classification
@@ -53,7 +53,7 @@ fn resolve_master(cell: &OnceLock<bool>) -> bool {
             subsystem = DAG_IDENTITY,
             flag = "PEGASUS_FRAMEGRAPH",
             enabled,
-            description = "Omnissiah Frame Graph master switch",
+            description = "PegasusVI Frame Graph master switch",
             "pegasus-framegraph toggle"
         );
         enabled
@@ -82,7 +82,7 @@ fn resolve_sub(
     })
 }
 
-/// Master Omnissiah Frame Graph switch (`PEGASUS_FRAMEGRAPH`, default ON).
+/// Master PegasusVI Frame Graph switch (`PEGASUS_FRAMEGRAPH`, default ON).
 /// Setting `PEGASUS_FRAMEGRAPH=0` force-disables every phase toggle below.
 #[inline]
 pub fn framegraph_enabled() -> bool {
@@ -254,7 +254,7 @@ pub fn mega_indirect_enabled() -> bool {
     )
 }
 
-/// Snapshot of Omnissiah Frame Graph telemetry counters (either a periodic
+/// Snapshot of PegasusVI Frame Graph telemetry counters (either a periodic
 /// window or cumulative session totals).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TelemetrySnapshot {

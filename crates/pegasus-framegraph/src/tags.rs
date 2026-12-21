@@ -4,7 +4,7 @@
 //! Zero runtime overhead unless queried; hash classification uses stack-only
 //! ASCII lowercasing with zero heap allocations.
 
-/// Semantic GPU pass category recognized by the Omnissiah Frame Graph.
+/// Semantic GPU pass category recognized by the PegasusVI Frame Graph.
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FgPassTag {

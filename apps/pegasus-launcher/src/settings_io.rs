@@ -209,6 +209,7 @@ pub struct QuickSettings {
     pub frame_generator: Provider,
     pub frame_gen: FrameGenPreset,
     pub hud_mode: HudMode,
+    pub menu_transparency: u8,
 }
 
 impl Default for QuickSettings {
@@ -222,9 +223,12 @@ impl Default for QuickSettings {
             frame_generator: Provider::Auto,
             frame_gen: FrameGenPreset::Off,
             hud_mode: HudMode::Off,
+            menu_transparency: 0,
         }
     }
 }
+
+pub const MENU_TRANSPARENCIES: [u8; 8] = [0, 10, 20, 30, 40, 50, 60, 70];
 
 /// Carry only the user's edit. The INI may have changed since the UI last read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +240,7 @@ pub enum QuickEdit {
     FrameGen(FrameGenPreset),
     Resident(bool),
     Hud(HudMode),
+    MenuTransparency(u8),
 }
 
 /// Comment-preserving line document for `settings.ini`.
@@ -349,6 +354,11 @@ impl LosslessIni {
             frame_generator,
             frame_gen,
             hud_mode,
+            menu_transparency: self
+                .get("menu_transparency")
+                .and_then(|value| value.parse().ok())
+                .filter(|value| MENU_TRANSPARENCIES.contains(value))
+                .unwrap_or(0),
         }
     }
 
@@ -381,6 +391,11 @@ impl LosslessIni {
                 "high_vram_resident",
                 if on { "on" } else { "off" },
             ),
+            QuickEdit::MenuTransparency(value) => {
+                if MENU_TRANSPARENCIES.contains(&value) {
+                    self.set("overlay", "menu_transparency", &value.to_string());
+                }
+            }
             QuickEdit::Hud(mode) => match mode {
                 HudMode::Off => {
                     self.set("overlay", "perf_overlay", "off");
@@ -442,6 +457,34 @@ pub fn save_quick_setting(ini_path: &Path, edit: QuickEdit) -> Result<QuickSetti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparency_edits_only_its_numeric_overlay_value() {
+        let mut doc = LosslessIni::parse(
+            "[overlay]\r\nmenu_transparency = custom ; retain\r\nfuture = x\r\n",
+        );
+        assert_eq!(doc.to_quick_settings().menu_transparency, 0);
+        doc.apply_edit(QuickEdit::Resident(true));
+        assert_eq!(doc.get("menu_transparency"), Some("custom"));
+        for value in MENU_TRANSPARENCIES {
+            doc.apply_edit(QuickEdit::MenuTransparency(value));
+            let text = doc.serialize();
+            assert!(text.contains(&format!(
+                "menu_transparency = {value} ; retain\r\nfuture = x"
+            )));
+            assert_eq!(
+                LosslessIni::parse(&text)
+                    .to_quick_settings()
+                    .menu_transparency,
+                value
+            );
+        }
+        let mut empty = LosslessIni::default();
+        empty.apply_edit(QuickEdit::MenuTransparency(75));
+        assert_eq!(empty.serialize(), "");
+        empty.apply_edit(QuickEdit::MenuTransparency(20));
+        assert_eq!(empty.serialize(), "[overlay]\nmenu_transparency = 20\n");
+    }
 
     #[test]
     fn console_profile_aliases_keep_legacy_values_and_safe_defaults() {

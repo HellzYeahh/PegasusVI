@@ -161,7 +161,7 @@ pub(super) fn format_timing_en(timing: ApplyWhen) -> String {
     }
 }
 
-/// Generates a fresh commented `settings.ini` with all entries set to `default`.
+/// Generates a fresh commented `settings.ini` with the catalog defaults.
 pub(super) fn generate_default_ini() -> String {
     let mut out = String::from(
         "; PegasusVI settings file: graphics options for the title and PegasusVI layer controls.\n\
@@ -175,7 +175,7 @@ pub(super) fn generate_default_ini() -> String {
         out.push('\n');
         let heading = match tab {
             TabPage::Display => "; Display, resolution, upscaling, frame generation, and pacing.\n",
-            TabPage::Overlay => "; Performance HUD (F2) and UI display language.\n",
+            TabPage::Overlay => "; Performance HUD (F2), menu transparency and display language.\n",
             TabPage::Graphics => "; Core visual quality settings (low, medium, high, ultra).\n",
             TabPage::Advanced => "; Fine-grained engine, ray-tracing, shadow, and LOD tunables.\n",
         };
@@ -194,7 +194,12 @@ pub(super) fn generate_default_ini() -> String {
             } else {
                 let _ = writeln!(out, "; Values: {allowed}. {timing}");
             }
-            let _ = writeln!(out, "{} = default", spec.key);
+            let seed = if spec.target == pegasus_game::settings::Target::MenuTransparency {
+                "0"
+            } else {
+                "default"
+            };
+            let _ = writeln!(out, "{} = {seed}", spec.key);
         }
     }
     out

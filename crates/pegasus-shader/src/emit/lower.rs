@@ -4993,6 +4993,15 @@ impl<'a> Lower<'a> {
     /// That needs every lane of a full wave there to be read: refused where not every lane
     /// runs, in a thread group that does not fill its waves, and for each half-wave on its
     /// own (half a sum is no sum).
+    fn require_native_converged(&self, blk: usize, reason: Why) -> Result<(), Why> {
+        let converged = self.whole_blocks.get_or_init(|| all_lane_blocks(self.x.st));
+        if converged.as_ref().and_then(|all| all.get(blk)) == Some(&true) {
+            return Ok(());
+        }
+        need(blk);
+        Err(reason)
+    }
+
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
         const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
         let threads = self
@@ -5008,10 +5017,7 @@ impl<'a> Lower<'a> {
             self.require_sum_lanes(WHERE)?;
             32
         } else if self.exchange.is_none() && self.s.wave_size == Some(64) && self.x.p.wave64 {
-            let converged = self.whole_blocks.get_or_init(|| all_lane_blocks(self.x.st));
-            if converged.as_ref().and_then(|all| all.get(self.cur_ir)) != Some(&true) {
-                return Err(WHERE);
-            }
+            self.require_native_converged(self.cur_ir, WHERE)?;
             64
         } else {
             return Err("a wave sum of 16-bit floats on these waves");
@@ -6220,15 +6226,25 @@ impl<'a> Lower<'a> {
         let low_word = self.x.st.highs.get(&v).copied();
         let lo = low_word.unwrap_or(v);
         let &predicate = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
-        // Under exchanging split-wave lowering, a converged definition block guarantees
-        // all lanes participate in the ballot even if the mask includes inactive lanes.
+        // A converged definition block guarantees all lanes of the console-width wave
+        // participate in the ballot even if the mask includes inactive lanes.
         let made = self.def_block.get(&lo).copied();
         if !self.x.st.active.contains(&lo) {
-            if self.local || self.exchange.is_none() {
+            if self.local {
                 return Err(MASK_ELSEWHERE);
             }
-            self.require_exchange_lanes(made)
-                .map_err(|_| MASK_ELSEWHERE)?;
+            if self.exchange.is_some() {
+                self.require_exchange_lanes(made)
+                    .map_err(|_| MASK_ELSEWHERE)?;
+            } else if self.mask_data == MaskData::Console
+                && self.s.wave_size == Some(if self.x.p.wave64 { 64 } else { 32 })
+            {
+                if let Some(block) = made {
+                    self.require_native_converged(block, MASK_ELSEWHERE)?;
+                }
+            } else {
+                return Err(MASK_ELSEWHERE);
+            }
         }
         let words = if let Some(&cached) = self.ballots.get(&lo) {
             cached
@@ -18976,8 +18992,13 @@ mod lowering_probe_tests {
         validate_if_possible(&mut live_dxil, "live t253 shader must validate");
     }
 
+    static HOST_MODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn stage_b1_wave64_dead_lds_compaction_and_lds_init_validate_fail_closed() {
+        let _host_lock = HOST_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use super::super::sites::{ActiveSites, LdsInit};
         use super::super::validator::Validator;
         use std::sync::Arc;
@@ -19142,6 +19163,195 @@ mod lowering_probe_tests {
         validator
             .validate(&mut dxil_ordinary)
             .unwrap_or_else(|e| panic!("ordinary loop dxil.dll failed: {e:?}"));
+    }
+
+    /// Regression test for AMD Wave64 compute shaders reading a lane mask with inactive bits
+    /// (`MASK_ELSEWHERE`, e.g. `6871d6e4b3ac9a10` & `926c46bab3b86bd6`) inside a divergent branch.
+    /// Verifies native Wave64 (`2M` heap) widens the enclosing branch cleanly and passes `dxil.dll`,
+    /// while NVIDIA Wave32 (`1M` heap) continues to translate and validate cleanly.
+    #[test]
+    fn wave64_native_mask_elsewhere_in_divergent_branch_recovers_and_validates() {
+        use super::super::validator::Validator;
+
+        const REG_VCC: u32 = 106;
+        const REG_EXEC: u32 = 126;
+        const OP_S_BCNT1_I32_B64: u32 = 0x10;
+        const OP_S_AND_SAVEEXEC_B64: u32 = 0x24;
+        const OP_S_OR_B64: u32 = 0x11;
+        const OP_S_CBRANCH_EXECZ: u32 = 0x08;
+        const OP_V_CMP_EQ_U32: u8 = 0xC2;
+        const OP_V_CMP_GT_U32: u8 = 0xC4;
+        const OP_V_MOV_B32: u16 = 0x01;
+        fn enc_sop1(op: u32, dst: u32, src0: u32) -> u32 {
+            0xBE80_0000 | (dst << 16) | (op << 8) | src0
+        }
+        fn enc_sop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+            0x8000_0000 | (op << 23) | (dst << 16) | (src1 << 8) | src0
+        }
+
+        // Divergent region saves outer EXEC in s[0:1], computes `s[6:7] = vcc | s[0:1]`
+        // (bits set outside inner EXEC -> `!st.active`), and reads it as data via `s_bcnt1_i32_b64`.
+        let mut code = Gfx10::default();
+        code.s_mov(5, ZERO)
+            .s_load(0x02, 8, 4) // UAV descriptor in s[8..12]
+            .vopc(OP_V_CMP_GT_U32, 0x84, 0) // vcc = (4 > v0)
+            .word(enc_sop1(OP_S_AND_SAVEEXEC_B64, 0, REG_VCC))
+            // Skip 6 dwords forward (vopc + sop2 + sop1 + vop1 + 2-word buffer_store_dword).
+            .word(0xBF80_0000 | (OP_S_CBRANCH_EXECZ << 16) | 6)
+            .vopc(OP_V_CMP_EQ_U32, ZERO as u16, 0) // vcc = (0 == v0)
+            .word(enc_sop2(OP_S_OR_B64, 6, REG_VCC, 0)) // s[6:7] = vcc | outer_exec (!st.active)
+            .word(enc_sop1(OP_S_BCNT1_I32_B64, 12, 6)) // reads s[6:7] as data
+            .vop1(OP_V_MOV_B32, 2, 12)
+            .buffer_store_dword(2, 8, 0)
+            .word(enc_sop2(OP_S_OR_B64, REG_EXEC, REG_EXEC, 0))
+            .s_endpgm();
+
+        let (layout, used) = two_table_layout();
+        let native = build_compute_program(true, 8, layout, used, 0, [64, 1, 1], code.bytes());
+        let prog = crate::ir::build(&native.code, true, native.vgprs).expect("W64 IR build");
+        let st = crate::structure::structure(&prog).expect("structure");
+        let res = crate::resource::track(&prog, &native.layout, native.stage, Some(&st))
+            .expect("resource");
+        let io = crate::io::raise(&prog, &native).expect("io");
+        let empty_dxbc = crate::emit::container::build(&[]);
+        let container = crate::dxbc::Container::parse(&empty_dxbc).expect("empty DXBC container");
+
+        let val_path = Validator::default_path().expect("dxil.dll must resolve");
+        let mut validator = Validator::load(Some(&val_path)).expect("dxil.dll must load");
+
+        // 1. AMD native Wave64 (`2M` heap) must recover via branch widening and validate.
+        let _host_lock = HOST_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::emit::set_host_nvidia(false);
+        crate::emit::set_host_max_wave(64);
+        crate::emit::set_view_heap_limit(2_097_151);
+        crate::emit::WIDENED.set(0);
+        let mut amd = crate::emit::emit(&container, &native, &prog, &st, &io, &res)
+            .expect("AMD Wave64 MASK_ELSEWHERE shader must recover cleanly");
+        assert_eq!(amd.stage, crate::HwStage::Cs);
+        assert!(
+            crate::emit::WIDENED.get() > 0,
+            "native Wave64 recovery must widen the enclosing divergent branch"
+        );
+        validator
+            .validate(&mut amd.dxil)
+            .unwrap_or_else(|e| panic!("AMD Wave64 MASK_ELSEWHERE dxil.dll failed: {e:?}"));
+
+        // 2. NVIDIA Wave32 (`1M` heap) must also continue translating and validating cleanly.
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_view_heap_limit(999_999);
+        let mut nv = crate::emit::emit(&container, &native, &prog, &st, &io, &res)
+            .expect("NVIDIA Wave32 shader must translate cleanly");
+        validator
+            .validate(&mut nv.dxil)
+            .unwrap_or_else(|e| panic!("NVIDIA Wave32 dxil.dll failed: {e:?}"));
+    }
+
+    /// Regression test for AMD Wave64 compute shaders executing `Op::AddH` (16-bit float wave
+    /// sum, e.g. `b22a16a178976e1b` & `a26a38d61f256901`) inside a divergent branch.
+    /// Verifies native Wave64 (`2M` heap) records convergence needs, widens the enclosing branch,
+    /// emits a native 64-lane FP16 butterfly reduction, and passes `dxil.dll` validation.
+    #[test]
+    fn wave64_native_half_sum_in_divergent_branch_recovers_and_validates() {
+        use super::super::validator::Validator;
+
+        const REG_VCC: u32 = 106;
+        const REG_EXEC: u32 = 126;
+        const OP_S_MOV_B64: u32 = 0x04;
+        const OP_S_AND_SAVEEXEC_B64: u32 = 0x24;
+        const OP_S_OR_SAVEEXEC_B64: u32 = 0x25;
+        const OP_S_OR_B64: u32 = 0x11;
+        const OP_S_CBRANCH_EXECZ: u32 = 0x08;
+        const OP_V_CMP_GT_U32: u8 = 0xC4;
+        const OP_V_MOV_B32: u16 = 0x01;
+        const OP_V_ADD_F16: u8 = 0x32;
+        const VOP3_V_CNDMASK_B32: u16 = 0x101;
+        const VOP3_V_READLANE_B32: u16 = 0x360;
+        fn enc_sop1(op: u32, dst: u32, src0: u32) -> u32 {
+            0xBE80_0000 | (dst << 16) | (op << 8) | src0
+        }
+        fn enc_sop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+            0x8000_0000 | (op << 23) | (dst << 16) | (src1 << 8) | src0
+        }
+
+        // Build body of divergent branch separately so `s_cbranch_execz` offset is exact.
+        let mut body = Gfx10::default();
+        body.word(enc_sop1(OP_S_OR_SAVEEXEC_B64, 6, 193)) // s[6:7] = exec; exec = -1
+            .vop3(VOP3_V_CNDMASK_B32, 2, u16::from(ZERO), VGPR, 6); // v2 = masked(0, v0, s[6:7])
+        for dist in [1u32, 2, 4, 8] {
+            // `v_mov_b32 v3, v2 row_xmask:dist` + `v_add_f16 v2, v3, v2`
+            body.word(0x7E00_02FA | (3 << 17))
+                .word(0xFF01_6000 | (dist << 8) | 2)
+                .vop2(OP_V_ADD_F16, 2, 2, VGPR + 3);
+        }
+        // Cross-row (distance 16) via `v_permlanex16_b32 v3, v2, 0, 0` + `v_add_f16 v2, v3, v2`
+        body.word(0xD778_0000 | 3)
+            .word(0x0201_0100 | 2)
+            .vop2(OP_V_ADD_F16, 2, 2, VGPR + 3);
+        // Cross-half (distance 32) via lane 0 + lane 32 readlane + `v_add_f16`
+        body.vop3(VOP3_V_READLANE_B32, 12, VGPR + 2, 128, 0)
+            .vop3(VOP3_V_READLANE_B32, 13, VGPR + 2, 128 + 32, 0)
+            .vop1(OP_V_MOV_B32, 3, 13)
+            .vop2(OP_V_ADD_F16, 2, 3, 12)
+            .word(enc_sop1(OP_S_MOV_B64, REG_EXEC, 6)) // restore exec = s[6:7]
+            .buffer_store_dword(2, 8, 0);
+
+        let body_dwords = (body.bytes().len() / 4) as u32;
+        let mut code = Gfx10::default();
+        code.s_mov(5, ZERO)
+            .s_load(0x02, 8, 4) // UAV descriptor in s[8..12]
+            .vopc(OP_V_CMP_GT_U32, 0x84, 0) // vcc = (4 > v0)
+            .word(enc_sop1(OP_S_AND_SAVEEXEC_B64, 0, REG_VCC))
+            .word(0xBF80_0000 | (OP_S_CBRANCH_EXECZ << 16) | body_dwords);
+        for chunk in body.bytes().chunks_exact(4) {
+            code.word(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        code.word(enc_sop2(OP_S_OR_B64, REG_EXEC, REG_EXEC, 0))
+            .s_endpgm();
+
+        let (layout, used) = two_table_layout();
+        let native = build_compute_program(true, 8, layout, used, 0, [64, 1, 1], code.bytes());
+        let prog = crate::ir::build(&native.code, true, native.vgprs).expect("W64 IR build");
+        let st = crate::structure::structure(&prog).expect("structure");
+        let res = crate::resource::track(&prog, &native.layout, native.stage, Some(&st))
+            .expect("resource");
+        let io = crate::io::raise(&prog, &native).expect("io");
+        let empty_dxbc = crate::emit::container::build(&[]);
+        let container = crate::dxbc::Container::parse(&empty_dxbc).expect("empty DXBC container");
+
+        let val_path = Validator::default_path().expect("dxil.dll must resolve");
+        let mut validator = Validator::load(Some(&val_path)).expect("dxil.dll must load");
+
+        // 1. AMD native Wave64 (`2M` heap) must recover via branch widening and validate.
+        let _host_lock = HOST_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::emit::set_host_nvidia(false);
+        crate::emit::set_host_max_wave(64);
+        crate::emit::set_view_heap_limit(2_097_151);
+        crate::emit::WIDENED.set(0);
+        let mut amd = crate::emit::emit(&container, &native, &prog, &st, &io, &res)
+            .expect("AMD Wave64 half_sum shader must recover cleanly");
+        assert_eq!(amd.stage, crate::HwStage::Cs);
+        assert!(
+            crate::emit::WIDENED.get() > 0,
+            "native Wave64 half_sum recovery must widen the enclosing divergent branch"
+        );
+        validator
+            .validate(&mut amd.dxil)
+            .unwrap_or_else(|e| panic!("AMD Wave64 half_sum dxil.dll failed: {e:?}"));
+
+        // 2. NVIDIA Wave32 (`1M` heap) must also continue translating and validating cleanly.
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_view_heap_limit(999_999);
+        let mut nv = crate::emit::emit(&container, &native, &prog, &st, &io, &res)
+            .expect("NVIDIA Wave32 half_sum shader must translate cleanly");
+        validator
+            .validate(&mut nv.dxil)
+            .unwrap_or_else(|e| panic!("NVIDIA Wave32 half_sum dxil.dll failed: {e:?}"));
     }
 }
 

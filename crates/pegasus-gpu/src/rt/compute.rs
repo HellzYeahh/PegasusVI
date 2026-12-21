@@ -44,7 +44,7 @@ pub(super) const DECODE_LAYOUT: Layout = (4, 1, 1);
 pub(super) const INSTANCES_LAYOUT: Layout = (4, 3, 3);
 /// SM 6.6 open-addressed L2 hash-table instance pass (`t0` descs, `t1` hash_slots -> `u0..u2`).
 pub(super) const INSTANCES_HASH_LAYOUT: Layout = (4, 2, 3);
-/// Precompiled SM 6.6 `[WaveSize(32)]` DXIL for `instances_hash.hlsl`.
+/// Precompiled wave-size-agnostic SM 6.6 DXIL for `instances_hash.hlsl`.
 pub(super) const INSTANCES_HASH_DXIL: &[u8] = include_bytes!("instances_hash_cs66.dxil");
 pub(super) const TRIANGLES_LAYOUT: Layout = (16, 3, 1);
 pub(super) const COPY_LAYOUT: Layout = (4, 0, 1);
@@ -108,16 +108,25 @@ pub(super) fn make_pass_bytecode(
         BytecodeLength: bytecode.len(),
         pShaderBytecode: bytecode.as_ptr().cast(),
     };
-    // SAFETY: the description borrows the signature and the bytecode, both alive over the call.
-    let made = unsafe {
-        device.CreateComputePipelineState::<ID3D12PipelineState>(
-            &D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                CS: shader,
-                pRootSignature: std::mem::transmute_copy(&signature),
-                ..Default::default()
-            },
-        )
-    };
+    let seh_on = crate::pipeline::seh_guard::is_guard_enabled_for(
+        crate::host::host_if_made().is_some_and(|h| h.is_nvidia()),
+    );
+    let key = format!("rt:{name}");
+    let _ctx = pegasus_core::crash_context::ContextGuard::enter_fmt(format_args!(
+        "compiling RT compute pipeline {name}"
+    ));
+    let made = crate::pipeline::seh_guard::create_pso_guarded(&key, "compute-rt", seh_on, || {
+        // SAFETY: the description borrows the signature and the bytecode, both alive over the call.
+        unsafe {
+            device.CreateComputePipelineState::<ID3D12PipelineState>(
+                &D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    CS: shader,
+                    pRootSignature: std::mem::transmute_copy(&signature),
+                    ..Default::default()
+                },
+            )
+        }
+    });
     match made {
         Ok(made_pipeline) => Some(ComputePass {
             signature,

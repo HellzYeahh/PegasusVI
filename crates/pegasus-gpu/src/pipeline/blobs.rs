@@ -594,8 +594,12 @@ pub(crate) fn pipeline(
 
     let extract_start = Instant::now();
     let extract_zone = pegasus_tracy::zone!("pso_blob::get_cached_blob");
-    // SAFETY: freshly created valid ID3D12PipelineState; bytes copied prior to COM blob release.
-    let extracted = unsafe { pso.GetCachedBlob() }.map(|com_blob| {
+    let seh_on = super::seh_guard::is_guard_enabled_for(
+        crate::host::host_if_made().is_some_and(|h| h.is_nvidia()),
+    );
+    let extracted = super::seh_guard::invoke_driver_op_guarded("GetCachedBlob", seh_on, || {
+        // SAFETY: freshly created valid ID3D12PipelineState; bytes copied prior to COM blob release.
+        let com_blob = unsafe { pso.GetCachedBlob() }?;
         // SAFETY: valid buffer pointer/size owned by `com_blob`.
         let slice = unsafe {
             std::slice::from_raw_parts(
@@ -603,7 +607,7 @@ pub(crate) fn pipeline(
                 com_blob.GetBufferSize(),
             )
         };
-        Arc::<[u8]>::from(slice)
+        Ok(Arc::<[u8]>::from(slice))
     });
     drop(extract_zone);
     METRICS.extract_latency.observe(extract_start.elapsed());

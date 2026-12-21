@@ -286,7 +286,12 @@ fn compile_single_sampler_root(
         let blob = serialized.ok_or_else(windows::core::Error::empty)?;
         let raw =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        dev.CreateRootSignature(0, raw)
+        let seh_on = super::seh_guard::is_guard_enabled_for(adapter_is_nvidia(dev));
+        super::seh_guard::create_root_signature_guarded(
+            "CreateRootSignature(sampler_prime)",
+            seh_on,
+            || dev.CreateRootSignature(0, raw),
+        )
     }
 }
 

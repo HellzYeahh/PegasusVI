@@ -15,7 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{LazyLock, Mutex};
 
 use windows::Win32::Foundation::E_FAIL;
-use windows::Win32::Graphics::Direct3D12::ID3D12PipelineState;
+use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 use windows::core::{Error, Result};
 
 /// Environment switch controlling SEH PSO isolation (`auto` | `1`/`on` | `0`/`off`).
@@ -71,12 +71,46 @@ pub struct SehFault {
     pub addr: u64,
 }
 
+/// Resolves `addr` to `module.dll+0xRVA` when it lies inside a loaded image, or raw hex otherwise.
+pub fn resolve_fault_location(addr: u64) -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HMODULE;
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleFileNameW, GetModuleHandleExW,
+        };
+        if addr != 0 {
+            let mut module: HMODULE = std::ptr::null_mut();
+            let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+            // SAFETY: queries owning module without changing its reference count.
+            let ok = unsafe { GetModuleHandleExW(flags, addr as usize as *const u16, &mut module) };
+            if ok != 0 && !module.is_null() {
+                let mut buf = [0u16; 260];
+                // SAFETY: `module` is a live loaded module handle and `buf` is writable.
+                let written =
+                    unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) };
+                if written > 0 {
+                    let full = String::from_utf16_lossy(&buf[..written as usize]);
+                    let name = full.rsplit('\\').next().unwrap_or(&full);
+                    let rva = (addr as usize).saturating_sub(module as usize);
+                    return format!("{name}+{rva:#x}");
+                }
+            }
+        }
+    }
+    format!("{addr:#018x}")
+}
+
 impl fmt::Display for SehFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "SEH exception {:#010x} at {:#018x}",
-            self.code, self.addr
+            "SEH exception {:#010x} at {} ({:#018x})",
+            self.code,
+            resolve_fault_location(self.addr),
+            self.addr
         )
     }
 }
@@ -195,6 +229,25 @@ pub(crate) fn create_pso_guarded<F>(
 where
     F: FnOnce() -> Result<ID3D12PipelineState>,
 {
+    create_pso_guarded_with_quarantine(key, stage, guard_enabled, true, make_pso)
+}
+
+/// Creates a D3D12 PSO with optional SEH isolation, recording `key` in the quarantine table
+/// only when `allow_quarantine` is true.
+///
+/// Cached-blob loads pass `allow_quarantine = false` so a corrupt or driver-mismatched cached
+/// PSO blob that triggers an `amdxc64.dll` access violation does not poison the immediate fresh
+/// compilation retry (`blob = None`) in `pipeline::blobs::pipeline`.
+pub(crate) fn create_pso_guarded_with_quarantine<F>(
+    key: &str,
+    stage: &str,
+    guard_enabled: bool,
+    allow_quarantine: bool,
+    make_pso: F,
+) -> Result<ID3D12PipelineState>
+where
+    F: FnOnce() -> Result<ID3D12PipelineState>,
+{
     if guard_enabled && is_quarantined(key) {
         tracing::debug!(
             stage,
@@ -209,21 +262,79 @@ where
     match invoke_guarded(make_pso) {
         Ok(res) => res,
         Err(fault) => {
-            let quarantined_total = record_quarantine(key);
+            let location = resolve_fault_location(fault.addr);
+            let mut ctx_buf = [0u8; pegasus_core::crash_context::MAX_LEN];
+            let breadcrumb = pegasus_core::crash_context::current(&mut ctx_buf).unwrap_or("none");
+            if allow_quarantine {
+                let quarantined_total = record_quarantine(key);
+                tracing::error!(
+                    stage,
+                    pso_key = key,
+                    exception_code = format_args!("{:#010x}", fault.code),
+                    exception_loc = %location,
+                    exception_addr = format_args!("{:#018x}", fault.addr),
+                    crash_context = breadcrumb,
+                    quarantined_total,
+                    "pso_seh: caught D3D12 driver exception during PSO compilation; quarantining pipeline"
+                );
+                eprintln!(
+                    "pso_seh: caught {fault} compiling {stage} pipeline ({breadcrumb}, key={key}); quarantined (total={quarantined_total})"
+                );
+            } else {
+                tracing::warn!(
+                    stage,
+                    pso_key = key,
+                    exception_code = format_args!("{:#010x}", fault.code),
+                    exception_loc = %location,
+                    exception_addr = format_args!("{:#018x}", fault.addr),
+                    crash_context = breadcrumb,
+                    "pso_seh: caught D3D12 driver exception loading cached PSO blob; skipping quarantine to allow fresh recompile"
+                );
+                eprintln!(
+                    "pso_seh: caught {fault} loading cached {stage} blob ({breadcrumb}, key={key}); retrying fresh compile"
+                );
+            }
+            Err(Error::from_hresult(E_FAIL))
+        }
+    }
+}
+
+/// Runs a D3D12 `CreateRootSignature` call inside SEH isolation when `guard_enabled` is true.
+pub(crate) fn create_root_signature_guarded<F>(
+    label: &str,
+    guard_enabled: bool,
+    make_rs: F,
+) -> Result<ID3D12RootSignature>
+where
+    F: FnOnce() -> Result<ID3D12RootSignature>,
+{
+    invoke_driver_op_guarded(label, guard_enabled, make_rs)
+}
+
+/// Runs an arbitrary fallible host driver operation (such as `GetCachedBlob` or
+/// `CreateRootSignature`) inside SEH isolation when `guard_enabled` is true.
+pub(crate) fn invoke_driver_op_guarded<F, T>(label: &str, guard_enabled: bool, op: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    if !guard_enabled {
+        return op();
+    }
+    match invoke_guarded(op) {
+        Ok(res) => res,
+        Err(fault) => {
+            let location = resolve_fault_location(fault.addr);
             let mut ctx_buf = [0u8; pegasus_core::crash_context::MAX_LEN];
             let breadcrumb = pegasus_core::crash_context::current(&mut ctx_buf).unwrap_or("none");
             tracing::error!(
-                stage,
-                pso_key = key,
+                op = label,
                 exception_code = format_args!("{:#010x}", fault.code),
+                exception_loc = %location,
                 exception_addr = format_args!("{:#018x}", fault.addr),
                 crash_context = breadcrumb,
-                quarantined_total,
-                "pso_seh: caught D3D12 driver exception during PSO compilation; quarantining pipeline"
+                "pso_seh: caught D3D12 driver exception during host driver call"
             );
-            eprintln!(
-                "pso_seh: caught {fault} compiling {stage} pipeline ({breadcrumb}, key={key}); quarantined (total={quarantined_total})"
-            );
+            eprintln!("pso_seh: caught {fault} during {label} ({breadcrumb})");
             Err(Error::from_hresult(E_FAIL))
         }
     }
@@ -317,5 +428,53 @@ mod tests {
             1,
             "quarantined PSO must not re-enter faulting driver compiler"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_blob_seh_fault_does_not_quarantine_fresh_compile_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
+
+        let key = format!("unit-test-cached-blob-retry-{}", std::process::id());
+        let calls = AtomicUsize::new(0);
+
+        // Cached blob attempt faults (`allow_quarantine = false`): must NOT quarantine `key`.
+        let cached_attempt =
+            create_pso_guarded_with_quarantine(&key, "graphics", true, false, || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: deliberate test SEH exception simulating corrupt cached PSO blob AV.
+                unsafe { RaiseException(0xC000_0005, 0, 0, std::ptr::null()) };
+                Err(Error::from_hresult(E_FAIL))
+            });
+        assert!(cached_attempt.is_err());
+        assert!(!is_quarantined(&key));
+
+        // Fresh compile attempt (`allow_quarantine = true`) must still execute instead of
+        // being prematurely blocked by the cached-blob fault.
+        let fresh_attempt =
+            create_pso_guarded_with_quarantine(&key, "graphics", true, true, || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Err(Error::from_hresult(E_FAIL))
+            });
+        assert!(fresh_attempt.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(!is_quarantined(&key));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fault_location_and_guarded_driver_op_resolve_module_rva() {
+        use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
+
+        let loc = resolve_fault_location(resolve_fault_location as *const () as usize as u64);
+        assert!(loc.contains("+0x"), "expected module+0xRVA, got {loc}");
+
+        let res: Result<u32> = invoke_driver_op_guarded("unit-test-op", true, || {
+            // SAFETY: deliberate SEH exception inside guarded driver op.
+            unsafe { RaiseException(0xE000_9999, 0, 0, std::ptr::null()) };
+            Ok(7)
+        });
+        assert!(res.is_err());
     }
 }

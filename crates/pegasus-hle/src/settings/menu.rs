@@ -291,7 +291,7 @@ pub(super) struct MenuState {
     footer_close_hovered: bool,
     restart_needed: bool,
     profile_edited: bool,
-    dragging_scrollbar: bool,
+    scrollbar_grab: Option<i32>,
     dropdown: Option<OpenDropdown>,
     rebind_capture: Option<RebindState>,
     swallow_rebind_release: bool,
@@ -330,8 +330,14 @@ fn pick_to_dropdown_idx(choice: ChoicePick) -> usize {
     }
 }
 
-fn dropdown_idx_to_pick(idx: usize) -> ChoicePick {
-    if idx == 0 { None } else { Some(idx - 1) }
+// The transparency scale has an explicit zero instead of a second "Default (0%)".
+fn first_choice(spec: &Setting) -> usize {
+    usize::from(spec.target != Target::MenuTransparency)
+}
+
+fn select_dropdown_item(rt: &mut SettingsRuntime, opt_idx: usize, idx: usize) {
+    let pick = idx.checked_sub(first_choice(rt.slots[opt_idx].spec));
+    commit_setting_change(rt, opt_idx, pick);
 }
 
 fn closest_f32_idx(value: f32, choices: &[f32]) -> usize {
@@ -406,6 +412,9 @@ fn selected_dropdown_index(opt: &SettingSlot, menu: &MenuState) -> usize {
     match opt.spec.target {
         Target::PerfOverlay => usize::from(pegasus_gpu::overlay::perf::is_shown()) + 1,
         Target::OverlayStyle => pegasus_gpu::overlay::perf::style() as usize + 1,
+        Target::MenuTransparency => opt
+            .choice_for_value(overlay::menu_transparency() as f64)
+            .unwrap_or_default(),
         _ => pick_to_dropdown_idx(visible_pick(opt, menu)),
     }
 }
@@ -469,7 +478,9 @@ fn dropdown_items(
 ) -> Vec<String> {
     let count = visible_choices(opt, menu, fg_limit).len();
     let mut items = Vec::with_capacity(count + 1);
-    items.push(opt.display_text(None));
+    if first_choice(opt.spec) != 0 {
+        items.push(opt.display_text(None));
+    }
     for i in 0..count {
         items.push(quality_label(opt, xess_sr, opt.display_text(Some(i))));
     }
@@ -851,7 +862,7 @@ fn open_menu(rt: &mut SettingsRuntime) {
     rt.menu.close_guard = None;
     rt.menu.rebind_capture = None;
     rt.menu.swallow_rebind_release = false;
-    rt.menu.dragging_scrollbar = false;
+    rt.menu.scrollbar_grab = None;
     mouse::set_capturing_rebind(false, false);
     MENU_VISIBLE_FLAG.store(true, Ordering::Release);
     present_menu(rt);
@@ -871,7 +882,7 @@ fn close_menu(rt: &mut SettingsRuntime) {
     rt.menu.reset_hovered = false;
     rt.menu.restart_hovered = false;
     rt.menu.footer_close_hovered = false;
-    rt.menu.dragging_scrollbar = false;
+    rt.menu.scrollbar_grab = None;
     let closed_at = Instant::now();
     rt.menu.close_guard = Some(CloseHold::start(
         rt.menu.held,
@@ -1161,7 +1172,7 @@ pub fn on_mouse_up() {
     let Some(rt) = rt_guard.as_mut() else {
         return;
     };
-    rt.menu.dragging_scrollbar = false;
+    rt.menu.scrollbar_grab = None;
     if let Some(rb) = rt.menu.rebind_capture.as_mut()
         && rb.await_release
     {
@@ -1201,21 +1212,25 @@ pub fn on_mouse_wheel(lx: i32, ly: i32, delta: i16) {
     }
 }
 
-fn scroll_from_track_y(s: &mut SettingsRuntime, track_h: i32, rel_y: i32) -> bool {
+fn scroll_list(s: &mut SettingsRuntime, top: usize) -> bool {
     let tab = s.menu.tab;
     let total = tab_row_count(s, tab);
-    let max_scroll = total.saturating_sub(VISIBLE_ROWS);
-    if max_scroll == 0 || track_h <= 1 {
+    let next_top = top.min(total.saturating_sub(VISIBLE_ROWS));
+    if s.menu.top[tab] == next_top {
         return false;
     }
-    let ratio = (rel_y as f32 / track_h as f32).clamp(0.0, 1.0);
-    let next_top = (ratio * max_scroll as f32).round() as usize;
-    if s.menu.top[tab] != next_top {
-        s.menu.top[tab] = next_top;
-        s.menu.dropdown = None;
-        return true;
-    }
-    false
+    s.menu.top[tab] = next_top;
+    // Confirm must always activate a visible row after switching input devices.
+    s.menu.cursor[tab] = s.menu.cursor[tab].clamp(next_top, next_top + VISIBLE_ROWS - 1);
+    s.menu.dropdown = None;
+    true
+}
+
+fn scroll_from_track_y(s: &mut SettingsRuntime, travel: i32, rel_y: i32) -> bool {
+    let max_scroll = tab_row_count(s, s.menu.tab).saturating_sub(VISIBLE_ROWS);
+    let ratio = ((rel_y - s.menu.scrollbar_grab.unwrap_or_default()) as f32 / travel.max(1) as f32)
+        .clamp(0.0, 1.0);
+    scroll_list(s, (ratio * max_scroll as f32).round() as usize)
 }
 
 fn dropdown_item_count(rt: &SettingsRuntime, dd_target: DropdownTarget) -> usize {
@@ -1227,7 +1242,7 @@ fn dropdown_item_count(rt: &SettingsRuntime, dd_target: DropdownTarget) -> usize
             } else {
                 None
             };
-            visible_choices(opt, &rt.menu, limit).len() + 1
+            visible_choices(opt, &rt.menu, limit).len() + first_choice(opt.spec)
         }
         DropdownTarget::Control(row) => control_dropdown_items(row).len(),
     }
@@ -1237,11 +1252,11 @@ fn apply_mouse_move(s: &mut SettingsRuntime, lx: i32, ly: i32) -> bool {
     let view = build_view(s);
     let layout = compute_layout(&view);
 
-    if s.menu.dragging_scrollbar
-        && let Some(track) = layout.scrollbar_track
+    if s.menu.scrollbar_grab.is_some()
+        && let (Some(track), Some(thumb)) = (layout.scrollbar_track, layout.scrollbar_thumb)
     {
         CURSOR_HAND.store(true, Ordering::Relaxed);
-        return scroll_from_track_y(s, track.h, ly - track.y);
+        return scroll_from_track_y(s, track.h - thumb.h, ly - track.y);
     }
 
     let hit = layout.hit_test(lx, ly);
@@ -1325,7 +1340,7 @@ fn apply_mouse_down_action(s: &mut SettingsRuntime, lx: i32, ly: i32) -> MouseDo
                 s.menu.status_note = None;
                 match dd.target {
                     DropdownTarget::Setting(opt_idx) => {
-                        commit_setting_change(s, opt_idx, dropdown_idx_to_pick(idx));
+                        select_dropdown_item(s, opt_idx, idx);
                     }
                     DropdownTarget::Control(row) => apply_control_choice(s, row, idx),
                 }
@@ -1361,9 +1376,13 @@ fn apply_mouse_down_action(s: &mut SettingsRuntime, lx: i32, ly: i32) -> MouseDo
         }
         MenuHit::SaveAndRestart => MouseDownAction::SaveAndRestart,
         MenuHit::ScrollbarTrack(rel_y) => {
-            s.menu.dragging_scrollbar = true;
-            if let Some(track) = layout.scrollbar_track {
-                if scroll_from_track_y(s, track.h, rel_y) {
+            if let (Some(track), Some(thumb)) = (layout.scrollbar_track, layout.scrollbar_thumb) {
+                s.menu.scrollbar_grab = Some(if (thumb.y..thumb.bottom()).contains(&ly) {
+                    ly - thumb.y
+                } else {
+                    thumb.h / 2
+                });
+                if scroll_from_track_y(s, track.h - thumb.h, rel_y) {
                     MouseDownAction::Redraw
                 } else {
                     MouseDownAction::Unchanged
@@ -1374,7 +1393,8 @@ fn apply_mouse_down_action(s: &mut SettingsRuntime, lx: i32, ly: i32) -> MouseDo
         }
         MenuHit::Row(slot) | MenuHit::RowControl(slot) => {
             let tab = s.menu.tab;
-            let idx = s.menu.top[tab] + slot;
+            let idx = view.scroll_offset + slot;
+            s.menu.hovered_slot = Some(slot);
             if tab == TAB_CONTROLS {
                 let Some(row) = control_row_at(idx) else {
                     return MouseDownAction::Unchanged;
@@ -1437,11 +1457,7 @@ fn apply_mouse_wheel(s: &mut SettingsRuntime, _lx: i32, _ly: i32, delta: i16) ->
     } else {
         (s.menu.top[tab] + 2).min(max_scroll)
     };
-    if next != s.menu.top[tab] {
-        s.menu.top[tab] = next;
-        return true;
-    }
-    false
+    scroll_list(s, next)
 }
 
 fn activate_option(s: &mut SettingsRuntime, opt_idx: usize, row_slot: usize) {
@@ -1520,6 +1536,8 @@ fn reset_active_tab(s: &mut SettingsRuntime) {
     for opt_idx in list {
         if s.slots[opt_idx].env_override.is_some()
             || s.slots[opt_idx].saved.is_some()
+            || (s.slots[opt_idx].spec.target == Target::MenuTransparency
+                && overlay::menu_transparency() != 0)
             || (s.slots[opt_idx].spec.target == Target::PerfOverlay
                 && pegasus_gpu::overlay::perf::is_shown())
             || (s.slots[opt_idx].spec.target == Target::OverlayStyle
@@ -1542,6 +1560,9 @@ fn handle_menu_actions(rt: &mut SettingsRuntime, action_bits: u32) -> bool {
         return false;
     }
     let row_idx = rt.menu.cursor[cur_tab].min(total - 1);
+    rt.menu.hovered_slot = None;
+    rt.menu.hovered_tab = None;
+    rt.menu.scrollbar_grab = None;
     rt.menu.status_note = None;
 
     if let Some(mut dd) = rt.menu.dropdown {
@@ -1554,7 +1575,7 @@ fn handle_menu_actions(rt: &mut SettingsRuntime, action_bits: u32) -> bool {
             rt.menu.dropdown = None;
             match dd.target {
                 DropdownTarget::Setting(opt_idx) => {
-                    commit_setting_change(rt, opt_idx, dropdown_idx_to_pick(dd.highlighted));
+                    select_dropdown_item(rt, opt_idx, dd.highlighted);
                 }
                 DropdownTarget::Control(row) => apply_control_choice(rt, row, dd.highlighted),
             }
@@ -1616,13 +1637,18 @@ fn handle_menu_actions(rt: &mut SettingsRuntime, action_bits: u32) -> bool {
 
 fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: ChoicePick) {
     // Reject stale mouse or keyboard indices before discarding an override.
-    if new_pick.is_some_and(|i| i >= dropdown_item_count(rt, DropdownTarget::Setting(slot_idx)) - 1)
-    {
+    if new_pick.is_some_and(|i| {
+        i >= dropdown_item_count(rt, DropdownTarget::Setting(slot_idx))
+            - first_choice(rt.slots[slot_idx].spec)
+    }) {
         return;
     }
     let slot = &mut rt.slots[slot_idx];
     let previous_env = slot.env_override.take();
-    let live_override = matches!(slot.spec.target, Target::PerfOverlay | Target::OverlayStyle);
+    let live_override = matches!(
+        slot.spec.target,
+        Target::PerfOverlay | Target::OverlayStyle | Target::MenuTransparency
+    );
     if previous_env.is_none()
         && slot.saved == new_pick
         && !live_override
@@ -1641,6 +1667,7 @@ fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: Ch
         Target::Upscaler
             | Target::FrameGenerator
             | Target::OutputSize { .. }
+            | Target::MenuTransparency
             | Target::GameplayViewWidth
             | Target::HudSafeframe
     )
@@ -1648,6 +1675,7 @@ fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: Ch
     slot.saved = new_pick;
     let ini_val = match new_pick {
         Some(idx) => spec.choices[idx].text,
+        None if spec.target == Target::MenuTransparency => "0",
         None => "default",
     };
     rt.doc.upsert(spec.key, ini_val, spec.page);
@@ -1760,6 +1788,7 @@ fn live_display_text(opt: &SettingSlot, menu: &MenuState) -> String {
         return opt.display_number(v);
     }
     match opt.spec.target {
+        Target::MenuTransparency => format!("{}%", overlay::menu_transparency()),
         Target::PerfOverlay => {
             let live = pegasus_gpu::overlay::perf::is_shown();
             super::display_choice(Target::PerfOverlay, if live { "on" } else { "off" })
@@ -2855,6 +2884,8 @@ mod unit_tests {
 
     #[test]
     fn upscaler_quality_resets_fixed_render_resolution_and_fg_toggle_couples_multiplier() {
+        use super::super::TEST_STATE_SERIAL;
+        let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = test_state();
         let rr_idx = s
             .slots
@@ -2892,6 +2923,7 @@ mod unit_tests {
         commit_setting_change(&mut s, fg_mult_idx, Some(2)); // 4x (3 generated) while Off
         super::super::sync_frame_generation(&s.slots);
         commit_setting_change(&mut s, fg_en_idx, Some(1)); // On -> 4x active
+        pegasus_gpu::dlssfg::ask(0);
         let _ = std::fs::remove_file(&s.path);
     }
 
@@ -3071,6 +3103,126 @@ mod unit_tests {
     }
 
     #[test]
+    fn transparency_round_trips_live_through_mouse_pad_reset_and_startup() {
+        use super::super::{
+            Console, TEST_STATE_SERIAL, activate_initial_slots, parse_setting_value,
+            populate_slots_from_ini,
+        };
+        let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        let initial = overlay::menu_transparency();
+        let saved = file::generate_default_ini();
+        assert!(saved.contains("menu_transparency = 0\n"));
+        s.doc = file::IniDoc::from_str("[overlay]\n; keep\n");
+        let idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.target == Target::MenuTransparency)
+            .unwrap();
+        let spec = s.slots[idx].spec;
+        assert_eq!(spec.target.layer_default(), Some("0"));
+        assert_eq!(spec.when, When::Now);
+        for invalid in ["7", "10%", "80", "-10", "50.0"] {
+            assert!(parse_setting_value(spec, invalid).is_none());
+        }
+        apply_layer_target(spec.target, None);
+        assert_eq!(overlay::menu_transparency(), 0);
+        handle_menu_actions(&mut s, NEXT_PAGE);
+        let pos = on_tab(&s, 1).iter().position(|&i| i == idx).unwrap();
+        s.menu.cursor[1] = pos;
+        handle_menu_actions(&mut s, CONFIRM);
+        let popup = build_view(&s).dropdown.unwrap();
+        assert_eq!(
+            popup.items,
+            ["0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%"]
+        );
+        assert_eq!(popup.selected_index, 0);
+        handle_menu_actions(&mut s, UP);
+        let layout = compute_layout(&build_view(&s));
+        let &(item, cell) = layout.dropdown_items.last().unwrap();
+        assert_eq!(item, 7);
+        assert!(apply_mouse_down(&mut s, cell.x + 5, cell.y + 5));
+        assert_eq!(overlay::menu_transparency(), 70);
+        for step in 0..8 {
+            handle_menu_actions(&mut s, CONFIRM);
+            handle_menu_actions(&mut s, RIGHT);
+            handle_menu_actions(&mut s, CONFIRM);
+            assert_eq!(overlay::menu_transparency(), step * 10);
+            assert_eq!(s.slots[idx].active, Some(step as usize));
+            assert!(!restart_needed(&s));
+            let payload = std::fs::read_to_string(&s.path).unwrap();
+            assert!(payload.contains(&format!("menu_transparency = {}\n", step * 10)));
+            assert!(payload.contains("; keep"));
+            let mut slots = [SettingSlot::new_empty(spec, None)];
+            populate_slots_from_ini(&s.path, &file::IniDoc::from_str(&payload), &mut slots);
+            overlay::set_menu_transparency(0);
+            activate_initial_slots(&mut slots, Console::SeriesX);
+            assert_eq!(overlay::menu_transparency(), step * 10);
+        }
+        let path = s.path.clone();
+        s.path = path.join("missing.ini");
+        commit_setting_change(&mut s, idx, Some(1));
+        assert_eq!(overlay::menu_transparency(), 70);
+        assert_eq!(s.slots[idx].saved, Some(7));
+        assert!(s.doc.to_ini_string().contains("menu_transparency = 70"));
+        s.path = path;
+        reset_active_tab(&mut s);
+        assert_eq!(overlay::menu_transparency(), 0);
+        assert!(
+            std::fs::read_to_string(&s.path)
+                .unwrap()
+                .contains("menu_transparency = 0\n")
+        );
+        overlay::set_menu_transparency(initial);
+        std::fs::remove_file(&s.path).unwrap();
+    }
+
+    #[test]
+    fn portrait_scroll_drag_and_keyboard_focus_remain_in_sync() {
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        handle_menu_actions(&mut s, PREV_PAGE);
+        assert_eq!(s.menu.tab, TAB_CONTROLS);
+        let tab = s.menu.tab;
+        let last = controls_row_count() - 1;
+        handle_menu_actions(&mut s, UP);
+        assert_eq!(s.menu.cursor[tab], last);
+        assert_eq!(s.menu.top[tab], last + 1 - VISIBLE_ROWS);
+        handle_menu_actions(&mut s, DOWN);
+        assert_eq!(s.menu.top[tab], 0);
+        let l = compute_layout(&build_view(&s));
+        let thumb = l.scrollbar_thumb.unwrap();
+        let track = l.scrollbar_track.unwrap();
+        let x = thumb.x + thumb.w / 2;
+        apply_mouse_down(&mut s, x, thumb.bottom() - 2);
+        assert_eq!(s.menu.top[tab], 0);
+        assert!(apply_mouse_move(&mut s, x, track.bottom() + 90));
+        assert_eq!(s.menu.top[tab], last + 1 - VISIBLE_ROWS);
+        assert_eq!(s.menu.cursor[tab], s.menu.top[tab]);
+        assert!(apply_mouse_move(&mut s, x, track.y - 80));
+        assert_eq!(s.menu.top[tab], 0);
+        assert_eq!(s.menu.cursor[tab], VISIBLE_ROWS - 1);
+        s.menu.scrollbar_grab = None;
+        assert!(!apply_mouse_wheel(&mut s, x, track.y, 120));
+        let row = l.row_rects[0];
+        apply_mouse_move(&mut s, row.x + 2, row.y + 2);
+        handle_menu_actions(&mut s, UP);
+        let v = build_view(&s);
+        assert!(v.rows[VISIBLE_ROWS - 2].focused);
+        assert!(v.rows.iter().all(|r| !r.hovered));
+        handle_menu_actions(&mut s, NEXT_PAGE);
+        assert_eq!(s.menu.tab, 0);
+        assert!(apply_mouse_wheel(&mut s, 30, 250, -120));
+        assert_eq!(s.menu.cursor[0], 2);
+        handle_menu_actions(&mut s, CONFIRM);
+        assert_eq!(s.menu.dropdown.unwrap().row_slot, 0);
+        handle_menu_actions(&mut s, BACK);
+        assert!(s.menu.visible && s.menu.dropdown.is_none());
+    }
+
+    #[test]
     fn all_seven_locales_fit_five_tabs_without_clipping_or_counter_overlap() {
         use super::super::TEST_STATE_SERIAL;
         use pegasus_gpu::overlay::menu_ui::LOGICAL_W;
@@ -3089,11 +3241,28 @@ mod unit_tests {
             let layout = compute_layout(&view);
             for pair in layout.tabs.windows(2) {
                 assert!(
-                    pair[0].right() + 6 <= pair[1].x,
+                    pair[0].bottom() + 6 <= pair[1].y || pair[0].right() + 6 <= pair[1].x,
                     "locale {tag}: overlapping tabs {:?} and {:?}",
                     pair[0],
                     pair[1]
                 );
+            }
+            assert_eq!(layout.tabs[0].y, layout.tabs[2].y);
+            assert_eq!(layout.tabs[3].x, layout.tabs[0].x);
+            for (i, (r, label)) in layout.tabs.iter().zip(&view.tabs).enumerate() {
+                assert_eq!(
+                    layout.hit_test(r.x + r.w / 2, r.y + r.h / 2),
+                    MenuHit::Tab(i)
+                );
+                for scale in menu_scales() {
+                    use pegasus_gpu::overlay::font::{FontRole, measure_text};
+                    let width =
+                        measure_text(FontRole::UiSemibold, (18. * scale).round() as u32, label).0;
+                    assert!(
+                        width <= ((r.w - 8) as f32 * scale).round() as u32,
+                        "{tag} {label} {width} at {scale}"
+                    );
+                }
             }
             let last_tab = layout.tabs.last().expect("5 tabs");
             assert!(
@@ -3109,15 +3278,20 @@ mod unit_tests {
 
     const LOCALES: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
 
-    /// Every scale the menu is drawn at (`pegasus_gpu::overlay::menu_scale`): sixteenths
-    /// from 0.75, which the title's smallest output (1280x720) gives, to 2. (Its clamp
-    /// goes down to 0.55 for an output under 750x550, which the title does not make.)
+    /// Every supported output height, including both 16:10 and ultrawide.
     fn menu_scales() -> impl Iterator<Item = f32> {
-        (12u8..=32).map(|sixteenths| f32::from(sixteenths) / 16.0)
+        [720, 936, 1080, 1200, 1440, 1600, 2160, 2400]
+            .into_iter()
+            .map(|h| h as f32 / 1080.)
     }
 
     #[test]
     fn the_scales_measured_are_the_ones_the_titles_outputs_give() {
+        use pegasus_gpu::overlay::menu_ui::{LOGICAL_H, LOGICAL_W, MenuScreenRect};
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
         let output = pegasus_game::settings::SETTINGS
             .iter()
             .find(|spec| spec.key == "resolution")
@@ -3126,19 +3300,76 @@ mod unit_tests {
             let (w, h) = pegasus_game::settings::unpack_size(choice.value);
             let scale = overlay::menu_scale(w, h);
             assert!(menu_scales().any(|s| s == scale), "{w}x{h} gives {scale}");
+            let screen = MenuScreenRect {
+                back_w: w,
+                back_h: h,
+                modal_x: 0,
+                modal_y: 0,
+                modal_w: (LOGICAL_W as f32 * scale).round() as u32,
+                modal_h: (LOGICAL_H as f32 * scale).round() as u32,
+                scale,
+            };
+            assert_eq!(screen.modal_h, h);
+            assert!(screen.modal_w < w);
+            let pixel = |v: i32| (v as f32 * scale).round() as i32;
+            for slot in 0..VISIBLE_ROWS {
+                s.menu.dropdown = Some(OpenDropdown {
+                    target: DropdownTarget::Setting(
+                        s.slots
+                            .iter()
+                            .position(|o| o.spec.key == "resolution")
+                            .unwrap(),
+                    ),
+                    row_slot: slot,
+                    highlighted: 3,
+                    scroll_offset: 3,
+                });
+                let l = compute_layout(&build_view(&s));
+                let popup = l.dropdown_box.unwrap();
+                let c = l.control_rects[slot];
+                assert!(popup.bottom() <= c.y || popup.y >= c.bottom());
+                assert!(
+                    popup.x >= 0
+                        && popup.y >= l.list_viewport.y
+                        && popup.right() <= LOGICAL_W
+                        && popup.bottom() <= l.footer.y
+                );
+                let hit = |x, y| {
+                    let (lx, ly) = screen.to_logical(x, y);
+                    l.hit_test(lx, ly)
+                };
+                assert_eq!(
+                    hit(pixel(c.x + 10), pixel(c.y + 8)),
+                    MenuHit::RowControl(slot)
+                );
+                assert_eq!(hit(screen.modal_w as i32, 0), MenuHit::Outside);
+                assert_eq!(l.dropdown_items.len(), MAX_DROPDOWN_VISIBLE);
+                for &(index, r) in &l.dropdown_items {
+                    assert_eq!(hit(pixel(r.x), pixel(r.y)), MenuHit::DropdownItem(index));
+                    assert_eq!(
+                        hit(pixel(r.right()) - 1, pixel(r.bottom()) - 1),
+                        MenuHit::DropdownItem(index)
+                    );
+                }
+                for (r, expected) in [
+                    (l.reset_btn, MenuHit::ResetTab),
+                    (l.restart_btn, MenuHit::SaveAndRestart),
+                    (l.footer_close_btn, MenuHit::FooterClose),
+                    (l.header_close, MenuHit::HeaderClose),
+                ] {
+                    assert_eq!(hit(pixel(r.x + r.w / 2), pixel(r.y + r.h / 2)), expected);
+                }
+            }
         }
-        assert_eq!(overlay::menu_scale(1280, 720), 0.75);
+        assert_eq!(overlay::menu_scale(1280, 720), 2.0 / 3.0);
     }
 
-    /// The footer draws two lines of a row's description (what is past them is not drawn)
-    /// and cuts a line wider than itself with `...`. Its buttons are as wide as their
-    /// words, so the description's room differs by locale: every row of every tab is
-    /// measured in each. (A row's status is not measured here: it goes by the state of
-    /// the run, and its messages are measured one by one in the test below.)
+    /// Exercise the measured portrait layout with each row's actual contextual help.
     #[test]
     fn every_rows_footer_texts_fit_in_every_locale_at_every_scale() {
         use super::super::TEST_STATE_SERIAL;
         let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        pegasus_gpu::dlssfg::ask(0);
         let mut s = test_state();
         let mut lost = Vec::new();
         let mut rows_seen = 0;
@@ -3161,9 +3392,7 @@ mod unit_tests {
                     rows_seen += 1;
                     if let Some((scale, fit)) = menu_scales()
                         .map(|scale| (scale, overlay::footer_fit(&view, scale)))
-                        .find(|(_, fit)| {
-                            !(fit.description_lines <= 2 && fit.effect_fits && fit.hint_fits)
-                        })
+                        .find(|(_, fit)| !fit.whole())
                     {
                         lost.push(format!(
                             "{tag}, tab {tab}, row {pos} at scale {scale}: {fit:?}\n    {}\n    {}",
@@ -3185,12 +3414,10 @@ mod unit_tests {
         );
     }
 
-    /// The footer's line below the description holds the effect text and a status, which
-    /// take a line each where they do not fit one together: each must then fit a line by
-    /// itself, whatever the row's state. Every such message of every locale is measured,
-    /// its arguments filled with a stand-in.
+    /// Check wrapped effects, status notices and hints in every locale, using
+    /// stand-in arguments for messages that depend on runtime state.
     #[test]
-    fn every_effect_status_and_hint_text_fits_a_footer_line_in_every_locale() {
+    fn every_effect_status_and_hint_text_fits_the_footer_in_every_locale() {
         use super::super::TEST_STATE_SERIAL;
         use pegasus_core::i18n::{format, keys, text};
         let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3247,7 +3474,7 @@ mod unit_tests {
                     };
                     if let Some(scale) = menu_scales().find(|&scale| {
                         let fit = overlay::footer_fit(&view, scale);
-                        !(fit.effect_fits && fit.status_fits && fit.hint_fits)
+                        !fit.whole()
                     }) {
                         lost.push(format!("{tag} at scale {scale}: {line}"));
                     }
@@ -3314,6 +3541,55 @@ mod unit_tests {
     }
 
     #[test]
+    fn portrait_proofs_use_output_scale_and_real_menu_views() {
+        let Some(dir) = std::env::var_os("PEGASUS_VISUAL_PROOF_DIR") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        let render = |s: &SettingsRuntime, name: &str, w, h| {
+            let view = build_view(s);
+            let scale = overlay::menu_scale(w, h);
+            assert!(overlay::footer_fit(&view, scale).whole());
+            let png = overlay::encode_menu_png(&view, scale);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), h);
+            std::fs::write(dir.join(format!("f1-{name}-{h}.png")), png).unwrap();
+        };
+        pegasus_core::i18n::set_language(Some("en"));
+        render(&s, "display", 1280, 720);
+        render(&s, "display", 1920, 1080);
+        handle_menu_actions(&mut s, NEXT_PAGE);
+        let idx = on_tab(&s, 1)
+            .iter()
+            .position(|&i| s.slots[i].spec.target == Target::MenuTransparency)
+            .unwrap();
+        s.menu.cursor[1] = idx;
+        handle_menu_actions(&mut s, CONFIRM);
+        for _ in 0..3 {
+            handle_menu_actions(&mut s, DOWN);
+        }
+        render(&s, "transparency", 1920, 1080);
+        handle_menu_actions(&mut s, BACK);
+        s.menu.tab = TAB_CONTROLS;
+        s.menu.cursor[TAB_CONTROLS] = CONTROL_SETTING_ROWS.len();
+        s.menu.top[TAB_CONTROLS] = CONTROL_SETTING_ROWS.len() - 2;
+        render(&s, "bindings", 3440, 1440);
+        pegasus_core::i18n::set_language(Some("de"));
+        s.menu.tab = 0;
+        s.menu.cursor[0] = 1;
+        render(&s, "de", 1280, 720);
+        pegasus_core::i18n::set_language(Some("zh-TW"));
+        s.menu.tab = 2;
+        s.menu.restart_needed = true;
+        render(&s, "zh-TW", 3840, 2160);
+        pegasus_core::i18n::set_language(None);
+    }
+
+    #[test]
     fn f1_menu_renders_clean_truetype_png_proofs_with_open_dropdown() {
         use super::super::TEST_STATE_SERIAL;
         let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3330,7 +3606,7 @@ mod unit_tests {
             .iter()
             .position(|o| o.spec.key == "resolution")
             .unwrap();
-        s.menu.cursor[0] = 6;
+        s.menu.cursor[0] = on_tab(&s, 0).iter().position(|&i| i == res_idx).unwrap();
         commit_setting_change(&mut s, res_idx, Some(0)); // 3840x2160 -> marks restart_needed + amber note
         let png_restart = overlay::encode_menu_png(&build_view(&s), 1.25);
         assert!(png_restart.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -3518,7 +3794,7 @@ mod unit_tests {
             "saved INI: {saved}"
         );
 
-        // 2. Keyboard/gamepad RESTART (F5 / Y) through public input() also drops STATE before restarting.
+        // 2. Keyboard/gamepad RESTART (F3 / Y) through public input() also drops STATE before restarting.
         {
             let mut rt_guard = lock_runtime();
             let rt = rt_guard.as_mut().unwrap();
@@ -3536,7 +3812,7 @@ mod unit_tests {
                 .is_some(),
             "input(RESTART) must trigger unlocked restart handoff"
         );
-        assert!(!is_open(), "menu closes cleanly after F5/Y restart handoff");
+        assert!(!is_open(), "menu closes cleanly after F3/Y restart handoff");
         assert!(path.is_file(), "input(RESTART) flushed settings.ini");
 
         // 3. Error path keeps menu open and displays note cleanly without holding lock across save().

@@ -15,7 +15,7 @@
     "menu.badge.live": "OD RAZU",
     "menu.badge.restart": "RESTART",
     "menu.badge.bind": "KLAWISZ",
-    "menu.hints.browse": "Klik / Góra-Dół wybór   Kółko przewijanie   Tab/LB/RB karta   F5/Y restart   Esc/F1 zamknij",
+    "menu.hints.browse": "Klik / Góra-Dół wybór   Kółko przewijanie   Tab/LB/RB karta   F3/Y restart   Esc/F1 zamknij",
     "menu.hints.edit": "Klik / Góra-Dół wybór   Enter/A zatwierdź   Esc/B wróć",
     "menu.hints.rebind": "Naciśnij klawisz lub przycisk myszy   Del wyczyść   Esc wróć",
     "menu.page.picture": "Sprawdzone",
@@ -258,6 +258,8 @@
     "setting.perf_overlay.about": "Przełącza panel telemetrii F2 w lewym górnym rogu ekranu.",
     "setting.overlay_style.label": "Szczegóły nakładki",
     "setting.overlay_style.about": "Zakres informacji panelu F2 (Shift+F2 przełącza układ w grze).",
+    "setting.menu_transparency.label": "Przezroczystość menu",
+    "setting.menu_transparency.about": "Określa, jak dużo świata gry widać przez menu. Przy 0% panele są nieprzezroczyste.",
 
     "setting.upscaler.label": "Metoda skalowania",
     "setting.upscaler.about": "Silnik super-rozdzielczości: NVIDIA DLSS, AMD FSR, Intel XeSS lub Wyłączone.",

@@ -180,8 +180,11 @@ unsafe impl Sync for FsrFgContext {}
 impl Drop for FsrFgContext {
     fn drop(&mut self) {
         let Some(table) = ffx::table() else { return };
-        // SAFETY: valid handle whose referencing command lists have retired on GPU.
-        let rc = unsafe { (table.destroy)(&mut self.raw, std::ptr::null()) };
+        let rc = ffx::call_guarded("ffxDestroyContext(FG)", || {
+            // SAFETY: valid handle whose referencing command lists have retired on GPU.
+            unsafe { (table.destroy)(&mut self.raw, std::ptr::null()) }
+        })
+        .unwrap_or(ffx::ERROR);
         if rc != ffx::OK {
             tracing::warn!(
                 rc,
@@ -245,8 +248,11 @@ impl FsrFgContext {
             backbuffer_fmt: ffx::surface_format(fmt),
         };
         let mut raw_ctx: ffx::Context = std::ptr::null_mut();
-        // SAFETY: stack-pinned descriptor chain remains live across `ffxCreateContext`.
-        let rc = unsafe { (table.create)(&mut raw_ctx, &mut create_desc.header, std::ptr::null()) };
+        let rc = ffx::call_guarded("ffxCreateContext(FG)", || {
+            // SAFETY: stack-pinned descriptor chain remains live across `ffxCreateContext`.
+            unsafe { (table.create)(&mut raw_ctx, &mut create_desc.header, std::ptr::null()) }
+        })
+        .map_err(|fault| format!("ffxCreateContext(FG) SEH fault: {fault}"))?;
         if rc != ffx::OK || raw_ctx.is_null() {
             return Err(format!("ffxCreateContext(FG) failed with code {rc}"));
         }
@@ -256,8 +262,11 @@ impl FsrFgContext {
             header: ffx::FfxHeader::of_kind(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE),
             out_usage: &mut usage,
         };
-        // SAFETY: valid initialized context and writable memory-usage query.
-        let memory = if unsafe { (table.query)(&mut raw_ctx, &mut mem_q.header) } == ffx::OK {
+        let memory = if ffx::call_guarded("ffxQuery(FG memory)", || {
+            // SAFETY: valid initialized context and writable memory-usage query.
+            unsafe { (table.query)(&mut raw_ctx, &mut mem_q.header) }
+        }) == Ok(ffx::OK)
+        {
             usage.total_bytes
         } else {
             0
@@ -298,8 +307,11 @@ impl FsrFgContext {
             viewport_rect: rect,
             frame_id,
         };
-        // SAFETY: valid context and stack-live configure descriptor.
-        let rc = unsafe { (table.configure)(&mut ctx_handle, &cfg.header) };
+        let rc = ffx::call_guarded("ffxConfigure(FG)", || {
+            // SAFETY: valid context and stack-live configure descriptor.
+            unsafe { (table.configure)(&mut ctx_handle, &cfg.header) }
+        })
+        .map_err(|fault| format!("ffxConfigure(FG) SEH fault: {fault}"))?;
         if rc != ffx::OK {
             return Err(format!("ffxConfigure(FG) failed with code {rc}"));
         }
@@ -325,8 +337,11 @@ impl FsrFgContext {
             cam_right: params.right,
             cam_forward: params.forward,
         };
-        // SAFETY: valid open command list, context, and live depth/MV textures.
-        let rc = unsafe { (table.dispatch)(&mut ctx_handle, &prep.header) };
+        let rc = ffx::call_guarded("ffxDispatch(FG PrepareV2)", || {
+            // SAFETY: valid open command list, context, and live depth/MV textures.
+            unsafe { (table.dispatch)(&mut ctx_handle, &prep.header) }
+        })
+        .map_err(|fault| format!("ffxDispatch(FG PrepareV2) SEH fault: {fault}"))?;
         if rc != ffx::OK {
             return Err(format!("ffxDispatch(FG PrepareV2) failed with code {rc}"));
         }
@@ -347,8 +362,11 @@ impl FsrFgContext {
             viewport_rect: rect,
             frame_id,
         };
-        // SAFETY: valid open command list, context, and live color/output surfaces.
-        let rc = unsafe { (table.dispatch)(&mut ctx_handle, &gen_desc.header) };
+        let rc = ffx::call_guarded("ffxDispatch(FG Generate)", || {
+            // SAFETY: valid open command list, context, and live color/output surfaces.
+            unsafe { (table.dispatch)(&mut ctx_handle, &gen_desc.header) }
+        })
+        .map_err(|fault| format!("ffxDispatch(FG Generate) SEH fault: {fault}"))?;
         if rc != ffx::OK {
             return Err(format!("ffxDispatch(FG Generate) failed with code {rc}"));
         }

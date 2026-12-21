@@ -20,6 +20,7 @@ mod primitive;
 // --- Command Execution, Synchronization & Frame Pacing ---
 mod allocators;
 mod barriers;
+mod chronos;
 mod draw;
 pub mod fence;
 mod fillclose;
@@ -27,8 +28,8 @@ pub mod frame;
 pub mod framewaits;
 mod indirect;
 pub mod list;
-mod omnissiah_mega_indirect;
-mod omnissiah_parallel;
+mod mega_indirect;
+mod parallel_replay;
 mod pegasus_async;
 mod pegasus_coalesce;
 mod pegasus_record;
@@ -109,11 +110,11 @@ pub mod fullrt;
 pub mod hdr;
 mod hdr_color;
 mod hudless;
-pub mod omnissiah_rt_plugins;
 pub mod overlay;
 pub mod reflex;
 pub mod rr;
 mod rt;
+pub mod rt_plugins;
 pub mod sharpen;
 
 pub mod rt_omm {

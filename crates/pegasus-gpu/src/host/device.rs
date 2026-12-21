@@ -124,7 +124,7 @@ pub(super) fn create() -> windows::core::Result<Host> {
     };
     pegasus_shader::emit::set_host_nvidia(nvidia);
     pegasus_framegraph::set_host_nvidia(nvidia);
-    crate::omnissiah_rt_plugins::init_from_env();
+    crate::rt_plugins::init_from_env();
     if nvidia {
         let float_bits = pegasus_shader::emit::host_float_bits();
         if float_bits != 0 {

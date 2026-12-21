@@ -87,11 +87,17 @@ impl Stream {
                     pPipelineStateSubobjectStream: stream.words.as_ptr().cast_mut().cast(),
                     SizeInBytes: stream.used_bytes,
                 };
-                super::super::seh_guard::create_pso_guarded(name, label, seh_guard_on, || {
-                    // SAFETY: the stream holds whole subobjects, whose pointers
-                    // point at data alive for the call, as does the blob.
-                    unsafe { device2.CreatePipelineState(&desc) }
-                })
+                super::super::seh_guard::create_pso_guarded_with_quarantine(
+                    name,
+                    label,
+                    seh_guard_on,
+                    blob.is_none(),
+                    || {
+                        // SAFETY: the stream holds whole subobjects, whose pointers
+                        // point at data alive for the call, as does the blob.
+                        unsafe { device2.CreatePipelineState(&desc) }
+                    },
+                )
             })
         };
         match kept_device2(device) {

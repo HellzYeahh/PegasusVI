@@ -3,15 +3,23 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
+use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HGLOBAL, HWND,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory4,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, FindClose,
     FindFirstFileW, GetFileInformationByHandleEx, WIN32_FIND_DATAW,
@@ -21,6 +29,9 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, INFINITE, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
@@ -468,6 +479,396 @@ pub fn split_extra_args(input: &str) -> Vec<String> {
     args
 }
 
+/// Decodes a Windows NTSTATUS / HRESULT / Win32 process exit code into
+/// `(symbolic_name, plain_english_hint)`.
+pub fn decode_windows_exit_code(code: u32) -> (&'static str, &'static str) {
+    match code {
+        0x0000_0000 => ("STATUS_SUCCESS", "clean process exit"),
+        0xC000_0005 => (
+            "STATUS_ACCESS_VIOLATION",
+            "invalid memory read/write/execute (often GPU driver, shader compiler, or title null-pointer fault)",
+        ),
+        0xC000_0409 => (
+            "STATUS_STACK_BUFFER_OVERRUN",
+            "Windows __fastfail security abort (CRT/driver/stack corruption; bypasses UnhandledExceptionFilter)",
+        ),
+        0xC000_00FD => (
+            "STATUS_STACK_OVERFLOW",
+            "thread stack exhausted (deep recursion or shader compiler stack overflow)",
+        ),
+        0xC000_001D => (
+            "STATUS_ILLEGAL_INSTRUCTION",
+            "unsupported CPU instruction (e.g. AMD Zen CLZERO on non-CLZERO CPU)",
+        ),
+        0xC000_0374 => (
+            "STATUS_HEAP_CORRUPTION",
+            "Windows heap corruption detected by ntdll",
+        ),
+        0xC000_0135 => (
+            "STATUS_DLL_NOT_FOUND",
+            "required runtime DLL could not be loaded",
+        ),
+        0xC000_0139 => (
+            "STATUS_ENTRYPOINT_NOT_FOUND",
+            "incompatible or mismatched DLL version missing a required export",
+        ),
+        0xC000_013A => (
+            "STATUS_CONTROL_C_EXIT",
+            "terminated by user Ctrl+C / console close",
+        ),
+        0xC000_0094 => (
+            "STATUS_INTEGER_DIVIDE_BY_ZERO",
+            "integer divide by zero fault",
+        ),
+        0xC000_0096 => (
+            "STATUS_PRIVILEGED_INSTRUCTION",
+            "privileged CPU instruction fault",
+        ),
+        0x4000_0015 => (
+            "STATUS_FATAL_APP_EXIT",
+            "fatal runtime abort() / CRT termination",
+        ),
+        0x8000_0003 => (
+            "STATUS_BREAKPOINT",
+            "debug breakpoint or title assertion trap (int3)",
+        ),
+        0x887A_0005 => (
+            "DXGI_ERROR_DEVICE_REMOVED",
+            "Windows reset the GPU driver / D3D12 device lost",
+        ),
+        0x887A_0006 => (
+            "DXGI_ERROR_DEVICE_HUNG",
+            "GPU command timed out (Windows TDR reset)",
+        ),
+        0x887A_0007 => (
+            "DXGI_ERROR_DEVICE_RESET",
+            "GPU device reset due to a badly formed command",
+        ),
+        0x887A_0020 => (
+            "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+            "GPU driver encountered an unrecoverable internal error",
+        ),
+        0x8007_000E => ("E_OUTOFMEMORY", "out of system RAM or GPU VRAM"),
+        0x0000_0001 => (
+            "EXIT_FAILURE",
+            "process exited with generic error code 1 (check play.log / pegasus.log tail)",
+        ),
+        _ => (
+            "UNKNOWN_NONZERO_EXIT",
+            "unexpected non-zero exit code without a runtime crash record",
+        ),
+    }
+}
+
+/// Returns `true` when `exit_code` represents an unexpected non-zero crash exit that should
+/// trigger `[SILENT_EXIT]` synthesis if no new `crashes.log` entry was written.
+pub const fn is_unexpected_exit_code(exit_code: u32) -> bool {
+    const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+    const DBG_TERMINATE_PROCESS: u32 = 0x4001_0004;
+    const STILL_ACTIVE_CODE: u32 = 259;
+    !matches!(
+        exit_code,
+        0 | STATUS_CONTROL_C_EXIT | DBG_TERMINATE_PROCESS | STILL_ACTIVE_CODE
+    )
+}
+
+#[derive(Default)]
+struct ExitWatchState {
+    generation: u64,
+    running_handle: usize,
+    finalizing: bool,
+}
+
+static EXIT_WATCH: LazyLock<(Mutex<ExitWatchState>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(ExitWatchState::default()), Condvar::new()));
+
+/// Waits briefly for a just-exited `pegasus.exe` watcher thread to finish writing its
+/// `[SILENT_EXIT]` report so Crash Doctor never races with `WorkerEvent::GameExited`.
+/// Returns immediately if no game was launched or if the game is still running.
+pub fn wait_for_exited_game_report(timeout: Duration) {
+    const STILL_ACTIVE_CODE: u32 = 259;
+    let (lock, cvar) = &*EXIT_WATCH;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if state.finalizing {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let (guard, res) = cvar
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if res.timed_out() {
+                return;
+            }
+            continue;
+        }
+        if state.running_handle == 0 {
+            return;
+        }
+        // Probe whether the tracked process already exited; if it is still alive, return immediately.
+        let mut code: u32 = STILL_ACTIVE_CODE;
+        // SAFETY: `running_handle` is kept alive by the watcher thread until it clears `running_handle`.
+        let queried =
+            unsafe { GetExitCodeProcess(HANDLE(state.running_handle as *mut _), &mut code) };
+        if queried.is_err() || code == STILL_ACTIVE_CODE {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let (guard, res) = cvar
+            .wait_timeout(state, (deadline - now).min(Duration::from_millis(25)))
+            .unwrap_or_else(|e| e.into_inner());
+        state = guard;
+        if res.timed_out() && !state.finalizing {
+            // Re-loop to re-check `running_handle` / `finalizing` until overall `deadline`.
+            continue;
+        }
+    }
+}
+
+/// Lightweight DXGI-only primary hardware GPU summary (`Vendor — Name`) cached once per launcher run.
+pub fn detect_primary_gpu_summary() -> String {
+    static CACHED: OnceLock<String> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            // SAFETY: Standard DXGI 1.4 enumeration; COM interfaces released cleanly on drop.
+            let factory: IDXGIFactory4 = match unsafe { CreateDXGIFactory1() } {
+                Ok(f) => f,
+                Err(_) => return "Unknown GPU (DXGI unavailable)".to_owned(),
+            };
+            let mut best: Option<(u64, String)> = None;
+            let mut idx = 0u32;
+            while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+                idx += 1;
+                let adapter: IDXGIAdapter1 = adapter;
+                let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                    continue;
+                };
+                if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                    continue;
+                }
+                let nul = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..nul])
+                    .trim()
+                    .to_owned();
+                let vendor = crate::hardware::GpuVendor::from_pci_id(desc.VendorId).label();
+                let vram = desc.DedicatedVideoMemory as u64;
+                let summary = format!("{vendor} — {name} (PCI {:#06x})", desc.VendorId);
+                if best.as_ref().is_none_or(|(best_vram, _)| vram > *best_vram) {
+                    best = Some((vram, summary));
+                }
+            }
+            best.map(|(_, s)| s)
+                .unwrap_or_else(|| "Unknown GPU".to_owned())
+        })
+        .clone()
+}
+
+fn file_len_or_zero(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn collect_sanitized_log_tail(runtime_root: &Path, game_dir: Option<&Path>) -> Vec<String> {
+    let candidates = [
+        runtime_root.join("logs").join("pegasus.log"),
+        runtime_root.join("logs").join("play.log"),
+        runtime_root.join("pegasus.log"),
+    ];
+    for path in &candidates {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        let tail: Vec<&str> = content
+            .lines()
+            .rev()
+            .filter(|l| !l.trim().is_empty())
+            .take(12)
+            .collect();
+        if !tail.is_empty() {
+            let label = path
+                .strip_prefix(runtime_root)
+                .unwrap_or(path)
+                .to_string_lossy();
+            let mut out = Vec::with_capacity(tail.len() + 1);
+            out.push(format!("  tail ({label}):"));
+            for line in tail.into_iter().rev() {
+                let scrubbed =
+                    crate::crash_doctor::scrub_privacy_paths(line.trim(), runtime_root, game_dir);
+                let clipped: String = scrubbed.chars().take(220).collect();
+                out.push(format!("    {clipped}"));
+            }
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+/// Synthesizes and atomically appends a `[SILENT_EXIT]` crash report to `logs\crashes.log`
+/// whenever `pegasus.exe` terminates with an unexpected non-zero exit code without having
+/// appended a new entry to either `logs\crashes.log` or `data\7952987A\crashes.log`.
+///
+/// Returns `Ok(true)` if a new `[SILENT_EXIT]` record was appended, or `Ok(false)` if skipped
+/// (clean exit, intentional cancel, or runtime already wrote a crash record).
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_silent_exit_report(
+    runtime_root: &Path,
+    game_dir: Option<&Path>,
+    pid: u32,
+    exit_code: u32,
+    duration_secs: f64,
+    gpu_summary: &str,
+    prev_logs_crash_len: u64,
+    prev_data_crash_len: u64,
+) -> Result<bool> {
+    if !is_unexpected_exit_code(exit_code) {
+        return Ok(false);
+    }
+    let logs_crash_path = runtime_root.join("logs").join("crashes.log");
+    let data_crash_path = runtime_root
+        .join("data")
+        .join("7952987A")
+        .join("crashes.log");
+    let logs_grew = file_len_or_zero(&logs_crash_path) > prev_logs_crash_len;
+    let data_grew = file_len_or_zero(&data_crash_path) > prev_data_crash_len;
+    if logs_grew || data_grew {
+        return Ok(false);
+    }
+
+    let (code_name, code_hint) = decode_windows_exit_code(exit_code);
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut record = format!(
+        "unix time {unix_secs}, process {pid}\n\
+         [SILENT_EXIT] pegasus.exe exited unexpectedly with code {exit_code:#010x} ({code_name} — {code_hint})\n\
+         \x20 duration: {duration_secs:.1}s\n\
+         \x20 gpu: {gpu_summary}\n\
+         \x20 note: process terminated before PegasusVI could write an unhandled-exception entry to crashes.log\n"
+    );
+    for tail_line in collect_sanitized_log_tail(runtime_root, game_dir) {
+        record.push_str(&tail_line);
+        record.push('\n');
+    }
+    record.push('\n');
+
+    if let Some(parent) = logs_crash_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&logs_crash_path)
+        .with_context(|| format!("opening {}", logs_crash_path.display()))?;
+    file.write_all(record.as_bytes())?;
+    file.flush()?;
+    Ok(true)
+}
+
+fn spawn_silent_exit_watcher(
+    child: &Child,
+    runtime_root: PathBuf,
+    game_dir: Option<PathBuf>,
+    prev_logs_crash_len: u64,
+    prev_data_crash_len: u64,
+    started_at: Instant,
+) {
+    let pid = child.id();
+    let mut dup = HANDLE::default();
+    // SAFETY: Duplicates the live child process handle so the watcher thread can observe
+    // its exit code independently of `Child::wait()` in the UI worker.
+    let dup_ok = unsafe {
+        let cur = GetCurrentProcess();
+        DuplicateHandle(
+            cur,
+            HANDLE(child.as_raw_handle()),
+            cur,
+            &mut dup,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if dup_ok.is_err() || dup.is_invalid() {
+        return;
+    }
+    let raw_handle = dup.0 as usize;
+    let gpu_summary = detect_primary_gpu_summary();
+    let session_gen = {
+        let (lock, _) = &*EXIT_WATCH;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.running_handle = raw_handle;
+        st.finalizing = false;
+        st.generation
+    };
+
+    let spawn_res = std::thread::Builder::new()
+        .name("launcher-exit-watch".to_owned())
+        .spawn(move || {
+            let handle = HANDLE(raw_handle as *mut _);
+            // SAFETY: `handle` is an owned duplicated process handle.
+            unsafe { WaitForSingleObject(handle, INFINITE) };
+            let mut exit_code: u32 = 0;
+            // SAFETY: `handle` is still valid until `CloseHandle` below.
+            let got_code = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok();
+            let superseded = {
+                let (lock, cvar) = &*EXIT_WATCH;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let is_latest = st.generation == session_gen;
+                if is_latest {
+                    st.running_handle = 0;
+                    st.finalizing = true;
+                }
+                cvar.notify_all();
+                !is_latest
+            };
+            // SAFETY: `running_handle` cleared above before closing handle.
+            let _ = unsafe { CloseHandle(handle) };
+
+            if got_code && !superseded {
+                let elapsed = started_at.elapsed().as_secs_f64();
+                let _ = synthesize_silent_exit_report(
+                    &runtime_root,
+                    game_dir.as_deref(),
+                    pid,
+                    exit_code,
+                    elapsed,
+                    &gpu_summary,
+                    prev_logs_crash_len,
+                    prev_data_crash_len,
+                );
+            }
+
+            let (lock, cvar) = &*EXIT_WATCH;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation == session_gen {
+                st.finalizing = false;
+            }
+            cvar.notify_all();
+        });
+    if spawn_res.is_err() {
+        let (lock, cvar) = &*EXIT_WATCH;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.generation == session_gen {
+            st.running_handle = 0;
+            st.finalizing = false;
+        }
+        cvar.notify_all();
+        // SAFETY: watcher failed to spawn; release duplicated handle.
+        let _ = unsafe { CloseHandle(HANDLE(raw_handle as *mut _)) };
+    }
+}
+
 /// The launcher tracks this child until exit so preparation cannot overlap Play.
 pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings) -> Result<Child> {
     let (mut cmd, title_exe) = runtime_command(runtime_root, cfg)?;
@@ -497,7 +898,24 @@ pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings
         }
     }
 
-    cmd.spawn().context("spawning pegasus.exe")
+    let prev_logs_crash_len = file_len_or_zero(&logs_dir.join("crashes.log"));
+    let prev_data_crash_len = file_len_or_zero(
+        &runtime_root
+            .join("data")
+            .join("7952987A")
+            .join("crashes.log"),
+    );
+    let started_at = Instant::now();
+    let child = cmd.spawn().context("spawning pegasus.exe")?;
+    spawn_silent_exit_watcher(
+        &child,
+        runtime_root.to_path_buf(),
+        cfg.game_dir.clone(),
+        prev_logs_crash_len,
+        prev_data_crash_len,
+        started_at,
+    );
+    Ok(child)
 }
 
 pub fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -784,6 +1202,127 @@ mod tests {
             fs::read_to_string(rt.join("game-dir.txt")).unwrap().trim(),
             g2.to_string_lossy()
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decode_windows_exit_code_identifies_key_ntstatus_and_dxgi_faults() {
+        assert_eq!(decode_windows_exit_code(0).0, "STATUS_SUCCESS");
+        assert_eq!(
+            decode_windows_exit_code(0xC000_0005).0,
+            "STATUS_ACCESS_VIOLATION"
+        );
+        assert_eq!(
+            decode_windows_exit_code(0xC000_0409).0,
+            "STATUS_STACK_BUFFER_OVERRUN"
+        );
+        assert_eq!(
+            decode_windows_exit_code(0x887A_0005).0,
+            "DXGI_ERROR_DEVICE_REMOVED"
+        );
+        assert_eq!(
+            decode_windows_exit_code(0x887A_0006).0,
+            "DXGI_ERROR_DEVICE_HUNG"
+        );
+        assert_eq!(
+            decode_windows_exit_code(0xC000_00FD).0,
+            "STATUS_STACK_OVERFLOW"
+        );
+        assert_eq!(
+            decode_windows_exit_code(0xC000_001D).0,
+            "STATUS_ILLEGAL_INSTRUCTION"
+        );
+        assert_eq!(
+            decode_windows_exit_code(0xC000_0374).0,
+            "STATUS_HEAP_CORRUPTION"
+        );
+        assert_eq!(decode_windows_exit_code(0x8007_000E).0, "E_OUTOFMEMORY");
+        assert!(!is_unexpected_exit_code(0));
+        assert!(!is_unexpected_exit_code(0xC000_013A));
+        assert!(is_unexpected_exit_code(0xC000_0005));
+        assert!(is_unexpected_exit_code(0xC000_0409));
+        assert!(is_unexpected_exit_code(1));
+    }
+
+    #[test]
+    fn silent_exit_synthesis_appends_only_when_nonzero_and_no_crash_log_grew() {
+        let base =
+            std::env::temp_dir().join(format!("pegasus-silent-exit-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let logs = base.join("logs");
+        let data = base.join("data").join("7952987A");
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            logs.join("pegasus.log"),
+            "INFO booting world\nWARN loading D:\\Users\\TestPlayer\\secret.bin\nINFO two years ago complete\n",
+        )
+        .unwrap();
+
+        // Clean exit (0) must never synthesize a crash entry.
+        assert!(
+            !synthesize_silent_exit_report(
+                &base,
+                None,
+                1234,
+                0,
+                15.0,
+                "AMD — AMD Radeon RX 6700 XT (PCI 0x1002)",
+                0,
+                0,
+            )
+            .unwrap()
+        );
+        assert!(!logs.join("crashes.log").exists());
+
+        // Unexpected 0xC0000005 with no crash log growth synthesizes `[SILENT_EXIT]` with scrubbed tail.
+        assert!(
+            synthesize_silent_exit_report(
+                &base,
+                None,
+                4321,
+                0xC000_0005,
+                28.4,
+                "AMD — AMD Radeon RX 6700 XT (PCI 0x1002)",
+                0,
+                0,
+            )
+            .unwrap()
+        );
+        let body = fs::read_to_string(logs.join("crashes.log")).unwrap();
+        assert!(body.contains("[SILENT_EXIT]"));
+        assert!(body.contains("0xc0000005"));
+        assert!(body.contains("STATUS_ACCESS_VIOLATION"));
+        assert!(body.contains("duration: 28.4s"));
+        assert!(body.contains("RX 6700 XT"));
+        assert!(body.contains("two years ago complete"));
+        assert!(
+            !body.contains("TestPlayer"),
+            "tail must be privacy-scrubbed: {body}"
+        );
+
+        // If `data\7952987A\crashes.log` already grew during the session, skip synthesis.
+        fs::write(
+            data.join("crashes.log"),
+            "unix time 1, process 9\nreal crash\n",
+        )
+        .unwrap();
+        let cur_logs_len = file_len_or_zero(&logs.join("crashes.log"));
+        assert!(
+            !synthesize_silent_exit_report(
+                &base,
+                None,
+                5555,
+                0xC000_0409,
+                12.0,
+                "AMD — AMD Radeon RX 6700 XT (PCI 0x1002)",
+                cur_logs_len,
+                0,
+            )
+            .unwrap()
+        );
+        assert_eq!(file_len_or_zero(&logs.join("crashes.log")), cur_logs_len);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

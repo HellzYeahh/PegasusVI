@@ -1219,24 +1219,24 @@ mod vfs_tests {
 
     #[test]
     fn verbatim_promotion_triggers_at_exact_max_path_boundary() {
-        let base = MountRoot::from_utf16_units(encode_wide(r"C:\Games\Title"));
+        let base = MountRoot::from_utf16_units(encode_wide(r"D:\Mock\Title"));
         let sep_len = 1usize;
         let fill_len = MAX_STANDARD_PATH_LEN - base.canonical.len() - sep_len;
         let leaf = "x".repeat(fill_len);
         let at_limit = decode_zwide(&base.assemble_zutf16(false, &encode_wide(&leaf)));
-        assert_eq!(at_limit, format!(r"\\?\C:\Games\Title\{leaf}"));
+        assert_eq!(at_limit, format!(r"\\?\D:\Mock\Title\{leaf}"));
 
         let below_leaf = "x".repeat(fill_len - 1);
         let below_limit = decode_zwide(&base.assemble_zutf16(false, &encode_wide(&below_leaf)));
-        assert_eq!(below_limit, format!(r"C:\Games\Title\{below_leaf}"));
+        assert_eq!(below_limit, format!(r"D:\Mock\Title\{below_leaf}"));
     }
 
     #[test]
     fn volume_root_extraction_handles_standard_and_verbatim_paths() {
-        let std_z = encode_wide("C:\\Games\\Title\0");
+        let std_z = encode_wide("D:\\Mock\\Title\0");
         assert_eq!(
             extract_volume_root(&std_z).map(|v| decode_zwide(&v)),
-            Some(r"C:\".to_owned())
+            Some(r"D:\".to_owned())
         );
         let verb_z = encode_wide("\\\\?\\E:\\Folder\\Sub\0");
         assert_eq!(

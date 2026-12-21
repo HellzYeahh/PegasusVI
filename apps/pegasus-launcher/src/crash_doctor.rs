@@ -99,6 +99,160 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
             .unwrap_or_default()
     };
 
+    let is_amd_context = latest_lower.contains("amd")
+        || latest_lower.contains("radeon")
+        || latest_lower.contains("amdxc64");
+
+    // 0. Launcher-synthesized silent exit (`[SILENT_EXIT]`) when `pegasus.exe` died before
+    //    writing an unhandled-exception log entry (e.g. driver AV, `__fastfail`, TDR kill).
+    if latest_lower.contains("[silent_exit]") {
+        let ev = snippet_matching("[silent_exit]");
+        let (code_tag, title, plain_english, recommendation, action) = if latest_lower
+            .contains("0xc0000005")
+            || latest_lower.contains("status_access_violation")
+        {
+            if is_amd_context {
+                (
+                    "SILENT EXIT — AMD ACCESS VIOLATION (0xC0000005)".to_owned(),
+                    "Game Exited Silently on AMD GPU (0xC0000005)".to_owned(),
+                    "pegasus.exe terminated with an access violation (0xC0000005) before a crash stack could be written. On AMD Radeon GPUs this typically happens inside amdxc64.dll (shader/PSO compilation), stale shader caches, or an incompatible FSR DLL."
+                        .to_owned(),
+                    "Clear the shader cache, update AMD Adrenalin drivers, keep PEGASUS_PSO_SEH_GUARD enabled, and try setting Upscaler to Native TAA2 or XeSS if bin\\fsr\\ DLLs are present."
+                        .to_owned(),
+                    Some(DoctorAction::ClearShaderCache),
+                )
+            } else {
+                (
+                    "SILENT EXIT — ACCESS VIOLATION (0xC0000005)".to_owned(),
+                    "Game Exited Silently With Access Violation (0xC0000005)".to_owned(),
+                    "pegasus.exe terminated unexpectedly with STATUS_ACCESS_VIOLATION (0xC0000005) without writing a runtime stack trace."
+                        .to_owned(),
+                    "Clear the shader cache, update your GPU driver, disable third-party overlays (RTSS/Afterburner/Discord), and copy a Safe Report if reproducible."
+                        .to_owned(),
+                    Some(DoctorAction::ClearShaderCache),
+                )
+            }
+        } else if latest_lower.contains("0xc0000409")
+            || latest_lower.contains("status_stack_buffer_overrun")
+        {
+            (
+                "SILENT EXIT — FAST-FAIL ABORT (0xC0000409)".to_owned(),
+                "Windows Fast-Fail Security Abort (0xC0000409)".to_owned(),
+                "The process terminated immediately via Windows __fastfail (STATUS_STACK_BUFFER_OVERRUN), which bypasses normal crash handlers. Common triggers are GPU driver stack corruption, third-party overlay hooks, or mismatched upscaler DLLs."
+                    .to_owned(),
+                "Clear the shader cache, disable overlays/injectors, verify GPU drivers are up to date, and test with Upscaler set to Native TAA2."
+                    .to_owned(),
+                Some(DoctorAction::ClearShaderCache),
+            )
+        } else if latest_lower.contains("0x887a0005")
+            || latest_lower.contains("dxgi_error_device_removed")
+        {
+            (
+                "SILENT EXIT — GPU DEVICE REMOVED (0x887A0005)".to_owned(),
+                "GPU Driver Reset / Device Removed (0x887A0005)".to_owned(),
+                if is_amd_context {
+                    "Windows reset your AMD GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe cleanly without a CPU exception. Common causes are stale pipeline caches, VRAM pressure, or unstable GPU clocks/undervolts."
+                        .to_owned()
+                } else {
+                    "Windows reset your GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe. Common causes are NVIDIA's 512 MiB shader heap limit, VRAM pressure, or unstable GPU overclocks."
+                        .to_owned()
+                },
+                if is_amd_context {
+                    "Clear the shader cache, revert any Adrenalin undervolt/OC to stock, and lower Ray Tracing or Texture quality if VRAM is tight."
+                        .to_owned()
+                } else {
+                    "Click 'Fix: Set 2048 MiB Heap' once (Admin UAC), revert GPU overclocks, or clear the shader cache."
+                        .to_owned()
+                },
+                Some(if is_amd_context {
+                    DoctorAction::ClearShaderCache
+                } else {
+                    DoctorAction::ApplyNvShaderHeap
+                }),
+            )
+        } else if latest_lower.contains("0x887a0006")
+            || latest_lower.contains("0x887a0007")
+            || latest_lower.contains("dxgi_error_device_hung")
+            || latest_lower.contains("dxgi_error_device_reset")
+        {
+            (
+                "SILENT EXIT — GPU HANG / TDR (0x887A0006)".to_owned(),
+                "GPU Driver Timed Out (Windows TDR Reset)".to_owned(),
+                "A GPU workload exceeded Windows' 2-second timeout and triggered a driver reset (DXGI_ERROR_DEVICE_HUNG)."
+                    .to_owned(),
+                "Clear the shader cache, reset GPU clocks/undervolts to stock, and update GPU drivers."
+                    .to_owned(),
+                Some(DoctorAction::ClearShaderCache),
+            )
+        } else if latest_lower.contains("0xc00000fd")
+            || latest_lower.contains("status_stack_overflow")
+        {
+            (
+                "SILENT EXIT — STACK OVERFLOW (0xC00000FD)".to_owned(),
+                "Thread Stack Overflow (0xC00000FD)".to_owned(),
+                "A runtime or GPU shader-compiler thread exhausted its stack space and Windows terminated the process."
+                    .to_owned(),
+                "Clear the shader cache and verify you are running the latest PegasusVI build; on Wine/Proton ensure PEGASUS_WORKER_STACK_MB is at least 64."
+                    .to_owned(),
+                Some(DoctorAction::ClearShaderCache),
+            )
+        } else if latest_lower.contains("0xc000001d")
+            || latest_lower.contains("status_illegal_instruction")
+        {
+            (
+                "SILENT EXIT — ILLEGAL INSTRUCTION (0xC000001D)".to_owned(),
+                "Unsupported CPU Instruction (0xC000001D)".to_owned(),
+                "pegasus.exe terminated on an unsupported CPU instruction (typically Xbox Zen 2 CLZERO on an Intel CPU when CLZERO patching is disabled)."
+                    .to_owned(),
+                "Ensure PEGASUS_PATCH_CLZERO is not set to 'off' and inspect PC Health."
+                    .to_owned(),
+                Some(DoctorAction::OpenHealthTab),
+            )
+        } else if latest_lower.contains("0x8007000e") || latest_lower.contains("e_outofmemory") {
+            (
+                "SILENT EXIT — OUT OF MEMORY (0x8007000E)".to_owned(),
+                "System RAM or GPU VRAM Exhausted (0x8007000E)".to_owned(),
+                "The process exited with E_OUTOFMEMORY after running out of GPU VRAM or Windows commit memory."
+                    .to_owned(),
+                "Disable High-VRAM Resident Mode, close background apps, and ensure Windows has a 16+ GiB pagefile."
+                    .to_owned(),
+                Some(DoctorAction::DisableHighVramResident),
+            )
+        } else if latest_lower.contains("0xc0000374")
+            || latest_lower.contains("status_heap_corruption")
+        {
+            (
+                "SILENT EXIT — HEAP CORRUPTION (0xC0000374)".to_owned(),
+                "Process Heap Corruption (0xC0000374)".to_owned(),
+                "Windows terminated pegasus.exe after detecting native heap corruption (often caused by a mismatched GPU/upscaler DLL or third-party overlay hook)."
+                    .to_owned(),
+                "Disable overlays/mods, verify bin\\ DLLs in PC Health, and clear the shader cache."
+                    .to_owned(),
+                Some(DoctorAction::OpenHealthTab),
+            )
+        } else {
+            (
+                "SILENT EXIT (UNEXPECTED TERMINATION)".to_owned(),
+                "Game Exited Unexpectedly Without Crash Log".to_owned(),
+                "pegasus.exe exited with a non-zero exit code before writing a standard crash dump. The launcher captured the exit code and log tail automatically."
+                    .to_owned(),
+                "Check the captured exit code and log tail below, clear the shader cache, or click 'Copy Safe Report' to share diagnostics."
+                    .to_owned(),
+                Some(DoctorAction::ClearShaderCache),
+            )
+        };
+        found.push(CrashDiagnosis {
+            severity: DiagnosisSeverity::Critical,
+            code_tag,
+            title,
+            plain_english,
+            recommendation,
+            evidence: ev,
+            source_file: source_name.to_owned(),
+            action,
+        });
+    }
+
     // 1. AMD driver PSO access violation (`0xC0000005` in `amdxc64.dll`)
     if latest_lower.contains("amdxc64.dll")
         && (latest_lower.contains("0xc0000005") || latest_lower.contains("access violation"))
@@ -138,13 +292,27 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
             severity: DiagnosisSeverity::Critical,
             code_tag: "GPU DEVICE REMOVED (0x887A0005)".to_owned(),
             title: "Graphics Driver Reset / Device Lost".to_owned(),
-            plain_english: "Windows reset your GPU driver mid-session. On NVIDIA GPUs, this is most commonly triggered by the default 512 MiB driver shader heap filling up or an unstable GPU overclock."
-                .to_owned(),
-            recommendation: "Click 'Set 2048 MiB Heap' once (Admin UAC), remove aggressive GPU undervolt/OC, or lower Ray Tracing settings."
-                .to_owned(),
+            plain_english: if is_amd_context {
+                "Windows reset your AMD GPU driver mid-session (DXGI_ERROR_DEVICE_REMOVED). Common causes are stale pipeline caches, VRAM exhaustion, or an unstable GPU undervolt/overclock."
+                    .to_owned()
+            } else {
+                "Windows reset your GPU driver mid-session. On NVIDIA GPUs, this is most commonly triggered by the default 512 MiB driver shader heap filling up or an unstable GPU overclock."
+                    .to_owned()
+            },
+            recommendation: if is_amd_context {
+                "Clear the shader cache, revert Adrenalin undervolt/OC to stock, update AMD drivers, or lower Ray Tracing quality."
+                    .to_owned()
+            } else {
+                "Click 'Set 2048 MiB Heap' once (Admin UAC), remove aggressive GPU undervolt/OC, or lower Ray Tracing settings."
+                    .to_owned()
+            },
             evidence: ev,
             source_file: source_name.to_owned(),
-            action: Some(DoctorAction::ApplyNvShaderHeap),
+            action: Some(if is_amd_context {
+                DoctorAction::ClearShaderCache
+            } else {
+                DoctorAction::ApplyNvShaderHeap
+            }),
         });
     }
 
@@ -288,7 +456,92 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
         });
     }
 
-    // 10. Generic unhandled exception fallback in `crashes.log`
+    // 10. AMD Wave64 / shader translator refusal
+    if latest_lower.contains("wave sum of 16-bit floats where not every lane runs")
+        || latest_lower.contains("lane mask holding lanes elsewhere read as data")
+    {
+        found.push(CrashDiagnosis {
+            severity: DiagnosisSeverity::Critical,
+            code_tag: "WAVE64 SHADER TRANSLATION".to_owned(),
+            title: "AMD Wave64 Compute Shader Translation Failure".to_owned(),
+            plain_english: "A console Wave64 compute shader failed translation under native AMD Wave64 mode."
+                .to_owned(),
+            recommendation: "Update to PegasusVI v3.1.0+ (fixes Wave64 convergence lowering) and clear the shader cache."
+                .to_owned(),
+            evidence: snippet_matching("not supported"),
+            source_file: source_name.to_owned(),
+            action: Some(DoctorAction::ClearShaderCache),
+        });
+    }
+
+    // 11. AMD FidelityFX / FSR runtime DLL fault or rejection (e.g. FSR 4 DLL on RDNA 2)
+    if latest_lower.contains("pegasus ffx: caught")
+        || latest_lower.contains("pegasus fsr: upscaler context creation failed")
+        || latest_lower.contains("pegasus fsr: dispatch failed")
+    {
+        found.push(CrashDiagnosis {
+            severity: DiagnosisSeverity::Warning,
+            code_tag: "AMD FSR RUNTIME FAULT".to_owned(),
+            title: "AMD FidelityFX / FSR Upscaler DLL Failed".to_owned(),
+            plain_english: "The external FidelityFX upscaler DLL (`bin\\fsr\\amd_fidelityfx_*.dll`) rejected the context or faulted (for example an FSR 4 DLL on an RDNA 2 GPU). PegasusVI automatically falls back to Native TAA2."
+                .to_owned(),
+            recommendation: "Switch Upscaler to Native TAA2 or Intel XeSS in the Play tab, or replace `bin\\fsr\\` with FSR 3.1.x DLLs compatible with your GPU."
+                .to_owned(),
+            evidence: snippet_matching("pegasus f"),
+            source_file: source_name.to_owned(),
+            action: Some(DoctorAction::OpenHealthTab),
+        });
+    }
+
+    // 12. Standalone fast-fail / stack overflow / heap corruption (when not already covered by `[SILENT_EXIT]`)
+    if !latest_lower.contains("[silent_exit]") {
+        if latest_lower.contains("0xc0000409")
+            || latest_lower.contains("status_stack_buffer_overrun")
+        {
+            found.push(CrashDiagnosis {
+                severity: DiagnosisSeverity::Critical,
+                code_tag: "FAST-FAIL ABORT (0xC0000409)".to_owned(),
+                title: "Windows Fast-Fail Abort (0xC0000409)".to_owned(),
+                plain_english: "A fatal stack-buffer-overrun / __fastfail abort occurred inside the process or a loaded driver DLL."
+                    .to_owned(),
+                recommendation: "Clear the shader cache, update GPU drivers, and disable third-party overlay injectors."
+                    .to_owned(),
+                evidence: snippet_matching("c0000409"),
+                source_file: source_name.to_owned(),
+                action: Some(DoctorAction::ClearShaderCache),
+            });
+        }
+        if latest_lower.contains("0xc00000fd") || latest_lower.contains("status_stack_overflow") {
+            found.push(CrashDiagnosis {
+                severity: DiagnosisSeverity::Critical,
+                code_tag: "STACK OVERFLOW (0xC00000FD)".to_owned(),
+                title: "Thread Stack Overflow (0xC00000FD)".to_owned(),
+                plain_english:
+                    "A thread exhausted its stack space during pipeline compilation or execution."
+                        .to_owned(),
+                recommendation: "Clear the shader cache and update GPU drivers.".to_owned(),
+                evidence: snippet_matching("c00000fd"),
+                source_file: source_name.to_owned(),
+                action: Some(DoctorAction::ClearShaderCache),
+            });
+        }
+        if latest_lower.contains("0xc0000374") || latest_lower.contains("status_heap_corruption") {
+            found.push(CrashDiagnosis {
+                severity: DiagnosisSeverity::Critical,
+                code_tag: "HEAP CORRUPTION (0xC0000374)".to_owned(),
+                title: "Native Heap Corruption (0xC0000374)".to_owned(),
+                plain_english: "Windows detected heap corruption in the process or an injected/driver DLL."
+                    .to_owned(),
+                recommendation: "Disable third-party overlays/mods, verify runtime DLLs in PC Health, and clear the shader cache."
+                    .to_owned(),
+                evidence: snippet_matching("c0000374"),
+                source_file: source_name.to_owned(),
+                action: Some(DoctorAction::OpenHealthTab),
+            });
+        }
+    }
+
+    // 13. Generic unhandled exception fallback in `crashes.log`
     if found.is_empty() && latest_lower.contains("unhandled exception") {
         let ev = snippet_matching("unhandled exception");
         found.push(CrashDiagnosis {
@@ -308,10 +561,18 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
     found
 }
 
-/// Scans runtime logs (`data\7952987A\crashes.log`, `logs\play.log`, `pegasus.log`, and `*.dmp`)
-/// and produces a structured plain-English `DoctorReport`.
+/// Scans runtime logs (`logs\crashes.log`, `data\7952987A\crashes.log`, `logs\play.log`,
+/// `logs\pegasus.log`, `pegasus.log`, and `*.dmp`) and produces a structured plain-English `DoctorReport`.
 pub fn analyze_runtime_logs(runtime_root: &Path, game_dir: Option<&Path>) -> DoctorReport {
-    let candidates: [(&str, PathBuf); 3] = [
+    // Wait briefly if a game process just exited so any launcher-synthesized `[SILENT_EXIT]`
+    // entry is flushed to `logs\crashes.log` before scanning.
+    crate::runtime::wait_for_exited_game_report(std::time::Duration::from_millis(500));
+
+    let candidates: [(&str, PathBuf); 5] = [
+        (
+            "logs\\crashes.log",
+            runtime_root.join("logs").join("crashes.log"),
+        ),
         (
             "data\\7952987A\\crashes.log",
             runtime_root
@@ -320,6 +581,10 @@ pub fn analyze_runtime_logs(runtime_root: &Path, game_dir: Option<&Path>) -> Doc
                 .join("crashes.log"),
         ),
         ("logs\\play.log", runtime_root.join("logs").join("play.log")),
+        (
+            "logs\\pegasus.log",
+            runtime_root.join("logs").join("pegasus.log"),
+        ),
         ("pegasus.log", runtime_root.join("pegasus.log")),
     ];
 
@@ -484,7 +749,7 @@ fn scrub_generic_users_paths(input: &str) -> String {
 
         if let Some(user_start) = matched {
             // Scan ahead to find a path separator (`\`/`/`) or closing quote so usernames
-            // containing spaces (e.g. `C:\Users\John Doe\Documents`) are scrubbed intact
+            // containing spaces (e.g. `D:\Users\John Doe\Documents`) are scrubbed intact
             // without consuming unrelated prose after a bare unquoted path.
             let mut seg_end = user_start;
             while seg_end < bytes.len()
@@ -617,7 +882,7 @@ mod tests {
     fn privacy_scrubber_strips_usernames_and_install_dirs() {
         let rt = Path::new(r"E:\SecretGames\pegasus-v2");
         let gd = Path::new(r"E:\SecretGames\TitleRoot");
-        let dirty = r#"Loaded E:\SecretGames\pegasus-v2\bin\pegasus.exe for C:\Users\AliceSmith\Documents\test.log and E:/SecretGames/TitleRoot/game.exe and C:\Users\John Doe\Documents\save.dat and "C:\Users\Jane Mary Doe" and Dir C:\Users\BobSmith failed"#;
+        let dirty = r#"Loaded E:\SecretGames\pegasus-v2\bin\pegasus.exe for D:\Users\AliceSmith\Documents\test.log and E:/SecretGames/TitleRoot/game.exe and D:\Users\John Doe\Documents\save.dat and "D:\Users\Jane Mary Doe" and Dir D:\Users\BobSmith failed"#;
         let clean = scrub_privacy_paths(dirty, rt, Some(gd));
         assert!(!clean.contains("AliceSmith"));
         assert!(!clean.contains("John"));
@@ -630,5 +895,93 @@ mod tests {
         assert!(clean.contains(r"<USERPROFILE>\Documents\save.dat"));
         assert!(clean.contains("\"<USERPROFILE>\""));
         assert!(clean.contains("Dir <USERPROFILE> failed"));
+    }
+
+    #[test]
+    fn diagnoses_silent_exit_wave64_fsr_and_amd_device_removed() {
+        let silent_amd = diagnose_log_text(
+            "logs\\crashes.log",
+            "unix time 1750000100, process 9001\n\
+             [SILENT_EXIT] pegasus.exe exited unexpectedly with code 0xc0000005 (STATUS_ACCESS_VIOLATION — invalid memory)\n\
+             \x20 duration: 31.2s\n\
+             \x20 gpu: AMD — AMD Radeon RX 6700 XT (PCI 0x1002)\n",
+        );
+        assert!(
+            silent_amd
+                .iter()
+                .any(|d| d.code_tag.contains("SILENT EXIT") && d.code_tag.contains("AMD"))
+        );
+
+        let silent_fastfail = diagnose_log_text(
+            "logs\\crashes.log",
+            "unix time 1750000200, process 9002\n\
+             [SILENT_EXIT] pegasus.exe exited unexpectedly with code 0xc0000409 (STATUS_STACK_BUFFER_OVERRUN — fastfail)\n",
+        );
+        assert!(
+            silent_fastfail
+                .iter()
+                .any(|d| d.code_tag.contains("0xC0000409"))
+        );
+
+        let silent_tdr = diagnose_log_text(
+            "logs\\crashes.log",
+            "unix time 1750000300, process 9003\n\
+             [SILENT_EXIT] pegasus.exe exited unexpectedly with code 0x887a0006 (DXGI_ERROR_DEVICE_HUNG — TDR)\n",
+        );
+        assert!(silent_tdr.iter().any(|d| d.code_tag.contains("0x887A0006")));
+
+        let wave64 = diagnose_log_text(
+            "logs\\play.log",
+            "error: a wave sum of 16-bit floats where not every lane runs is not supported",
+        );
+        assert!(wave64.iter().any(|d| d.code_tag.contains("WAVE64 SHADER")));
+
+        let fsr_fault = diagnose_log_text(
+            "logs\\play.log",
+            "pegasus ffx: caught SEH exception 0xc0000005 during ffxCreateContext(upscale)",
+        );
+        assert!(
+            fsr_fault
+                .iter()
+                .any(|d| d.code_tag.contains("AMD FSR RUNTIME FAULT"))
+        );
+
+        let amd_dev_lost = diagnose_log_text(
+            "logs\\play.log",
+            "gpu: AMD Radeon RX 6900 XT\nDXGI_ERROR_DEVICE_REMOVED (0x887A0005)",
+        );
+        let dev_diag = amd_dev_lost
+            .iter()
+            .find(|d| d.code_tag.contains("0x887A0005"))
+            .expect("device removed diagnosis");
+        assert_eq!(dev_diag.action, Some(DoctorAction::ClearShaderCache));
+        assert!(dev_diag.plain_english.contains("AMD"));
+    }
+
+    #[test]
+    fn analyze_runtime_logs_picks_up_synthesized_logs_crashes_file() {
+        let base =
+            std::env::temp_dir().join(format!("pegasus-doctor-silent-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("logs")).unwrap();
+        fs::write(
+            base.join("logs").join("crashes.log"),
+            "unix time 1750000500, process 777\n\
+             [SILENT_EXIT] pegasus.exe exited unexpectedly with code 0xc0000005 (STATUS_ACCESS_VIOLATION — memory fault)\n\
+             \x20 duration: 22.0s\n\
+             \x20 gpu: AMD — AMD Radeon RX 6700 XT (PCI 0x1002)\n",
+        )
+        .unwrap();
+
+        let report = analyze_runtime_logs(&base, None);
+        assert_eq!(report.primary.severity, DiagnosisSeverity::Critical);
+        assert!(report.primary.code_tag.contains("SILENT EXIT"));
+        assert!(
+            report
+                .inspected_logs
+                .iter()
+                .any(|l| l == "logs\\crashes.log")
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

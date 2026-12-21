@@ -203,6 +203,12 @@ fn update_reset_dirty() {
     DIRTY_RESET.store(differs, Ordering::Release);
 }
 
+/// Marks the active upscaler dirty after a backend SEH fault so the next frame-reset
+/// boundary degrades cleanly (for example FSR -> Native TAA2).
+pub(crate) fn note_backend_fault() {
+    update_reset_dirty();
+}
+
 /// Requests a backend (`OWN`, `DLSS`, `FSR`, `XESS`, or `None` for Auto).
 pub fn request_backend(which: Option<u32>) {
     let code = match which {
@@ -1354,6 +1360,13 @@ pub extern "system" fn create_context(
 
     let (fsr_ctx, status) = if backend == FSR {
         let (inner, rc) = crate::fsr::create(desc);
+        if rc != FFX_OK_RC {
+            // SAFETY: Caller passed a non-null context output pointer; clear on failure so
+            // failed FSR context creation neither leaks a Rust Box nor leaves a dangling handle.
+            unsafe { out_ctx.write(std::ptr::null_mut()) };
+            update_reset_dirty();
+            return rc;
+        }
         (Some(inner), rc)
     } else {
         (None, FFX_OK_RC)
@@ -2426,13 +2439,13 @@ mod dlss_unit_tests {
     #[test]
     fn ngx_search_paths_auto_probe_dlss_subdir_before_exe_dir() {
         use std::path::Path;
-        let exe_dir = Path::new(r"C:\Games\PegasusVI\bin");
+        let exe_dir = Path::new(r"D:\MockApps\PegasusVI\bin");
         let auto = super::build_ngx_search_paths(None, Some(exe_dir));
         assert_eq!(
             auto,
             vec![
-                r"C:\Games\PegasusVI\bin\dlss".to_owned(),
-                r"C:\Games\PegasusVI\bin".to_owned(),
+                r"D:\MockApps\PegasusVI\bin\dlss".to_owned(),
+                r"D:\MockApps\PegasusVI\bin".to_owned(),
             ]
         );
         let explicit = super::build_ngx_search_paths(Some(r"D:\CustomDLSS"), Some(exe_dir));
@@ -2440,10 +2453,11 @@ mod dlss_unit_tests {
             explicit,
             vec![
                 r"D:\CustomDLSS".to_owned(),
-                r"C:\Games\PegasusVI\bin".to_owned(),
+                r"D:\MockApps\PegasusVI\bin".to_owned(),
             ]
         );
-        let dedup = super::build_ngx_search_paths(Some(r"c:\games\pegasusvi\bin"), Some(exe_dir));
+        let dedup =
+            super::build_ngx_search_paths(Some(r"d:\mockapps\pegasusvi\bin"), Some(exe_dir));
         assert_eq!(dedup.len(), 1);
     }
 }

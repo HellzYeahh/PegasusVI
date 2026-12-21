@@ -207,41 +207,32 @@ impl super::State {
         if self.fixed.note_topology(topology) {
             // Pure mesh-shader buckets ignore Input Assembler primitive topology.
             if self.mega_collector.has_ia_draws() || self.pending_indirect.is_some() {
-                self.flush_pending_with(
-                    list,
-                    crate::omnissiah_mega_indirect::FlushReason::FixedTopology,
-                );
+                self.flush_pending_with(list, crate::mega_indirect::FlushReason::FixedTopology);
             }
             self.bump_state_epoch();
             send_topology(list, topology);
         } else if !self.mega_collector.is_empty() {
-            crate::omnissiah_mega_indirect::note_noop_flush_elided();
+            crate::mega_indirect::note_noop_flush_elided();
         }
     }
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, wanted: &[D3D12_VIEWPORT]) {
         if self.fixed.note_viewports(wanted) {
-            self.flush_pending_with(
-                list,
-                crate::omnissiah_mega_indirect::FlushReason::FixedViewport,
-            );
+            self.flush_pending_with(list, crate::mega_indirect::FlushReason::FixedViewport);
             self.bump_state_epoch();
             viewports(list, wanted);
         } else if !self.mega_collector.is_empty() {
-            crate::omnissiah_mega_indirect::note_noop_flush_elided();
+            crate::mega_indirect::note_noop_flush_elided();
         }
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, wanted: &[RECT]) {
         if self.fixed.note_scissors(wanted) {
-            self.flush_pending_with(
-                list,
-                crate::omnissiah_mega_indirect::FlushReason::FixedScissor,
-            );
+            self.flush_pending_with(list, crate::mega_indirect::FlushReason::FixedScissor);
             self.bump_state_epoch();
             scissors(list, wanted);
         } else if !self.mega_collector.is_empty() {
-            crate::omnissiah_mega_indirect::note_noop_flush_elided();
+            crate::mega_indirect::note_noop_flush_elided();
         }
     }
 
@@ -249,15 +240,12 @@ impl super::State {
         if self.fixed.note_blend(factor) {
             // Pure unblended opaque draws ignore `OMSetBlendFactor`.
             if self.mega_collector.has_blended_draws() || self.pending_indirect.is_some() {
-                self.flush_pending_with(
-                    list,
-                    crate::omnissiah_mega_indirect::FlushReason::FixedBlend,
-                );
+                self.flush_pending_with(list, crate::mega_indirect::FlushReason::FixedBlend);
             }
             self.bump_state_epoch();
             blend_factor(list, factor);
         } else if !self.mega_collector.is_empty() {
-            crate::omnissiah_mega_indirect::note_noop_flush_elided();
+            crate::mega_indirect::note_noop_flush_elided();
         }
     }
 
@@ -270,14 +258,11 @@ impl super::State {
         ) {
             StencilUpdateAction::Noop => {
                 if !self.mega_collector.is_empty() {
-                    crate::omnissiah_mega_indirect::note_noop_flush_elided();
+                    crate::mega_indirect::note_noop_flush_elided();
                 }
             }
             StencilUpdateAction::FlushLegacyThenEmit => {
-                self.flush_pending_with(
-                    list,
-                    crate::omnissiah_mega_indirect::FlushReason::FixedStencil,
-                );
+                self.flush_pending_with(list, crate::mega_indirect::FlushReason::FixedStencil);
                 self.bump_state_epoch();
                 stencil_ref(list, reference);
                 self.host_stencil = Some(reference);
@@ -298,14 +283,11 @@ impl super::State {
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         if self.fixed.note_depth_bounds(min, max) {
-            self.flush_pending_with(
-                list,
-                crate::omnissiah_mega_indirect::FlushReason::FixedDepthBounds,
-            );
+            self.flush_pending_with(list, crate::mega_indirect::FlushReason::FixedDepthBounds);
             self.bump_state_epoch();
             depth_bounds(list, min, max);
         } else if !self.mega_collector.is_empty() {
-            crate::omnissiah_mega_indirect::note_noop_flush_elided();
+            crate::mega_indirect::note_noop_flush_elided();
         }
     }
 }

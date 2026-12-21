@@ -13,6 +13,34 @@ use crate::runtime::format_timestamp_display;
 pub use migration::*;
 
 pub const TITLE_ID: &str = "7952987A";
+pub const BUILTIN_TRAINER_DLL: &str = "pegasus_trainer.dll";
+
+const DISABLED_SUFFIX: &str = ".disabled";
+const TRAINER_SIDECAR_FILES: &[&str] = &[
+    "pegasus_trainer.ini",
+    "pegasus_trainer_waypoints.ini",
+    "pegasus_trainer_collected.ini",
+];
+
+fn strip_disabled_suffix(name: &str) -> Option<&str> {
+    if name.len() <= DISABLED_SUFFIX.len() {
+        return None;
+    }
+    let split = name.len() - DISABLED_SUFFIX.len();
+    name.get(split..)
+        .filter(|tail| tail.eq_ignore_ascii_case(DISABLED_SUFFIX))
+        .map(|_| &name[..split])
+}
+
+fn is_trainer_sidecar_file(name: &str) -> bool {
+    TRAINER_SIDECAR_FILES
+        .iter()
+        .any(|&sidecar| name.eq_ignore_ascii_case(sidecar))
+}
+
+pub fn is_builtin_trainer(name: &str) -> bool {
+    name.eq_ignore_ascii_case(BUILTIN_TRAINER_DLL)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SaveSlotSummary {
@@ -35,7 +63,10 @@ pub struct MigrateReport {
 #[derive(Debug, Clone)]
 pub struct ModItem {
     pub name: String,
+    pub display_name: String,
     pub enabled: bool,
+    pub disabled_in_place: bool,
+    pub builtin_trainer: bool,
     pub file_count: usize,
     pub total_bytes: u64,
     pub kind_tag: String,
@@ -161,10 +192,12 @@ pub fn validate_single_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Scans `mods\` (enabled) and `mods_disabled\` (disabled) non-destructively.
+/// Scans `mods\` (enabled + `.disabled` suffix entries) and `mods_disabled\` (disabled)
+/// non-destructively. Pins the built-in `F5` Cheat & Director Menu (`pegasus_trainer.dll`)
+/// first and hides its INI sidecar config/waypoint files from accidental disabling.
 pub fn scan_mods(runtime_root: &Path) -> Vec<ModItem> {
     let mut items = Vec::new();
-    for (dir, enabled) in [
+    for (dir, in_enabled_dir) in [
         (mods_enabled_dir(runtime_root), true),
         (mods_disabled_dir(runtime_root), false),
     ] {
@@ -173,10 +206,23 @@ pub fn scan_mods(runtime_root: &Path) -> Vec<ModItem> {
         };
         for ent in rd.flatten() {
             let path = ent.path();
-            let Some(name) = ent.file_name().to_str().map(ToOwned::to_owned) else {
+            let Some(raw_name) = ent.file_name().to_str().map(ToOwned::to_owned) else {
                 continue;
             };
             let is_dir = path.is_dir();
+            if !is_dir && is_trainer_sidecar_file(&raw_name) {
+                continue;
+            }
+            let (name, enabled, disabled_in_place) = if in_enabled_dir && !is_dir {
+                if let Some(base) = strip_disabled_suffix(&raw_name) {
+                    (base.to_owned(), false, true)
+                } else {
+                    (raw_name, true, false)
+                }
+            } else {
+                (raw_name, in_enabled_dir, false)
+            };
+            let builtin_trainer = !is_dir && is_builtin_trainer(&name);
             let (file_count, total_bytes, kind_tag) = if is_dir {
                 let mut fc = 0usize;
                 let mut tb = 0u64;
@@ -188,17 +234,30 @@ pub fn scan_mods(runtime_root: &Path) -> Vec<ModItem> {
                 }
                 (fc, tb, "FOLDER".to_owned())
             } else {
-                let ext = path
+                let ext = Path::new(&name)
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|e| e.to_ascii_uppercase())
                     .unwrap_or_else(|| "FILE".to_owned());
                 let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
-                (1, size, ext)
+                let tag = if builtin_trainer {
+                    "F5 MENU".to_owned()
+                } else {
+                    ext
+                };
+                (1, size, tag)
+            };
+            let display_name = if builtin_trainer {
+                "F5 Cheat & Director Menu (pegasus_trainer.dll)".to_owned()
+            } else {
+                name.clone()
             };
             items.push(ModItem {
                 name,
+                display_name,
                 enabled,
+                disabled_in_place,
+                builtin_trainer,
                 file_count,
                 total_bytes,
                 kind_tag,
@@ -206,44 +265,84 @@ pub fn scan_mods(runtime_root: &Path) -> Vec<ModItem> {
         }
     }
     items.sort_by(|a, b| {
-        b.enabled.cmp(&a.enabled).then_with(|| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-        })
+        b.builtin_trainer
+            .cmp(&a.builtin_trainer)
+            .then_with(|| b.enabled.cmp(&a.enabled))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
     });
     items
 }
 
-/// Toggles a mod cleanly by moving it between `mods\` and `mods_disabled\` (never deletes).
+fn find_in_place_disabled(enabled_dir: &Path, base_name: &str) -> Option<PathBuf> {
+    let direct = enabled_dir.join(format!("{base_name}{DISABLED_SUFFIX}"));
+    if direct.exists() {
+        return Some(direct);
+    }
+    let rd = fs::read_dir(enabled_dir).ok()?;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Some(raw) = ent.file_name().to_str()
+            && let Some(stripped) = strip_disabled_suffix(raw)
+            && stripped.eq_ignore_ascii_case(base_name)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Toggles a mod cleanly between enabled (`mods\`) and disabled (`mods_disabled\`),
+/// and also seamlessly re-enables in-place `mods\<name>.disabled` files via rename.
 pub fn toggle_mod(runtime_root: &Path, mod_name: &str, currently_enabled: bool) -> Result<bool> {
     validate_single_name(mod_name)?;
-    let (src_dir, dst_dir) = if currently_enabled {
-        (
-            mods_enabled_dir(runtime_root),
-            mods_disabled_dir(runtime_root),
-        )
+    let enabled_dir = mods_enabled_dir(runtime_root);
+    let disabled_dir = mods_disabled_dir(runtime_root);
+    if currently_enabled {
+        let src = enabled_dir.join(mod_name);
+        if !src.exists() {
+            bail!("mod entry not found: {}", src.display());
+        }
+        fs::create_dir_all(&disabled_dir)
+            .with_context(|| format!("creating {}", disabled_dir.display()))?;
+        let dst = disabled_dir.join(mod_name);
+        if dst.exists() {
+            bail!(
+                "cannot toggle '{mod_name}': destination already exists at {}",
+                dst.display()
+            );
+        }
+        fs::rename(&src, &dst)
+            .with_context(|| format!("moving {} -> {}", src.display(), dst.display()))?;
+        Ok(false)
     } else {
-        (
-            mods_disabled_dir(runtime_root),
-            mods_enabled_dir(runtime_root),
-        )
-    };
-    let src = src_dir.join(mod_name);
-    if !src.exists() {
-        bail!("mod entry not found: {}", src.display());
+        let dst = enabled_dir.join(mod_name);
+        if dst.exists() {
+            bail!(
+                "cannot toggle '{mod_name}': destination already exists at {}",
+                dst.display()
+            );
+        }
+        let from_disabled_dir = disabled_dir.join(mod_name);
+        let src = if from_disabled_dir.exists() {
+            from_disabled_dir
+        } else if let Some(in_place) = find_in_place_disabled(&enabled_dir, mod_name) {
+            in_place
+        } else {
+            bail!("mod entry not found: {}", from_disabled_dir.display());
+        };
+        fs::create_dir_all(&enabled_dir)
+            .with_context(|| format!("creating {}", enabled_dir.display()))?;
+        fs::rename(&src, &dst)
+            .with_context(|| format!("moving {} -> {}", src.display(), dst.display()))?;
+        Ok(true)
     }
-    fs::create_dir_all(&dst_dir).with_context(|| format!("creating {}", dst_dir.display()))?;
-    let dst = dst_dir.join(mod_name);
-    if dst.exists() {
-        bail!(
-            "cannot toggle '{mod_name}': destination already exists at {}",
-            dst.display()
-        );
-    }
-    fs::rename(&src, &dst)
-        .with_context(|| format!("moving {} -> {}", src.display(), dst.display()))?;
-    Ok(!currently_enabled)
 }
 
 #[cfg(test)]
@@ -318,5 +417,57 @@ mod tests {
         let re_enabled = toggle_mod(root, "camera.asi", false).unwrap();
         assert!(re_enabled);
         assert!(mods_enabled_dir(root).join("camera.asi").is_file());
+    }
+
+    #[test]
+    fn builtin_trainer_is_pinned_first_filters_ini_sidecars_and_toggles_cleanly() {
+        let root = &Fixture::new().0;
+        let mods_dir = mods_enabled_dir(root);
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("aaa_other.asi"), b"OTHER").unwrap();
+        fs::write(mods_dir.join(BUILTIN_TRAINER_DLL), b"TRAINER_DLL").unwrap();
+        fs::write(mods_dir.join("pegasus_trainer.ini"), b"[trainer]\n").unwrap();
+        fs::write(mods_dir.join("pegasus_trainer_waypoints.ini"), b"").unwrap();
+        fs::write(mods_dir.join("pegasus_trainer_collected.ini"), b"").unwrap();
+
+        let mods = scan_mods(root);
+        assert_eq!(mods.len(), 2, "trainer INI sidecars must be filtered out");
+        assert_eq!(mods[0].name, BUILTIN_TRAINER_DLL);
+        assert!(mods[0].builtin_trainer);
+        assert!(mods[0].enabled);
+        assert_eq!(mods[0].kind_tag, "F5 MENU");
+        assert_eq!(mods[1].name, "aaa_other.asi");
+
+        // 1-click disable moves only the DLL and preserves user INI sidecars in mods\.
+        assert!(!toggle_mod(root, BUILTIN_TRAINER_DLL, true).unwrap());
+        assert!(mods_disabled_dir(root).join(BUILTIN_TRAINER_DLL).is_file());
+        assert!(mods_dir.join("pegasus_trainer.ini").is_file());
+        let after_disable = scan_mods(root);
+        assert_eq!(after_disable[0].name, BUILTIN_TRAINER_DLL);
+        assert!(!after_disable[0].enabled);
+
+        // 1-click re-enable restores mods\pegasus_trainer.dll.
+        assert!(toggle_mod(root, BUILTIN_TRAINER_DLL, false).unwrap());
+        assert!(mods_dir.join(BUILTIN_TRAINER_DLL).is_file());
+    }
+
+    #[test]
+    fn in_place_disabled_suffix_trainer_is_detected_and_reenabled() {
+        let root = &Fixture::new().0;
+        let mods_dir = mods_enabled_dir(root);
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("pegasus_trainer.dll.disabled"), b"TRAINER").unwrap();
+
+        let mods = scan_mods(root);
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].name, BUILTIN_TRAINER_DLL);
+        assert!(mods[0].builtin_trainer);
+        assert!(!mods[0].enabled);
+        assert!(mods[0].disabled_in_place);
+        assert_eq!(mods[0].kind_tag, "F5 MENU");
+
+        assert!(toggle_mod(root, BUILTIN_TRAINER_DLL, false).unwrap());
+        assert!(mods_dir.join(BUILTIN_TRAINER_DLL).is_file());
+        assert!(!mods_dir.join("pegasus_trainer.dll.disabled").exists());
     }
 }

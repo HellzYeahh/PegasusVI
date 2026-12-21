@@ -228,8 +228,8 @@ pub(crate) struct State {
     /// or deferred flushes while consecutive same-state runs activate bind elision and
     /// Fast-path A/B coalescing immediately on call #2+.
     last_indirect: Option<indirect_exec::LastIndirectMeta>,
-    /// Phase 4 Omnissiah Frame Graph multi-argument `MegaIndirect` draw collapser.
-    mega_collector: crate::omnissiah_mega_indirect::MegaDrawCollector,
+    /// Phase 4 PegasusVI Frame Graph multi-argument `MegaIndirect` draw collapser.
+    mega_collector: crate::mega_indirect::MegaDrawCollector,
 }
 
 /// The conditions an input buffer recording holds under, besides no new set
@@ -458,12 +458,9 @@ impl State {
                 }
             }
             if next != self.heaps {
-                self.flush_pending_with(
-                    list,
-                    crate::omnissiah_mega_indirect::FlushReason::HeapChange,
-                );
+                self.flush_pending_with(list, crate::mega_indirect::FlushReason::HeapChange);
             } else if !self.mega_collector.is_empty() {
-                crate::omnissiah_mega_indirect::note_noop_flush_elided();
+                crate::mega_indirect::note_noop_flush_elided();
             }
         }
         self.set_heaps(heaps);

@@ -3455,7 +3455,7 @@ fn record_jobs_on(
             };
             put(records, task.target_name, record);
             if task.top && task.count >= 256 && pegasus_framegraph::has_hooks() {
-                crate::omnissiah_rt_plugins::note_tlas(address);
+                crate::rt_plugins::note_tlas(address);
             }
             if should_compact {
                 compact_queue.push(task.target_name);

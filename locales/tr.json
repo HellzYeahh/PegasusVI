@@ -15,7 +15,7 @@
     "menu.badge.live": "ANLIK",
     "menu.badge.restart": "YENİDEN",
     "menu.badge.bind": "TUŞ",
-    "menu.hints.browse": "Tıkla / Yukarı-Aşağı seç   Tekerlek kaydır   Tab/LB/RB sekme   F5/Y yeniden   Esc/F1 kapat",
+    "menu.hints.browse": "Tıkla / Yukarı-Aşağı seç   Tekerlek kaydır   Tab/LB/RB sekme   F3/Y yeniden   Esc/F1 kapat",
     "menu.hints.edit": "Tıkla / Yukarı-Aşağı seç   Enter/A onayla   Esc/B geri",
     "menu.hints.rebind": "Bir tuşa veya fare düğmesine basın   Del temizle   Esc geri",
     "menu.page.picture": "Doğrulanmış",
@@ -258,6 +258,8 @@
     "setting.perf_overlay.about": "Sol üst köşedeki F2 canlı telemetri panelini açar veya kapatır.",
     "setting.overlay_style.label": "Katman Detayı",
     "setting.overlay_style.about": "F2 panel bilgi yoğunluğunu seçer (oyunda Shift+F2 ile değişir).",
+    "setting.menu_transparency.label": "Menü saydamlığı",
+    "setting.menu_transparency.about": "Menülerin arkasındaki sahnenin ne kadar görüneceğini ayarlar. %0 değerinde paneller opaktır.",
 
     "setting.upscaler.label": "Ölçekleme Yöntemi",
     "setting.upscaler.about": "Süper çözünürlük motoru: NVIDIA DLSS, AMD FSR, Intel XeSS veya Kapalı.",

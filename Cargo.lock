@@ -452,6 +452,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pegasus-trainer"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

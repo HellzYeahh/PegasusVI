@@ -273,15 +273,42 @@ fn resolve_symbol(module_handle: usize, symbol: &CStr) -> Result<usize, String> 
         .ok_or_else(|| format!("missing FidelityFX export {}", symbol.to_string_lossy()))
 }
 
+/// Invokes an external FidelityFX runtime DLL entry point inside SEH isolation so an
+/// incompatible or faulting `amd_fidelityfx_*.dll` (e.g. FSR 4 DLL on RDNA 2) degrades
+/// cleanly instead of terminating the process silently.
+pub(crate) fn call_guarded(
+    label: &str,
+    f: impl FnOnce() -> u32,
+) -> Result<u32, crate::pipeline::seh_guard::SehFault> {
+    let _ctx = pegasus_core::crash_context::ContextGuard::enter(label);
+    match crate::pipeline::seh_guard::invoke_guarded(|| Ok(f())) {
+        Ok(Ok(rc)) => Ok(rc),
+        Ok(Err(_)) => Ok(ERROR),
+        Err(fault) => {
+            tracing::error!(
+                op = label,
+                exception_code = format_args!("{:#010x}", fault.code),
+                exception_loc = %crate::pipeline::seh_guard::resolve_fault_location(fault.addr),
+                "pegasus ffx: caught hardware SEH exception inside FidelityFX runtime DLL"
+            );
+            eprintln!("pegasus ffx: caught {fault} during {label}; disabling failing FSR path");
+            Err(fault)
+        }
+    }
+}
+
 /// Enumerates `(version_id, name)` pairs offered by the FidelityFX loader for `effect_desc_kind`.
 pub fn versions(effect_desc_kind: u64) -> Vec<(u64, String)> {
     let (Some(table), Some(host)) = (table(), crate::host::host()) else {
         return Vec::new();
     };
     query_versions(effect_desc_kind, host.device.as_raw(), |query| {
-        // SAFETY: the count is live throughout both calls. The second call
-        // also has arrays sized by the first.
-        unsafe { (table.query)(std::ptr::null_mut(), &mut query.hdr) }
+        call_guarded("ffxQuery(versions)", || {
+            // SAFETY: the count is live throughout both calls. The second call
+            // also has arrays sized by the first.
+            unsafe { (table.query)(std::ptr::null_mut(), &mut query.hdr) }
+        })
+        .unwrap_or(ERROR)
     })
     .unwrap_or_default()
 }
@@ -374,8 +401,12 @@ pub fn provider(ctx: &mut Context) -> Option<String> {
         id: 0,
         name: std::ptr::null(),
     };
-    // SAFETY: valid initialized context pointer and writable query descriptor.
-    if unsafe { (table.query)(ctx, &mut query.header) } != OK || query.name.is_null() {
+    let rc = call_guarded("ffxQuery(provider)", || {
+        // SAFETY: valid initialized context pointer and writable query descriptor.
+        unsafe { (table.query)(ctx, &mut query.header) }
+    })
+    .unwrap_or(ERROR);
+    if rc != OK || query.name.is_null() {
         return None;
     }
     // SAFETY: runtime-owned NUL-terminated string.

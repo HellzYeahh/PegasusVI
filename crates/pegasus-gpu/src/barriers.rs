@@ -1254,7 +1254,7 @@ pub(crate) fn report_framegraph_line(frame_count: f64) {
         );
     }
     crate::draw::report_space2_raw_srv_line(frame_count);
-    crate::omnissiah_rt_plugins::report_periodic_line(frame_count);
+    crate::rt_plugins::report_periodic_line(frame_count);
 }
 
 #[cfg(test)]

@@ -136,7 +136,7 @@ fn main() -> Result<()> {
 
     // Zero-popup offscreen Direct2D + WIC PNG preview mode (never opens a window!).
     if let Some(out_dir) = preview_dir {
-        let mut state = ui::LauncherState::load_initial(runtime_root);
+        let mut state = ui::preview::load_state(runtime_root);
         let generated = ui::preview::render_all_tab_previews(
             &out_dir,
             &mut state,

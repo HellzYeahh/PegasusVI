@@ -341,8 +341,13 @@ mod tests {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
         };
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
         const MAP_BYTES: usize = 32 * 1024 * 1024;
+        const SAMPLE_PAGES: usize = 64;
         let unique = format!("pegasus-dxcache-trim-test-{}", std::process::id());
         let cache_dir = std::env::temp_dir()
             .join(&unique)
@@ -356,7 +361,8 @@ mod tests {
         let hfile = file.as_raw_handle();
 
         // SAFETY: maps our temporary read-only test file, touches every 4 KiB page to bring it
-        // into the working set, runs our trimmer, verifies working set drops, then cleans up.
+        // into the working set, runs our trimmer, verifies the mapped pages are evicted from the
+        // working set via K32QueryWorkingSetEx (immune to concurrent test allocations), then cleans up.
         unsafe {
             let hmap = CreateFileMappingW(
                 hfile,
@@ -379,6 +385,30 @@ mod tests {
             }
             assert_eq!(acc, (MAP_BYTES as u64 / 4096) * 0x5A);
 
+            let count_resident = || -> usize {
+                let mut info =
+                    [std::mem::zeroed::<PSAPI_WORKING_SET_EX_INFORMATION>(); SAMPLE_PAGES];
+                let stride = MAP_BYTES / SAMPLE_PAGES;
+                for (i, slot) in info.iter_mut().enumerate() {
+                    slot.VirtualAddress = view.Value.cast::<u8>().add(i * stride).cast();
+                }
+                let ok = K32QueryWorkingSetEx(
+                    GetCurrentProcess(),
+                    info.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&info) as u32,
+                );
+                assert_ne!(ok, 0, "K32QueryWorkingSetEx failed");
+                info.iter()
+                    .filter(|slot| (slot.VirtualAttributes.Flags & 1) != 0)
+                    .count()
+            };
+
+            let resident_before = count_resident();
+            assert!(
+                resident_before >= SAMPLE_PAGES / 2,
+                "expected mapped DXCache pages resident before trim, got {resident_before}/{SAMPLE_PAGES}"
+            );
+
             let report = scan_and_trim_mapped_caches();
             assert!(
                 report.views_trimmed >= 1,
@@ -389,11 +419,11 @@ mod tests {
                 "expected at least 32 MiB matched, got {}",
                 report.matched_bytes
             );
+
+            let resident_after = count_resident();
             assert!(
-                report.ws_reclaimed_bytes() >= 16 * 1024 * 1024,
-                "expected working set to drop by >= 16 MiB after trim (before={} MiB, after={} MiB)",
-                report.ws_before_bytes >> 20,
-                report.ws_after_bytes >> 20
+                resident_after == 0,
+                "expected mapped DXCache pages evicted after trim, still resident: {resident_after}/{SAMPLE_PAGES}"
             );
 
             // Confirm the view stays validly mapped and readable after VirtualUnlock.

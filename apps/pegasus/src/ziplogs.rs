@@ -319,8 +319,8 @@ mod ziplogs_tests {
 
     #[test]
     fn privacy_scrubber_strips_profile_and_username_variants() {
-        let scrubber = PrivacyScrubber::new(Some(r"C:\Users\Alice"), Some("Alice"));
-        let input = r"Path C:\Users\Alice\AppData and c:\users\alice/logs and /Alice/save";
+        let scrubber = PrivacyScrubber::new(Some(r"D:\Users\Alice"), Some("Alice"));
+        let input = r"Path D:\Users\Alice\AppData and d:\users\alice/logs and /Alice/save";
         let cleaned = scrubber.scrub(input);
         assert!(!cleaned.contains("Alice"));
         assert!(!cleaned.contains("alice"));

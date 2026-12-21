@@ -27,6 +27,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows_core::{PCWSTR, w};
 use windows_numerics::Vector2;
 
+use super::motion::{Feedback, Motion};
 use crate::theme;
 use crate::ui::{ActionId, HitBox, LauncherState, Tab};
 
@@ -112,7 +113,7 @@ impl TextStyles {
             section_hdr: make(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_BOLD,
-                11.0,
+                12.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
@@ -160,7 +161,7 @@ impl TextStyles {
             caption: make(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_REGULAR,
-                11.5,
+                12.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
@@ -176,7 +177,7 @@ impl TextStyles {
             caption_center: make(
                 w!("Segoe UI"),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                11.5,
+                12.0,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
@@ -263,7 +264,7 @@ pub struct DrawCtx<'a> {
     pub text: &'a TextStyles,
     pub brush: &'a ID2D1SolidColorBrush,
     pub logo: Option<&'a ID2D1Bitmap>,
-    pub hovered: Option<&'a ActionId>,
+    pub(super) motion: &'a mut Motion,
     pub hits: &'a mut Vec<HitBox>,
     pub state: &'a LauncherState,
 }
@@ -290,18 +291,41 @@ pub fn pt(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
 
-impl<'a> DrawCtx<'a> {
-    pub fn is_hovered(&self, action: &ActionId) -> bool {
-        self.hovered == Some(action)
+pub(super) fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
     }
+}
 
-    pub fn register_hit(&mut self, r: D2D_RECT_F, action: ActionId, enabled: bool) {
+impl<'a> DrawCtx<'a> {
+    pub(super) fn control(
+        &mut self,
+        r: D2D_RECT_F,
+        action: ActionId,
+        enabled: bool,
+        selected: bool,
+    ) -> (bool, Feedback) {
         let enabled = enabled && self.state.allows(&action);
+        let feedback = self
+            .motion
+            .feedback(self.hits.len(), &action, enabled, selected);
         self.hits.push(HitBox {
             rect: r,
             action,
             enabled,
         });
+        (enabled, feedback)
+    }
+
+    pub(super) fn fade_in(&self, area: D2D_RECT_F) {
+        let mut shade = theme::BG_OBSIDIAN;
+        shade.a = self.motion.remaining() * 0.55;
+        if shade.a > 0.0 {
+            self.fill_rect(area, shade);
+        }
     }
 
     pub fn set_color(&self, color: D2D1_COLOR_F) {
@@ -466,19 +490,10 @@ impl<'a> DrawCtx<'a> {
     /// Elevated Obsidian card with subtle border and optional thin Forge Gold accent strip.
     pub fn draw_card(&self, r: D2D_RECT_F, gold_accent: bool) {
         self.fill_rounded(r, theme::CARD_RADIUS, theme::CARD_BG);
-        self.stroke_rounded(
-            r,
-            theme::CARD_RADIUS,
-            if gold_accent {
-                theme::GOLD_DIM
-            } else {
-                theme::BORDER_SUBTLE
-            },
-            1.0,
-        );
+        self.stroke_rounded(r, theme::CARD_RADIUS, theme::BORDER_SUBTLE, 1.0);
         if gold_accent {
             self.fill_linear_gradient_rounded(
-                rect(r.left + 12.0, r.top + 1.0, r.right - 12.0, r.top + 3.0),
+                rect_wh(r.left + 20.0, r.top, 72.0, 2.0),
                 1.0,
                 theme::GOLD,
                 theme::GOLD_BRIGHT,
@@ -496,7 +511,7 @@ impl<'a> DrawCtx<'a> {
         border: D2D1_COLOR_F,
         fg: D2D1_COLOR_F,
     ) {
-        let rad = (r.bottom - r.top) * 0.5;
+        let rad = 5.0;
         self.fill_rounded(r, rad, bg);
         self.stroke_rounded(r, rad, border, 1.0);
         self.draw_text(label, r, &self.text.badge_center, fg);
@@ -511,24 +526,28 @@ impl<'a> DrawCtx<'a> {
         enabled: bool,
         with_play_icon: bool,
     ) {
-        let enabled = enabled && self.state.allows(&action);
-        let hov = enabled && self.is_hovered(&action);
+        let (enabled, fx) = self.control(r, action, enabled, false);
         if !enabled {
             self.fill_rounded(r, theme::BUTTON_RADIUS, theme::CARD_ELEVATED);
             self.stroke_rounded(r, theme::BUTTON_RADIUS, theme::BORDER_SUBTLE, 1.0);
             self.draw_text(label, r, &self.text.cta_center, theme::TEXT_MUTED);
         } else {
-            let (c0, c1) = if hov {
-                (theme::GOLD_BRIGHT, theme::rgb(0xFF, 0xDB, 0x8A))
-            } else {
-                (theme::GOLD, theme::GOLD_BRIGHT)
-            };
+            let c0 = mix(
+                mix(theme::GOLD, theme::GOLD_BRIGHT, fx.hover),
+                theme::GOLD_DIM,
+                0.7 * fx.press,
+            );
+            let c1 = mix(
+                mix(theme::GOLD_BRIGHT, theme::rgb(0xFF, 0xDB, 0x8A), fx.hover),
+                theme::GOLD,
+                fx.press,
+            );
             self.fill_linear_gradient_rounded(r, theme::BUTTON_RADIUS, c0, c1, false);
             self.stroke_rounded(r, theme::BUTTON_RADIUS, theme::GOLD_BRIGHT, 1.0);
 
             if with_play_icon {
                 let cy = (r.top + r.bottom) * 0.5;
-                let ix = r.left + 20.0;
+                let ix = (r.left + r.right) * 0.5 - 25.0;
                 self.draw_play_triangle(ix, cy, 6.5, theme::GOLD_TEXT_DARK);
                 let text_r = rect(r.left + 16.0, r.top, r.right, r.bottom);
                 self.draw_text(label, text_r, &self.text.cta_center, theme::GOLD_TEXT_DARK);
@@ -536,7 +555,6 @@ impl<'a> DrawCtx<'a> {
                 self.draw_text(label, r, &self.text.cta_center, theme::GOLD_TEXT_DARK);
             }
         }
-        self.register_hit(r, action, enabled);
     }
 
     /// Secondary Obsidian button (or danger crimson button).
@@ -548,26 +566,31 @@ impl<'a> DrawCtx<'a> {
         enabled: bool,
         danger: bool,
     ) {
-        let enabled = enabled && self.state.allows(&action);
-        let hov = enabled && self.is_hovered(&action);
+        let (enabled, fx) = self.control(r, action, enabled, false);
         let (bg, border, fg) = if !enabled {
             (theme::CARD_INSET, theme::BORDER_SUBTLE, theme::TEXT_MUTED)
         } else if danger {
-            if hov {
-                (
-                    theme::rgb(0x45, 0x1A, 0x1F),
-                    theme::CRIMSON,
-                    theme::TEXT_PRIMARY,
-                )
-            } else {
-                (theme::CRIMSON_BG, theme::CRIMSON_BORDER, theme::CRIMSON)
-            }
-        } else if hov {
-            (theme::HOVER_BG, theme::GOLD_DIM, theme::TEXT_PRIMARY)
+            (
+                mix(
+                    mix(theme::CRIMSON_BG, theme::rgb(0x45, 0x1A, 0x1F), fx.hover),
+                    theme::CRIMSON_BORDER,
+                    fx.press,
+                ),
+                mix(theme::CRIMSON_BORDER, theme::CRIMSON, fx.hover),
+                mix(theme::CRIMSON, theme::TEXT_PRIMARY, fx.hover),
+            )
         } else {
             (
-                theme::CARD_ELEVATED,
-                theme::BORDER_STRONG,
+                mix(
+                    mix(theme::CARD_ELEVATED, theme::HOVER_BG, fx.hover),
+                    theme::GOLD_WASH,
+                    fx.press,
+                ),
+                mix(
+                    mix(theme::BORDER_STRONG, theme::GOLD_DIM, fx.hover),
+                    theme::GOLD_BRIGHT,
+                    fx.press,
+                ),
                 theme::TEXT_PRIMARY,
             )
         };
@@ -575,52 +598,48 @@ impl<'a> DrawCtx<'a> {
         self.fill_rounded(r, theme::BUTTON_RADIUS, bg);
         self.stroke_rounded(r, theme::BUTTON_RADIUS, border, 1.0);
         self.draw_text(label, r, &self.text.body_center, fg);
-        self.register_hit(r, action, enabled);
     }
 
     /// Smooth pill toggle switch (optional locked state with tiny vector padlock).
     pub fn draw_toggle(&mut self, x: f32, cy: f32, on: bool, action: ActionId, enabled: bool) {
-        let enabled = enabled && self.state.allows(&action);
         let w = 48.0;
         let h = 24.0;
         let r = rect_wh(x, cy - h * 0.5, w, h);
-        let hov = enabled && self.is_hovered(&action);
+        let (enabled, fx) = self.control(r, action, enabled, on);
 
         let track_bg = if !enabled {
             theme::CARD_INSET
-        } else if on {
-            if hov { theme::GOLD_BRIGHT } else { theme::GOLD }
-        } else if hov {
-            theme::rgb(0x28, 0x31, 0x45)
         } else {
-            theme::rgb(0x20, 0x27, 0x38)
+            mix(
+                mix(theme::rgb(0x20, 0x27, 0x38), theme::BORDER_STRONG, fx.hover),
+                mix(theme::GOLD, theme::GOLD_BRIGHT, fx.hover),
+                fx.selection,
+            )
         };
         let border = if !enabled {
             theme::BORDER_SUBTLE
-        } else if on {
-            theme::GOLD_BRIGHT
         } else {
-            theme::BORDER_STRONG
+            mix(
+                theme::BORDER_STRONG,
+                theme::GOLD_BRIGHT,
+                fx.selection.max(fx.hover),
+            )
         };
         self.fill_rounded(r, h * 0.5, track_bg);
         self.stroke_rounded(r, h * 0.5, border, 1.0);
 
-        let knob_r = 8.5;
-        let knob_cx = if on { r.right - 12.0 } else { r.left + 12.0 };
+        let knob_r = 8.5 - 1.5 * fx.press;
+        let knob_cx = r.left + 12.0 + (w - 24.0) * fx.selection;
         let knob_col = if !enabled {
             theme::TEXT_MUTED
-        } else if on {
-            theme::GOLD_TEXT_DARK
         } else {
-            theme::TEXT_PRIMARY
+            mix(theme::TEXT_PRIMARY, theme::GOLD_TEXT_DARK, fx.selection)
         };
         self.fill_circle(knob_cx, cy, knob_r, knob_col);
 
         if !enabled {
             self.draw_lock_icon(r.left - 18.0, cy, theme::AMBER);
         }
-
-        self.register_hit(r, action, enabled);
     }
 
     /// Segmented horizontal selector bar.
@@ -641,30 +660,34 @@ impl<'a> DrawCtx<'a> {
                 r.left + pad + (i + 1) as f32 * seg_w,
                 r.bottom - pad,
             );
-            let enabled = self.state.allows(action);
-            let hov = enabled && self.is_hovered(action);
-            if *selected {
-                self.fill_rounded(sr, 5.0, theme::GOLD_WASH);
-                self.stroke_rounded(sr, 5.0, theme::GOLD, 1.0);
-                self.draw_text(label, sr, &self.text.caption_center, theme::GOLD_BRIGHT);
-            } else {
-                if hov {
-                    self.fill_rounded(sr, 5.0, theme::HOVER_BG);
-                }
-                self.draw_text(
-                    label,
-                    sr,
-                    &self.text.caption_center,
-                    if !enabled {
-                        theme::TEXT_MUTED
-                    } else if hov {
-                        theme::TEXT_PRIMARY
-                    } else {
-                        theme::TEXT_SECONDARY
-                    },
+            let (enabled, fx) = self.control(sr, action.clone(), true, *selected);
+            let bg = mix(theme::CARD_INSET, theme::HOVER_BG, fx.hover);
+            let fill = mix(
+                mix(bg, theme::GOLD_WASH, fx.selection),
+                theme::GOLD_DIM,
+                fx.press * 0.48,
+            );
+            self.fill_rounded(sr, 4.0, fill);
+            if fx.selection > 0.0 {
+                let half = (seg_w * 0.34).min(28.0) * fx.selection;
+                let center = (sr.left + sr.right) * 0.5;
+                self.fill_rounded(
+                    rect_wh(center - half, sr.bottom - 2.0, 2.0 * half, 2.0),
+                    1.0,
+                    theme::GOLD,
                 );
             }
-            self.register_hit(sr, action.clone(), true);
+            let fg = if enabled {
+                mix(theme::TEXT_SECONDARY, theme::TEXT_PRIMARY, fx.hover)
+            } else {
+                theme::TEXT_MUTED
+            };
+            self.draw_text(
+                label,
+                sr,
+                &self.text.caption_center,
+                mix(fg, theme::GOLD_BRIGHT, fx.selection),
+            );
         }
     }
 

@@ -16,8 +16,8 @@ Upstream & Open-Source Attributions
    HLE OS/IO/storage/audio/input/prompts, Direct3D 12 GPU backend,
    texture/BCPack codecs, and shader compiler passes), clean-room replacement
    shaders, and original PegasusVI engineering across memory residency,
-   HDR/swap-chain presentation, TrueType UI rendering, launcher tooling, and
-   performance telemetry.
+   HDR/swap-chain presentation, TrueType UI rendering, launcher tooling,
+   built-in F5 Cheat & Director Menu, and performance telemetry.
 
 2. D3D12 Memory Allocator (MIT License)
    Copyright (c) 2019-2025 Advanced Micro Devices, Inc.
@@ -49,9 +49,14 @@ Upstream & Open-Source Attributions
    their respective permissive licenses (MIT, Apache-2.0, BSD-3-Clause, Zlib,
    CC0-1.0).
 
-8. Runtime Redistributables (not included in source repository; bundled in portable releases where noted)
-   - Microsoft DirectX 12 Agility SDK 1.621.0 (D3D12Core.dll, d3d12SDKLayers.dll)
-   - Simple DirectMedia Layer 3 (SDL3.dll, Zlib License)
-   - Optional NVIDIA DLSS SDK redistributables (nvngx_dlss.dll, nvngx_dlssg.dll, nvngx_dlssd.dll, nvngx_dlssnr.dll — distributed as separate optional release packs under bin\dlss\)
-   - Optional user-supplied AMD FidelityFX Super Resolution (FSR 3.1) libraries in bin\fsr\
-   - Optional user-supplied Intel XeSS libraries in bin\xess\
+8. Runtime Redistributables (not included in source repository; verified via SHA-256
+   and Authenticode signature by scripts/package-release.ps1 during CI release packaging)
+   - Microsoft DirectX 12 Agility SDK 1.621.0 (D3D12Core.dll)
+   - Simple DirectMedia Layer 3 (SDL3.dll v3.4.20, Zlib License)
+   - Microsoft Visual C++ Redistributable x64 CRT (msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll)
+   - Official signed NVIDIA DLSS SDK v310.9.16 (nvngx_dlss.dll, nvngx_dlssg.dll, nvngx_dlssd.dll;
+     bundled in portable Core releases and mirrored as standalone optional packs under bin\dlss\)
+   - Optional NVIDIA DLSS 5 Neural Rendering v310.8.0.0 (nvngx_dlssnr.dll in optional-dlss-nr pack)
+   - Optional AMD FidelityFX SDK v2.4.0 (amd_fidelityfx_loader_dx12.dll,
+     amd_fidelityfx_upscaler_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll in optional-amd-fsr pack)
+   - Optional Intel XeSS SDK v3.0.2 (libxell.dll, libxess.dll, libxess_fg.dll in optional-intel-xess pack)

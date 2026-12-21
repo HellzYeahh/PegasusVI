@@ -108,6 +108,9 @@ const FLAG_MV_JITTERED: u32 = 1 << 2;
 const FLAG_DEPTH_INVERTED: u32 = 1 << 3;
 
 static INIT_RESULT: OnceLock<Result<String, String>> = OnceLock::new();
+/// Latches `true` if `amd_fidelityfx_*.dll` triggers a hardware SEH fault so `runtime_ready()`
+/// immediately degrades to Native TAA2 instead of re-entering a faulting upscaler DLL.
+static RUNTIME_FAULTED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
 /// Loads the FidelityFX runtime and verifies at least one upscaler provider exists.
 pub fn load_ffx_upscaler() -> Result<String, String> {
@@ -125,9 +128,23 @@ fn probe_upscaler() -> Result<String, String> {
     }
 }
 
-/// Returns whether the FSR upscaler backend initialized successfully.
+const fn runtime_ready_given(init_ok: bool, faulted: bool) -> bool {
+    init_ok && !faulted
+}
+
+fn mark_runtime_faulted(reason: &str) {
+    if !RUNTIME_FAULTED.swap(true, Ordering::AcqRel) {
+        crate::dlss::missing(crate::dlss::FSR, reason);
+        crate::dlss::note_backend_fault();
+    }
+}
+
+/// Returns whether the FSR upscaler backend initialized successfully and has not SEH-faulted.
 pub fn runtime_ready() -> bool {
-    INIT_RESULT.get().is_some_and(Result::is_ok)
+    runtime_ready_given(
+        INIT_RESULT.get().is_some_and(Result::is_ok),
+        RUNTIME_FAULTED.load(Ordering::Acquire),
+    )
 }
 
 static ACTIVE_PROVIDER: Mutex<Option<String>> = Mutex::new(None);
@@ -163,10 +180,16 @@ impl Drop for FsrHandle {
     fn drop(&mut self) {
         let Some(table) = ffx::table() else { return };
         let ctx_ptr = self.ctx.get_mut().unwrap_or_else(|p| p.into_inner());
-        // SAFETY: handle created by `ffxCreateContext` with all referencing GPU lists retired.
-        let rc = unsafe { (table.destroy)(ctx_ptr, std::ptr::null()) };
-        if rc != ffx::OK {
-            tracing::warn!(rc, "pegasus fsr: failed to destroy upscaler context");
+        let rc = ffx::call_guarded("ffxDestroyContext(upscale)", || {
+            // SAFETY: handle created by `ffxCreateContext` with all referencing GPU lists retired.
+            unsafe { (table.destroy)(ctx_ptr, std::ptr::null()) }
+        });
+        match rc {
+            Ok(ffx::OK) => {}
+            Ok(code) => {
+                tracing::warn!(rc = code, "pegasus fsr: failed to destroy upscaler context")
+            }
+            Err(_) => mark_runtime_faulted("FidelityFX upscaler faulted during context teardown"),
         }
         STAT_DESTROYED.fetch_add(1, Ordering::Relaxed);
     }
@@ -281,8 +304,47 @@ pub(crate) fn create(guest_desc: *const u8) -> (Context, u32) {
         host.log_video_memory("before FSR upscaler create");
     }
     let mut raw_ctx: ffx::Context = std::ptr::null_mut();
-    // SAFETY: stack-live descriptor chain passed to `ffxCreateContext`.
-    let rc = unsafe { (table.create)(&mut raw_ctx, &mut host_create.header, std::ptr::null()) };
+    let mut rc = match ffx::call_guarded("ffxCreateContext(upscale)", || {
+        // SAFETY: stack-live descriptor chain passed to `ffxCreateContext`.
+        unsafe { (table.create)(&mut raw_ctx, &mut host_create.header, std::ptr::null()) }
+    }) {
+        Ok(code) => code,
+        Err(fault) => {
+            mark_runtime_faulted(&format!(
+                "FidelityFX upscaler SEH fault during create ({fault})"
+            ));
+            return fail(
+                "FidelityFX runtime raised SEH exception during create",
+                ffx::ERROR,
+            );
+        }
+    };
+    // Retry once without the console's chained `CREATE_UPSCALE_VERSION` node in case the host
+    // PC FidelityFX loader (e.g. FSR 3.1 on RDNA 2) rejects Xbox's header-version tag.
+    if (rc != ffx::OK || raw_ctx.is_null()) && title_ver.is_some() {
+        tracing::warn!(
+            rc,
+            "pegasus fsr: create rejected chained Xbox version header; retrying with host default version"
+        );
+        backend.header.next = std::ptr::null_mut();
+        host_create.header.next = &mut backend.header;
+        raw_ctx = std::ptr::null_mut();
+        rc = match ffx::call_guarded("ffxCreateContext(upscale-default-ver)", || {
+            // SAFETY: stack-live descriptor chain without `ver_node`.
+            unsafe { (table.create)(&mut raw_ctx, &mut host_create.header, std::ptr::null()) }
+        }) {
+            Ok(code) => code,
+            Err(fault) => {
+                mark_runtime_faulted(&format!(
+                    "FidelityFX upscaler SEH fault during create retry ({fault})"
+                ));
+                return fail(
+                    "FidelityFX runtime raised SEH exception during create retry",
+                    ffx::ERROR,
+                );
+            }
+        };
+    }
     if let Some(host) = crate::host::host() {
         host.log_video_memory("after FSR upscaler create");
     }
@@ -343,8 +405,18 @@ pub(crate) fn query(ctx: &Context, guest_desc: *mut u8) -> Option<u32> {
     };
     local_buf[1] = 0; // terminate descriptor chain
     let mut raw_ctx = handle.ctx.lock().unwrap_or_else(|p| p.into_inner());
-    // SAFETY: valid context handle and unchained copy of the guest query struct.
-    Some(unsafe { (table.query)(&mut *raw_ctx, local_buf.as_mut_ptr().cast()) })
+    match ffx::call_guarded("ffxQuery(upscale)", || {
+        // SAFETY: valid context handle and unchained copy of the guest query struct.
+        unsafe { (table.query)(&mut *raw_ctx, local_buf.as_mut_ptr().cast()) }
+    }) {
+        Ok(rc) => Some(rc),
+        Err(fault) => {
+            mark_runtime_faulted(&format!(
+                "FidelityFX upscaler SEH fault during query ({fault})"
+            ));
+            Some(ffx::ERROR)
+        }
+    }
 }
 
 fn ffx_state_to_d3d12_legacy(ffx_bits: u32) -> u32 {
@@ -470,8 +542,19 @@ pub(crate) fn dispatch(
 
             crate::cardzones::own(cmd_list, "layer: upscaler (FSR)");
             let mut raw_ctx = handle.ctx.lock().unwrap_or_else(|p| p.into_inner());
-            // SAFETY: open host command list, live host resources, and locked FFX context.
-            Some(unsafe { (table.dispatch)(&mut *raw_ctx, &patched.header) })
+            let rc = match ffx::call_guarded("ffxDispatch(upscale)", || {
+                // SAFETY: open host command list, live host resources, and locked FFX context.
+                unsafe { (table.dispatch)(&mut *raw_ctx, &patched.header) }
+            }) {
+                Ok(code) => code,
+                Err(fault) => {
+                    mark_runtime_faulted(&format!(
+                        "FidelityFX upscaler SEH fault during dispatch ({fault})"
+                    ));
+                    ffx::ERROR
+                }
+            };
+            Some(rc)
         } else {
             STAT_SKIPPED.fetch_add(1, Ordering::Relaxed);
             static WARNED_MISSING: atomic::AtomicBool = atomic::AtomicBool::new(false);
@@ -556,4 +639,17 @@ pub(crate) fn report(frame_count: f64) -> String {
         STAT_DESTROYED.load(Ordering::Relaxed),
         STAT_REFUSED.load(Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_fault_latch_disables_fsr_readiness_cleanly() {
+        assert!(runtime_ready_given(true, false));
+        assert!(!runtime_ready_given(false, false));
+        assert!(!runtime_ready_given(true, true));
+        assert!(!runtime_ready_given(false, true));
+    }
 }

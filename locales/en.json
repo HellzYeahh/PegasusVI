@@ -15,7 +15,7 @@
     "menu.badge.live": "INSTANT",
     "menu.badge.restart": "RELAUNCH",
     "menu.badge.bind": "KEYBIND",
-    "menu.hints.browse": "Click or Up/Down move   Wheel scroll   Tab/LB/RB page   F5/Y relaunch   Esc/F1 close",
+    "menu.hints.browse": "Click or Up/Down move   Wheel scroll   Tab/LB/RB page   F3/Y relaunch   Esc/F1 close",
     "menu.hints.edit": "Click or Up/Down pick   Enter/A confirm   Esc/B back",
     "menu.hints.rebind": "Press key or mouse button   Del unbind   Esc back",
     "menu.page.picture": "Verified",
@@ -258,6 +258,8 @@
     "setting.perf_overlay.about": "Toggles the F2 live telemetry panel in the upper-left corner.",
     "setting.overlay_style.label": "Telemetry Detail",
     "setting.overlay_style.about": "Selects F2 overlay layout density (Shift+F2 cycles layouts in-game).",
+    "setting.menu_transparency.label": "Menu transparency",
+    "setting.menu_transparency.about": "Show more of the scene through the menus. At 0% the panels are opaque.",
 
     "setting.upscaler.label": "Upscaling Method",
     "setting.upscaler.about": "Super-resolution provider: NVIDIA DLSS, AMD FSR, Intel XeSS, or Disabled (game TAAU).",

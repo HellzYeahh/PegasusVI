@@ -780,6 +780,19 @@ impl EmitDriver<'_> {
             return Ok(recovered);
         }
 
+        // Recover native-width compute shaders (e.g. AMD Wave64) blocked on whole-wave
+        // convergence (such as `Op::AddH` half-float reductions or `MASK_ELSEWHERE` ballots).
+        if self.native.stage == HwStage::Cs
+            && !wave64_on_32_cs
+            && matches!(
+                &baseline,
+                Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+            )
+            && let Some(recovered) = self.recover_native_wave_compute()
+        {
+            return Ok(recovered);
+        }
+
         // Recover compute shaders blocked on divergent lane-mask/descriptor joins.
         let resolved = match baseline {
             Err(ShaderError::Unsupported { what, .. })
@@ -964,6 +977,44 @@ impl EmitDriver<'_> {
             let attempt = self.widen(chosen_ir, WidenResourceMode::WidenedCfg, reuse_initial);
             if fits_wave32(&attempt) {
                 return attempt.ok().map(|(s, _)| s);
+            }
+        }
+        None
+    }
+
+    /// Recovers a native-width compute shader (e.g. Wave64 on AMD RDNA 2/3/4) blocked on
+    /// whole-wave convergence by widening only the divergent branches enclosing required sites
+    /// (falling back to exact early-out / skip predication when a branch cannot be widened).
+    fn recover_native_wave_compute(&self) -> Option<HostShader> {
+        let needs = lower::take_needs();
+        if !needs.is_empty() {
+            let seed_branches =
+                lower::branches_around_of(self.p, self.st, self.res, &needs).unwrap_or_default();
+            if !seed_branches.is_empty()
+                && let Ok((shader, _)) = self.widen_from(
+                    self.p,
+                    WidenResourceMode::WidenedCfg,
+                    seed_branches,
+                    Some((self.st, self.io, self.res)),
+                )
+            {
+                return Some(shader);
+            }
+        }
+        for candidate in [
+            ir::without_early_outs(self.p),
+            ir::without_skips(self.p, false),
+            ir::without_skips(self.p, true),
+        ] {
+            let Some(var) = self.prepare_variant(candidate) else {
+                continue;
+            };
+            if let Ok((shader, _)) = self.widen(
+                &var.ir,
+                WidenResourceMode::WidenedCfg,
+                Some((&var.st, &var.io, &var.res)),
+            ) {
+                return Some(shader);
             }
         }
         None

@@ -39,7 +39,7 @@ const ENTRY_BYTES: usize = 32;
 /// Our environment variables, named after their `PEGASUS_` prefix, that
 /// change only scheduling, logging or the interface: never translated DXIL,
 /// root signatures or cached pipeline blob names.
-const RUNTIME_ONLY_KNOBS: [&str; 72] = [
+const RUNTIME_ONLY_KNOBS: [&str; 73] = [
     "PRELOAD",
     "KEEP_GRAPHICS_PIPELINES",
     "KEEP_DRAWN_PIPELINES",
@@ -112,6 +112,7 @@ const RUNTIME_ONLY_KNOBS: [&str; 72] = [
     "FG_RT_LIGHTS",
     "BAR_UPLOAD",
     "RAGE_HOOKS",
+    "CHRONOS",
 ];
 
 /// Families of such variables, by what follows `PEGASUS_`.
@@ -801,6 +802,7 @@ mod tests {
             "PEGASUS_PRELOAD_FLUSH_S",
             "PEGASUS_LOG_FILE",
             "PEGASUS_OPT_TEST",
+            "PEGASUS_CHRONOS",
             "PATH",
             "PEGASUS_PRELOADX",
             "PEGASUS_SHADER_REPLACE",

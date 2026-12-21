@@ -44,6 +44,10 @@ pub(crate) const MAX_FRAMES: usize = 40;
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) win_dbg::CONTEXT);
 
+const STATUS_HEAP_CORRUPTION_I32: i32 = 0xC000_0374_u32 as i32;
+const STATUS_STACK_BUFFER_OVERRUN_I32: i32 = 0xC000_0409_u32 as i32;
+const STATUS_FATAL_APP_EXIT_I32: i32 = 0x4000_0015_u32 as i32;
+
 fn is_first_chance_fatal(code: i32) -> bool {
     matches!(
         code,
@@ -53,10 +57,17 @@ fn is_first_chance_fatal(code: i32) -> bool {
             | win_base::EXCEPTION_INT_DIVIDE_BY_ZERO
             | win_base::EXCEPTION_STACK_OVERFLOW
             | win_base::EXCEPTION_BREAKPOINT
+            | STATUS_HEAP_CORRUPTION_I32
+            | STATUS_STACK_BUFFER_OVERRUN_I32
+            | STATUS_FATAL_APP_EXIT_I32
     )
 }
 
 static CRASH_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+static MIRROR_CRASH_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+static PANIC_HOOK_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static VEH_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct RecentTitleLog {
     capacity: usize,
@@ -94,10 +105,38 @@ impl RecentTitleLog {
 static RECENT_TITLE_OUTPUT: Mutex<RecentTitleLog> =
     Mutex::new(RecentTitleLog::with_capacity(OUTPUT_RING_CAP));
 
-/// Configures the crash log file path and wraps the Rust panic hook so panics
-/// are also persisted alongside active crash context and recent title output.
+/// Configures the primary crash log file path (or registers a secondary mirror path
+/// when a primary is already set) and installs the Rust panic hook once so panics
+/// are persisted alongside active crash context and recent title output.
 pub fn log_crashes_to(file: PathBuf) {
-    if CRASH_LOG_FILE.set(file).is_err() {
+    register_crash_log_path(file);
+    install_panic_hook_once();
+}
+
+/// Registers an additional mirror crash log path (for example mirroring
+/// `data\7952987A\crashes.log` alongside `logs\crashes.log`).
+pub fn also_log_crashes_to(file: PathBuf) {
+    log_crashes_to(file);
+}
+
+fn register_crash_log_path(file: PathBuf) {
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if CRASH_LOG_FILE.set(file.clone()).is_ok() {
+        return;
+    }
+    if CRASH_LOG_FILE
+        .get()
+        .is_some_and(|existing| existing == &file)
+    {
+        return;
+    }
+    let _ = MIRROR_CRASH_LOG_FILE.set(file);
+}
+
+fn install_panic_hook_once() {
+    if PANIC_HOOK_INSTALLED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
     let previous_hook = std::panic::take_hook();
@@ -107,13 +146,25 @@ pub fn log_crashes_to(file: PathBuf) {
         let ctx_section = pegasus_core::crash_context::current(&mut ctx_storage)
             .map(|ctx| format!("  context: {ctx}\n"))
             .unwrap_or_default();
-        let thread_label = std::thread::current().name().unwrap_or("?").to_owned();
+        let thread_label = current_thread_identity();
         let entry = format!(
-            "pegasus: panic on thread {thread_label:?}: {panic_info}\n{ctx_section}{}",
+            "pegasus: panic on thread {thread_label}: {panic_info}\n{ctx_section}{}",
             snapshot_title_output()
         );
         persist_crash_record(&entry);
     }));
+}
+
+fn current_thread_identity() -> String {
+    // SAFETY: Win32 `GetCurrentThreadId` is always safe and lock-free.
+    let tid = unsafe { win_thr::GetCurrentThreadId() };
+    let name = std::panic::catch_unwind(|| std::thread::current().name().map(str::to_owned))
+        .ok()
+        .flatten();
+    match name {
+        Some(n) if !n.is_empty() => format!("{n:?} (tid={tid})"),
+        _ => format!("tid={tid}"),
+    }
 }
 
 /// Prints a non-exception fatal diagnostic (such as a host GPU device removal)
@@ -144,24 +195,41 @@ fn format_crash_record(unix_secs: u64, pid: u32, payload: &str) -> String {
     format!("unix time {unix_secs}, process {pid}\n{payload}\n")
 }
 
-fn persist_crash_record(payload: &str) {
-    let Some(path) = CRASH_LOG_FILE.get() else {
-        return;
-    };
-    let unix_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |dur| dur.as_secs());
-    let record = format_crash_record(unix_secs, std::process::id(), payload);
+fn write_record_to_path(path: &std::path::Path, record: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let opened = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path);
     if let Ok(mut file) = opened {
         let _ = file.write_all(record.as_bytes());
+        let _ = file.flush();
     }
 }
 
-/// Registers the process vectored exception handler and unhandled-exception filter.
+fn persist_crash_record(payload: &str) {
+    let primary = CRASH_LOG_FILE.get();
+    let mirror = MIRROR_CRASH_LOG_FILE.get();
+    if primary.is_none() && mirror.is_none() {
+        return;
+    }
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| dur.as_secs());
+    let record = format_crash_record(unix_secs, std::process::id(), payload);
+    if let Some(path) = primary {
+        write_record_to_path(path, &record);
+    }
+    if let Some(path) = mirror {
+        write_record_to_path(path, &record);
+    }
+}
+
+/// Registers the process vectored exception handler (once) and installs or refreshes
+/// the unhandled-exception filter so crashes on worker/D3D12 threads are captured
+/// even if a loaded third-party DLL overwrites the filter during initialization.
 pub fn report_crashes() {
     unsafe extern "system" fn unhandled_filter(info: *const win_dbg::EXCEPTION_POINTERS) -> i32 {
         // SAFETY: Windows passes valid exception pointers for the faulting thread.
@@ -172,11 +240,13 @@ pub fn report_crashes() {
     // SAFETY: installs read-mostly diagnostic/emulation handlers; `first = 0` ensures
     // diagnostic hardware-watch handlers (if enabled) run ahead of this VEH.
     unsafe {
-        win_dbg::AddVectoredExceptionHandler(0, Some(vectored_exception_entry));
+        if !VEH_INSTALLED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            win_dbg::AddVectoredExceptionHandler(0, Some(vectored_exception_entry));
+            #[cfg(feature = "diagnostics")]
+            crate::tls_guard::install_guard();
+        }
         win_dbg::SetUnhandledExceptionFilter(Some(unhandled_filter));
     }
-    #[cfg(feature = "diagnostics")]
-    crate::tls_guard::install_guard();
 }
 
 /// Formats and persists an unhandled-exception report for `info`.
@@ -569,6 +639,7 @@ unsafe fn emit_exception_report(
         exc_code as u32,
         locate(fault_va)
     ));
+    emit(format!("  thread: {}", current_thread_identity()));
 
     let mut ctx_buf = [0u8; pegasus_core::crash_context::MAX_LEN];
     if let Some(ctx_str) = pegasus_core::crash_context::current(&mut ctx_buf) {
@@ -975,5 +1046,41 @@ mod crash_unit_tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn first_chance_fatal_includes_heap_fastfail_and_abort_codes() {
+        assert!(super::is_first_chance_fatal(
+            win_base::EXCEPTION_ACCESS_VIOLATION
+        ));
+        assert!(super::is_first_chance_fatal(
+            super::STATUS_HEAP_CORRUPTION_I32
+        ));
+        assert!(super::is_first_chance_fatal(
+            super::STATUS_STACK_BUFFER_OVERRUN_I32
+        ));
+        assert!(super::is_first_chance_fatal(
+            super::STATUS_FATAL_APP_EXIT_I32
+        ));
+        assert!(!super::is_first_chance_fatal(0));
+    }
+
+    #[test]
+    fn crash_writer_creates_parent_dirs_and_formats_thread_identity() {
+        let base =
+            std::env::temp_dir().join(format!("pegasus-dual-crash-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let target = base.join("logs").join("crashes.log");
+        let rec = format_crash_record(1_750_000_000, 99, "amdxc64.dll+0x42");
+        super::write_record_to_path(&target, &rec);
+        let body = std::fs::read_to_string(&target).unwrap();
+        assert!(body.contains("unix time 1750000000, process 99"));
+        assert!(body.contains("amdxc64.dll+0x42"));
+        let tid_str = super::current_thread_identity();
+        assert!(
+            tid_str.contains("tid="),
+            "unexpected thread identity: {tid_str}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

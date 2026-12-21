@@ -45,11 +45,12 @@ use crate::host;
 /// Maximum queued submission packets before the producer applies backpressure.
 pub(crate) const MAX_QUEUED_PACKETS: usize = 16;
 
-/// Hot inter-submission Ring-3 wait window in microseconds before parking on `Condvar`.
+/// Baseline hot inter-submission Ring-3 wait window in microseconds before parking on `Condvar`.
 /// 1500 µs covers typical intra-frame RAGE submission gaps (~9 packets per 16–22 ms frame)
 /// using low-power hardware `MWAITX`/`UMWAIT` (~150 ns wakeups, zero ALU spin) while still
 /// yielding to `Condvar` (`0.0%` idle CPU) during menus, stalls, and long waits.
-const HOT_WINDOW_US: u64 = 1_500;
+/// Dynamically adapted per wait cycle by Operation Chronos (`crate::chronos`).
+pub(crate) const DEFAULT_HOT_WINDOW_US: u64 = 1_500;
 /// Per-slice Ring-3 wait timeout in microseconds (bounds shutdown & timer responsiveness).
 const SLICE_US: u64 = 50;
 
@@ -342,7 +343,7 @@ mod ring3_hw {
                 tracing::info!(
                     backend = "AMD-MWAITX",
                     tsc_per_us,
-                    hot_window_us = super::HOT_WINDOW_US,
+                    hot_window_us = super::DEFAULT_HOT_WINDOW_US,
                     "pegasus_submit: Ring-3 MONITORX/MWAITX waiter verified and active"
                 );
                 return Ring3Config {
@@ -372,7 +373,7 @@ mod ring3_hw {
                 tracing::info!(
                     backend = "Intel-UMWAIT",
                     tsc_per_us,
-                    hot_window_us = super::HOT_WINDOW_US,
+                    hot_window_us = super::DEFAULT_HOT_WINDOW_US,
                     "pegasus_submit: Ring-3 UMONITOR/UMWAIT (C0.2) waiter verified and active"
                 );
                 return Ring3Config {
@@ -545,7 +546,6 @@ impl<T: Send + 'static> FifoWorker<T> {
         let builder = std::thread::Builder::new().name(name.into());
         let started = builder.spawn(move || {
             host::mark_frame_thread();
-            let hot_ticks = HOT_WINDOW_US.saturating_mul(wait_cfg.tsc_per_us);
             let slice_ticks = SLICE_US.saturating_mul(wait_cfg.tsc_per_us);
             let use_ring3 = wait_cfg.backend != Ring3Backend::SpinCondvar;
 
@@ -568,8 +568,18 @@ impl<T: Send + 'static> FifoWorker<T> {
                         None
                     } else {
                         // Hot inter-list Ring-3 wait window before falling back to kernel Condvar.
+                        // Window duration is fetched lock-free from Operation Chronos per wait
+                        // cycle and boosts only while a frame submission burst is active.
                         let mut woke_ring3 = false;
-                        if use_ring3 {
+                        let hot_ticks = if use_ring3 {
+                            crate::chronos::hot_window_us(
+                                crate::chronos::is_frame_submission_active(),
+                            )
+                            .saturating_mul(wait_cfg.tsc_per_us)
+                        } else {
+                            0
+                        };
+                        if use_ring3 && hot_ticks > 0 {
                             let seen = st.wake.epoch.load(Ordering::Acquire);
                             drop(guard);
                             let deadline = ring3_hw::rdtsc().saturating_add(hot_ticks);
@@ -709,6 +719,7 @@ pub(crate) fn enqueue(packet: SubmitPacket) -> Result<(), SubmitPacket> {
     let Some(w) = worker() else {
         return Err(packet);
     };
+    crate::chronos::mark_frame_submission_active(true);
     w.enqueue(packet, MAX_QUEUED_PACKETS);
     Ok(())
 }

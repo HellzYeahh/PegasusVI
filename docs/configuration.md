@@ -28,17 +28,23 @@ The `F1` menu's footer has two lines for a row's description, so the menu states
 
 ---
 
-## Optional Upscaler & Frame Generation Libraries
+## Upscaler & Frame Generation Libraries
 
-PegasusVI does not bundle proprietary third-party upscaler binaries. To enable hardware upscaling or frame generation, drop the official DLLs into the corresponding folders under `bin\`:
+Official portable Core releases bundle verified signed **NVIDIA DLSS `v310.9.16`** (`bin\dlss\`) out of the box, while optional vendor packs supply **AMD FidelityFX SDK `v2.4.0`**, **Intel XeSS SDK `v3.0.2`**, and **NVIDIA DLSS 5 Neural Rendering `v310.8.0.0`** (source checkouts contain no `.dll` binaries):
 
 - **NVIDIA DLSS (`bin\dlss\` or `PEGASUS_DLSS_PATH`):**
-  - `nvngx_dlss.dll` (Super Resolution)
-  - `nvngx_dlssg.dll` (Frame Generation)
-- **AMD FSR (`bin\fsr\` or `PEGASUS_FSR_PATH`):**
+  - `nvngx_dlss.dll` (Super Resolution — bundled in Core & `optional-dlss-sr-fg`)
+  - `nvngx_dlssg.dll` (Frame Generation — bundled in Core & `optional-dlss-sr-fg`)
+  - `nvngx_dlssd.dll` (Ray Reconstruction — bundled in Core & `optional-dlss-rr`)
+  - `nvngx_dlssnr.dll` (DLSS 5 Neural Rendering — optional `optional-dlss-nr`)
+- **AMD FSR (`bin\fsr\` or `PEGASUS_FSR_PATH` — `optional-amd-fsr` pack):**
   - `amd_fidelityfx_loader_dx12.dll`
   - `amd_fidelityfx_upscaler_dx12.dll`
   - `amd_fidelityfx_framegeneration_dx12.dll`
+- **Intel XeSS (`bin\xess\` or `PEGASUS_XESS_PATH` — `optional-intel-xess` pack):**
+  - `libxell.dll` (XeLL Low Latency)
+  - `libxess.dll` (XeSS Super Resolution)
+  - `libxess_fg.dll` (XeSS Frame Generation)
 
 Once present, select **Upscaler**, **Upscaler mode**, **Frame generation**, and **Frame generator** live from the `F1` Settings Menu (`Display` tab).
 

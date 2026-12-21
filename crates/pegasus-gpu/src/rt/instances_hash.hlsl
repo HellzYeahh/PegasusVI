@@ -31,7 +31,8 @@ uint hash_u64(uint2 k) {
     return h;
 }
 
-[WaveSize(32)]
+// Wave-size-agnostic (no wave intrinsics) so AMD RDNA 2/3/4 runs native Wave64
+// and NVIDIA runs native Wave32 without driver WaveSize(32) rejection or overhead.
 [numthreads(GROUP_WIDTH, 1, 1)]
 void main(uint3 thread : SV_DispatchThreadID) {
     uint instance = thread.x;

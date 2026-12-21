@@ -15,7 +15,7 @@
     "menu.badge.live": "SOFORT",
     "menu.badge.restart": "NEUSTART",
     "menu.badge.bind": "TASTE",
-    "menu.hints.browse": "Klick / Hoch-Runter wählen   Mausrad scrollen   Tab/LB/RB Reiter   F5/Y Neustart   Esc/F1 zu",
+    "menu.hints.browse": "Klick / Hoch-Runter wählen   Mausrad scrollen   Tab/LB/RB Reiter   F3/Y Neustart   Esc/F1 zu",
     "menu.hints.edit": "Klick / Hoch-Runter wählen   Enter/A übernehmen   Esc/B zurück",
     "menu.hints.rebind": "Taste oder Maustaste drücken   Entf löschen   Esc abbrechen",
     "menu.page.picture": "Geprüft",
@@ -258,6 +258,8 @@
     "setting.perf_overlay.about": "Zeigt das F2-Telemetrie-Overlay oben links an.",
     "setting.overlay_style.label": "Overlay-Umfang",
     "setting.overlay_style.about": "Detailgrad des F2-Overlays (Shift+F2 schaltet im Spiel um).",
+    "setting.menu_transparency.label": "Menütransparenz",
+    "setting.menu_transparency.about": "Legt fest, wie viel von der Spielwelt durch die Menüs zu sehen ist. Bei 0 % sind sie undurchsichtig.",
 
     "setting.upscaler.label": "Upscaling-Verfahren",
     "setting.upscaler.about": "Super-Resolution-Backend: NVIDIA DLSS, AMD FSR, Intel XeSS oder Aus (Spiel-TAAU).",

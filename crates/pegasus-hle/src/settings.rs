@@ -7,7 +7,7 @@
 //! 1. [`load`] reads or seeds `settings.ini`, overlays startup `PEGASUS_*`
 //!    environment overrides, reconciles legacy frame-generation entries, and
 //!    synchronizes host GPU/layer targets (`dlss`, `dlssfg`, `dlssnr`, `reflex`,
-//!    `sharpen`, `hdr`, `cardmem`, `resident`, `omnissiah_rt_plugins`, `overlay`,
+//!    `sharpen`, `hdr`, `cardmem`, `resident`, `rt_plugins`, `overlay`,
 //!    `timecycle`, `i18n`).
 //! 2. [`applying`] runs on every `frame_settings_mgr_apply` call, latching native
 //!    baseline values on first boot apply, stamping active overrides into the
@@ -35,9 +35,10 @@ use pegasus_game::settings::{
 use crate::console::Console;
 
 // Menu action flags and input/mouse entry points re-exported from `settings::menu`.
-pub use self::menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP};
+pub(crate) use self::menu::CloseHold;
 #[cfg(test)]
-pub(crate) use self::menu::{CloseHold, SWALLOW_MAX};
+pub(crate) use self::menu::SWALLOW_MAX;
+pub use self::menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP};
 pub use self::menu::{cursor_is_hand, input, input_with_keys, input_with_state, is_open};
 pub use self::menu::{on_mouse_down, on_mouse_move, on_mouse_up, on_mouse_wheel, on_right_click};
 
@@ -671,7 +672,7 @@ fn parse_setting_value(spec: &SettingDef, raw: &str) -> Option<ChoicePick> {
 
     // Strict token handling for view-width, HUD safeframe, and DLSS NR aliases.
     match spec.target {
-        SettingTarget::GameplayViewWidth => return None,
+        SettingTarget::GameplayViewWidth | SettingTarget::MenuTransparency => return None,
         SettingTarget::HudSafeframe => {
             let id = match trimmed.to_ascii_lowercase().as_str() {
                 "0" | "autoaspect" => 0.0,
@@ -865,7 +866,9 @@ fn parse_env_value(spec: &SettingDef, var_name: &str, trimmed: &str) -> Option<f
             }
         }
         SettingTarget::OutputSize { .. } => find_choice_by_text(spec, trimmed),
-        SettingTarget::GameplayViewWidth | SettingTarget::HudSafeframe => None,
+        SettingTarget::GameplayViewWidth
+        | SettingTarget::HudSafeframe
+        | SettingTarget::MenuTransparency => None,
         SettingTarget::TextureDetail | SettingTarget::OverlayStyle => match trimmed {
             "0" | "1" | "2" => trimmed.parse::<f64>().ok(),
             other => find_choice_by_text(spec, other),
@@ -991,10 +994,10 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
             pegasus_gpu::resident::set_requested(value.is_some_and(|v| v >= 0.5));
         }
         SettingTarget::FgRtWater => {
-            pegasus_gpu::omnissiah_rt_plugins::set_rt_water(value.is_some_and(|v| v >= 0.5));
+            pegasus_gpu::rt_plugins::set_rt_water(value.is_some_and(|v| v >= 0.5));
         }
         SettingTarget::FgRtLights => {
-            pegasus_gpu::omnissiah_rt_plugins::set_rt_lights(value.is_some_and(|v| v >= 0.5));
+            pegasus_gpu::rt_plugins::set_rt_lights(value.is_some_and(|v| v >= 0.5));
         }
         SettingTarget::Hdr10 => pegasus_gpu::hdr::ask_enabled(value.is_some_and(|v| v >= 0.5)),
         SettingTarget::HdrPaperWhite => pegasus_gpu::hdr::ask_paper_white(
@@ -1002,6 +1005,9 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
         ),
         SettingTarget::HdrPeakNits => pegasus_gpu::hdr::ask_peak_nits(value),
         SettingTarget::Language => apply_language_selection(value),
+        SettingTarget::MenuTransparency => {
+            pegasus_gpu::overlay::set_menu_transparency(value.unwrap_or_default() as u8);
+        }
         SettingTarget::PerfOverlay => {
             if let Some(v) = value {
                 pegasus_gpu::overlay::perf::set_shown(v >= 0.5);
@@ -1071,8 +1077,8 @@ pub(super) fn status_of(spec: &SettingDef) -> String {
         SettingTarget::Exposure => pegasus_gpu::planes::exposure_status(),
         SettingTarget::TextureDetail => pegasus_gpu::cardmem::mip_drop_status(),
         SettingTarget::HighVramResident => pegasus_gpu::resident::status_text(),
-        SettingTarget::FgRtWater => pegasus_gpu::omnissiah_rt_plugins::water_status_text(),
-        SettingTarget::FgRtLights => pegasus_gpu::omnissiah_rt_plugins::lights_status_text(),
+        SettingTarget::FgRtWater => pegasus_gpu::rt_plugins::water_status_text(),
+        SettingTarget::FgRtLights => pegasus_gpu::rt_plugins::lights_status_text(),
         SettingTarget::Timecycle(dial) => crate::timecycle::status_text(dial),
         SettingTarget::Hdr10 | SettingTarget::HdrPaperWhite | SettingTarget::HdrPeakNits => {
             pegasus_gpu::hdr::status_text()
@@ -1084,6 +1090,7 @@ pub(super) fn status_of(spec: &SettingDef) -> String {
         | SettingTarget::Language
         | SettingTarget::PerfOverlay
         | SettingTarget::OverlayStyle
+        | SettingTarget::MenuTransparency
         | SettingTarget::Field { .. }
         | SettingTarget::OutputSize { .. } => String::new(),
     }
@@ -1140,6 +1147,7 @@ fn lookup_choice_i18n_key(target: SettingTarget, token: &str) -> Option<String> 
 
 pub(super) fn display_choice(target: SettingTarget, text: &str) -> String {
     match target {
+        SettingTarget::MenuTransparency => format!("{text}%"),
         SettingTarget::Language => {
             String::from(pegasus_core::i18n::language_name(text).unwrap_or(text))
         }
@@ -3509,14 +3517,14 @@ tc_rt_bvh_distance = default\n";
             };
             assert_eq!(pick("fg_rt_water"), Some(("on", 1.0)));
             assert_eq!(pick("fg_rt_lights"), Some(("on", 1.0)));
-            assert!(pegasus_gpu::omnissiah_rt_plugins::rt_water_active());
-            assert!(pegasus_gpu::omnissiah_rt_plugins::rt_lights_active());
+            assert!(pegasus_gpu::rt_plugins::rt_water_active());
+            assert!(pegasus_gpu::rt_plugins::rt_lights_active());
         }
 
         super::apply_layer_target(super::SettingTarget::FgRtWater, Some(0.0));
         super::apply_layer_target(super::SettingTarget::FgRtLights, Some(0.0));
-        assert!(!pegasus_gpu::omnissiah_rt_plugins::rt_water_active());
-        assert!(!pegasus_gpu::omnissiah_rt_plugins::rt_lights_active());
+        assert!(!pegasus_gpu::rt_plugins::rt_water_active());
+        assert!(!pegasus_gpu::rt_plugins::rt_lights_active());
         *super::lock_runtime() = None;
         let _ = std::fs::remove_file(&ini);
         let _ = std::fs::remove_dir(&dir);

@@ -560,7 +560,7 @@ extern "system" fn close(this: This) -> HRESULT {
         crate::bar_memory::flush_wc();
     }
     with_state_no_blas_flush(this, |host, draw| {
-        draw.flush_pending_with(host, crate::omnissiah_mega_indirect::FlushReason::ListClose);
+        draw.flush_pending_with(host, crate::mega_indirect::FlushReason::ListClose);
         draw.flush_counts();
         host.close();
     });

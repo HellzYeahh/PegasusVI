@@ -21,7 +21,6 @@ pub const RETIRED_SHADER_REPLACE_STEMS: &[(&str, &str)] = &[
     ("17829ac71aab4e8d", "compute"),
     ("191ecaed66eea3b1", "compute"),
     ("1aa247ed3653b616", "compute"),
-    ("1f1fbd86759b3da2", "compute"),
     ("221925bf9ed4e06e", "compute"),
     ("22f3f0f74693bff9", "compute"),
     ("2561af9577c47289", "compute"),
@@ -76,7 +75,6 @@ pub const RETIRED_SHADER_REPLACE_STEMS: &[(&str, &str)] = &[
     ("d50c03da6d935d87", "compute"),
     ("d5f6125b52723fc9", "compute"),
     ("d72397c79be4bd1a", "compute"),
-    ("e4a9f58e3acfcf7b", "compute"),
     ("e8c962358d862e3f", "compute"),
     ("e9c39e7efe3c508d", "compute"),
     ("ecbdc68c0c21db6f", "compute"),
@@ -158,7 +156,7 @@ mod tests {
 
     #[test]
     fn retired_stems_are_sorted_unique_and_valid() {
-        assert_eq!(RETIRED_SHADER_REPLACE_STEMS.len(), 76);
+        assert_eq!(RETIRED_SHADER_REPLACE_STEMS.len(), 74);
         for (idx, &(hash, stage)) in RETIRED_SHADER_REPLACE_STEMS.iter().enumerate() {
             assert_eq!(hash.len(), 16, "bad hash len: {hash}");
             assert!(
@@ -181,10 +179,11 @@ mod tests {
 
     #[test]
     fn active_v300_stems_and_custom_mods_are_never_marked_retired() {
-        const ACTIVE_V300: [(&str, &str); 15] = [
+        const ACTIVE_V300: [(&str, &str); 17] = [
             ("002e93a6cc2aa355", "compute"),
             ("07c93bfb77fecebb", "compute"),
             ("0e64f14fae060d04", "compute"),
+            ("1f1fbd86759b3da2", "compute"),
             ("34fb51b8a0312e82", "compute"),
             ("4e9b58cc637d9272", "compute"),
             ("65de113e23fa4fdd", "compute"),
@@ -196,6 +195,7 @@ mod tests {
             ("b8f3f7979d6bbc50", "compute"),
             ("c07823591d4c66c0", "compute"),
             ("dbdbf36298727135", "compute"),
+            ("e4a9f58e3acfcf7b", "compute"),
             ("eae3498e6553afa8", "compute"),
         ];
         for (hash, stage) in ACTIVE_V300 {

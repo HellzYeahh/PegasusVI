@@ -297,10 +297,11 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
     let bottom = y + h - 22.0;
 
     ctx.draw_card(rect_wh(x, y, w, h), true);
+    let heading_x = left + 68.0 + 10.0 * ctx.motion.remaining();
     ctx.draw_logo(left, y + 21.0, 52.0);
     ctx.draw_text(
         "PEGASUS VI",
-        rect_wh(left + 68.0, y + 19.0, 165.0, 19.0),
+        rect_wh(heading_x, y + 19.0, 165.0, 19.0),
         &ctx.text.section_hdr,
         theme::GOLD_BRIGHT,
     );
@@ -312,7 +313,7 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
         } else {
             "Easy Setup"
         },
-        rect_wh(left + 68.0, y + 39.0, w - 320.0, 30.0),
+        rect_wh(heading_x, y + 39.0, w - 320.0, 30.0),
         &ctx.text.page_title,
         theme::TEXT_PRIMARY,
     );
@@ -328,7 +329,8 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
         theme::GOLD_BRIGHT,
     );
 
-    let top = y + 92.0;
+    ctx.line(left, y + 81.5, right, y + 81.5, theme::BORDER_SUBTLE, 1.0);
+    let top = y + 96.0;
     let status_y = bottom - 100.0;
     let row_h = ((status_y - top - 24.0) / 3.0).floor();
     let button_y = bottom - 40.0;
@@ -476,23 +478,25 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
             let r = rect_wh(left, top + (row_h + 10.0) * i as f32, right - left, row_h);
             let cy = (r.top + r.bottom) / 2.0;
             ctx.fill_rounded(r, 8.0, theme::CARD_INSET);
-            let (pill_bg, pill_border, pill_fg) = if skipped {
-                (
-                    theme::SLATE_PILL_BG,
-                    theme::SLATE_PILL_BORDER,
-                    theme::TEXT_SECONDARY,
-                )
-            } else {
-                (theme::GOLD_WASH, theme::GOLD_DIM, theme::GOLD_BRIGHT)
-            };
-            ctx.draw_pill(
-                rect_wh(left + 16.0, cy - 14.0, 33.0, 28.0),
+            ctx.draw_text(
                 number,
-                pill_bg,
-                pill_border,
-                pill_fg,
+                rect_wh(left + 18.0, cy - 15.0, 32.0, 30.0),
+                &ctx.text.cta_center,
+                if skipped {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::GOLD_BRIGHT
+                },
             );
-            let tx = left + 65.0;
+            ctx.line(
+                left + 56.5,
+                cy - 22.0,
+                left + 56.5,
+                cy + 22.0,
+                theme::BORDER_SUBTLE,
+                1.0,
+            );
+            let tx = left + 74.0;
             let tw = right - 198.0 - tx;
             ctx.draw_text(
                 title,

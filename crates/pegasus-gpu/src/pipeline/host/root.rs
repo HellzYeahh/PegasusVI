@@ -771,8 +771,17 @@ pub(super) fn shared(device: &ID3D12Device, serialized: &[u8]) -> Result<ID3D12R
         return Ok(root);
     }
     // Made without the lock held: the driver may take its time.
-    // SAFETY: `serialized` is a whole serialized root signature.
-    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, serialized)? };
+    let seh_on = super::super::seh_guard::is_guard_enabled_for(
+        crate::host::host_if_made().is_some_and(|h| h.is_nvidia()),
+    );
+    let root = super::super::seh_guard::create_root_signature_guarded(
+        "CreateRootSignature(shared)",
+        seh_on,
+        || {
+            // SAFETY: `serialized` is a whole serialized root signature.
+            unsafe { device.CreateRootSignature(0, serialized) }
+        },
+    )?;
     let mut made = MADE.write().unwrap_or_else(PoisonError::into_inner);
     // Should another thread have made the same one meanwhile, the one kept
     // first is everyone's.

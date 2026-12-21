@@ -1,4 +1,4 @@
-//! Operation Omnissiah Frame Graph — Phase 4: Full Multi-Argument `MegaIndirect` Draw Collapser.
+//! PegasusVI Frame Graph — Phase 4: Full Multi-Argument `MegaIndirect` Draw Collapser.
 //!
 //! Collapses streams of graphics draws (`DispatchMesh`, `DrawIndexedInstanced`, `DrawInstanced`,
 //! and single-record title `ExecuteIndirect(1)` draws) that vary per-draw `b0` 32-bit constants,

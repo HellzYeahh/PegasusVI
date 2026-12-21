@@ -882,10 +882,16 @@ impl PipelineBuilder<'_> {
             let dev = &self.host.device;
             let seh_on = super::seh_guard::is_guard_enabled_for(self.host.is_nvidia());
             blobs::pipeline(&key, "compute", |blob| {
-                super::seh_guard::create_pso_guarded(&key, "compute", seh_on, || {
-                    // SAFETY: Descriptor and cached blob stay live through creation.
-                    unsafe { dev.CreateComputePipelineState(&*desc.holding(blob)) }
-                })
+                super::seh_guard::create_pso_guarded_with_quarantine(
+                    &key,
+                    "compute",
+                    seh_on,
+                    blob.is_none(),
+                    || {
+                        // SAFETY: Descriptor and cached blob stay live through creation.
+                        unsafe { dev.CreateComputePipelineState(&*desc.holding(blob)) }
+                    },
+                )
             })
         };
         match outcome {
@@ -996,10 +1002,16 @@ impl PipelineBuilder<'_> {
                     .make(dev, key, "graphics", seh_on);
             }
             blobs::pipeline(key, "graphics", |blob| {
-                super::seh_guard::create_pso_guarded(key, "graphics", seh_on, || {
-                    // SAFETY: Descriptor and cached blob stay live through creation.
-                    unsafe { dev.CreateGraphicsPipelineState(&*d.holding(blob)) }
-                })
+                super::seh_guard::create_pso_guarded_with_quarantine(
+                    key,
+                    "graphics",
+                    seh_on,
+                    blob.is_none(),
+                    || {
+                        // SAFETY: Descriptor and cached blob stay live through creation.
+                        unsafe { dev.CreateGraphicsPipelineState(&*d.holding(blob)) }
+                    },
+                )
             })
         };
 
@@ -1125,7 +1137,7 @@ impl HostPipeline {
         let (root_sig, root_key) = match layout.make(device, true) {
             Ok(pair) => pair,
             Err(err) => {
-                tracing::warn!(error = %err, label, "omnissiah ephemeral compute root signature refused");
+                tracing::warn!(error = %err, label, "framegraph ephemeral compute root signature refused");
                 return None;
             }
         };
@@ -1138,7 +1150,7 @@ impl HostPipeline {
             }) {
                 Ok(p) => p,
                 Err(err) => {
-                    tracing::warn!(error = %err, label, "omnissiah ephemeral compute PSO refused");
+                    tracing::warn!(error = %err, label, "framegraph ephemeral compute PSO refused");
                     host_ref.log_messages();
                     return None;
                 }

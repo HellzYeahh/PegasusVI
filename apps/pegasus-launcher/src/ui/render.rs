@@ -13,45 +13,20 @@ use crate::crash_doctor::DiagnosisSeverity;
 use crate::hardware::{GpuVendor, VramTier};
 use crate::health::{HealthStatus, XessFiles};
 use crate::runtime::format_bytes;
-use crate::settings_io::{ConsoleProfile, FrameGenPreset, HudMode, Provider, SCALE_PRESETS};
+use crate::settings_io::{
+    ConsoleProfile, FrameGenPreset, HudMode, MENU_TRANSPARENCIES, Provider, SCALE_PRESETS,
+};
 use crate::shaders::CacheFreshness;
 use crate::shaders::prepare::{Control, Outcome};
 use crate::theme;
-use crate::ui::widgets::{DrawCtx, TextStyles, rect, rect_wh};
+use crate::ui::motion::Motion;
+use crate::ui::widgets::{DrawCtx, TextStyles, mix, rect, rect_wh};
 use crate::ui::{ActionId, HitBox, LauncherState, Tab, ToastTone};
 use crate::updater;
 
-/// Draws the entire Obsidian & Gold launcher frame and returns the total content height of
-/// the active scrollable tab so the host can clamp mouse-wheel scrolling accurately.
+/// Returns the scroll limit in DIPs. Layout and hit testing share a fixed viewport.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_launcher(
-    factory: &ID2D1Factory,
-    rt: &ID2D1RenderTarget,
-    text: &TextStyles,
-    brush: &ID2D1SolidColorBrush,
-    logo: Option<&ID2D1Bitmap>,
-    state: &LauncherState,
-    width: f32,
-    height: f32,
-    hits: &mut Vec<HitBox>,
-) -> f32 {
-    // The preview has no window state to cache a numeric selector.
-    draw_launcher_with_generator(
-        factory,
-        rt,
-        text,
-        brush,
-        logo,
-        state,
-        generator_request(state),
-        width,
-        height,
-        hits,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_launcher_with_generator(
+pub(super) fn draw_launcher(
     factory: &ID2D1Factory,
     rt: &ID2D1RenderTarget,
     text: &TextStyles,
@@ -62,6 +37,7 @@ pub(super) fn draw_launcher_with_generator(
     width: f32,
     height: f32,
     hits: &mut Vec<HitBox>,
+    motion: &mut Motion,
 ) -> f32 {
     hits.clear();
     let mut ctx = DrawCtx {
@@ -70,7 +46,7 @@ pub(super) fn draw_launcher_with_generator(
         text,
         brush,
         logo,
-        hovered: state.hovered_action.as_ref(),
+        motion,
         state,
         hits,
     };
@@ -81,6 +57,8 @@ pub(super) fn draw_launcher_with_generator(
     // Modal surfaces own the entire hit list, including the keyboard launch shortcut.
     if state.setup.visible() {
         super::setup::draw(&mut ctx, state, width, height);
+        ctx.fade_in(rect_wh(0.0, 0.0, width, height));
+        ctx.motion.finish(ctx.hits.len());
         return 0.0;
     }
 
@@ -131,6 +109,7 @@ pub(super) fn draw_launcher_with_generator(
     let visible_h = (vp_bottom - vp_top).max(1.0);
     let max_scroll = (total_content_h - visible_h).max(0.0);
 
+    ctx.fade_in(vp_rect);
     // Subtle right-edge scroll thumb when content overflows vertically.
     if max_scroll > 4.0 {
         let track_x = vp_right - 9.0;
@@ -164,6 +143,7 @@ pub(super) fn draw_launcher_with_generator(
 
     // 4. Bottom status toast bar (fixed)
     draw_toast_bar(&mut ctx, state, width, height);
+    ctx.motion.finish(ctx.hits.len());
 
     max_scroll
 }
@@ -181,15 +161,14 @@ fn draw_sidebar(ctx: &mut DrawCtx<'_>, state: &LauncherState, height: f32) {
         &ctx.text.brand,
         theme::TEXT_PRIMARY,
     );
-    ctx.draw_pill(
-        rect_wh(80.0, 48.0, 108.0, 20.0),
+    ctx.draw_text(
         &format!("v{} · NATIVE", pegasus_core::VERSION),
-        theme::GOLD_WASH,
-        theme::GOLD_DIM,
-        theme::GOLD_BRIGHT,
+        rect_wh(80.0, 46.0, 142.0, 20.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
     );
 
-    ctx.line(18.0, 88.0, w - 18.0, 88.0, theme::BORDER_SUBTLE, 1.0);
+    ctx.line(20.0, 88.5, w - 20.0, 88.5, theme::BORDER_SUBTLE, 1.0);
     ctx.draw_text(
         "COMMAND DECK",
         rect_wh(20.0, 98.0, w - 40.0, 18.0),
@@ -198,39 +177,30 @@ fn draw_sidebar(ctx: &mut DrawCtx<'_>, state: &LauncherState, height: f32) {
     );
 
     // 6 Sidebar Navigation Items
-    let mut y = 124.0;
+    let nav_top = 124.0;
+    let stride = 50.0;
+    let mut y = nav_top;
     for tab in Tab::ALL {
         let r = rect_wh(14.0, y, w - 28.0, 44.0);
         let active = state.active_tab == tab;
         let action = ActionId::SelectTab(tab);
-        let hov = ctx.is_hovered(&action);
-
-        if active {
-            ctx.fill_rounded(r, 8.0, theme::GOLD_WASH);
-            ctx.stroke_rounded(r, 8.0, theme::GOLD_DIM, 1.0);
-            ctx.fill_rounded(
-                rect_wh(r.left + 2.0, r.top + 8.0, 3.5, 28.0),
-                2.0,
-                theme::GOLD_BRIGHT,
-            );
-        } else if hov {
-            ctx.fill_rounded(r, 8.0, theme::HOVER_BG);
-        }
-
-        let icon_col = if active {
-            theme::GOLD_BRIGHT
-        } else if hov {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_SECONDARY
-        };
-        let label_col = if active {
-            theme::GOLD_BRIGHT
-        } else if hov {
-            theme::TEXT_PRIMARY
-        } else {
-            theme::TEXT_SECONDARY
-        };
+        let (_, fx) = ctx.control(r, action, true, active);
+        let bg = mix(theme::BG_SIDEBAR, theme::HOVER_BG, fx.hover);
+        ctx.fill_rounded(
+            r,
+            6.0,
+            mix(
+                mix(bg, theme::GOLD_WASH, fx.selection),
+                theme::GOLD_DIM,
+                0.35 * fx.press,
+            ),
+        );
+        let label_col = mix(
+            theme::TEXT_SECONDARY,
+            theme::TEXT_PRIMARY,
+            fx.hover.max(fx.selection),
+        );
+        let icon_col = mix(label_col, theme::GOLD_BRIGHT, fx.selection);
 
         ctx.draw_tab_icon(tab, r.left + 24.0, r.top + 22.0, icon_col);
         ctx.draw_text(
@@ -268,9 +238,13 @@ fn draw_sidebar(ctx: &mut DrawCtx<'_>, state: &LauncherState, height: f32) {
             ctx.fill_circle(r.right - 14.0, r.top + 22.0, 4.0, col);
         }
 
-        ctx.register_hit(r, action, true);
-        y += 50.0;
+        y += stride;
     }
+    ctx.fill_rounded(
+        rect_wh(14.0, nav_top + 8.0 + stride * ctx.motion.rail(), 3.0, 28.0),
+        1.5,
+        theme::GOLD_BRIGHT,
+    );
 
     ctx.draw_button(
         rect_wh(14.0, y + 8.0, w - 28.0, 38.0),
@@ -360,7 +334,8 @@ fn draw_topbar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32) {
     ctx.line(x0, h - 0.5, width, h - 0.5, theme::BORDER_SUBTLE, 1.0);
 
     // Quick Launch CTA on top-right
-    let launch_w = 132.0;
+    let compact = width < 1170.0;
+    let launch_w = if compact { 102.0 } else { 132.0 };
     let launch_r = rect_wh(width - 24.0 - launch_w, 15.0, launch_w, 38.0);
     let can_launch = state.config.title_exe().is_some() && !state.prewarm.running;
     if state.game_running {
@@ -381,7 +356,7 @@ fn draw_topbar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32) {
             None => "DX12",
         }
     );
-    let badge_w = 216.0;
+    let badge_w = if compact { 182.0 } else { 216.0 };
     let badge_r = rect_wh(launch_r.left - 12.0 - badge_w, 20.0, badge_w, 28.0);
     ctx.draw_pill(
         badge_r,
@@ -393,15 +368,16 @@ fn draw_topbar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32) {
 
     // Left: Active Tab Title & Subtitle
     let title_w = (badge_r.left - (x0 + 24.0) - 16.0).max(200.0);
+    let title_x = x0 + 24.0 + 10.0 * ctx.motion.remaining();
     ctx.draw_text(
         state.active_tab.header_title(),
-        rect_wh(x0 + 24.0, 12.0, title_w, 26.0),
+        rect_wh(title_x, 12.0, title_w, 26.0),
         &ctx.text.page_title,
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
         state.active_tab.header_subtitle(),
-        rect_wh(x0 + 24.0, 40.0, title_w, 18.0),
+        rect_wh(title_x, 40.0, title_w, 18.0),
         &ctx.text.caption,
         theme::TEXT_SECONDARY,
     );
@@ -933,7 +909,7 @@ fn draw_play_tab(
     ctx.draw_segmented(rect_wh(qs_r.left + 20.0, ry, ctrl_w, 32.0), &hud_items);
 
     // RIGHT COLUMN: Hardware Telemetry & Readiness + Launch Flags
-    let hw_h = 258.0;
+    let hw_h = 230.0;
     let hw_r = rect_wh(right_x, y, right_col_w, hw_h);
     ctx.draw_card(hw_r, false);
 
@@ -944,7 +920,7 @@ fn draw_play_tab(
         theme::GOLD,
     );
 
-    let mut hy = hw_r.top + 42.0;
+    let mut hy = hw_r.top + 37.0;
     let row_w = right_col_w - 36.0;
     let draw_kv = |ctx: &DrawCtx<'_>, yy: f32, k: &str, v: &str, vcol| {
         ctx.draw_text(
@@ -968,7 +944,7 @@ fn draw_play_tab(
         &state.hardware.gpu_name,
         theme::TEXT_PRIMARY,
     );
-    hy += 26.0;
+    hy += 23.0;
     draw_kv(
         ctx,
         hy,
@@ -984,7 +960,7 @@ fn draw_play_tab(
         ),
         theme::GOLD_BRIGHT,
     );
-    hy += 26.0;
+    hy += 23.0;
     draw_kv(
         ctx,
         hy,
@@ -1000,7 +976,7 @@ fn draw_play_tab(
         ),
         theme::TEXT_PRIMARY,
     );
-    hy += 26.0;
+    hy += 23.0;
     draw_kv(
         ctx,
         hy,
@@ -1012,7 +988,7 @@ fn draw_play_tab(
         ),
         theme::TEXT_SECONDARY,
     );
-    hy += 26.0;
+    hy += 23.0;
     let (sh_txt, sh_col) = match state.shaders.freshness {
         _ if state.prepare.active() => ("In progress".to_owned(), theme::GOLD_BRIGHT),
         _ if play && state.prepare.outcome == Some(Outcome::Ready) => {
@@ -1029,7 +1005,7 @@ fn draw_play_tab(
         CacheFreshness::ColdMissing => ("Cold · Prepare Game".to_owned(), theme::AMBER),
     };
     draw_kv(ctx, hy, "Shader Cache", &sh_txt, sh_col);
-    hy += 26.0;
+    hy += 23.0;
     let health_col = if state.health.missing_count > 0 {
         theme::CRIMSON
     } else if state.health.warn_count > 0 {
@@ -1081,7 +1057,7 @@ fn draw_play_tab(
         theme::GOLD,
     );
 
-    let f1_y = opt_r.top + 48.0;
+    let f1_y = opt_r.top + 40.0;
     ctx.draw_text(
         "Skip Intro Movies (-skipToIIS)",
         rect_wh(opt_r.left + 18.0, f1_y, row_w - 64.0, 20.0),
@@ -1102,7 +1078,7 @@ fn draw_play_tab(
         true,
     );
 
-    let f2_y = f1_y + 54.0;
+    let f2_y = f1_y + 48.0;
     ctx.draw_text(
         "D3D12 Debug Layer (Developers)",
         rect_wh(opt_r.left + 18.0, f2_y, row_w - 64.0, 20.0),
@@ -1123,6 +1099,33 @@ fn draw_play_tab(
         true,
     );
 
+    let menu_y = opt_r.top + 146.0;
+    let menu_x = opt_r.left + 18.0;
+    ctx.line(
+        menu_x,
+        menu_y - 10.5,
+        opt_r.right - 18.0,
+        menu_y - 10.5,
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+    ctx.draw_text(
+        "Menu Transparency",
+        rect_wh(menu_x, menu_y, row_w, 20.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    let labels = MENU_TRANSPARENCIES.map(|v| format!("{v}%"));
+    let items = std::array::from_fn::<_, { MENU_TRANSPARENCIES.len() }, _>(|i| {
+        let value = MENU_TRANSPARENCIES[i];
+        (
+            labels[i].as_str(),
+            ActionId::SetMenuTransparency(value),
+            qs.menu_transparency == value,
+        )
+    });
+    ctx.draw_segmented(rect_wh(menu_x, menu_y + 24.0, row_w, 32.0), &items);
+
     y + qs_h
 }
 
@@ -1140,6 +1143,17 @@ fn draw_health_tab(
     let sum_h = 76.0;
     let sum_r = rect_wh(x, y, w, sum_h);
     ctx.draw_card(sum_r, true);
+    let status_w = 276.0
+        + if state.health.warn_count > 0 {
+            82.0
+        } else {
+            0.0
+        }
+        + if state.health.missing_count > 0 {
+            92.0
+        } else {
+            0.0
+        };
 
     ctx.draw_text(
         &format!(
@@ -1147,8 +1161,12 @@ fn draw_health_tab(
             state.health.ok_count,
             state.health.items.len()
         ),
-        rect_wh(sum_r.left + 22.0, sum_r.top + 13.0, w - 340.0, 26.0),
-        &ctx.text.page_title,
+        rect_wh(sum_r.left + 22.0, sum_r.top + 13.0, w - status_w, 26.0),
+        if w - status_w < 370.0 {
+            &ctx.text.card_title
+        } else {
+            &ctx.text.page_title
+        },
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
@@ -1158,7 +1176,7 @@ fn draw_health_tab(
             state.hardware.vram_gib(),
             state.hardware.cpu_brand
         ),
-        rect_wh(sum_r.left + 22.0, sum_r.top + 44.0, w - 340.0, 18.0),
+        rect_wh(sum_r.left + 22.0, sum_r.top + 44.0, w - 196.0, 18.0),
         &ctx.text.caption,
         theme::TEXT_SECONDARY,
     );
@@ -1171,7 +1189,7 @@ fn draw_health_tab(
     if state.health.missing_count > 0 {
         px -= 92.0;
         ctx.draw_pill(
-            rect_wh(px, sum_r.top + 26.0, 86.0, 24.0),
+            rect_wh(px, sum_r.top + 14.0, 86.0, 24.0),
             &format!("{} MISSING", state.health.missing_count),
             theme::CRIMSON_BG,
             theme::CRIMSON_BORDER,
@@ -1181,7 +1199,7 @@ fn draw_health_tab(
     if state.health.warn_count > 0 {
         px -= 82.0;
         ctx.draw_pill(
-            rect_wh(px, sum_r.top + 26.0, 76.0, 24.0),
+            rect_wh(px, sum_r.top + 14.0, 76.0, 24.0),
             &format!("{} WARN", state.health.warn_count),
             theme::AMBER_BG,
             theme::AMBER_BORDER,
@@ -1190,7 +1208,7 @@ fn draw_health_tab(
     }
     px -= 74.0;
     ctx.draw_pill(
-        rect_wh(px, sum_r.top + 26.0, 68.0, 24.0),
+        rect_wh(px, sum_r.top + 14.0, 68.0, 24.0),
         &format!("{} OK", state.health.ok_count),
         theme::EMERALD_BG,
         theme::EMERALD_BORDER,
@@ -1231,10 +1249,23 @@ fn draw_health_tab(
     }
     y += 54.0;
 
-    for item in &state.health.items {
+    let checks_h = state.health.items.len() as f32 * 74.0;
+    if checks_h > 0.0 {
+        ctx.draw_card(rect_wh(x, y, w, checks_h), false);
+    }
+    for (index, item) in state.health.items.iter().enumerate() {
         let card_h = 66.0;
-        let cr = rect_wh(x, y, w, card_h);
-        ctx.draw_card(cr, false);
+        let cr = rect_wh(x, y + 4.0, w, card_h);
+        if index > 0 {
+            ctx.line(
+                x + 16.0,
+                y + 0.5,
+                x + w - 16.0,
+                y + 0.5,
+                theme::BORDER_SUBTLE,
+                1.0,
+            );
+        }
 
         let (pbg, pbd, pfg) = match item.status {
             HealthStatus::Ok => (theme::EMERALD_BG, theme::EMERALD_BORDER, theme::EMERALD),
@@ -1368,10 +1399,10 @@ fn draw_shaders_tab(
         (
             "ON-DISK SHADER CACHE",
             format_bytes(state.shaders.cache_total_bytes),
-            format!(
-                "{} cached files",
-                format_thousands(state.shaders.cache_file_count)
-            ),
+            match state.shaders.cache_file_count {
+                1 => "1 cached file".to_owned(),
+                count => format!("{} cached files", format_thousands(count)),
+            },
             theme::TEXT_PRIMARY,
         ),
         (
@@ -1603,21 +1634,21 @@ fn draw_mods_saves_tab(
 
     let btn_y = sr.top + 112.0;
     ctx.draw_gold_button(
-        rect_wh(sr.left + 20.0, btn_y, 226.0, 36.0),
+        rect_wh(sr.left + 20.0, btn_y, 252.0, 36.0),
         "CHOOSE OLD BUILD OR SAVES",
         ActionId::PickAndMigrateSaves,
         state.can_open_setup(),
         false,
     );
     ctx.draw_button(
-        rect_wh(sr.left + 258.0, btn_y, 178.0, 36.0),
+        rect_wh(sr.left + 284.0, btn_y, 178.0, 36.0),
         "Backup Current Saves",
         ActionId::BackupCurrentSaves,
         state.saves.file_count > 0,
         false,
     );
     ctx.draw_button(
-        rect_wh(sr.left + 448.0, btn_y, 158.0, 36.0),
+        rect_wh(sr.left + 474.0, btn_y, 158.0, 36.0),
         "Open Saves Folder",
         ActionId::OpenSavesFolder,
         true,
@@ -1661,7 +1692,7 @@ fn draw_mods_saves_tab(
     let enabled_n = state.mods.iter().filter(|m| m.enabled).count();
     let disabled_n = state.mods.len().saturating_sub(enabled_n);
     let mod_rows = state.mods.len().max(1);
-    let mods_h = 84.0 + (mod_rows as f32 * 56.0) + 18.0;
+    let mods_h = 82.0 + mod_rows as f32 * 56.0;
     let mr = rect_wh(x, y, w, mods_h);
     ctx.draw_card(mr, false);
 
@@ -1733,7 +1764,7 @@ fn draw_mods_saves_tab(
             );
 
             ctx.draw_text(
-                &item.name,
+                &item.display_name,
                 rect_wh(
                     row.left + 92.0,
                     row.top + 6.0,
@@ -1747,16 +1778,22 @@ fn draw_mods_saves_tab(
                     theme::TEXT_SECONDARY
                 },
             );
+            let status_note = if item.enabled {
+                if item.builtin_trainer {
+                    "Built-in · F5 / RB+Left · Active in mods\\"
+                } else {
+                    "Active in mods\\"
+                }
+            } else if item.disabled_in_place {
+                "Disabled (.disabled in mods\\)"
+            } else {
+                "Parked in mods_disabled\\"
+            };
             ctx.draw_text(
                 &format!(
-                    "{} · {} file(s) · {}",
+                    "{} · {} file(s) · {status_note}",
                     format_bytes(item.total_bytes),
                     item.file_count,
-                    if item.enabled {
-                        "Active in mods\\"
-                    } else {
-                        "Parked in mods_disabled\\"
-                    }
                 ),
                 rect_wh(
                     row.left + 92.0,
@@ -1902,15 +1939,16 @@ fn draw_crash_doctor_tab(
         true,
         false,
     );
+    let tool_w = ((w - 540.0) / 2.0).min(146.0);
     ctx.draw_button(
-        rect_wh(tb_r.left + 292.0, tb_r.top + 10.0, 140.0, 36.0),
+        rect_wh(tb_r.left + 292.0, tb_r.top + 10.0, tool_w, 36.0),
         "Re-Scan Logs",
         ActionId::RescanCrashLogs,
         true,
         false,
     );
     ctx.draw_button(
-        rect_wh(tb_r.left + 444.0, tb_r.top + 10.0, 152.0, 36.0),
+        rect_wh(tb_r.left + 304.0 + tool_w, tb_r.top + 10.0, tool_w, 36.0),
         "Open Logs Folder",
         ActionId::OpenLogsFolder,
         true,
@@ -2130,7 +2168,7 @@ fn draw_updates_tab(
     let gap = 18.0;
     let col_w = ((w - gap) * 0.5).round();
     let right_x = x + col_w + gap;
-    let lower_h = 396.0;
+    let lower_h = 432.0;
 
     // LEFT: NVIDIA DLSS Packs & Changelog
     let lr = rect_wh(x, y, col_w, lower_h);
@@ -2143,7 +2181,7 @@ fn draw_updates_tab(
     );
 
     // DLSS SR + FG Row (generous vertical padding so pill never touches text or border)
-    let r1 = rect_wh(lr.left + 18.0, lr.top + 42.0, col_w - 36.0, 78.0);
+    let r1 = rect_wh(lr.left + 18.0, lr.top + 42.0, col_w - 36.0, 96.0);
     ctx.fill_rounded(r1, 8.0, theme::CARD_INSET);
     ctx.stroke_rounded(r1, 8.0, theme::BORDER_SUBTLE, 1.0);
     ctx.draw_text(
@@ -2151,7 +2189,7 @@ fn draw_updates_tab(
         rect_wh(
             r1.left + 14.0,
             r1.top + 9.0,
-            r1.right - r1.left - 166.0,
+            r1.right - r1.left - 28.0,
             20.0,
         ),
         &ctx.text.body_semi,
@@ -2162,14 +2200,14 @@ fn draw_updates_tab(
         rect_wh(
             r1.left + 14.0,
             r1.top + 30.0,
-            r1.right - r1.left - 166.0,
+            r1.right - r1.left - 28.0,
             16.0,
         ),
         &ctx.text.caption,
         theme::TEXT_MUTED,
     );
     ctx.draw_pill(
-        rect_wh(r1.left + 14.0, r1.top + 51.0, 96.0, 18.0),
+        rect_wh(r1.left + 14.0, r1.top + 59.0, 100.0, 20.0),
         if state.updates.has_dlss_srfg {
             "INSTALLED"
         } else {
@@ -2192,7 +2230,7 @@ fn draw_updates_tab(
         },
     );
     ctx.draw_button(
-        rect_wh(r1.right - 144.0, r1.top + 23.0, 130.0, 32.0),
+        rect_wh(r1.right - 144.0, r1.top + 53.0, 130.0, 32.0),
         if state.updates.has_dlss_srfg {
             "Update SR+FG"
         } else {
@@ -2204,7 +2242,7 @@ fn draw_updates_tab(
     );
 
     // DLSS RR Row
-    let r2 = rect_wh(lr.left + 18.0, lr.top + 130.0, col_w - 36.0, 78.0);
+    let r2 = rect_wh(lr.left + 18.0, lr.top + 148.0, col_w - 36.0, 96.0);
     ctx.fill_rounded(r2, 8.0, theme::CARD_INSET);
     ctx.stroke_rounded(r2, 8.0, theme::BORDER_SUBTLE, 1.0);
     ctx.draw_text(
@@ -2212,7 +2250,7 @@ fn draw_updates_tab(
         rect_wh(
             r2.left + 14.0,
             r2.top + 9.0,
-            r2.right - r2.left - 166.0,
+            r2.right - r2.left - 28.0,
             20.0,
         ),
         &ctx.text.body_semi,
@@ -2223,14 +2261,14 @@ fn draw_updates_tab(
         rect_wh(
             r2.left + 14.0,
             r2.top + 30.0,
-            r2.right - r2.left - 166.0,
+            r2.right - r2.left - 28.0,
             16.0,
         ),
         &ctx.text.caption,
         theme::TEXT_MUTED,
     );
     ctx.draw_pill(
-        rect_wh(r2.left + 14.0, r2.top + 51.0, 96.0, 18.0),
+        rect_wh(r2.left + 14.0, r2.top + 59.0, 100.0, 20.0),
         if state.updates.has_dlss_rr {
             "INSTALLED"
         } else {
@@ -2253,7 +2291,7 @@ fn draw_updates_tab(
         },
     );
     ctx.draw_button(
-        rect_wh(r2.right - 144.0, r2.top + 23.0, 130.0, 32.0),
+        rect_wh(r2.right - 144.0, r2.top + 53.0, 130.0, 32.0),
         if state.updates.has_dlss_rr {
             "Update RR"
         } else {
@@ -2267,15 +2305,15 @@ fn draw_updates_tab(
     // Changelog Preview Box
     ctx.draw_text(
         "RELEASE NOTES PREVIEW",
-        rect_wh(lr.left + 18.0, lr.top + 222.0, col_w - 36.0, 16.0),
+        rect_wh(lr.left + 18.0, lr.top + 258.0, col_w - 36.0, 16.0),
         &ctx.text.section_hdr,
         theme::TEXT_MUTED,
     );
     let cl_box = rect_wh(
         lr.left + 18.0,
-        lr.top + 244.0,
+        lr.top + 280.0,
         col_w - 36.0,
-        lower_h - 262.0,
+        lower_h - 298.0,
     );
     ctx.fill_rounded(cl_box, 6.0, theme::CARD_INSET);
     ctx.stroke_rounded(cl_box, 6.0, theme::BORDER_SUBTLE, 1.0);

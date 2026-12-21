@@ -15,7 +15,7 @@
     "menu.badge.live": "即时",
     "menu.badge.restart": "需重启",
     "menu.badge.bind": "改键",
-    "menu.hints.browse": "点击或上下选择   滚轮翻页   Tab/LB/RB 切换页   F5/Y 重启   Esc/F1 关闭",
+    "menu.hints.browse": "点击或上下选择   滚轮翻页   Tab/LB/RB 切换页   F3/Y 重启   Esc/F1 关闭",
     "menu.hints.edit": "点击或上下挑选   Enter/A 确认   Esc/B 返回",
     "menu.hints.rebind": "按下任意键盘或鼠标键   Del 清除   Esc 返回",
     "menu.page.picture": "已验证",
@@ -258,6 +258,8 @@
     "setting.perf_overlay.about": "开关左上角的 F2 实时性能与显存监控面板。",
     "setting.overlay_style.label": "监控详细程度",
     "setting.overlay_style.about": "选择 F2 面板的信息密度（游戏内按 Shift+F2 可实时切换）。",
+    "setting.menu_transparency.label": "菜单透明度",
+    "setting.menu_transparency.about": "调整透过菜单看到的游戏画面。设为 0% 时，菜单完全不透明。",
 
     "setting.upscaler.label": "超分辨率方案",
     "setting.upscaler.about": "超分后端：NVIDIA DLSS、AMD FSR、Intel XeSS 或关闭（游戏内置 TAAU）。",

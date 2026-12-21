@@ -378,6 +378,20 @@ mod mod_loader_tests {
             MOD_HOST_TABLE.struct_size as usize,
             std::mem::size_of::<PegasusModHostApi>()
         );
+        assert_eq!(
+            std::mem::size_of::<PegasusModHostApi>(),
+            8 + 10 * std::mem::size_of::<usize>()
+        );
+        assert_eq!(std::mem::offset_of!(PegasusModHostApi, version), 0);
+        assert_eq!(std::mem::offset_of!(PegasusModHostApi, struct_size), 4);
+        assert_eq!(
+            std::mem::offset_of!(PegasusModHostApi, get_title_image_base),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(PegasusModHostApi, get_runtime_dir),
+            8 + 9 * std::mem::size_of::<usize>()
+        );
     }
 
     #[test]
@@ -407,6 +421,9 @@ mod mod_loader_tests {
 
         std::fs::write(dir_a.join("Alpha.DLL"), b"").expect("alpha");
         std::fs::write(dir_a.join("readme.txt"), b"").expect("readme");
+        std::fs::write(dir_a.join("pegasus_trainer.dll.disabled"), b"").expect("disabled dll");
+        std::fs::write(dir_a.join("camera.asi.DISABLED"), b"").expect("disabled asi");
+        std::fs::write(dir_a.join("pegasus_trainer.ini"), b"").expect("trainer ini");
         std::fs::write(dir_b.join("alpha.dll"), b"").expect("dup alpha");
         std::fs::write(dir_b.join("beta.asi"), b"").expect("beta");
 

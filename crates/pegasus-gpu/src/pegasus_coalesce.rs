@@ -76,6 +76,13 @@ pub(crate) const MAX_MERGED_STREAMS_DAG: usize = 16;
 /// micro-streams finish replaying on `pegasus-submit`.
 pub(crate) const MAX_EXEC_CHUNK_LISTS: usize = 8;
 
+/// Runtime-adaptive `ExecuteCommandLists` chunk limit governed by Operation Chronos
+/// (`O(1)` lock-free atomic read, clamped to hard safety bounds `1..=16`).
+#[inline]
+pub(crate) fn effective_exec_chunk_lists() -> usize {
+    crate::chronos::flush_chunk_limit()
+}
+
 /// Returns whether a following micro-stream of `incoming_cmds` commands can merge onto
 /// the active open host list carrying `current_cmds` across `current_streams` streams.
 #[inline]
@@ -3423,10 +3430,10 @@ impl DeferredClose {
         }
         if batch.len() >= 2 && pegasus_framegraph::parallel_replay_enabled() {
             let total_cmds: usize = batch.iter().map(Self::estimated_cmd_count).sum();
-            if crate::omnissiah_parallel::should_fan_out(batch.len(), total_cmds)
+            if crate::parallel_replay::should_fan_out(batch.len(), total_cmds)
                 && Self::all_disjoint_targets(batch)
             {
-                crate::omnissiah_parallel::run_deferred_batch(batch, |item| {
+                crate::parallel_replay::run_deferred_batch(batch, |item| {
                     item.finish_in_place();
                 });
                 return;

@@ -267,8 +267,10 @@ pub(super) struct Meter {
     ring_last_draws: u64,
     ring_last_dropped: u64,
     ring_last_gpu_ms: f32,
-    /// Previous 1 Hz cumulative Omnissiah Frame Graph counters for live F2 HUD rates.
+    /// Previous 1 Hz cumulative PegasusVI Frame Graph counters for live F2 HUD rates.
     prev_fg_counters: [u64; 4],
+    /// Monotonic `CardClock` idle microseconds observed at the previous present, for Chronos.
+    prev_card_idle_us: u64,
     /// The window's own caption, read once, that the frame rate is appended to.
     own_caption: Option<Vec<u16>>,
     plots: ProfilerPlots,
@@ -299,6 +301,7 @@ impl Meter {
             ring_last_dropped: crate::draw::drops_so_far(),
             ring_last_gpu_ms: f32::NAN,
             prev_fg_counters,
+            prev_card_idle_us: total_idle_us(),
             own_caption: None,
             plots: ProfilerPlots::new(),
         }
@@ -309,7 +312,7 @@ impl Meter {
             return [0; 4];
         }
         let fg = pegasus_framegraph::snapshot_cumulative();
-        let mega = crate::omnissiah_mega_indirect::cumulative_telemetry_snapshot();
+        let mega = crate::mega_indirect::cumulative_telemetry_snapshot();
         let rt = crate::rt::superbatch_telemetry_snapshot();
         [
             fg.dag_waves_packed,
@@ -386,6 +389,34 @@ impl Meter {
         self.plots.plot_frame();
         overlay::perf::frame();
         cardzones::frame();
+
+        // Mark frame submission burst inactive once Present completes so Chronos
+        // never extends Ring-3 hot spin across inter-frame idle intervals.
+        crate::chronos::mark_frame_submission_active(false);
+        let idle_now_us = total_idle_us();
+        let idle_delta_ms = idle_now_us.saturating_sub(self.prev_card_idle_us) as f64 / 1000.0;
+        self.prev_card_idle_us = idle_now_us;
+        let frame_ms = f64::from(dt_ms);
+        if frame_ms > 0.0 {
+            if let Some((unsent_ms, between_lists_ms, gpu_active_ms)) =
+                cardzones::latest_chronos_timing()
+            {
+                crate::chronos::record_frame(crate::chronos::ChronosFrameSample {
+                    not_yet_sent_ms: unsent_ms,
+                    between_lists_ms,
+                    gpu_active_ms,
+                    frame_ms,
+                });
+            } else if has_observed_gpu_work() {
+                let active_est_ms = (frame_ms - idle_delta_ms).max(0.0);
+                crate::chronos::record_frame(crate::chronos::ChronosFrameSample {
+                    not_yet_sent_ms: idle_delta_ms,
+                    between_lists_ms: idle_delta_ms,
+                    gpu_active_ms: active_est_ms,
+                    frame_ms,
+                });
+            }
+        }
 
         let window_length = self.window_start.elapsed();
         if window_length < Duration::from_secs(1) {
@@ -608,7 +639,7 @@ impl Meter {
         crate::pegasus_coalesce::report_line(report_frames);
         crate::barriers::report_framegraph_line(report_frames);
         crate::draw::indirect_coalesce_report(report_frames);
-        crate::omnissiah_mega_indirect::report_framegraph_phase4_line(report_frames);
+        crate::mega_indirect::report_framegraph_phase4_line(report_frames);
         crate::rt::report_superbatch_line(report_frames);
         crate::pegasus_submit::report_line(report_frames);
         crate::pegasus_async::report_line(report_frames);

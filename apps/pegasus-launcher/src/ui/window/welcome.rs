@@ -80,7 +80,8 @@ impl LauncherState {
 impl WindowApp {
     pub(super) fn reset_setup_input(&mut self) {
         self.hits.clear();
-        self.state.hovered_action = None;
+        self.motion.hover = None;
+        self.motion.down = None;
         self.state.setup.focus = None;
         self.pressed = None;
         self.invalidate();
@@ -115,6 +116,13 @@ impl WindowApp {
         } else if (key == VK_RETURN.0 || key == VK_SPACE.0)
             && let Some(action) = self.state.focused_setup_action()
         {
+            if let Some(i) = self
+                .hits
+                .iter()
+                .position(|hit| hit.enabled && hit.action == action)
+            {
+                self.motion.tap(i, std::time::Instant::now());
+            }
             self.handle_action(action);
         }
     }

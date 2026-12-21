@@ -25,12 +25,12 @@ use super::{
 use crate::askwhy::{self, Ask};
 use crate::descriptor::View;
 use crate::host::HostList;
-use crate::object::This;
-use crate::omnissiah_mega_indirect::{
+use crate::mega_indirect::{
     BucketBindSpec, FlushReason, InvariantRootArg, MAX_INVARIANT_ARGS, MAX_MEGA_RECORD_STRIDE,
     MegaBucketKey, MegaDrawKind, MegaDrawTail, MegaEmitSink, MegaLayoutPlan, MegaRootArg,
     MegaSourceMode, SmallVbViews,
 };
+use crate::object::This;
 use crate::pipeline::host::{HostPipeline, PromotedTablePlan, Stage};
 use crate::shadow::{self, Shadow};
 use crate::{cardzones, rt};

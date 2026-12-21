@@ -535,3 +535,176 @@ fn corpus_direct_iron_audit() {
         "Direct Iron introduced NEW dxil.dll validation failures!"
     );
 }
+
+#[test]
+#[ignore = "offline full created-shaders.bin AMD Wave64+2M vs NVIDIA Wave32+1M dxil.dll audit"]
+fn corpus_wave64_amd_audit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TARGETS: &[&str] = &[
+        "b22a16a178976e1b",
+        "a26a38d61f256901",
+        "6871d6e4b3ac9a10",
+        "926c46bab3b86bd6",
+    ];
+
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .unwrap_or_else(|_| r"cache\pipelines\created-shaders.bin".to_owned());
+    let bytes = std::fs::read(&bin_path).expect("read created-shaders.bin");
+    assert!(bytes.starts_with(b"VICPSHD1"), "bad magic");
+
+    let mut slices: Vec<(String, &[u8])> = Vec::new();
+    let mut rest = &bytes[8..];
+    while let Some((hdr, after_hdr)) = rest.split_at_checked(4) {
+        let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        let Some((slice, tail)) = after_hdr.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        let hash = blake3::hash(slice).to_hex()[..16].to_owned();
+        slices.push((hash, slice));
+    }
+    let total_corpus = slices.len();
+    println!("Loaded {total_corpus} total containers from {bin_path}");
+
+    let val_path = Validator::default_path().expect("Validator::default_path must resolve");
+    println!("Using validator: {}", val_path.display());
+
+    let run_mode = |label: &str, nvidia: bool, max_wave: u32, heap_size: u32| {
+        set_host_nvidia(nvidia);
+        set_host_max_wave(max_wave);
+        crate::emit::set_host_native_16bit(true);
+        crate::emit::set_view_heap_limit(heap_size - 1);
+        let title_end = heap_size.saturating_sub(131_072 + 262_144 + 2);
+        crate::emit::set_view_title_limit(title_end);
+
+        println!(
+            "\n=== MODE {label}: nvidia={nvidia} max_wave={max_wave} heap={heap_size} title_end={title_end} ==="
+        );
+
+        // First inspect the 4 target hashes sequentially with full details.
+        for &target in TARGETS {
+            if let Some((_, slice)) = slices.iter().find(|(h, _)| h == target) {
+                let mut validator = Validator::load(Some(&val_path)).expect("load validator");
+                let c = Container::parse(slice).expect("parse");
+                let dxil_part = c.part(crate::FourCC::DXIL).expect("dxil");
+                let nats = native_programs(dxil_part.data).expect("native");
+                let stages: Vec<String> = nats
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{:?}(w64={},code={}B,vgprs={})",
+                            p.stage,
+                            p.wave64,
+                            p.code.len(),
+                            p.vgprs
+                        )
+                    })
+                    .collect();
+                match translate(slice) {
+                    Ok(mut h) => match validator.validate(&mut h.dxil) {
+                        Ok(()) => println!(
+                            "  [TARGET PASS] {target} stages={stages:?} stage={:?} dxil={}B",
+                            h.stage,
+                            h.dxil.len()
+                        ),
+                        Err(e) => println!(
+                            "  [TARGET VAL_FAIL] {target} stages={stages:?} stage={:?}: {e}",
+                            h.stage
+                        ),
+                    },
+                    Err(e) => println!("  [TARGET TRANS_ERR] {target} stages={stages:?}: {e}"),
+                }
+            } else {
+                println!("  [TARGET MISSING] {target}");
+            }
+        }
+
+        if std::env::var("PEGASUS_WAVE64_TARGETS_ONLY").is_ok_and(|v| v == "1") {
+            return;
+        }
+
+        let next_idx = AtomicUsize::new(0);
+        let trans_ok = AtomicUsize::new(0);
+        let trans_err = AtomicUsize::new(0);
+        let val_ok = AtomicUsize::new(0);
+        let val_fail = AtomicUsize::new(0);
+        let trans_errs = std::sync::Mutex::new(Vec::<String>::new());
+        let val_fails = std::sync::Mutex::new(Vec::<String>::new());
+
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(12))
+            .unwrap_or(8);
+
+        std::thread::scope(|scope| {
+            for _ in 0..n_threads {
+                let slices_ref = &slices;
+                let next_ref = &next_idx;
+                let val_path_ref = &val_path;
+                let trans_ok = &trans_ok;
+                let trans_err = &trans_err;
+                let val_ok = &val_ok;
+                let val_fail = &val_fail;
+                let trans_errs = &trans_errs;
+                let val_fails = &val_fails;
+                scope.spawn(move || {
+                    let mut validator =
+                        Validator::load(Some(val_path_ref)).expect("load validator");
+                    loop {
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= slices_ref.len() {
+                            break;
+                        }
+                        let (ref hash, slice) = slices_ref[i];
+                        let mut host = match translate(slice) {
+                            Ok(h) => {
+                                trans_ok.fetch_add(1, Ordering::Relaxed);
+                                h
+                            }
+                            Err(e) => {
+                                trans_err.fetch_add(1, Ordering::Relaxed);
+                                trans_errs.lock().unwrap().push(format!("{hash}: {e}"));
+                                continue;
+                            }
+                        };
+                        match validator.validate(&mut host.dxil) {
+                            Ok(()) => {
+                                val_ok.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                val_fail.fetch_add(1, Ordering::Relaxed);
+                                val_fails
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("{hash} {:?}: {e}", host.stage));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let tok = trans_ok.load(Ordering::Relaxed);
+        let terr = trans_err.load(Ordering::Relaxed);
+        let vok = val_ok.load(Ordering::Relaxed);
+        let vfail = val_fail.load(Ordering::Relaxed);
+        println!(
+            "SUMMARY [{label}]: total={total_corpus} | translated={tok} err={terr} | dxil.dll PASS={vok} FAIL={vfail}"
+        );
+        let mut te = trans_errs.into_inner().unwrap();
+        te.sort();
+        for line in te.iter().take(50) {
+            println!("  [TRANS_ERR] {line}");
+        }
+        let mut vf = val_fails.into_inner().unwrap();
+        vf.sort();
+        for line in vf.iter().take(50) {
+            println!("  [VAL_FAIL]  {line}");
+        }
+    };
+
+    run_mode("AMD_WAVE64_2M", false, 64, 2_097_152);
+    if std::env::var("PEGASUS_WAVE64_SKIP_W32").is_err() {
+        run_mode("NV_WAVE32_1M", true, 32, 1_000_000);
+    }
+}

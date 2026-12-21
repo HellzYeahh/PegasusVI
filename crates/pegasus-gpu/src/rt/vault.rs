@@ -18,7 +18,7 @@
 //!
 //! 3. **Open-Addressed Power-of-2 L2 Instance Hash Table (`build_instance_hash_table`):**
 //!    Builds the 32-byte-per-slot hash table consumed by `instances_hash_cs66.dxil`
-//!    (SM 6.6 `[WaveSize(32)]`), replacing the 14-step binary search in `INSTANCES`.
+//!    (wave-size-agnostic SM 6.6), replacing the 14-step binary search in `INSTANCES`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};

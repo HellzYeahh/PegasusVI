@@ -191,7 +191,7 @@ impl Host {
                             // exact `0..N` command-list order).
                             for chunk in crate::pegasus_coalesce::exec_chunks(
                                 range,
-                                crate::pegasus_coalesce::MAX_EXEC_CHUNK_LISTS,
+                                crate::pegasus_coalesce::effective_exec_chunk_lists(),
                             ) {
                                 crate::pegasus_coalesce::DeferredClose::finish_before(
                                     &mut deferred_closes,

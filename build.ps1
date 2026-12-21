@@ -106,6 +106,7 @@ if ($env:CARGO_HOME) {
 if ($env:USERPROFILE) {
     Add-PathRemap (Join-Path $env:USERPROFILE ".cargo") "/cargo"
     Add-PathRemap (Join-Path $env:USERPROFILE ".rustup") "/rustup"
+    Add-PathRemap $env:USERPROFILE "/user"
 }
 $sysroot = (& rustc --print sysroot 2>$null)
 if ($LASTEXITCODE -eq 0 -and $sysroot) {
@@ -114,24 +115,23 @@ if ($LASTEXITCODE -eq 0 -and $sysroot) {
 
 $pegasusFlags = @("-C link-arg=/PDBALTPATH:pegasus.pdb") + $baseFlags.ToArray()
 $launcherFlags = @("-C link-arg=/PDBALTPATH:pegasus-launcher.pdb") + $baseFlags.ToArray()
+$trainerFlags = @("-C link-arg=/PDBALTPATH:pegasus_trainer.pdb") + $baseFlags.ToArray()
 
-$pegasusArgs = New-Object System.Collections.Generic.List[string]
-$pegasusArgs.Add("build")
-if ($Offline) {
-    $pegasusArgs.Add("--offline")
+function New-CargoBuildArgs([string]$pkg) {
+    $argsList = New-Object System.Collections.Generic.List[string]
+    $argsList.Add("build")
+    if ($Offline) {
+        $argsList.Add("--offline")
+    }
+    $argsList.Add("--release")
+    $argsList.Add("-p")
+    $argsList.Add($pkg)
+    return $argsList
 }
-$pegasusArgs.Add("--release")
-$pegasusArgs.Add("-p")
-$pegasusArgs.Add("pegasus")
 
-$launcherArgs = New-Object System.Collections.Generic.List[string]
-$launcherArgs.Add("build")
-if ($Offline) {
-    $launcherArgs.Add("--offline")
-}
-$launcherArgs.Add("--release")
-$launcherArgs.Add("-p")
-$launcherArgs.Add("pegasus-launcher")
+$pegasusArgs = New-CargoBuildArgs "pegasus"
+$launcherArgs = New-CargoBuildArgs "pegasus-launcher"
+$trainerArgs = New-CargoBuildArgs "pegasus-trainer"
 
 Write-Host "[pegasus-build] mode=$(if ($Native) { 'native' } else { 'portable-x86_64' })"
 Write-Host "[pegasus-build] out=$OutDir"
@@ -149,6 +149,12 @@ try {
     & cargo @launcherArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build -p pegasus-launcher failed with exit code $LASTEXITCODE"
+    }
+
+    $env:RUSTFLAGS = ($trainerFlags -join " ")
+    & cargo @trainerArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build -p pegasus-trainer failed with exit code $LASTEXITCODE"
     }
 
     if ($Test) {
@@ -172,6 +178,11 @@ try {
         throw "Missing compiled binary: $srcLauncher"
     }
 
+    $srcTrainer = Join-Path $repoRoot "target\release\pegasus_trainer.dll"
+    if (-not (Test-Path -LiteralPath $srcTrainer -PathType Leaf)) {
+        throw "Missing compiled binary: $srcTrainer"
+    }
+
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $dstExe = Join-Path $OutDir "pegasus.exe"
     Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force
@@ -179,6 +190,19 @@ try {
     New-Item -ItemType Directory -Force -Path $portableRoot | Out-Null
     $dstLauncher = Join-Path $portableRoot "pegasus-launcher.exe"
     Copy-Item -LiteralPath $srcLauncher -Destination $dstLauncher -Force
+
+    $modsDir = Join-Path $portableRoot "mods"
+    New-Item -ItemType Directory -Force -Path $modsDir | Out-Null
+    $dstTrainer = Join-Path $modsDir "pegasus_trainer.dll"
+    Copy-Item -LiteralPath $srcTrainer -Destination $dstTrainer -Force
+
+    $srcRecipes = Join-Path $repoRoot "assets\prepare.recipes"
+    $dstRecipes = Join-Path $OutDir "prepare.recipes"
+    $recipesStaged = $false
+    if (Test-Path -LiteralPath $srcRecipes -PathType Leaf) {
+        Copy-Item -LiteralPath $srcRecipes -Destination $dstRecipes -Force
+        $recipesStaged = $true
+    }
 
     $srcShaders = Join-Path $repoRoot "target\shader-replace"
     if (-not (Test-Path -LiteralPath $srcShaders -PathType Container)) {
@@ -196,6 +220,10 @@ try {
     Write-Host "[pegasus-build] VersionInfo: $($vi.ProductName) $($vi.FileVersion) ($($vi.OriginalFilename))"
     Write-Host "[pegasus-build] Staged: $dstLauncher ($((Get-Item -LiteralPath $dstLauncher).Length) bytes)"
     Write-Host "[pegasus-build] Launcher VersionInfo: $($viLauncher.ProductName) $($viLauncher.FileVersion) ($($viLauncher.OriginalFilename))"
+    Write-Host "[pegasus-build] Staged: $dstTrainer ($((Get-Item -LiteralPath $dstTrainer).Length) bytes)"
+    if ($recipesStaged) {
+        Write-Host "[pegasus-build] Staged: $dstRecipes ($((Get-Item -LiteralPath $dstRecipes).Length) bytes)"
+    }
     Write-Host "[pegasus-build] Replacement shaders: $dxilCount .dxil"
 } finally {
     Pop-Location

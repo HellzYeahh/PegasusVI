@@ -1,0 +1,789 @@
+//! The backbuffer compositor owns opacity. Paint opaque RGB and blend only
+//! decorative motion within the panel, keeping the hit regions stationary.
+use super::super::{
+    draw::{self, lerp_rgb as mix},
+    font::{
+        self,
+        FontRole::{self, *},
+    },
+};
+use super::*;
+use motion::Frame;
+
+#[path = "crest.rs"]
+mod crest;
+
+const LAUNCHER_ICON: &[u8] = include_bytes!("../../../../../assets/pegasus.ico");
+
+type Ink = [u8; 3];
+const SECONDARY: Ink = [183, 193, 208];
+const DIVIDER: Ink = [34, 39, 48];
+
+fn px(n: i32, s: f32) -> i32 {
+    (n as f32 * s).round() as i32
+}
+
+fn physical(r: Rect, s: f32) -> Rect {
+    let x = px(r.x, s);
+    let y = px(r.y, s);
+    Rect::new(
+        x,
+        y,
+        (px(r.right(), s) - x).max(1),
+        (px(r.bottom(), s) - y).max(1),
+    )
+}
+
+struct Canvas {
+    pic: Bitmap,
+    s: f32,
+}
+
+impl Canvas {
+    fn fill(&mut self, r: Rect, radius: f32, color: Ink) {
+        let p = &mut self.pic;
+        draw::fill_rounded_rect(
+            &mut p.texels,
+            p.width,
+            p.height,
+            physical(r, self.s),
+            radius * self.s,
+            color,
+            1.,
+        );
+    }
+    fn edge(&mut self, r: Rect, color: Ink) {
+        let p = &mut self.pic;
+        draw::stroke_rounded_rect(
+            &mut p.texels,
+            p.width,
+            p.height,
+            physical(r, self.s),
+            5. * self.s,
+            self.s.max(1.),
+            color,
+            1.,
+        );
+    }
+    fn centered_icon(&self, r: Rect) -> (f32, f32) {
+        let r = physical(r, self.s);
+        ((r.x * 2 + r.w) as f32 * 0.5, (r.y * 2 + r.h) as f32 * 0.5)
+    }
+    fn text(&mut self, r: Rect, role: FontRole, size: i32, text: &str, color: Ink, center: bool) {
+        let r = physical(r, self.s);
+        let mut size = px(size, self.s).max(9) as u32;
+        let min = (size * 4 / 5).max(9);
+        while size > min && font::measure_text(role, size, text).0 > r.w as u32 {
+            size -= 1;
+        }
+        let (w, h) = font::measure_text(role, size, text);
+        let x = r.x
+            + if center {
+                ((r.w - w as i32) / 2).max(0)
+            } else {
+                0
+            };
+        let p = &mut self.pic;
+        font::draw_text(
+            &mut p.texels,
+            p.width,
+            p.height,
+            x,
+            r.y + (r.h - h as i32) / 2,
+            r.w as u32,
+            role,
+            size,
+            text,
+            color,
+        );
+    }
+
+    // Keep the preferred type size wherever possible. Two lines handle long
+    // translated labels, explicit profile names and queued values.
+    fn label(&mut self, r: Rect, role: FontRole, size: i32, text: &str, color: Ink, center: bool) {
+        let r = physical(r, self.s);
+        let mut size = px(size, self.s).max(10) as u32;
+        let min = (size * 3 / 4).max(9);
+        let (lines, h) = loop {
+            let (width, height) = font::measure_text(role, size, text);
+            if width <= r.w as u32 {
+                break (vec![text.to_owned()], height as i32);
+            }
+            let lines = font::wrap_text(role, size, text, r.w as u32);
+            if (lines.len() <= 2 && height * 2 <= r.h as u32) || size <= min {
+                break (lines, height as i32);
+            }
+            size -= 1;
+        };
+        let mut y = r.y + (r.h - h * lines.len().min(2) as i32) / 2;
+        let p = &mut self.pic;
+        for line in lines.iter().take(2) {
+            let x = if center {
+                r.x + (r.w - font::measure_text(role, size, line).0 as i32) / 2
+            } else {
+                r.x
+            };
+            font::draw_text(
+                &mut p.texels,
+                p.width,
+                p.height,
+                x,
+                y,
+                r.w as u32,
+                role,
+                size,
+                line,
+                color,
+            );
+            y += h;
+        }
+    }
+
+    fn header(&mut self, v: &MenuView, layout: &MenuLayout) {
+        let header = layout.header;
+        self.fill(header, 0., SURFACE_ELEVATED);
+        let s = self.s;
+        let p = &mut self.pic;
+        draw::fill_gradient_bar(
+            &mut p.texels,
+            p.width,
+            p.height,
+            physical(Rect::new(0, 0, LOGICAL_W, 3), s),
+            ACCENT_GOLD_DARK,
+            ACCENT_GOLD_LIGHT,
+            ACCENT_GOLD_DARK,
+        );
+        crest::draw(
+            LAUNCHER_ICON,
+            px(17, s),
+            px(18, s),
+            px(48, s),
+            |x, y, rgb, alpha| {
+                let i = y as usize * p.width as usize + x as usize;
+                draw::blend_pixel(&mut p.texels[i], rgb, alpha);
+            },
+        );
+        let title = &v.title;
+        self.text(
+            Rect::new(78, 10, 265, 38),
+            UiBold,
+            30,
+            title,
+            TEXT_PRIMARY,
+            false,
+        );
+        let sub = v.subtitle.replace(title, "");
+        self.text(
+            Rect::new(79, 47, 272, 24),
+            UiSemibold,
+            17,
+            sub.trim_matches([' ', '-']),
+            ACCENT_GOLD,
+            false,
+        );
+        self.text(
+            Rect::new(352, 23, 102, 38),
+            MonoRegular,
+            15,
+            &v.version_badge,
+            SECONDARY,
+            true,
+        );
+        let close = layout.header_close;
+        if v.close_hovered {
+            self.fill(close, 5., SURFACE_HOVER);
+        }
+        let (x, y) = self.centered_icon(close);
+        let p = &mut self.pic;
+        draw::draw_close_x(
+            &mut p.texels,
+            p.width,
+            p.height,
+            x,
+            y,
+            17. * s,
+            if v.close_hovered {
+                ACCENT_GOLD
+            } else {
+                SECONDARY
+            },
+        );
+        self.fill(
+            Rect::new(0, header.bottom() - 1, LOGICAL_W, 1),
+            0.,
+            BORDER_SUBTLE,
+        );
+    }
+
+    fn tabs(&mut self, v: &MenuView, layout: &MenuLayout, frame: Frame) {
+        for (i, (&r, tab)) in layout.tabs.iter().zip(&v.tabs).enumerate() {
+            let active = v.active_tab == i;
+            let hover = v.hovered_tab == Some(i);
+            let (bg, fg) = if active {
+                (GOLD_WASH, ACCENT_GOLD_LIGHT)
+            } else if hover {
+                (SURFACE_HOVER, TEXT_PRIMARY)
+            } else {
+                (SURFACE_ELEVATED, SECONDARY)
+            };
+            self.fill(r, 4., bg);
+            if active {
+                let width = (r.w as f32 * (0.24 + 0.76 * frame.page)).round() as i32;
+                let x = if frame.slide < 0 {
+                    r.right() - width
+                } else {
+                    r.x
+                };
+                self.fill(Rect::new(x, r.bottom() - 3, width, 3), 0., ACCENT_GOLD);
+            }
+            self.text(
+                Rect::new(r.x + 4, r.y - 1, r.w - 8, r.h),
+                UiSemibold,
+                18,
+                tab,
+                fg,
+                true,
+            );
+        }
+        let first = v
+            .scroll_offset
+            .min(v.total_rows.saturating_sub(VISIBLE_ROWS));
+        let last = (first + layout.row_rects.len()).min(v.total_rows);
+        let range = format!("{}–{} / {}", (first + 1).min(last), last, v.total_rows);
+        self.text(tab_cell(5), MonoRegular, 15, &range, SECONDARY, true);
+    }
+
+    fn row(&mut self, slot: usize, row: &MenuRowView, layout: &MenuLayout, frame: Frame) {
+        let r = layout.row_rects[slot];
+        let c = layout.control_rects[slot];
+        let feedback = if frame.row_slot == Some(slot) {
+            frame.row
+        } else {
+            1.
+        };
+        let active = row.focused || row.hovered;
+        let base = if row.focused {
+            ROW_FOCUSED_BG
+        } else {
+            ROW_HOVER_BG
+        };
+        if active {
+            self.fill(r, 4., mix(CARD_BG, base, 0.6 + 0.4 * feedback));
+            if row.focused {
+                self.fill(Rect::new(r.x, r.y + 7, 4, r.h - 14), 1., ACCENT_GOLD);
+            }
+        }
+        self.fill(
+            Rect::new(26, r.bottom() - 1, c.right() - 26, 1),
+            0.,
+            DIVIDER,
+        );
+        let x = r.x + 16 + frame.slide;
+        let label = Rect::new(x, r.y + 4, c.x - x - 10, 39);
+        let ink = if active {
+            ACCENT_GOLD_LIGHT
+        } else {
+            TEXT_PRIMARY
+        };
+        self.label(
+            label,
+            UiSemibold,
+            18,
+            &row.label,
+            mix(TEXT_MUTED, ink, 0.42 + frame.page * 0.58),
+            false,
+        );
+        let badge = match row.badge {
+            BadgeKind::Live => BADGE_LIVE_FG,
+            BadgeKind::Restart => BADGE_RESTART_FG,
+            BadgeKind::Bind => BADGE_BIND_FG,
+        };
+        self.fill(Rect::new(x + 1, r.y + 48, 6, 6), 3., badge);
+        self.text(
+            Rect::new(x + 15, r.y + 41, label.w - 15, 20),
+            UiSemibold,
+            13,
+            &row.badge_text,
+            mix(SECONDARY, badge, 0.55),
+            false,
+        );
+        let edge = if active {
+            ACCENT_GOLD_DARK
+        } else {
+            BORDER_SUBTLE
+        };
+        let color = mix(ACCENT_GOLD, TEXT_PRIMARY, feedback);
+        match &row.control {
+            ControlKind::Dropdown { value, open } => {
+                self.fill(c, 5., if active { CARD_BG } else { SURFACE_ELEVATED });
+                self.edge(c, if *open { ACCENT_GOLD } else { edge });
+                self.label(
+                    Rect::new(c.x + 12, c.y + 1, c.w - 46, c.h - 2),
+                    UiSemibold,
+                    16,
+                    value,
+                    color,
+                    false,
+                );
+                let (x, y) = self.centered_icon(Rect::new(c.right() - 36, c.y, 36, c.h));
+                let p = &mut self.pic;
+                draw::draw_chevron(
+                    &mut p.texels,
+                    p.width,
+                    p.height,
+                    x,
+                    y,
+                    12. * self.s,
+                    *open,
+                    if active { ACCENT_GOLD } else { SECONDARY },
+                );
+            }
+            ControlKind::Toggle { on, label } => {
+                self.text(
+                    Rect::new(c.right() - 164, c.y, 106, c.h),
+                    UiSemibold,
+                    17,
+                    label,
+                    if *on { ACCENT_GOLD } else { SECONDARY },
+                    true,
+                );
+                let pill = Rect::new(c.right() - 54, c.y + 9, 50, 26);
+                self.fill(pill, 13., if *on { TOGGLE_ON_BG } else { TOGGLE_OFF_BG });
+                let inset = ((1. - feedback) * 6.).round() as i32;
+                let x = if *on {
+                    pill.right() - 22 - inset
+                } else {
+                    pill.x + 4 + inset
+                };
+                self.fill(
+                    Rect::new(x, pill.y + 4, 18, 18),
+                    9.,
+                    if *on { TOGGLE_KNOB_ON } else { TOGGLE_KNOB_OFF },
+                );
+            }
+            ControlKind::Keybind {
+                value,
+                capturing,
+                unbound,
+            } => {
+                self.fill(
+                    c,
+                    5.,
+                    if *capturing {
+                        GOLD_WASH
+                    } else {
+                        SURFACE_ELEVATED
+                    },
+                );
+                self.edge(c, if *capturing { ACCENT_GOLD } else { edge });
+                let fg = if *capturing {
+                    ACCENT_GOLD_LIGHT
+                } else if *unbound {
+                    SECONDARY
+                } else {
+                    color
+                };
+                self.label(
+                    Rect::new(c.x + 8, c.y + 1, c.w - 16, c.h - 2),
+                    UiSemibold,
+                    17,
+                    value,
+                    fg,
+                    true,
+                );
+            }
+        }
+    }
+
+    fn popup(&mut self, dd: &DropdownPopupView, layout: &MenuLayout, frame: Frame) {
+        let Some(r) = layout.dropdown_box else { return };
+        let s = self.s;
+        let p = &mut self.pic;
+        draw::draw_drop_shadow(
+            &mut p.texels,
+            p.width,
+            p.height,
+            physical(r, s),
+            5. * s,
+            14. * s,
+            px(4, s),
+            0.7,
+        );
+        self.fill(r, 5., mix(SURFACE_HOVER, POPUP_BG, frame.popup));
+        self.edge(r, mix(ACCENT_GOLD, ACCENT_GOLD_DARK, frame.popup));
+        for &(idx, cell) in &layout.dropdown_items {
+            let highlight = dd.highlighted_index == idx;
+            let selected = dd.selected_index == idx;
+            if highlight {
+                self.fill(
+                    cell,
+                    3.,
+                    mix(ACCENT_GOLD_DARK, POPUP_HOVER_BG, 0.6 + 0.4 * frame.choice),
+                );
+                let h = (cell.h as f32 * (0.3 + 0.7 * frame.choice * frame.popup)) as i32;
+                self.fill(
+                    Rect::new(cell.x, cell.y + (cell.h - h) / 2, 3, h),
+                    0.,
+                    ACCENT_GOLD,
+                );
+            }
+            if selected {
+                let (x, y) = self.centered_icon(Rect::new(cell.x, cell.y, 34, cell.h));
+                let p = &mut self.pic;
+                draw::draw_checkmark(&mut p.texels, p.width, p.height, x, y, 13. * s, ACCENT_GOLD);
+            }
+            let fg = if highlight || selected {
+                ACCENT_GOLD_LIGHT
+            } else {
+                TEXT_PRIMARY
+            };
+            let dx = ((1. - frame.popup) * 6.).round() as i32;
+            self.label(
+                Rect::new(cell.x + 36 + dx, cell.y + 1, cell.w - 44 - dx, cell.h - 2),
+                UiSemibold,
+                17,
+                &dd.items[idx],
+                mix(TEXT_MUTED, fg, 0.45 + frame.popup * 0.55),
+                false,
+            );
+        }
+        if let Some(track) = layout.dropdown_scrollbar {
+            let max = dd.items.len() - MAX_DROPDOWN_VISIBLE;
+            let h = ((track.h as usize * MAX_DROPDOWN_VISIBLE / dd.items.len()) as i32).max(22);
+            let y = track.y + ((track.h - h) as usize * dd.scroll_offset.min(max) / max) as i32;
+            self.fill(track, 3., BORDER_SUBTLE);
+            self.fill(Rect::new(track.x, y, track.w, h), 3., ACCENT_GOLD);
+        }
+    }
+}
+
+/// Fit information comes from the same wrapped lines the renderer uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FooterFit {
+    pub description_lines: usize,
+    pub description_fits: bool,
+    pub effect_fits: bool,
+    pub status_fits: bool,
+    pub one_line: bool,
+    pub hint_fits: bool,
+}
+
+impl FooterFit {
+    pub fn whole(&self) -> bool {
+        self.description_fits && self.effect_fits && self.status_fits && self.hint_fits
+    }
+}
+
+struct Paragraph {
+    lines: Vec<String>,
+    role: FontRole,
+    size: u32,
+    ink: Ink,
+    advance: i32,
+}
+
+impl Paragraph {
+    fn new(text: &str, role: FontRole, size: u32, room: u32, ink: Ink) -> Self {
+        let lines = font::wrap_text(role, size, text, room);
+        Self::from_lines(lines, role, size, ink)
+    }
+
+    fn hints(text: &str, size: u32, room: u32) -> Self {
+        // Catalogs separate complete shortcuts with three spaces. Break
+        // between shortcuts and keep the two lines visually balanced.
+        let groups: Vec<_> = text
+            .split("   ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let joined = groups.join(" · ");
+        let width = |s: &str| font::measure_text(UiRegular, size, s).0;
+        if width(&joined) > room {
+            let best = (1..groups.len())
+                .map(|i| {
+                    let a = groups[..i].join(" · ");
+                    let b = groups[i..].join(" · ");
+                    (width(&a).max(width(&b)), a, b)
+                })
+                .min_by_key(|p| p.0);
+            if let Some((max, a, b)) = best
+                && max <= room
+            {
+                return Self::from_lines(vec![a, b], UiRegular, size, SECONDARY);
+            }
+        }
+        Self::new(&joined, UiRegular, size, room, SECONDARY)
+    }
+
+    fn from_lines(lines: Vec<String>, role: FontRole, size: u32, ink: Ink) -> Self {
+        let advance = lines
+            .iter()
+            .map(|line| font::measure_text(role, size, line).1 as i32 + 1)
+            .max()
+            .unwrap_or(0);
+        Self {
+            lines,
+            role,
+            size,
+            ink,
+            advance,
+        }
+    }
+    fn height(&self) -> i32 {
+        self.advance * self.lines.len() as i32
+    }
+    fn paint(&self, pic: &mut Bitmap, area: Rect, mut y: i32) {
+        for line in &self.lines {
+            if y + self.advance > area.bottom() {
+                break;
+            }
+            font::draw_text(
+                &mut pic.texels,
+                pic.width,
+                pic.height,
+                area.x,
+                y,
+                area.w as u32,
+                self.role,
+                self.size,
+                line,
+                self.ink,
+            );
+            y += self.advance;
+        }
+    }
+}
+
+struct Footer {
+    area: Rect,
+    description: Paragraph,
+    effect: Paragraph,
+    status: Paragraph,
+    hint: Paragraph,
+    gap: i32,
+    fit: FooterFit,
+}
+
+fn footer(v: &MenuView, layout: &MenuLayout, s: f32) -> Footer {
+    let top = layout.footer.y + 14;
+    let area = physical(
+        Rect::new(24, top, LOGICAL_W - 48, layout.reset_btn.y - top - 14),
+        s,
+    );
+    let room = area.w as u32;
+    let gap = px(9, s);
+    let status = v.footer_status.as_deref().unwrap_or_default();
+    for size in (12..=17).rev() {
+        let detail = px(size - 1, s).max(9) as u32;
+        let desc = Paragraph::new(
+            &v.footer_description,
+            UiRegular,
+            px(size, s).max(9) as u32,
+            room,
+            TEXT_PRIMARY,
+        );
+        let hint = Paragraph::hints(&v.footer_hint, px(size - 2, s).max(9) as u32, room);
+        let effect_ink = if v.footer_effect_is_live {
+            BADGE_LIVE_FG
+        } else {
+            ACCENT_GOLD
+        };
+        let status_ink = if v.footer_status_amber {
+            BADGE_RESTART_FG
+        } else {
+            SECONDARY
+        };
+        let (first, second, fg1, fg2) = if v.footer_status_amber {
+            (status, v.footer_effect.as_str(), status_ink, effect_ink)
+        } else {
+            (v.footer_effect.as_str(), status, effect_ink, status_ink)
+        };
+        let pair = format!("{first} · {second}");
+        let together = !first.is_empty()
+            && !second.is_empty()
+            && font::measure_text(UiSemibold, detail, &pair).0 <= room;
+        let a = Paragraph::new(
+            if together { &pair } else { first },
+            UiSemibold,
+            detail,
+            room,
+            fg1,
+        );
+        let b = Paragraph::new(
+            if together { "" } else { second },
+            UiSemibold,
+            detail,
+            room,
+            fg2,
+        );
+        let available = area.h - hint.height() - gap * 2;
+        let end = desc.height() + a.height();
+        let fit = FooterFit {
+            description_lines: desc.lines.len(),
+            description_fits: desc.height() <= available,
+            effect_fits: end + if v.footer_status_amber { b.height() } else { 0 } <= available,
+            status_fits: end + if v.footer_status_amber { 0 } else { b.height() } <= available,
+            one_line: status.is_empty() || together,
+            hint_fits: hint.height() <= area.h,
+        };
+        if fit.whole() || size == 12 {
+            return Footer {
+                area,
+                description: desc,
+                effect: a,
+                status: b,
+                hint,
+                gap,
+                fit,
+            };
+        }
+    }
+    unreachable!()
+}
+
+pub fn footer_fit(view: &MenuView, scale: f32) -> FooterFit {
+    footer(view, &compute_layout(view), scale.clamp(0.1, 4.)).fit
+}
+
+impl Canvas {
+    fn footer(&mut self, v: &MenuView, l: &MenuLayout) {
+        self.fill(l.footer, 0., SURFACE_ELEVATED);
+        self.fill(Rect::new(0, l.footer.y, LOGICAL_W, 1), 0., BORDER_SUBTLE);
+        let f = footer(v, l, self.s);
+        let mut a = f.area;
+        let hint_y = a.bottom() - f.hint.height();
+        f.hint.paint(&mut self.pic, a, hint_y);
+        a.h -= f.hint.height() + f.gap;
+        f.description.paint(&mut self.pic, a, a.y);
+        let y = a.y + f.description.height() + f.gap;
+        f.effect.paint(&mut self.pic, a, y);
+        f.status.paint(&mut self.pic, a, y + f.effect.height());
+        for (r, label, hover, queued) in [
+            (l.reset_btn, &v.reset_label, v.reset_hovered, false),
+            (
+                l.restart_btn,
+                &v.restart_label,
+                v.restart_hovered,
+                v.restart_needed,
+            ),
+            (
+                l.footer_close_btn,
+                &v.close_label,
+                v.footer_close_hovered,
+                false,
+            ),
+        ] {
+            let bg = if queued {
+                if hover {
+                    ACCENT_GOLD_LIGHT
+                } else {
+                    ACCENT_GOLD
+                }
+            } else if hover {
+                SURFACE_HOVER
+            } else {
+                CARD_BG
+            };
+            self.fill(r, 5., bg);
+            self.edge(
+                r,
+                if queued || hover {
+                    ACCENT_GOLD
+                } else {
+                    BORDER_SUBTLE
+                },
+            );
+            self.label(
+                Rect::new(r.x + 6, r.y + 1, r.w - 12, r.h - 2),
+                UiSemibold,
+                16,
+                label,
+                if queued {
+                    CARD_BG
+                } else if hover {
+                    ACCENT_GOLD_LIGHT
+                } else {
+                    TEXT_PRIMARY
+                },
+                true,
+            );
+        }
+    }
+}
+
+pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Bitmap {
+    render(view, scale, Frame::STILL)
+}
+
+pub(super) fn render(view: &MenuView, scale: f32, frame: Frame) -> Bitmap {
+    let s = scale.clamp(0.1, 4.);
+    let width = px(LOGICAL_W, s) as u32;
+    let height = px(LOGICAL_H, s) as u32;
+    let pic = Bitmap {
+        width,
+        height,
+        texels: vec![CARD_BG; (width * height) as usize],
+    };
+    let mut canvas = Canvas { pic, s };
+    let l = compute_layout(view);
+    canvas.header(view, &l);
+    canvas.tabs(view, &l, frame);
+    for (i, row) in view.rows.iter().take(VISIBLE_ROWS).enumerate() {
+        canvas.row(i, row, &l, frame);
+    }
+    if let (Some(track), Some(thumb)) = (l.scrollbar_track, l.scrollbar_thumb) {
+        canvas.fill(
+            Rect::new(track.x + 3, track.y, 2, track.h),
+            1.,
+            BORDER_SUBTLE,
+        );
+        canvas.fill(
+            Rect::new(thumb.x + 2, thumb.y, 4, thumb.h),
+            2.,
+            ACCENT_GOLD_DARK,
+        );
+    }
+    canvas.footer(view, &l);
+    if let Some(dd) = &view.dropdown {
+        canvas.popup(dd, &l, frame);
+    }
+    canvas.fill(Rect::new(LOGICAL_W - 1, 0, 1, LOGICAL_H), 0., BORDER_SUBTLE);
+    canvas.pic
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_uses_the_launcher_crest_upright_with_its_translucent_gold_rim() {
+        let menu = raster_menu(&MenuView::default(), 1.);
+        let at = |x: usize, y: usize| menu.texels[(18 + y) * menu.width as usize + 17 + x];
+        // Asymmetric landmarks in the launcher's 48 px frame catch row and channel swaps.
+        assert_eq!(at(14, 34), [212, 165, 109]);
+        assert_eq!(at(34, 14), [109, 100, 94]);
+        assert_eq!(at(24, 0), mix(SURFACE_ELEVATED, [197, 139, 69], 22. / 255.));
+        assert_eq!(at(0, 0), SURFACE_ELEVATED);
+        assert_eq!(at(47, 47), SURFACE_ELEVATED);
+    }
+
+    #[test]
+    fn native_and_fractional_crests_preserve_alpha_and_bounds() {
+        for size in [32, 40, 42, 48, 53, 60, 64, 71, 96, 107] {
+            let mut rim = false;
+            let mut gold = 0;
+            crest::draw(LAUNCHER_ICON, 17, 18, size, |x, y, [r, g, b], alpha| {
+                assert!((17..17 + size).contains(&x) && (18..18 + size).contains(&y));
+                assert!((0.0..=1.0).contains(&alpha));
+                rim |= alpha > 0. && alpha < 1.;
+                if r > 160 && r > g && g > b && alpha > 0.95 {
+                    gold += 1;
+                }
+            });
+            assert!(rim && gold > size, "missing gold or alpha at {size}px");
+        }
+        crest::draw(&LAUNCHER_ICON[..100], 0, 0, 48, |_, _, _, _| {
+            panic!("truncated directory")
+        });
+    }
+}

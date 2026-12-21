@@ -912,10 +912,13 @@ impl Host {
                         self.order(crate::queues::MAIN, compute, crate::queues::WHY_SHARED);
                     }
                     // The F2 HUD is part of the composed image. Only bypass for
-                    // interactive menus, readbacks or unmatched scene geometry.
+                    // interactive menus (F1 Settings / F5 Trainer), readbacks or unmatched scene geometry.
                     let bypass = if read_now {
                         Some(xess::Bypass::Readback)
-                    } else if panel_shown && crate::overlay::live_menu_rect().is_some() {
+                    } else if panel_shown
+                        && (crate::overlay::live_menu_rect().is_some()
+                            || crate::overlay::mod_overlay_rect().is_some())
+                    {
                         Some(xess::Bypass::Menu)
                     } else if first_size != (width, height) || viewport.is_some() {
                         Some(xess::Bypass::Geometry)

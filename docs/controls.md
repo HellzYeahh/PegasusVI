@@ -4,9 +4,12 @@
 
 | Input | Action |
 |---|---|
-| **`F1`** | Toggle **PegasusVI Settings Menu** (releases & displays mouse cursor automatically) |
+| **`F1`** | Toggle **PegasusVI Settings Menu** (frosted translucent left panel; releases & displays mouse cursor automatically) |
 | **`F2`** | Toggle **Performance HUD** |
 | **`Shift + F2`** | Cycle Performance HUD style (`Simple` → `Medium` → `Extended`) |
+| **`F3`** / **`Y`** *(in `F1` Menu)* | **Save & Restart** — flush `settings.ini` and cleanly relaunch with updated startup settings |
+| **`F5`** | Toggle the built-in **Cheat & Director Menu** (`mods\pegasus_trainer.dll`; toggleable ON/OFF in Launcher → **Mods & Saves**) |
+| **`F6`** / **`F8`** *(in-game)* | Toggle Mouse Y-invert / cycle Vehicle Camera Auto-Center (`Auto 1.5s` → `Off` → `On`) |
 | **`F10`** | Capture **1-Key Black-Box Forensic Snapshot** (`captures/diag_<timestamp>_f<frame>/`: native lossless PNG, 1-frame GPU pass X-Ray, intermediate render targets, telemetry state, frametime history & log tail) |
 | **`Alt + Enter`** | Toggle borderless fullscreen / windowed mode |
 | **`View + Menu`** *(Gamepad)* | Toggle **PegasusVI Settings Menu** (`LB + RB + View` also supported) |

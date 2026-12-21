@@ -139,10 +139,28 @@ fn is_title_provided_dll(host_policy: &HostPolicy, dll_name: &str) -> bool {
     !host_policy.allows(dll_name) && !hle_serves
 }
 
+/// Resolves the unified runtime crash log path (`<runtime_root>\logs\crashes.log`) from `data_dir`.
+fn resolve_runtime_crash_log(data_dir: &Path) -> PathBuf {
+    if data_dir
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("data"))
+        && let Some(root) = data_dir.parent()
+    {
+        return root.join("logs").join("crashes.log");
+    }
+    data_dir.join("logs").join("crashes.log")
+}
+
 /// Prepares, maps, binds, hooks, and optionally executes a title PE executable.
 pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     pegasus_hle::modules::lifecycle::wait_for_previous();
     let config = pegasus_core::Config::load()?;
+    // Arm VEH/UEF + `logs\crashes.log` as early as possible so early native DLL, D3D12,
+    // or upscaler crashes are captured before title execution begins.
+    if opts.execute {
+        pegasus_loader::log_crashes_to(resolve_runtime_crash_log(&config.data_dir));
+        pegasus_loader::report_crashes();
+    }
     let _cache_access = crate::prepare::run_access(&config)?;
     let raw_image = std::fs::read(opts.exe)
         .with_context(|| format!("reading title image {}", opts.exe.display()))?;
@@ -295,7 +313,7 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     )?;
 
     pegasus_loader::report_crashes();
-    pegasus_loader::log_crashes_to(temp_dir.with_file_name("crashes.log"));
+    pegasus_loader::also_log_crashes_to(temp_dir.with_file_name("crashes.log"));
     hle_kernel::log_crt_aborts();
     pegasus_hle::runtime::use_console_timers();
     hle_d3d12x::stacks_at_stall(pegasus_loader::dump_stacks);
@@ -339,6 +357,8 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     let _upscalers = UpscalerGuard;
 
     hook_upscaler_stack(&build_hash, &mapped, title_img)?;
+    // Re-assert our unhandled exception filter after loading third-party upscaler/driver DLLs.
+    pegasus_loader::report_crashes();
     title_hooks::view_pool_free(&build_hash, title_img);
     title_hooks::stream_band_choice(&build_hash, title_img);
     title_hooks::settings(&build_hash, title_img)?;
@@ -387,6 +407,12 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {exit_code}");
+    if exit_code != 0 {
+        pegasus_loader::log_crash(&format!(
+            "pegasus: title main thread exited with non-zero code {exit_code:#010x} ({exit_code})"
+        ));
+        anyhow::bail!("title exited with non-zero code {exit_code:#010x} ({exit_code})");
+    }
     Ok(())
 }
 
@@ -750,5 +776,19 @@ mod run_unit_tests {
         let xbox_pad =
             choose_initial_prompt_style(PromptPreference::Auto, ControlsMode::Pad, || false);
         assert_eq!(xbox_pad, None);
+    }
+
+    #[test]
+    fn runtime_crash_log_resolves_to_sibling_logs_folder_from_data_dir() {
+        let rt_data = std::path::Path::new(r"D:\MockRoot\pegasus\data");
+        assert_eq!(
+            super::resolve_runtime_crash_log(rt_data),
+            std::path::PathBuf::from(r"D:\MockRoot\pegasus\logs\crashes.log")
+        );
+        let custom = std::path::Path::new(r"C:\CustomRoot\state");
+        assert_eq!(
+            super::resolve_runtime_crash_log(custom),
+            std::path::PathBuf::from(r"C:\CustomRoot\state\logs\crashes.log")
+        );
     }
 }

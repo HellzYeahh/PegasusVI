@@ -47,9 +47,9 @@ use crate::resident::Pressure;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
-/// Precompiled SM 6.6 `[WaveSize(32)]` OMM baker for 1M portable descriptor heaps (`1_000_000`).
+/// Precompiled wave-size-agnostic SM 6.6 OMM baker for 1M portable descriptor heaps (`1_000_000`).
 pub(super) const OMM_BAKE_1M_DXIL: &[u8] = include_bytes!("omm_bake_1m_cs66.dxil");
-/// Precompiled SM 6.6 `[WaveSize(32)]` OMM baker for 2M uncapped descriptor heaps (`2_097_152`).
+/// Precompiled wave-size-agnostic SM 6.6 OMM baker for 2M uncapped descriptor heaps (`2_097_152`).
 pub(super) const OMM_BAKE_2M_DXIL: &[u8] = include_bytes!("omm_bake_2m_cs66.dxil");
 
 /// Special surface mask in `grcRtHitRecord::flags0` (`+0x00`): glass, water, decals, emissive.
@@ -1793,14 +1793,16 @@ impl OmmBaker {
         }
         let blob = blob?;
         // SAFETY: serialized blob pointer/length are valid for `CreateRootSignature`.
-        let signature: ID3D12RootSignature = unsafe {
-            let bytes = std::slice::from_raw_parts(
-                blob.GetBufferPointer().cast::<u8>(),
-                blob.GetBufferSize(),
-            );
-            device.CreateRootSignature(0, bytes)
-        }
-        .ok()?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        };
+        let signature: ID3D12RootSignature =
+            crate::pipeline::seh_guard::create_root_signature_guarded(
+                "CreateRootSignature(omm_bake)",
+                seh_on,
+                || unsafe { device.CreateRootSignature(0, bytes) },
+            )
+            .ok()?;
 
         let make_pso = |bytecode: &[u8], label: &str| -> Option<ID3D12PipelineState> {
             let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {

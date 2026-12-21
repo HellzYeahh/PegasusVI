@@ -42,9 +42,29 @@ enum Span {
 }
 
 static SPANS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Monotonic cumulative GPU idle microseconds for lock-free per-frame Chronos sampling
+/// (never reset by [`say_card_clock`]).
+static TOTAL_IDLE_US: AtomicU64 = AtomicU64::new(0);
+/// Monotonic count of GPU queue sends observed by [`CardClock`].
+static TOTAL_SIGNALS: AtomicU64 = AtomicU64::new(0);
 
 fn add_span(slot: usize, us: u64) {
     SPANS[slot].fetch_add(us, Ordering::Relaxed);
+    if slot == Span::Idle as usize {
+        TOTAL_IDLE_US.fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+/// Non-destructive monotonic total microseconds neither host queue had work queued.
+#[inline]
+pub(super) fn total_idle_us() -> u64 {
+    TOTAL_IDLE_US.load(Ordering::Relaxed)
+}
+
+/// Whether `CardClock` has observed at least one GPU submission in this process.
+#[inline]
+pub(super) fn has_observed_gpu_work() -> bool {
+    TOTAL_SIGNALS.load(Ordering::Relaxed) > 0
 }
 
 /// Adds the time from `start` until now to `span`.
@@ -230,6 +250,7 @@ impl CardClock {
         let mut ledger = self.ledger();
         let lane = &mut ledger.lanes[queue];
         lane.signals += 1;
+        TOTAL_SIGNALS.fetch_add(1, Ordering::Relaxed);
         signal(&self.marks[queue], lane.signals);
         if lane.idle_from.take().is_some() {
             if let Some((start, worked_at_start)) = ledger.all_idle.take() {

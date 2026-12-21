@@ -1,0 +1,189 @@
+name: Release
+
+# Verifiable public release workflow for PegasusVI.
+# - Builds portable x86-64 binaries from public source on windows-latest and runs the full test suite.
+# - Packages verified official signed upstream redistributables via scripts/package-release.ps1.
+# - Generates SLSA Build Provenance attestations (actions/attest-build-provenance@v2) for both
+#   compiled binaries and all release archives + SHA256SUMS.txt.
+# - Uses atomic draft -> upload -> publish so it is 100% compatible with GitHub Immutable Releases.
+# - The same build.ps1 + scripts/package-release.ps1 pipeline also runs on Forgejo/GTAHub Actions,
+#   or mirrors can publish the byte-exact verified release archives + SHA256SUMS.txt from GitHub.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Canonical release tag (e.g. v3.1.0)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Build, verify, and package without creating a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    name: Build, Verify, Attest & Publish Release
+    runs-on: windows-latest
+    steps:
+      - name: Resolve and validate release tag
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Release tag must match canonical SemVer form 'vX.Y.Z' (got '$tag')."
+          }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Resolved release tag: $tag"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Rust toolchain from rust-toolchain.toml
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc -vV
+          cargo -vV
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build portable x86-64 binaries and run full test suite
+        shell: pwsh
+        run: .\build.ps1 -Test -OutDir "$env:RUNNER_TEMP\pegasus-stage\bin"
+
+      - name: Verify zero local path leaks in compiled binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $env:RUNNER_TEMP "pegasus-stage"
+          $bins = @(
+            (Join-Path $stage "pegasus-launcher.exe"),
+            (Join-Path $stage "bin\pegasus.exe"),
+            (Join-Path $stage "mods\pegasus_trainer.dll")
+          )
+          $needles = New-Object System.Collections.Generic.List[string]
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:USERPROFILE, $env:CARGO_HOME, $env:RUNNER_TEMP)) {
+            if (-not [string]::IsNullOrWhiteSpace($p) -and $p.Length -ge 6) {
+              $needles.Add($p.TrimEnd('\', '/'))
+            }
+          }
+          foreach ($bin in $bins) {
+            $raw = [System.IO.File]::ReadAllBytes($bin)
+            $ascii = [System.Text.Encoding]::ASCII.GetString($raw)
+            foreach ($needle in $needles) {
+              if ($ascii.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "Local runner path leak ('$needle') detected in $bin"
+              }
+            }
+            Write-Host "[purity] OK  $bin ($($raw.Length) B, 0 local path leaks)"
+          }
+
+      - name: Package verified release archives and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          .\scripts\package-release.ps1 `
+            -Tag "$env:TAG" `
+            -StagingDir "$env:RUNNER_TEMP\pegasus-stage" `
+            -OutDir "$env:RUNNER_TEMP\release-assets"
+
+      - name: Verify extracted core archive, binaries, and offline DLSS pack acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $verifyDir = Join-Path $env:RUNNER_TEMP "verify-core"
+          $coreZip = Join-Path $env:RUNNER_TEMP "release-assets\PegasusVI-$env:TAG-core-win64-portable.zip"
+          Expand-Archive -LiteralPath $coreZip -DestinationPath $verifyDir -Force
+          foreach ($rel in @("pegasus-launcher.exe", "bin\pegasus.exe", "mods\pegasus_trainer.dll", "bin\prepare.recipes", "bin\D3D12\D3D12Core.dll", "bin\SDL3.dll", "bin\dlss\nvngx_dlss.dll", "bin\dlss\nvngx_dlssg.dll", "bin\dlss\nvngx_dlssd.dll")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $verifyDir $rel) -PathType Leaf)) {
+              throw "Extracted core archive missing expected file: $rel"
+            }
+          }
+          $dxilCount = @(Get-ChildItem -LiteralPath (Join-Path $verifyDir "bin\shader-replace") -Filter "*.dxil" -Recurse).Count
+          if ($dxilCount -lt 40) { throw "Expected >= 40 .dxil shaders in extracted core archive, found $dxilCount" }
+          & (Join-Path $verifyDir "bin\pegasus.exe") --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "pegasus.exe --help failed with exit code $LASTEXITCODE" }
+          & (Join-Path $verifyDir "pegasus-launcher.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "pegasus-launcher.exe --version failed with exit code $LASTEXITCODE" }
+          if (Select-String -Path "apps\pegasus-launcher\src\updater\dlss_packs\tests.rs" -Pattern "const TAG: &str = `"$env:TAG`";" -SimpleMatch -Quiet) {
+            $env:PEGASUS_DLSS_FIXTURE_DIR = Join-Path $env:RUNNER_TEMP "release-assets"
+            & cargo test -p pegasus-launcher offline_v300_acceptance -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) {
+              throw "offline_v300_acceptance failed with exit code $LASTEXITCODE"
+            }
+          }
+
+      - name: Attest compiled binaries (SLSA Build Provenance)
+        if: ${{ inputs.dry_run != true }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/pegasus-stage/pegasus-launcher.exe
+            ${{ runner.temp }}/pegasus-stage/bin/pegasus.exe
+            ${{ runner.temp }}/pegasus-stage/mods/pegasus_trainer.dll
+
+      - name: Attest release archives and checksums (SLSA Build Provenance)
+        if: ${{ inputs.dry_run != true }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release-assets/*.zip
+            ${{ runner.temp }}/release-assets/SHA256SUMS.txt
+
+      - name: Prepare release notes with live CI SHA256SUMS
+        if: ${{ inputs.dry_run != true }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sumsPath = Join-Path $env:RUNNER_TEMP "release-assets\SHA256SUMS.txt"
+          $sumsBody = [System.IO.File]::ReadAllText($sumsPath).TrimEnd()
+          $template = ".github\release-notes-$env:TAG.md"
+          $notesOut = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          if (Test-Path -LiteralPath $template -PathType Leaf) {
+            $text = [System.IO.File]::ReadAllText($template)
+            if ($text.Contains("<!-- SHA256SUMS -->")) {
+              $text = $text.Replace("<!-- SHA256SUMS -->", $sumsBody)
+            } else {
+              $text = $text.TrimEnd() + "`n`n## Checksums (SHA-256)`n`n``````text`n$sumsBody`n``````"
+            }
+            [System.IO.File]::WriteAllText($notesOut, $text, $utf8NoBom)
+          } else {
+            $autoNotes = "# PegasusVI $env:TAG`n`n## Checksums (SHA-256)`n`n``````text`n$sumsBody`n``````"
+            [System.IO.File]::WriteAllText($notesOut, $autoNotes, $utf8NoBom)
+          }
+
+      - name: Create draft release, upload verified assets, and publish atomically (Immutable Releases compatible)
+        if: ${{ inputs.dry_run != true }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $assetsDir = Join-Path $env:RUNNER_TEMP "release-assets"
+          $notesOut = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $files = @(Get-ChildItem -LiteralPath $assetsDir -Filter "*.zip" | ForEach-Object { $_.FullName })
+          $files += (Join-Path $assetsDir "SHA256SUMS.txt")
+
+          & gh release create "$env:TAG" --draft --title "PegasusVI $env:TAG" --notes-file "$notesOut"
+          if ($LASTEXITCODE -ne 0) { throw "gh release create --draft failed ($LASTEXITCODE)" }
+
+          & gh release upload "$env:TAG" @files --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+
+          & gh release edit "$env:TAG" --draft=false
+          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed ($LASTEXITCODE)" }

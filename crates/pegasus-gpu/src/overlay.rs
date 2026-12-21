@@ -3,13 +3,15 @@
 //!
 //! Renders anti-aliased TrueType UI panels into RGB surfaces, packs them into
 //! the swap-chain back-buffer format on a background worker thread (for the
-//! corner HUD) or on change (for modal/top layers), and blits via an async
-//! D3D12 upload ring with zero overhead when hidden.
+//! corner HUD) or on change and during live menu transitions. Copies and
+//! blended menu draws share the same fenced D3D12 upload ring.
 
+mod blend;
 pub mod draw;
 pub mod font;
 pub mod menu_ui;
 pub mod perf; // F2 performance telemetry HUD
+mod placement;
 mod specs;
 
 pub(crate) use specs::snapshot as specs_snapshot;
@@ -109,14 +111,12 @@ pub struct Card {
     pub rows: Vec<Line>, // ordered row list
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 enum OverlayPayload {
     Card(Card),
-    Menu(MenuView),
+    Menu(std::sync::Arc<MenuView>),
     RawBitmap {
-        width: u32,
-        height: u32,
-        texels: Vec<[u8; 3]>,
+        picture: std::sync::Arc<Bitmap>,
         pos_mode: u32,
         offset_x: i32,
         offset_y: i32,
@@ -180,6 +180,18 @@ static LAST_OUTPUT_SIZE: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static LIVE_MOD_RECT: Mutex<Option<(i32, i32, u32, u32, u32, u32)>> = Mutex::new(None);
 static TOAST_ACTIVE: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static TOAST_EXPIRES_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static MENU_TRANSPARENCY: atomic::AtomicU8 = atomic::AtomicU8::new(0);
+
+/// Percentage of scene visible through the dark menu backing, in ten-point steps.
+pub fn set_menu_transparency(percent: u8) {
+    let step = (percent.min(70) + 5) / 10 * 10;
+    MENU_TRANSPARENCY.store(step, Ordering::Relaxed);
+}
+
+/// Read at composition time, so opacity changes never invalidate the RGB raster.
+pub fn menu_transparency() -> u8 {
+    MENU_TRANSPARENCY.load(Ordering::Relaxed)
+}
 
 fn publish_layer(anchor: AnchorSlot, payload: OverlayPayload) {
     let layer = &LAYERS[anchor as usize];
@@ -198,6 +210,7 @@ fn clear_layer(anchor: AnchorSlot) {
         .store(false, Ordering::Release);
     if anchor == AnchorSlot::Center {
         menu_ui::set_live_menu_rect(None);
+        menu_ui::reset_animation();
     } else if anchor == AnchorSlot::CustomMod {
         *LIVE_MOD_RECT.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
@@ -205,9 +218,12 @@ fn clear_layer(anchor: AnchorSlot) {
     ANY_VISIBLE.store(still_any, Ordering::Release);
 }
 
-/// Shows the interactive `F1` Settings Menu in the center of the output.
+/// Shows the interactive `F1` Settings Menu along the left edge of the output.
 pub fn show_menu(view: MenuView) {
-    publish_layer(AnchorSlot::Center, OverlayPayload::Menu(view));
+    publish_layer(
+        AnchorSlot::Center,
+        OverlayPayload::Menu(std::sync::Arc::new(view)),
+    );
 }
 
 /// Hides the `F1` Settings Menu.
@@ -294,7 +310,8 @@ pub fn output_size() -> Option<(u32, u32)> {
 
 /// Submits a generic pre-rasterized RGB8 surface from a loaded native mod DLL
 /// onto the swapchain overlay compositor (`pos_mode`: `0` = center, `1` = top-left,
-/// `2` = top-right, `3` = exact `(offset_x, offset_y)`).
+/// `2` = top-right, `3` = exact `(offset_x, offset_y)`). Mode 4 opts the F5
+/// menu into the same offsets as mode 3 plus menu transparency and HUD avoidance.
 pub fn show_mod_bitmap(
     width: u32,
     height: u32,
@@ -315,16 +332,15 @@ pub fn show_mod_bitmap(
     if rgb.len() < byte_len {
         return;
     }
-    let mut texels = Vec::with_capacity(pixel_count);
-    for chunk in rgb[..byte_len].chunks_exact(3) {
-        texels.push([chunk[0], chunk[1], chunk[2]]);
-    }
+    let picture = std::sync::Arc::new(Bitmap {
+        width,
+        height,
+        texels: rgb[..byte_len].as_chunks::<3>().0.to_vec(),
+    });
     publish_layer(
         AnchorSlot::CustomMod,
         OverlayPayload::RawBitmap {
-            width,
-            height,
-            texels,
+            picture,
             pos_mode,
             offset_x,
             offset_y,
@@ -343,6 +359,8 @@ pub fn mod_overlay_rect() -> Option<(i32, i32, u32, u32, u32, u32)> {
     *LIVE_MOD_RECT.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+mod hud;
+
 // Obsidian & Gold Glass HUD palette (matches menu_ui.rs)
 const FRAME_BG: [u8; 3] = [9, 11, 14];
 const CARD_BG: [u8; 3] = [14, 16, 20];
@@ -355,8 +373,6 @@ const ACCENT_LEFT: [u8; 3] = [158, 118, 56];
 const ACCENT_MID: [u8; 3] = [229, 184, 105];
 const ACCENT_RIGHT: [u8; 3] = [248, 232, 198];
 const GRAPH_BG: [u8; 3] = [17, 21, 28];
-const GRAPH_BORDER: [u8; 3] = [42, 48, 60];
-const CHIP_BG: [u8; 3] = [14, 17, 22];
 
 fn tone_rgb(t: Shade) -> [u8; 3] {
     match t {
@@ -381,11 +397,26 @@ pub(crate) struct Bitmap {
 
 const HUD_PAD_X: i32 = 16;
 const HUD_PAD_Y: i32 = 12;
-const HUD_ROW_H: i32 = 22;
-const HUD_HEAD_H: i32 = 38;
-const HUD_RULE_H: i32 = 10;
-const HUD_STRIP_H: i32 = 36;
-const HUD_PILL_H: i32 = 38;
+const HUD_PILL_H: i32 = 42;
+
+fn panel_row_height(item: &Line, dense: bool) -> i32 {
+    match &item.look {
+        RowStyle::Title => 30,
+        RowStyle::Head => 52,
+        RowStyle::Divider => 10,
+        RowStyle::Pill(_) => HUD_PILL_H,
+        RowStyle::Meter { thick, .. } if item.pieces.is_empty() => i32::from(*thick) + 8,
+        RowStyle::StripGraph { .. } => 32,
+        RowStyle::Toast { .. } => 52,
+        RowStyle::Body | RowStyle::Meter { .. } => {
+            if dense {
+                20
+            } else {
+                22
+            }
+        }
+    }
+}
 
 fn panel_logical_size(panel: &Card) -> (i32, i32) {
     if panel.rows.len() == 1
@@ -399,35 +430,18 @@ fn panel_logical_size(panel: &Card) -> (i32, i32) {
     if panel.rows.len() == 1
         && let RowStyle::Pill(segments) = &panel.rows[0].look
     {
-        let mut w = 24;
-        for (idx, seg) in segments.iter().enumerate() {
-            if idx != 0 {
-                w += 14;
-            }
-            if !seg.label.is_empty() {
-                w += font::measure_text(FontRole::UiSemibold, 11, &seg.label).0 as i32 + 5;
-            }
-            w += font::measure_text(FontRole::MonoSemibold, 14, &seg.value).0 as i32;
-        }
-        return (w.clamp(220, 680), HUD_PILL_H + 6);
+        return (hud::pill_width(segments), HUD_PILL_H);
     }
 
-    let base_w = (i32::from(panel.columns) * 9 + HUD_PAD_X * 2).clamp(280, 460);
-    let mut h = 6 + HUD_PAD_Y;
-    for item in &panel.rows {
-        h += match &item.look {
-            RowStyle::Title => 30,
-            RowStyle::Head => HUD_HEAD_H,
-            RowStyle::Divider => HUD_RULE_H,
-            RowStyle::Pill(_) => HUD_PILL_H,
-            RowStyle::Meter { thick, .. } => i32::from(*thick) + 8,
-            RowStyle::StripGraph { .. } => HUD_STRIP_H + 4,
-            RowStyle::Toast { .. } => 52,
-            RowStyle::Body => HUD_ROW_H,
-        };
-    }
-    h += HUD_PAD_Y + 2;
-    (base_w, h)
+    let width = (i32::from(panel.columns) * 9 + HUD_PAD_X * 2).clamp(280, 460);
+    let stats = matches!(panel.rows.first().map(|r| &r.look), Some(RowStyle::Head));
+    let dense = matches!(
+        panel.rows.last().map(|r| &r.look),
+        Some(RowStyle::StripGraph { .. })
+    );
+    let padding = if stats { HUD_PAD_Y } else { HUD_PAD_Y * 2 + 8 };
+    let rows: i32 = panel.rows.iter().map(|r| panel_row_height(r, dense)).sum();
+    (width, rows + padding)
 }
 
 fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
@@ -435,40 +449,44 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
     let (lw, lh) = panel_logical_size(panel);
     let width = (lw as f32 * s).round().max(1.0) as u32;
     let height = (lh as f32 * s).round().max(1.0) as u32;
-    let mut pixels = vec![FRAME_BG; (width * height) as usize];
+    let stats = matches!(panel.rows.first().map(|r| &r.look), Some(RowStyle::Head));
+    let dense = matches!(
+        panel.rows.last().map(|r| &r.look),
+        Some(RowStyle::StripGraph { .. })
+    );
     let spx = |v: f32| (v * s).round().max(1.0) as u32;
     let si = |v: i32| (v as f32 * s).round() as i32;
 
     let card = Rect::new(1, 1, width as i32 - 2, height as i32 - 2);
     let is_toast = panel.rows.len() == 1 && matches!(panel.rows[0].look, RowStyle::Toast { .. });
     let is_pill = panel.rows.len() == 1 && matches!(panel.rows[0].look, RowStyle::Pill(_));
-    let radius = if is_pill || is_toast {
-        12.0 * s
-    } else {
-        9.0 * s
-    };
-    fill_rounded_rect(&mut pixels, width, height, card, radius, CARD_BG, 1.0);
-    stroke_rounded_rect(
-        &mut pixels,
-        width,
-        height,
-        card,
-        radius,
-        (1.15 * s).max(1.0),
-        if is_toast { ACCENT_MID } else { BORDER },
-        1.0,
-    );
+    let background = if stats || is_pill { CARD_BG } else { FRAME_BG };
+    let mut pixels = vec![background; (width * height) as usize];
+    if !stats && !is_pill {
+        let radius = if is_toast { 12.0 * s } else { 9.0 * s };
+        fill_rounded_rect(&mut pixels, width, height, card, radius, CARD_BG, 1.0);
+        stroke_rounded_rect(
+            &mut pixels,
+            width,
+            height,
+            card,
+            radius,
+            (1.15 * s).max(1.0),
+            if is_toast { ACCENT_MID } else { BORDER },
+            1.0,
+        );
 
-    let accent = Rect::new(card.x + si(8), card.y + 1, card.w - si(16), spx(2.5) as i32);
-    fill_gradient_bar(
-        &mut pixels,
-        width,
-        height,
-        accent,
-        ACCENT_LEFT,
-        ACCENT_MID,
-        ACCENT_RIGHT,
-    );
+        let accent = Rect::new(card.x + si(8), card.y + 1, card.w - si(16), spx(2.5) as i32);
+        fill_gradient_bar(
+            &mut pixels,
+            width,
+            height,
+            accent,
+            ACCENT_LEFT,
+            ACCENT_MID,
+            ACCENT_RIGHT,
+        );
+    }
 
     if is_toast && let RowStyle::Toast { title, detail } = &panel.rows[0].look {
         let badge = Rect::new(card.x + si(14), card.y + si(14), si(4), card.h - si(26));
@@ -514,74 +532,41 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
         };
     }
 
+    let mut pic = Bitmap {
+        width,
+        height,
+        texels: pixels,
+    };
     if is_pill && let RowStyle::Pill(segments) = &panel.rows[0].look {
-        let lbl_px = spx(11.0);
-        let val_px = spx(14.0);
-        let mut x = card.x + si(12);
-        let mid_y = card.y + card.h / 2 + 1;
-        for (idx, seg) in segments.iter().enumerate() {
-            if idx != 0 {
-                let div_x = x + si(6);
-                let div = Rect::new(div_x, card.y + si(10), spx(1.0) as i32, card.h - si(20));
-                fill_rounded_rect(&mut pixels, width, height, div, 0.0, BORDER, 0.9);
-                x += si(14);
-            }
-            if !seg.label.is_empty() {
-                let (w_l, _) = font::draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    x,
-                    mid_y - h_from(FontRole::UiSemibold, lbl_px, &seg.label) / 2,
-                    0,
-                    FontRole::UiSemibold,
-                    lbl_px,
-                    &seg.label,
-                    tone_rgb(Shade::Dim),
-                );
-                x += w_l as i32 + si(5);
-            }
-            let (w_v, _) = font::draw_text(
-                &mut pixels,
-                width,
-                height,
-                x,
-                mid_y - h_from(FontRole::MonoSemibold, val_px, &seg.value) / 2,
-                0,
-                FontRole::MonoSemibold,
-                val_px,
-                &seg.value,
-                tone_rgb(seg.value_tone),
-            );
-            x += w_v as i32;
-        }
-        return Bitmap {
-            width,
-            height,
-            texels: pixels,
-        };
+        hud::pill(&mut pic, segments, s);
+        return pic;
     }
 
-    let pad_x = si(HUD_PAD_X);
-    let inner_l = card.x + pad_x;
-    let inner_r = card.right() - pad_x;
+    let inner_l = card.x + si(HUD_PAD_X);
+    let inner_r = card.right() - si(HUD_PAD_X);
     let inner_w = (inner_r - inner_l).max(16);
-    let mut cursor_y = card.y + si(6) + si(HUD_PAD_Y / 2);
-
-    let label_px = spx(14.0);
-    let value_px = spx(14.0);
-    let head_px = spx(28.0);
-    let sub_head_px = spx(15.0);
-    let chip_px = spx(11.0);
-
+    let mut y = if stats { 0 } else { 6 + HUD_PAD_Y / 2 };
     for item in &panel.rows {
-        let step_h = match &item.look {
+        // Scale absolute edges. Rounding each row height separately drifts by
+        // multiple pixels at fractional DPI, especially on the last graph.
+        let cursor_y = si(y) + i32::from(!stats);
+        y += panel_row_height(item, dense);
+        let rh = si(y) + i32::from(!stats) - cursor_y;
+        let row = Rect::new(inner_l, cursor_y, inner_w, rh);
+        match &item.look {
             RowStyle::Title => {
-                let rh = si(30);
                 let band_r = Rect::new(card.x + 2, cursor_y, card.w - 4, rh);
-                fill_rounded_rect(&mut pixels, width, height, band_r, 4.0 * s, HEADER_BG, 1.0);
+                fill_rounded_rect(
+                    &mut pic.texels,
+                    width,
+                    height,
+                    band_r,
+                    4.0 * s,
+                    HEADER_BG,
+                    1.0,
+                );
                 draw_row_spans(
-                    &mut pixels,
+                    &mut pic.texels,
                     width,
                     height,
                     inner_l,
@@ -593,132 +578,43 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
                     spx(14.0),
                     true,
                 );
-                rh
             }
-            RowStyle::Head => {
-                let rh = si(HUD_HEAD_H);
-                let head_bg = Rect::new(card.x + si(6), cursor_y, card.w - si(12), rh);
-                fill_rounded_rect(
-                    &mut pixels,
-                    width,
-                    height,
-                    head_bg,
-                    6.0 * s,
-                    HEADER_BG,
-                    0.88,
-                );
-                let mut x = inner_l + si(4);
-                let baseline_center = cursor_y + rh / 2;
-                for (i, sp) in item.pieces.iter().enumerate() {
-                    if i == 0 {
-                        let (w, h) = font::measure_text(FontRole::MonoBold, head_px, &sp.text);
-                        font::draw_text(
-                            &mut pixels,
-                            width,
-                            height,
-                            x,
-                            baseline_center - h as i32 / 2,
-                            0,
-                            FontRole::MonoBold,
-                            head_px,
-                            &sp.text,
-                            tone_rgb(sp.tone),
-                        );
-                        x += w as i32 + si(8);
-                    } else if i == item.pieces.len() - 1 && sp.column > panel.columns / 2 {
-                        let (bw, bh) =
-                            font::measure_text(FontRole::UiSemibold, spx(12.0), &sp.text);
-                        let pill_w = bw as i32 + si(14);
-                        let pill_h = bh as i32 + si(6);
-                        let pill = Rect::new(
-                            inner_r - pill_w - si(4),
-                            baseline_center - pill_h / 2,
-                            pill_w,
-                            pill_h,
-                        );
-                        fill_rounded_rect(
-                            &mut pixels,
-                            width,
-                            height,
-                            pill,
-                            5.0 * s,
-                            [18, 43, 35],
-                            1.0,
-                        );
-                        stroke_rounded_rect(
-                            &mut pixels,
-                            width,
-                            height,
-                            pill,
-                            5.0 * s,
-                            (1.0 * s).max(1.0),
-                            [31, 84, 66],
-                            1.0,
-                        );
-                        font::draw_text(
-                            &mut pixels,
-                            width,
-                            height,
-                            pill.x + (pill.w - bw as i32) / 2,
-                            pill.y + (pill.h - bh as i32) / 2,
-                            0,
-                            FontRole::UiSemibold,
-                            spx(12.0),
-                            &sp.text,
-                            tone_rgb(sp.tone),
-                        );
-                    } else {
-                        let font_role = if sp.text.starts_with('(') {
-                            FontRole::MonoSemibold
-                        } else {
-                            FontRole::UiSemibold
-                        };
-                        let (w, h) = font::measure_text(font_role, sub_head_px, &sp.text);
-                        font::draw_text(
-                            &mut pixels,
-                            width,
-                            height,
-                            x,
-                            baseline_center - h as i32 / 2 + si(3),
-                            0,
-                            font_role,
-                            sub_head_px,
-                            &sp.text,
-                            tone_rgb(sp.tone),
-                        );
-                        x += w as i32 + si(6);
-                    }
-                }
-                rh
-            }
+            RowStyle::Head => hud::head(&mut pic, row, &item.pieces, s),
             RowStyle::Divider => {
-                // horizontal rule band
-                let rh = si(HUD_RULE_H);
                 let line = Rect::new(inner_l, cursor_y + rh / 2, inner_w, spx(1.0) as i32);
-                fill_rounded_rect(&mut pixels, width, height, line, 0.0, RULE, 0.9);
-                rh
+                fill_rounded_rect(&mut pic.texels, width, height, line, 0.0, RULE, 0.9);
             }
             RowStyle::Meter {
                 parts: segs,
                 mark: marker,
                 thick: px_h,
             } => {
-                let rh = si(i32::from(*px_h) + 8);
+                let (inner_l, inner_w) = if item.pieces.is_empty() {
+                    (inner_l, inner_w)
+                } else {
+                    hud::body(&mut pic, row, item, s);
+                    hud::pool_track(row)
+                };
                 let bar_h = si(i32::from(*px_h).max(3)).max(3);
                 let bar_y = cursor_y + (rh - bar_h) / 2;
                 let track = Rect::new(inner_l, bar_y, inner_w, bar_h);
                 let rad = (bar_h as f32 * 0.45).min(4.0 * s);
-                fill_rounded_rect(&mut pixels, width, height, track, rad, TRACK_BG, 1.0);
+                fill_rounded_rect(&mut pic.texels, width, height, track, rad, TRACK_BG, 1.0);
                 let x_for =
                     |pos: u64| inner_l + (pos * inner_w as u64 / u64::from(u16::MAX)) as i32;
                 let mut accum = 0u64;
                 for &(span_len, rgb) in segs {
                     let end_pos = (accum + u64::from(span_len)).min(u64::from(u16::MAX));
                     let x0 = x_for(accum);
-                    let x1 = x_for(end_pos);
+                    // Preserve subpixel nonzero pools on the compact individual tracks.
+                    let x1 = if !item.pieces.is_empty() && span_len > 0 {
+                        x_for(end_pos).max(x0 + 1)
+                    } else {
+                        x_for(end_pos)
+                    };
                     if x1 > x0 {
                         fill_rounded_rect(
-                            &mut pixels,
+                            &mut pic.texels,
                             width,
                             height,
                             Rect::new(x0, bar_y, x1 - x0, bar_h),
@@ -732,7 +628,7 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
                 if let Some(m) = marker {
                     let mx = x_for(u64::from(*m)).clamp(inner_l, inner_r - 2);
                     fill_rounded_rect(
-                        &mut pixels,
+                        &mut pic.texels,
                         width,
                         height,
                         Rect::new(mx, bar_y - 2, spx(1.5) as i32, bar_h + 4),
@@ -741,55 +637,19 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
                         0.95,
                     );
                 }
-                rh
             }
             RowStyle::StripGraph {
                 label,
-                samples: pts,
+                samples,
                 capacity,
                 colour,
             } => {
-                let rh = si(HUD_STRIP_H + 4);
-                let box_r = Rect::new(inner_l, cursor_y + si(2), inner_w, si(HUD_STRIP_H));
-                fill_rounded_rect(&mut pixels, width, height, box_r, 5.0 * s, GRAPH_BG, 1.0);
-                stroke_rounded_rect(
-                    &mut pixels,
-                    width,
-                    height,
-                    box_r,
-                    5.0 * s,
-                    (1.0 * s).max(1.0),
-                    GRAPH_BORDER,
-                    1.0,
-                );
-                draw_sparkline(&mut pixels, width, height, box_r, pts, *capacity, *colour);
-
-                let (cw, ch) = font::measure_text(FontRole::UiSemibold, chip_px, label);
-                let chip = Rect::new(
-                    box_r.x + si(4),
-                    box_r.y + si(3),
-                    cw as i32 + si(10),
-                    ch as i32 + si(3),
-                );
-                fill_rounded_rect(&mut pixels, width, height, chip, 4.0 * s, CHIP_BG, 0.88);
-                font::draw_text(
-                    &mut pixels,
-                    width,
-                    height,
-                    chip.x + si(5),
-                    chip.y + (chip.h - ch as i32) / 2,
-                    0,
-                    FontRole::UiSemibold,
-                    chip_px,
-                    label,
-                    tone_rgb(Shade::Heading),
-                );
-                rh
+                hud::graph(&mut pic, row, s, label, samples, *capacity, *colour);
             }
+            RowStyle::Body if stats => hud::body(&mut pic, row, item, s),
             RowStyle::Body | RowStyle::Pill(_) | RowStyle::Toast { .. } => {
-                let rh = si(HUD_ROW_H);
                 draw_row_spans(
-                    &mut pixels,
+                    &mut pic.texels,
                     width,
                     height,
                     inner_l,
@@ -797,21 +657,14 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
                     cursor_y,
                     rh,
                     &item.pieces,
-                    label_px,
-                    value_px,
+                    spx(14.0),
+                    spx(14.0),
                     false,
                 );
-                rh
             }
-        };
-        cursor_y += step_h;
+        }
     }
-
-    Bitmap {
-        width,
-        height,
-        texels: pixels,
-    }
+    pic
 }
 
 fn h_from(role: FontRole, px: u32, text: &str) -> i32 {
@@ -896,7 +749,7 @@ fn draw_row_spans(
 }
 
 /// Returns `(inner_w_px, label_px, value_px)` for a rendered `Card` at `scale`,
-/// matching `raster_panel` / `draw_row_spans` geometry for layout overflow tests.
+/// matching the F2 body geometry for layout overflow tests.
 #[cfg(test)]
 pub(crate) fn card_row_metrics_px(panel: &Card, scale: f32) -> (u32, u32, u32) {
     let s = scale.clamp(0.65, 2.25);
@@ -906,8 +759,8 @@ pub(crate) fn card_row_metrics_px(panel: &Card, scale: f32) -> (u32, u32, u32) {
     let inner_l = 1 + pad_x;
     let inner_r = (width - 1) - pad_x;
     let avail = (inner_r - inner_l).max(20) as u32;
-    let px = (14.0 * s).round().max(1.0) as u32;
-    (avail, px, px)
+    let (label, value) = hud::type_sizes(s);
+    (avail, label, value)
 }
 
 /// Rasterizes a HUD/progress `Card` and encodes it as an 8-bit RGB PNG.
@@ -1110,22 +963,35 @@ unsafe fn pack_rgb_surface(pic: &Bitmap, fmt: SurfaceFormat, dst: *mut u8, row_p
 pub(crate) use uploader::record_overlays as record;
 
 mod uploader {
+    #[cfg(test)]
+    mod compositor_tests;
+
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
     use windows::Win32::Graphics::Direct3D12 as d3d12;
     use windows::Win32::Graphics::Dxgi::Common as dxgi;
 
+    use super::placement::{self, Content, clear_panels};
     use super::{
-        ALL_ANCHORS, AnchorSlot, Bitmap, LAYERS, MenuScreenRect, OverlayPayload, SurfaceFormat,
-        menu_ui, pack_rgb_surface, panel_logical_size, raster_panel,
+        ALL_ANCHORS, AnchorSlot, Bitmap, LAYERS, MenuScreenRect, OverlayPayload, Rect,
+        SurfaceFormat, blend, menu_ui, pack_rgb_surface, panel_logical_size, raster_panel,
     };
 
-    /// Keep-alive token retired when the GPU finishes executing an overlay copy.
-    pub(crate) struct OverlayHold(
-        #[allow(dead_code)] d3d12::ID3D12Resource,
-        #[allow(dead_code)] Arc<()>,
-    );
+    /// The present fence retires these together, including on the FG queue.
+    pub(crate) struct OverlayHold {
+        backing: d3d12::ID3D12Resource,
+        _lease: Arc<()>,
+        pipeline: Option<Arc<blend::Pipeline>>,
+    }
+
+    struct Prepared {
+        hold: OverlayHold,
+        footprint: d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        content: Content,
+        dest: Rect,
+        scale: f32,
+    }
 
     struct RingBuffer {
         backing: d3d12::ID3D12Resource,
@@ -1134,7 +1000,10 @@ mod uploader {
         lease: Arc<()>,
     }
 
-    // SAFETY: `mapped` is persistently mapped from `backing` and only mutated under mutex when `strong_count == 1`.
+    // SAFETY: Only inactive, unleased slots are selected under the surface mutex.
+    // HUD copies hold it. Unlocked packing reserves the slot with an exclusive
+    // ticket, pins the mapping with a backing clone and rechecks the ticket
+    // under the mutex before publishing, even if a resize replaced the surface.
     unsafe impl Send for RingBuffer {}
 
     struct AnchorSurface {
@@ -1145,10 +1014,10 @@ mod uploader {
         requested_rev: u64,
         margin_px: u32,
         ui_scale: f32,
-        custom_pos: (u32, i32, i32),
+        content: Content,
     }
 
-    const CORNER_MARGIN: f32 = 16.0;
+    pub(super) const CORNER_MARGIN: f32 = 16.0;
     const MAX_RING_BUFFERS: usize = 4;
 
     fn compute_hud_scale(back_h: u32) -> f32 {
@@ -1263,39 +1132,52 @@ mod uploader {
         }
     }
 
+    pub(super) fn rasterize_card(
+        panel: &super::Card,
+        requested: f32,
+        output: [u32; 2],
+    ) -> (Bitmap, f32) {
+        let size = panel_logical_size(panel);
+        // A centered trainer can leave less than a minimum-scale strip on either side.
+        // clear_panels also tries a zero gutter, so compare the actual rounded width.
+        if (size.0 as f32 * 0.65).round() as u32 > output[0]
+            && panel.rows.len() == 1
+            && let super::RowStyle::Pill(segments) = &panel.rows[0].look
+            && segments.len() == 7
+        {
+            return super::hud::wrapped_pill(segments, requested, output);
+        }
+        let scale = placement::card_scale(requested, output, size);
+        (raster_panel(panel, scale), scale)
+    }
+
     fn rasterize_payload(
         payload: &OverlayPayload,
         width: u32,
         height: u32,
-    ) -> (Bitmap, f32, (u32, i32, i32)) {
+    ) -> (Arc<Bitmap>, f32, Content) {
         match payload {
             OverlayPayload::Menu(view) => {
                 let s = menu_ui::menu_scale(width, height);
-                (menu_ui::raster_menu(view, s), s, (0, 0, 0))
+                (
+                    Arc::new(menu_ui::raster_menu_live(view, s)),
+                    s,
+                    Content::Menu,
+                )
             }
             OverlayPayload::Card(panel) => {
-                let (lw, lh) = panel_logical_size(panel);
-                let mut s = compute_hud_scale(height);
-                let max_w = width.saturating_sub(32) as f32 / lw.max(1) as f32;
-                let max_h = height.saturating_sub(32) as f32 / lh.max(1) as f32;
-                s = s.min(max_w).min(max_h).clamp(0.65, 2.25);
-                (raster_panel(panel, s), s, (0, 0, 0))
+                let (pic, s) = rasterize_card(panel, compute_hud_scale(height), [width, height]);
+                (Arc::new(pic), s, Content::Card)
             }
             OverlayPayload::RawBitmap {
-                width: bw,
-                height: bh,
-                texels,
+                picture,
                 pos_mode,
                 offset_x,
                 offset_y,
             } => (
-                Bitmap {
-                    width: *bw,
-                    height: *bh,
-                    texels: texels.clone(),
-                },
+                Arc::clone(picture),
                 1.0,
-                (*pos_mode, *offset_x, *offset_y),
+                Content::Bitmap(*pos_mode, *offset_x, *offset_y),
             ),
         }
     }
@@ -1313,7 +1195,8 @@ mod uploader {
         }
     }
 
-    /// Records D3D12 copy commands for every currently visible overlay layer.
+    /// Prepare in output pixels first. F2 needs the current F5 destination even
+    /// though it is drawn earlier. Preserve the original painter's order.
     pub(crate) fn record_overlays(
         host: &crate::host::Host,
         cmd_list: &d3d12::ID3D12GraphicsCommandList,
@@ -1322,18 +1205,123 @@ mod uploader {
         width: u32,
         height: u32,
     ) -> Option<Vec<OverlayHold>> {
-        let surf_fmt = surface_format_for(dxgi_fmt)?;
-        let mut holds = Vec::new();
-        for &anchor in &ALL_ANCHORS {
-            if LAYERS[anchor as usize].visible.load(Ordering::Acquire)
-                && let Some(h) = record_anchor(
-                    host, cmd_list, back, dxgi_fmt, surf_fmt, width, height, anchor,
-                )
-            {
-                holds.push(h);
+        let output = [width, height];
+        let Some(fmt) = surface_format_for(dxgi_fmt) else {
+            update_hitboxes(output, None, None);
+            return None;
+        };
+        let prepare = |anchor: AnchorSlot, budget| {
+            if !LAYERS[anchor as usize].visible.load(Ordering::Acquire) {
+                return None;
+            }
+            prepare_anchor(host, dxgi_fmt, fmt, output, budget, anchor)
+        };
+        let mut layers = ALL_ANCHORS.map(|anchor| {
+            if anchor == AnchorSlot::TopLeft {
+                None
+            } else {
+                prepare(anchor, width)
+            }
+        });
+        let panel =
+            |frame: &Option<Prepared>| frame.as_ref().filter(|f| f.content.panel()).map(|f| f.dest);
+        let menu = panel(&layers[AnchorSlot::Center as usize]);
+        let custom = &mut layers[AnchorSlot::CustomMod as usize];
+        if custom
+            .as_ref()
+            .is_some_and(|f| placement::yields_to_menu(f.content, menu))
+        {
+            *custom = None;
+        }
+        let trainer = panel(custom);
+        update_hitboxes(
+            output,
+            layers[AnchorSlot::Center as usize].as_ref(),
+            layers[AnchorSlot::CustomMod as usize].as_ref(),
+        );
+        let corner = &mut layers[AnchorSlot::TopLeft as usize];
+        *corner = prepare(
+            AnchorSlot::TopLeft,
+            placement::hud_width(width, menu.or(trainer)),
+        );
+        if let Some(hud) = corner {
+            if let Some(rect) = clear_panels(hud.dest, output, [menu, trainer]) {
+                hud.dest = rect;
+            } else {
+                *corner = None;
             }
         }
+        let transparency = super::menu_transparency();
+        let mut holds = Vec::new();
+        for frame in layers.into_iter().flatten() {
+            holds.push(draw(frame, &host.device, cmd_list, back, fmt, transparency));
+        }
         (!holds.is_empty()).then_some(holds)
+    }
+
+    fn draw(
+        mut frame: Prepared,
+        device: &d3d12::ID3D12Device,
+        cmd_list: &d3d12::ID3D12GraphicsCommandList,
+        back: &d3d12::ID3D12Resource,
+        fmt: SurfaceFormat,
+        transparency: u8,
+    ) -> OverlayHold {
+        if frame.content.panel() && transparency != 0 {
+            frame.hold.pipeline = blend::record(
+                device,
+                cmd_list,
+                back,
+                &frame.hold.backing,
+                frame.footprint.Footprint,
+                fmt,
+                frame.dest,
+                transparency,
+            );
+        }
+        if frame.hold.pipeline.is_none() {
+            emit_copy(&frame, cmd_list, back);
+        }
+        frame.hold
+    }
+
+    fn update_hitboxes(
+        [width, height]: [u32; 2],
+        menu: Option<&Prepared>,
+        custom: Option<&Prepared>,
+    ) {
+        // A close racing the raster must not republish the old input rectangle.
+        // Never hold this lock through rasterization, upload or GPU recording.
+        let _vis = super::VISIBILITY_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if LAYERS[AnchorSlot::Center as usize]
+            .visible
+            .load(Ordering::Acquire)
+        {
+            menu_ui::set_live_menu_rect(menu.filter(|f| matches!(f.content, Content::Menu)).map(
+                |f| MenuScreenRect {
+                    back_w: width,
+                    back_h: height,
+                    modal_x: f.dest.x,
+                    modal_y: f.dest.y,
+                    modal_w: f.dest.w as u32,
+                    modal_h: f.dest.h as u32,
+                    scale: f.scale,
+                },
+            ));
+        }
+        if LAYERS[AnchorSlot::CustomMod as usize]
+            .visible
+            .load(Ordering::Acquire)
+        {
+            *super::LIVE_MOD_RECT
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = custom.map(|f| {
+                let r = f.dest;
+                (r.x, r.y, r.w as u32, r.h as u32, width, height)
+            });
+        }
     }
 
     fn acquire_ring_slot(
@@ -1379,45 +1367,28 @@ mod uploader {
         None
     }
 
-    fn raster_if_dirty(
-        anchor: AnchorSlot,
-        drawn_rev: u64,
-        width: u32,
-        height: u32,
-    ) -> Option<(u64, Bitmap, f32, (u32, i32, i32))> {
-        if LAYERS[anchor as usize].revision.load(Ordering::Acquire) == drawn_rev {
-            return None;
-        }
-        let (rev, payload) = {
-            let guard = LAYERS[anchor as usize]
-                .payload
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let (r, p) = guard.as_ref()?;
-            if *r == drawn_rev {
-                return None;
-            }
-            (*r, p.clone())
-        };
-        let (pic, scale, custom_pos) = rasterize_payload(&payload, width, height);
-        Some((rev, pic, scale, custom_pos))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_anchor(
+    fn prepare_anchor(
         host: &crate::host::Host,
-        cmd_list: &d3d12::ID3D12GraphicsCommandList,
-        back: &d3d12::ID3D12Resource,
         dxgi_fmt: dxgi::DXGI_FORMAT,
         surf_fmt: SurfaceFormat,
-        width: u32,
-        height: u32,
+        [width, height]: [u32; 2],
+        budget: u32,
         anchor: AnchorSlot,
-    ) -> Option<OverlayHold> {
+    ) -> Option<Prepared> {
         let mut guard = SURFACES[anchor as usize]
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let target_key = (width, height, dxgi_fmt.0, surf_fmt.encoding_tag());
+        let target_key = (budget, height, dxgi_fmt.0, surf_fmt.encoding_tag());
+        // On a menu toggle, let a fitting F2 surface stay visible until the
+        // worker returns the same revision scaled for the new free strip.
+        if anchor == AnchorSlot::TopLeft
+            && let Some(s) = guard.as_mut()
+            && s.target_key.0 != budget
+        {
+            s.target_key.0 = budget;
+            s.requested_rev = 0;
+            s.drawn_rev = 0;
+        }
         if guard.as_ref().is_some_and(|s| s.target_key != target_key) {
             *guard = None;
         }
@@ -1429,7 +1400,7 @@ mod uploader {
             requested_rev: 0,
             margin_px: 0,
             ui_scale: 1.0,
-            custom_pos: (0, 0, 0),
+            content: Content::Card,
         });
 
         if anchor == AnchorSlot::TopLeft {
@@ -1464,7 +1435,7 @@ mod uploader {
                         surf.margin_px = enc.margin_px;
                     } else {
                         *ready = Some(enc);
-                        return emit_copy(surf, cmd_list, back, width, height, anchor);
+                        return snapshot(surf, width, height, anchor);
                     }
                 }
                 if let Ok(mut rec) = worker.recycle.try_lock() {
@@ -1483,7 +1454,7 @@ mod uploader {
                     let mut pend = worker.pending.lock().unwrap_or_else(|p| p.into_inner());
                     *pend = Some(HudRasterJob {
                         rev,
-                        width,
+                        width: budget,
                         height,
                         dxgi_fmt,
                         surf_fmt,
@@ -1492,23 +1463,53 @@ mod uploader {
                     worker.signal.notify_one();
                 }
             }
-        } else if let Some((rev, pic, scale, custom_pos)) =
-            raster_if_dirty(anchor, surf.drawn_rev, width, height)
-        {
+        } else {
+            // Don't consume the last animation tick until an upload can take it.
+            // A concurrent present can lease the previous frame during a redraw.
+            let room = surf.ring.len() < MAX_RING_BUFFERS
+                || surf.ring.iter().enumerate().any(|(i, slot)| {
+                    Some(i) != surf.active.map(|(j, _)| j) && Arc::strong_count(&slot.lease) == 1
+                });
+            if !room || surf.requested_rev != 0 {
+                return snapshot(surf, width, height, anchor);
+            }
+            let layer = &LAYERS[anchor as usize];
+            if layer.revision.load(Ordering::Acquire) == surf.drawn_rev
+                && !(anchor == AnchorSlot::Center && menu_ui::animation_active())
+            {
+                return snapshot(surf, width, height, anchor);
+            }
+            let Some((rev, payload)) = layer.payload.try_lock().ok().and_then(|g| g.clone()) else {
+                return snapshot(surf, width, height, anchor);
+            };
+            // A resize away and back can request the same payload revision.
+            // Give each in-progress raster a unique ticket, including motion ticks.
+            let ticket = super::NEXT_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+            surf.requested_rev = ticket;
+            drop(guard);
+            let (pic, scale, content) = rasterize_payload(&payload, width, height);
             let align = u64::from(d3d12::D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
             let row_pitch =
                 (u64::from(pic.width) * surf_fmt.stride_bytes() as u64).next_multiple_of(align);
             let needed = row_pitch * u64::from(pic.height);
+            let lock_surface = || {
+                SURFACES[anchor as usize]
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+            };
+            let mut guard = lock_surface();
+            let surf = guard.as_mut().filter(|s| s.requested_rev == ticket)?;
             if let Some(slot_idx) = acquire_ring_slot(host, surf, needed) {
-                // SAFETY: idle slot with `capacity >= needed`.
-                unsafe {
-                    pack_rgb_surface(
-                        &pic,
-                        surf_fmt,
-                        surf.ring[slot_idx].mapped,
-                        row_pitch as usize,
-                    )
-                };
+                let slot = &surf.ring[slot_idx];
+                let _backing = slot.backing.clone();
+                let mapped = slot.mapped;
+                drop(guard);
+                // SAFETY: requested_rev reserves this idle slot exclusively.
+                // The COM reference pins its mapping even across a resize.
+                unsafe { pack_rgb_surface(&pic, surf_fmt, mapped, row_pitch as usize) };
+                let mut guard = lock_surface();
+                let surf = guard.as_mut().filter(|s| s.requested_rev == ticket)?;
+                surf.requested_rev = 0;
                 let footprint = d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: d3d12::D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1522,88 +1523,64 @@ mod uploader {
                 surf.active = Some((slot_idx, footprint));
                 surf.drawn_rev = rev;
                 surf.ui_scale = scale;
-                surf.custom_pos = custom_pos;
+                surf.content = content;
                 surf.margin_px = match anchor {
                     AnchorSlot::Center | AnchorSlot::CustomMod => 0,
                     _ => (CORNER_MARGIN * scale).round() as u32,
                 };
+                return snapshot(surf, width, height, anchor);
             }
+            surf.requested_rev = 0;
+            if matches!(content, Content::Menu) {
+                // Retry even if the animation clock settled during allocation.
+                surf.drawn_rev = 0;
+            }
+            return snapshot(surf, width, height, anchor);
         }
 
-        emit_copy(surf, cmd_list, back, width, height, anchor)
+        snapshot(surf, width, height, anchor)
     }
 
-    fn emit_copy(
+    fn snapshot(
         surf: &AnchorSurface,
-        cmd_list: &d3d12::ID3D12GraphicsCommandList,
-        back: &d3d12::ID3D12Resource,
         width: u32,
         height: u32,
         anchor: AnchorSlot,
-    ) -> Option<OverlayHold> {
+    ) -> Option<Prepared> {
         let (slot_idx, footprint) = surf.active?;
         let slot = &surf.ring[slot_idx];
         let sub = footprint.Footprint;
-        let pad = surf.margin_px;
-        if sub.Width > width || sub.Height > height {
-            return None;
-        }
-        if anchor != AnchorSlot::CustomMod
-            && (sub.Width.saturating_add(pad) > width || sub.Height.saturating_add(pad) > height)
-        {
-            return None;
-        }
-        let (dst_x, dst_y) = match anchor {
-            AnchorSlot::Center => ((width - sub.Width) / 2, (height - sub.Height) / 2),
-            AnchorSlot::TopLeft => (pad, pad),
-            AnchorSlot::TopCenter => ((width - sub.Width) / 2, pad),
-            AnchorSlot::BottomCenter => {
-                let y = height
-                    .saturating_sub(sub.Height)
-                    .saturating_sub(pad.max(20));
-                ((width - sub.Width) / 2, y)
-            }
-            AnchorSlot::CustomMod => {
-                let (mode, ox, oy) = surf.custom_pos;
-                let max_x = (width - sub.Width) as i32;
-                let max_y = (height - sub.Height) as i32;
-                let (raw_x, raw_y) = match mode {
-                    1 => (ox.max(0), oy.max(0)),
-                    2 => (max_x - ox.max(0), oy.max(0)),
-                    3 => (ox, oy),
-                    _ => (max_x / 2 + ox, max_y / 2 + oy),
-                };
-                (raw_x.clamp(0, max_x) as u32, raw_y.clamp(0, max_y) as u32)
-            }
-        };
-        if anchor == AnchorSlot::Center {
-            menu_ui::set_live_menu_rect(Some(MenuScreenRect {
-                back_w: width,
-                back_h: height,
-                modal_x: dst_x as i32,
-                modal_y: dst_y as i32,
-                modal_w: sub.Width,
-                modal_h: sub.Height,
-                scale: surf.ui_scale,
-            }));
-        } else if anchor == AnchorSlot::CustomMod {
-            *super::LIVE_MOD_RECT
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some((
-                dst_x as i32,
-                dst_y as i32,
-                sub.Width,
-                sub.Height,
-                width,
-                height,
-            ));
-        }
+        let dest = surf.content.destination(
+            anchor,
+            [width, height],
+            [sub.Width, sub.Height],
+            surf.margin_px,
+        )?;
+        Some(Prepared {
+            hold: OverlayHold {
+                backing: slot.backing.clone(),
+                _lease: Arc::clone(&slot.lease),
+                pipeline: None,
+            },
+            footprint,
+            content: surf.content,
+            dest,
+            scale: surf.ui_scale,
+        })
+    }
+
+    fn emit_copy(
+        frame: &Prepared,
+        cmd_list: &d3d12::ID3D12GraphicsCommandList,
+        back: &d3d12::ID3D12Resource,
+    ) {
+        let (dst_x, dst_y) = (frame.dest.x as u32, frame.dest.y as u32);
         let src_loc = d3d12::D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: borrowed non-owning COM pointer for the CopyTextureRegion call.
-            pResource: unsafe { std::mem::transmute_copy(&slot.backing) },
+            pResource: unsafe { std::mem::transmute_copy(&frame.hold.backing) },
             Type: d3d12::D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: d3d12::D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: footprint,
+                PlacedFootprint: frame.footprint,
             },
         };
         let dst_loc = d3d12::D3D12_TEXTURE_COPY_LOCATION {
@@ -1616,7 +1593,6 @@ mod uploader {
         };
         // SAFETY: open command list; back buffer in COPY_DEST state and destination rect bounds-checked.
         unsafe { cmd_list.CopyTextureRegion(&dst_loc, dst_x, dst_y, 0, &src_loc, None) };
-        Some(OverlayHold(slot.backing.clone(), Arc::clone(&slot.lease)))
     }
 }
 

@@ -15,7 +15,7 @@
     "menu.badge.live": "即時",
     "menu.badge.restart": "須重啟",
     "menu.badge.bind": "按鍵",
-    "menu.hints.browse": "點擊或上下移動   滾輪捲動   Tab/LB/RB 切換頁   F5/Y 重啟   Esc/F1 關閉",
+    "menu.hints.browse": "點擊或上下移動   滾輪捲動   Tab/LB/RB 切換頁   F3/Y 重啟   Esc/F1 關閉",
     "menu.hints.edit": "點擊或上下選取   Enter/A 確認   Esc/B 返回",
     "menu.hints.rebind": "按下任意鍵盤或滑鼠按鍵   Del 清除   Esc 返回",
     "menu.page.picture": "已驗證",
@@ -258,6 +258,8 @@
     "setting.perf_overlay.about": "切換左上角的 F2 即時效能與 VRAM 監控面板。",
     "setting.overlay_style.label": "監控詳細程度",
     "setting.overlay_style.about": "選擇 F2 面板資訊密度（遊戲內按 Shift+F2 可即時切換）。",
+    "setting.menu_transparency.label": "選單透明度",
+    "setting.menu_transparency.about": "調整透過選單看到的遊戲畫面。設為 0% 時，選單完全不透明。",
 
     "setting.upscaler.label": "超解析度方案",
     "setting.upscaler.about": "超分後端：NVIDIA DLSS、AMD FSR、Intel XeSS 或關閉（遊戲內建 TAAU）。",

@@ -124,7 +124,7 @@ pub(super) struct Copies {
     pub(super) copy: ComputePass,
     /// The instance pass (FXC `cs_5_1` binary-search fallback), which writes the instance arrays too.
     pub(super) instances: ComputePass,
-    /// SM 6.6 `[WaveSize(32)]` open-addressed L2 hash-table instance pass (`None` if driver < SM 6.6).
+    /// Wave-size-agnostic SM 6.6 open-addressed L2 hash-table instance pass (`None` if driver < SM 6.6).
     pub(super) instances_hash: Option<ComputePass>,
 }
 
@@ -251,8 +251,10 @@ fn set_up() -> Option<Setup> {
     #[cfg(not(feature = "diagnostics"))]
     let _ = mapping;
     let empty = Placed::of(empty_top_level(host, &device)?);
-    let omm_baker = super::omm::OmmBaker::create(&host.device);
     let omm_pol = super::omm::active_policy();
+    let omm_baker = (omm_pol.omm_enabled || omm_pol.force_opaque_enabled)
+        .then(|| super::omm::OmmBaker::create(&host.device))
+        .flatten();
     // Always allocate the lock-free scratch ring on Tier 1.1+ devices so both DXR 1.2 OMM
     // refits and Phase 3D RT BLAS super-batches get disjoint zero-allocation GPU scratch.
     let omm_scratch_ring = super::omm::ScratchRing::new_for_vram(host.card_memory_bytes());

@@ -441,9 +441,13 @@ fn auto_a_down() -> bool {
 }
 
 /// Virtual-key codes for PegasusVI overlays (`F1` Settings Menu, `F2` Performance HUD,
-/// `F10` 1-Key Black-Box Forensic Snapshot).
+/// `F3` Settings Menu Relaunch, `F10` 1-Key Black-Box Forensic Snapshot).
+/// Note: `VK_F5` (`0x74`) is reserved for the built-in F5 Cheat & Director Menu,
+/// `VK_F6` (`0x75`) toggles mouse capture, `VK_F7`/`VK_F8` are diag/vehicle keys,
+/// and `VK_F9` (`0x78`) toggles force on-foot mode.
 pub(crate) const SETTINGS_HOTKEY_VK: u8 = 0x70; // VK_F1
 pub(crate) const PERF_HUD_HOTKEY_VK: u8 = 0x71; // VK_F2
+pub(crate) const SETTINGS_RESTART_HOTKEY_VK: u8 = 0x72; // VK_F3
 pub(crate) const DIAG_SNAPSHOT_HOTKEY_VK: u8 = 0x79; // VK_F10
 
 /// Pure rising-edge filter for `F10` forensic snapshot capture:
@@ -559,7 +563,7 @@ impl MenuPollSnapshot {
 fn vk_to_menu_action(vk: u8) -> u32 {
     match vk {
         SETTINGS_HOTKEY_VK => crate::settings::TOGGLE,
-        0x74 => crate::settings::RESTART, // VK_F5
+        SETTINGS_RESTART_HOTKEY_VK => crate::settings::RESTART, // VK_F3 (keeps VK_F5 dedicated to Trainer)
         0x26 => crate::settings::UP,
         0x28 => crate::settings::DOWN,
         0x25 => crate::settings::LEFT,
@@ -1290,17 +1294,27 @@ impl Hub {
 
     fn poll_cycle(&self) {
         stats::record_poll_start();
-        let (pads, raw_keys) = self.sample_backend();
+        let (mut pads, raw_keys) = self.sample_backend();
+        let raw_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
         if mod_bridge::is_registered() {
-            let raw_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             mod_bridge::publish_poll_input(raw_buttons, &raw_keys);
         }
+        let suppressed_bits = trainer_bridge::sync_buttons(raw_buttons);
         #[cfg(feature = "diagnostics")]
         let raw_keys = filter_diagnostic_hotkeys(raw_keys);
         let raw_keys = filter_snapshot_hotkey(raw_keys);
         let mut keys = filter_perf_hotkey(raw_keys);
+        // Evaluate F1 Settings Menu BEFORE applying trainer button masking so controller
+        // chords (`LB + RB + View`, `View + Menu`) can always preempt F5 cleanly.
         let settings_blocked = poll_settings_menu(&pads, &keys);
-        let mod_blocked = mod_bridge::is_input_captured();
+        let mod_blocked =
+            mod_bridge::is_title_input_suppressed(raw_buttons, &keys, settings_blocked);
+        if suppressed_bits != 0 {
+            let keep_mask = !suppressed_bits;
+            for state in pads.iter_mut().flatten() {
+                state.buttons &= keep_mask;
+            }
+        }
         let blocked = settings_blocked || mod_blocked || pegasus_gpu::pipeline::input_held();
         keys.retain(|k| k.virtual_key != SETTINGS_HOTKEY_VK);
         let pending_notices = self
@@ -1326,16 +1340,6 @@ impl Hub {
                     buttons: A,
                     ..Default::default()
                 });
-            }
-        }
-        // `PEGASUS_TRAINER=1`: publish combined pad buttons to the IPC page and
-        // mask menu-navigation bits whenever an external trainer holds focus.
-        let combined_btns = pads.iter().flatten().fold(0u32, |acc, st| acc | st.buttons);
-        let suppressed_bits = trainer_bridge::sync_buttons(combined_btns);
-        if suppressed_bits != 0 {
-            let keep_mask = !suppressed_bits;
-            for state in pads.iter_mut().flatten() {
-                state.buttons &= keep_mask;
             }
         }
         let kb_start = Instant::now();
@@ -2620,6 +2624,7 @@ pub mod mod_bridge {
     static MOUSE_LCLICK_SEQ: AtomicU32 = AtomicU32::new(0);
     static MOUSE_RCLICK_SEQ: AtomicU32 = AtomicU32::new(0);
     static MOUSE_WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+    static CLOSE_HOLD: Mutex<Option<crate::settings::CloseHold>> = Mutex::new(None);
 
     /// Marks that a host-aware native mod initialized and may poll input snapshots.
     pub fn register_mod() {
@@ -2646,8 +2651,28 @@ pub mod mod_bridge {
     pub fn set_input_capture(active: bool) {
         register_mod();
         let prev = EXPLICIT_CAPTURE.swap(active, Ordering::AcqRel);
-        if !active {
+        if active {
+            *CLOSE_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        } else {
             CURSOR_HAND.store(false, Ordering::Relaxed);
+            if prev {
+                if crate::settings::is_open() {
+                    *CLOSE_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                } else {
+                    let pad_mask = PAD_BUTTONS.load(Ordering::Acquire);
+                    let (key_count, keys) = *KEY_STATE.lock().unwrap_or_else(|p| p.into_inner());
+                    let down_vks = &keys[..(key_count as usize).min(keys.len())];
+                    let hold = (pad_mask != 0 || !down_vks.is_empty()).then(|| {
+                        crate::settings::CloseHold::start(
+                            0,
+                            pad_mask,
+                            down_vks,
+                            std::time::Instant::now(),
+                        )
+                    });
+                    *CLOSE_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = hold;
+                }
+            }
         }
         if prev != active {
             mouse::notify_menu_state_changed(active);
@@ -2658,6 +2683,61 @@ pub mod mod_bridge {
     #[inline]
     pub fn is_input_captured() -> bool {
         EXPLICIT_CAPTURE.load(Ordering::Acquire) || trainer_bridge::is_capturing()
+    }
+
+    /// Pure post-close suppression evaluator preventing close keys (`Esc`, `Pad B`, `F5`)
+    /// from leaking into title gameplay after a mod menu closes.
+    pub(super) fn step_close_hold(
+        guard: &mut Option<crate::settings::CloseHold>,
+        pad_buttons: u32,
+        down_vks: &[u8],
+        settings_active: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        if settings_active {
+            *guard = None;
+            return false;
+        }
+        let Some(hold) = guard.as_ref() else {
+            return false;
+        };
+        if hold.active(0, pad_buttons, down_vks, now) {
+            true
+        } else {
+            *guard = None;
+            false
+        }
+    }
+
+    /// Returns `true` while a mod menu actively captures input or its close-time keys/buttons
+    /// have not yet been released.
+    pub(super) fn is_title_input_suppressed(
+        pad_buttons: u32,
+        keys: &[KeyState],
+        settings_active: bool,
+    ) -> bool {
+        if is_input_captured() {
+            return true;
+        }
+        let mut hold = CLOSE_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+        if hold.is_none() {
+            return false;
+        }
+        let mut vks = [0u8; 32];
+        let mut count = 0usize;
+        for k in keys {
+            if count < vks.len() {
+                vks[count] = k.virtual_key;
+                count += 1;
+            }
+        }
+        step_close_hold(
+            &mut hold,
+            pad_buttons,
+            &vks[..count],
+            settings_active,
+            std::time::Instant::now(),
+        )
     }
 
     /// Updates hover cursor shape hint (`IDC_HAND` vs `IDC_ARROW`) while mod menu is open.
@@ -3175,5 +3255,127 @@ mod gameinput_unit_tests {
         assert_eq!(triggers, 2);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].virtual_key, super::DIAG_SNAPSHOT_HOTKEY_VK);
+    }
+
+    #[test]
+    fn f1_relaunch_hotkey_is_f3_and_never_collides_with_f5_trainer_or_other_hotkeys() {
+        const VK_F5_TRAINER: u8 = 0x74;
+        const VK_F6_MOUSE_CAPTURE: u8 = 0x75;
+        const VK_F7_DIAG_CAPTURE: u8 = 0x76;
+        const VK_F8_AUTOCENTER_PASSREC: u8 = 0x77;
+        const VK_F9_FORCE_ON_FOOT: u8 = 0x78;
+
+        assert_eq!(super::SETTINGS_RESTART_HOTKEY_VK, 0x72, "VK_F3");
+        assert_eq!(
+            super::vk_to_menu_action(super::SETTINGS_RESTART_HOTKEY_VK),
+            crate::settings::RESTART
+        );
+        assert_eq!(
+            super::vk_to_menu_action(VK_F5_TRAINER),
+            0,
+            "VK_F5 must remain 100% dedicated to the F5 Trainer with zero F1 relaunch collision"
+        );
+        assert_eq!(
+            super::vk_to_menu_action(VK_F6_MOUSE_CAPTURE),
+            0,
+            "VK_F6 is used by mouse capture toggle and must not collide with F1 relaunch"
+        );
+
+        let all_hotkeys = [
+            super::SETTINGS_HOTKEY_VK,
+            super::PERF_HUD_HOTKEY_VK,
+            super::SETTINGS_RESTART_HOTKEY_VK,
+            VK_F5_TRAINER,
+            VK_F6_MOUSE_CAPTURE,
+            VK_F7_DIAG_CAPTURE,
+            VK_F8_AUTOCENTER_PASSREC,
+            VK_F9_FORCE_ON_FOOT,
+            super::DIAG_SNAPSHOT_HOTKEY_VK,
+        ];
+        for (i, &a) in all_hotkeys.iter().enumerate() {
+            for &b in &all_hotkeys[i + 1..] {
+                assert_ne!(a, b, "duplicate function-key binding {a:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn mod_bridge_close_hold_prevents_esc_and_pad_b_leakage_and_yields_to_f1() {
+        use super::mod_bridge::{ModInputSnapshot, step_close_hold};
+
+        assert_eq!(std::mem::size_of::<ModInputSnapshot>(), 76);
+        assert_eq!(std::mem::offset_of!(ModInputSnapshot, flags), 72);
+
+        let t0 = Instant::now();
+        let mut hold = Some(crate::settings::CloseHold::start(0, super::B, &[0x1B], t0));
+
+        // While Esc or Pad B stays held after F5 closes, title gameplay input remains suppressed.
+        assert!(step_close_hold(
+            &mut hold,
+            0,
+            &[0x1B],
+            false,
+            t0 + Duration::from_millis(40),
+        ));
+        assert!(step_close_hold(
+            &mut hold,
+            super::B,
+            &[],
+            false,
+            t0 + Duration::from_millis(80),
+        ));
+
+        // Once both release, unrelated keys/buttons pass straight to the title immediately.
+        assert!(!step_close_hold(
+            &mut hold,
+            super::A,
+            &[b'W'],
+            false,
+            t0 + Duration::from_millis(120),
+        ));
+        assert!(hold.is_none());
+
+        // Opening F1 immediately clears any mod close-hold so F1 owns input cleanly.
+        let mut hold_f1 = Some(crate::settings::CloseHold::start(0, super::B, &[0x1B], t0));
+        assert!(!step_close_hold(
+            &mut hold_f1,
+            super::B,
+            &[0x1B],
+            true,
+            t0 + Duration::from_millis(10),
+        ));
+        assert!(hold_f1.is_none());
+
+        // Stuck key expires at SWALLOW_MAX.
+        let mut jammed = Some(crate::settings::CloseHold::start(0, 0, &[0x1B], t0));
+        assert!(!step_close_hold(
+            &mut jammed,
+            0,
+            &[0x1B],
+            false,
+            t0 + crate::settings::SWALLOW_MAX,
+        ));
+        assert!(jammed.is_none());
+    }
+
+    #[test]
+    fn f1_controller_chords_remain_recognized_alongside_trainer_nav_mask() {
+        use super::trainer_bridge::NAV_SUPPRESS_MASK;
+
+        let chord_pad = super::PadState {
+            buttons: super::LEFT_SHOULDER | super::RIGHT_SHOULDER | super::VIEW,
+            ..Default::default()
+        };
+        // Unmasked pad (evaluated before trainer nav masking in poll_cycle) triggers F1 TOGGLE.
+        let unmasked = super::extract_menu_poll(&[Some(chord_pad), None, None, None], &[]);
+        assert_ne!(unmasked.menu_mask & crate::settings::TOGGLE, 0);
+
+        // Demonstrate why unmasked evaluation matters: NAV_SUPPRESS_MASK strips LB/RB.
+        let masked_pad = super::PadState {
+            buttons: chord_pad.buttons & !NAV_SUPPRESS_MASK,
+            ..Default::default()
+        };
+        let masked = super::extract_menu_poll(&[Some(masked_pad), None, None, None], &[]);
+        assert_eq!(masked.menu_mask & crate::settings::TOGGLE, 0);
     }
 }

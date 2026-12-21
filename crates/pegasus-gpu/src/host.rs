@@ -64,8 +64,8 @@ pub(crate) use ram::{
 
 mod card_clock;
 use card_clock::{
-    CardClock, note_present_sent, note_presents_landed, say_card_clock, say_presents_ahead,
-    submitter_stood, submitter_working,
+    CardClock, has_observed_gpu_work, note_present_sent, note_presents_landed, say_card_clock,
+    say_presents_ahead, submitter_stood, submitter_working, total_idle_us,
 };
 #[cfg(test)]
 mod card_clock_tests;

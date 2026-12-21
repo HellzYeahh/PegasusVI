@@ -4791,18 +4791,19 @@ mod recon_tests {
     #[test]
     #[ignore = "Stage B-1 + B-2 + B-3a full 59-shader fail-closed corpus verification"]
     fn verify_oracle_and_stage_b1_corpus() {
-        let oracle_dir = std::path::PathBuf::from(
-            std::env::var("PEGASUS_B2_ORACLE_DIR")
-                .expect("set PEGASUS_B2_ORACLE_DIR to local oracle_cdxil corpus directory"),
-        );
-        let created_bin = std::path::PathBuf::from(
-            std::env::var("PEGASUS_B2_CREATED_BIN")
-                .expect("set PEGASUS_B2_CREATED_BIN to local created-shaders.bin path"),
-        );
-        let cdxil_dir = std::path::PathBuf::from(
-            std::env::var("PEGASUS_B2_CDXIL_DIR")
-                .expect("set PEGASUS_B2_CDXIL_DIR to local cdxil corpus directory"),
-        );
+        let Some(cdxil_dir) = std::env::var_os("PEGASUS_B2_CDXIL_DIR")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+        else {
+            eprintln!("skipping verify_oracle_and_stage_b1_corpus: PEGASUS_B2_CDXIL_DIR unset");
+            return;
+        };
+        let oracle_dir = std::env::var_os("PEGASUS_B2_ORACLE_DIR")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let created_bin = std::env::var_os("PEGASUS_CORPUS_BIN")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
         let dump_oracle_dir = std::env::var("PEGASUS_B2_DUMP_ORACLE_DIR")
             .ok()
             .filter(|s| !s.is_empty())
@@ -4822,13 +4823,20 @@ mod recon_tests {
         let mut validator = crate::emit::validator::Validator::load(Some(&val_path))
             .expect("dxil.dll must load fail-closed");
 
-        let created_oracles = if ORACLE_HASHES
-            .iter()
-            .all(|h| oracle_dir.join(format!("{h}.cdxil")).exists())
-        {
+        let all_oracles_on_disk = oracle_dir.as_ref().is_some_and(|dir| {
+            ORACLE_HASHES
+                .iter()
+                .all(|h| dir.join(format!("{h}.cdxil")).exists())
+        });
+        let created_oracles = if all_oracles_on_disk {
             std::collections::HashMap::new()
+        } else if let Some(bin) = created_bin.as_deref() {
+            load_oracles_from_created_bin(bin)
         } else {
-            load_oracles_from_created_bin(&created_bin)
+            eprintln!(
+                "skipping verify_oracle_and_stage_b1_corpus: set PEGASUS_B2_ORACLE_DIR or PEGASUS_CORPUS_BIN"
+            );
+            return;
         };
 
         let mut validated_w32 = 0usize;
@@ -5165,9 +5173,11 @@ mod recon_tests {
         let mut failures = Vec::new();
         eprintln!("=== ORACLE GATE #1 (7 table.rs shaders) ===");
         for h in ORACLE_HASHES {
-            let p = oracle_dir.join(format!("{h}.cdxil"));
-            let bytes = if p.exists() {
-                std::fs::read(&p).expect("read oracle cdxil")
+            let p = oracle_dir
+                .as_ref()
+                .map(|dir| dir.join(format!("{h}.cdxil")));
+            let bytes = if let Some(path) = p.filter(|path| path.exists()) {
+                std::fs::read(&path).expect("read oracle cdxil")
             } else {
                 let b = created_oracles
                     .get(*h)

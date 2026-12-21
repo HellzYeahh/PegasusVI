@@ -7,11 +7,11 @@ use super::*;
 use crate::crypto::{sha256_bytes, sha256_file};
 use crate::zip_extract::tests::build_test_zip;
 
-const TAG: &str = "v3.0.1";
-const SR: &str = "PegasusVI-v3.0.1-optional-dlss-sr-fg.zip";
-const RR: &str = "PegasusVI-v3.0.1-optional-dlss-rr.zip";
-const NR: &str = "PegasusVI-v3.0.1-optional-dlss-nr.zip";
-const CORE: &str = "PegasusVI-v3.0.1-core-win64-portable.zip";
+const TAG: &str = "v3.1.0";
+const SR: &str = "PegasusVI-v3.1.0-optional-dlss-sr-fg.zip";
+const RR: &str = "PegasusVI-v3.1.0-optional-dlss-rr.zip";
+const NR: &str = "PegasusVI-v3.1.0-optional-dlss-nr.zip";
+const CORE: &str = "PegasusVI-v3.1.0-core-win64-portable.zip";
 const README: &str = "bin/dlss/README.txt";
 
 struct Temp(PathBuf);
@@ -287,7 +287,7 @@ fn single_pack_action_never_fetches_core_or_another_pack() {
 #[test]
 fn ambiguous_assets_and_invalid_sizes_fail_before_download() {
     let root = Temp::new();
-    let alias = "PegasusVI-v3.0.1-nvidia-dlss-rr.zip";
+    let alias = "PegasusVI-v3.1.0-nvidia-dlss-rr.zip";
     for entries in [
         vec![(RR, 1), (SUMS, 1), (SUMS, 2)],
         vec![(RR, 1), (alias, 1), (SUMS, 1)],
@@ -653,7 +653,7 @@ fn rejects_crc_mismatch_oversized_encrypted_linked_or_inconsistent_entries() {
 }
 
 #[test]
-#[ignore = "requires an explicit read-only offline v3.0.1 release fixture directory"]
+#[ignore = "requires an explicit read-only offline v3.1.0 release fixture directory"]
 fn offline_v300_acceptance() {
     let source = PathBuf::from(std::env::var_os("PEGASUS_DLSS_FIXTURE_DIR").unwrap());
     let root = Temp::new();

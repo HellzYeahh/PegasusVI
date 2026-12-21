@@ -1,4 +1,4 @@
-//! O(N) linear-time Omnissiah Frame-Graph DAG compiler (Phase 3).
+//! O(N) linear-time PegasusVI Frame-Graph DAG compiler (Phase 3).
 //!
 //! Operates strictly over reusable flat arena `Vec`s and a generation-stamped
 //! open-addressed resource slot table — **zero per-frame `HashMap` allocations**
