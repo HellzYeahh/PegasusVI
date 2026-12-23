@@ -122,9 +122,7 @@ pub(crate) use target_views::texture_state;
 use target_views::{TARGET_SLOTS, pc_state};
 mod counters;
 use counters::CARD_PASSES;
-#[cfg(feature = "diagnostics")]
-pub(crate) use counters::commit_bytes;
-pub(crate) use counters::{ALIVE, LISTS, MADE, PREPARING, resident_private_bytes};
+pub(crate) use counters::{ALIVE, LISTS, MADE, PREPARING, commit_bytes, resident_private_bytes};
 mod naming;
 #[cfg(all(test, not(feature = "aftermath")))]
 use naming::aftermath_wanted;
@@ -170,8 +168,13 @@ use presenting::Presenter;
 pub(crate) use presenting::report_present_breakdown;
 mod swap_chain_settings;
 use swap_chain_settings::{
-    BUFFERS, MAX_SWAPCHAIN_LATENCY, OVERSIZED_SWAPCHAIN, PRESENT_SIZE, SHOWN_IN, TEARING,
-    WAITABLE_SWAPCHAIN, swap_chain_flags, swap_chain_flags_for,
+    ACTIVE_BUFFERS, BUFFERS, OVERSIZED_SWAPCHAIN, PRESENT_SIZE, SHOWN_IN, TEARING,
+    WAITABLE_SWAPCHAIN, swap_chain_buffer_count, swap_chain_flags, swap_chain_flags_for,
+    swap_chain_is_low_vram, swap_chain_max_latency,
+};
+#[cfg(test)]
+use swap_chain_settings::{
+    MAX_SWAPCHAIN_LATENCY, PRESENT_BUFFERS_LOW_VRAM, PRESENT_BUFFERS_STANDARD,
 };
 pub(crate) use swap_chain_settings::{present_flags, present_size, swap_format};
 mod texture_writes;
@@ -262,8 +265,8 @@ mod list_state;
 mod list_textures;
 #[cfg(feature = "diagnostics")]
 pub(crate) use list_state::TIMESTAMP_SLOTS;
-use list_state::{BEHIND_SLOT, HELD_LATELY, LIST_SLOT, PRELUDE_SLOT, Prelude, TextureUse};
-pub(crate) use list_state::{HostList, ResubmitMarks};
+use list_state::{BEHIND_SLOT, HELD_LATELY, PRELUDE_SLOT, Prelude, TextureUse};
+pub(crate) use list_state::{HostList, LIST_SLOT, ResubmitMarks};
 mod card_back;
 mod card_back_rules;
 mod card_before;
@@ -628,7 +631,7 @@ pub(crate) fn window_dpi() -> Option<(u32, u32)> {
         }
         let tall = inside.bottom - inside.top;
         let usable = dpi_status >= 0 && down > 0 && inside_known && tall > 0;
-        usable.then(|| (down, tall as u32))
+        usable.then_some((down, tall as u32))
     }
 }
 

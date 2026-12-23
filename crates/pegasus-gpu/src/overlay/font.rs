@@ -268,14 +268,11 @@ pub fn draw_text(
     if text.is_empty() || canvas_w == 0 || canvas_h == 0 {
         return (0, px_height);
     }
-    let truncated;
-    let display_str = if max_w > 0 && measure_text(role, px_height, text).0 > max_w {
-        truncated = ellipsize(role, px_height, text, max_w);
-        truncated.as_str()
-    } else {
-        text
-    };
-    let run = rasterize_text(role, px_height, display_str);
+    let mut run = rasterize_text(role, px_height, text);
+    if max_w > 0 && run.width > max_w {
+        let truncated = ellipsize(role, px_height, text, max_w);
+        run = rasterize_text(role, px_height, &truncated);
+    }
     blit_alpha(pixels, canvas_w, canvas_h, x, y, &run, colour);
     (run.width, run.height)
 }
@@ -376,12 +373,6 @@ mod gdi_backend {
         role: FontRole,
         px_height: u32,
         script: ScriptGroup,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-    struct CacheEntryKey {
-        spec: FaceSpec,
-        text: String,
     }
 
     struct FamilyChoice {
@@ -545,14 +536,16 @@ mod gdi_backend {
                 .next_power_of_two()
                 .clamp(MIN_DIB_H, MAX_DIB_H);
 
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: target_w as i32,
-                biHeight: -(target_h as i32), // top-down scanline order
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: target_w as i32,
+                    biHeight: -(target_h as i32), // top-down scanline order
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
 
@@ -602,7 +595,8 @@ mod gdi_backend {
     struct FontCache {
         dib: Option<ScratchDib>,
         handles: HashMap<FaceSpec, (HFONT, bool)>,
-        runs: HashMap<CacheEntryKey, RasterRun>,
+        runs: HashMap<FaceSpec, HashMap<String, RasterRun>>,
+        run_count: usize,
     }
 
     // SAFETY: guarded exclusively by a static `Mutex`; memory DC/HFONT are not thread-affine.
@@ -625,6 +619,7 @@ mod gdi_backend {
                 dib: ScratchDib::create(512, 96),
                 handles: HashMap::new(),
                 runs: HashMap::new(),
+                run_count: 0,
             }
         }
 
@@ -696,11 +691,7 @@ mod gdi_backend {
                 px_height,
                 script,
             };
-            let cache_key = CacheEntryKey {
-                spec,
-                text: text.to_owned(),
-            };
-            if let Some(cached) = self.runs.get(&cache_key) {
+            if let Some(cached) = self.runs.get(&spec).and_then(|bucket| bucket.get(text)) {
                 return cached.clone();
             }
 
@@ -764,10 +755,15 @@ mod gdi_backend {
                 height: out_h,
                 alpha: Arc::from(tight),
             };
-            if self.runs.len() >= MAX_CACHED_RUNS {
+            if self.run_count >= MAX_CACHED_RUNS {
                 self.runs.clear();
+                self.run_count = 0;
             }
-            self.runs.insert(cache_key, built.clone());
+            self.runs
+                .entry(spec)
+                .or_default()
+                .insert(text.to_owned(), built.clone());
+            self.run_count += 1;
             built
         }
     }

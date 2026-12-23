@@ -33,22 +33,25 @@ fn one_level(
     region: [u32; 3],
 ) -> Desc1 {
     let [across, down, deep] = region;
-    let mut d = Desc1::default();
-    d.Dimension = dimension;
-    (d.Width, d.Height) = size;
-    (d.DepthOrArraySize, d.MipLevels) = (1, 1);
-    d.Format = format;
-    d.SampleDesc = DXGI_SAMPLE_DESC {
-        Count: 1,
-        Quality: 0,
-    };
-    d.Layout = layout;
-    d.SamplerFeedbackMipRegion = D3D12_MIP_REGION {
-        Width: across,
-        Height: down,
-        Depth: deep,
-    };
-    d
+    Desc1 {
+        Dimension: dimension,
+        Width: size.0,
+        Height: size.1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: layout,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+            Width: across,
+            Height: down,
+            Depth: deep,
+        },
+        ..Default::default()
+    }
 }
 
 /// A buffer of `bytes` with a mip region of `region` (which a buffer ignores).

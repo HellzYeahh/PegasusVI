@@ -93,16 +93,18 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     } else {
         uint src_dw = (src_base_byte_offset + src_arg_off_bytes) / 4u;
         if (arg_kind == ARG_KIND_DISPATCH_MESH) {
-            // Xbox Scarlett mesh dispatches are 1D flat; slots with X > max_mesh_groups
-            // are unfilled (0xFFFFFFFF) and must run empty (0, 0, 0).
+            // Preserve full 3D `(x, y, z)` mesh dispatch counts when within
+            // `max_mesh_groups`; unfilled slots (e.g. 0xFFFFFFFF) run empty (0, 0, 0).
             uint3 asked = uint3(
                 src_indirect_args[src_dw],
                 src_indirect_args[src_dw + 1u],
                 src_indirect_args[src_dw + 2u]
             );
             uint3 kept = uint3(0u, 0u, 0u);
-            if (asked.x <= max_mesh_groups) {
-                kept = uint3(asked.x, min(asked.y, 1u), min(asked.z, 1u));
+            if (asked.x <= max_mesh_groups
+                && asked.y <= max_mesh_groups
+                && asked.z <= max_mesh_groups) {
+                kept = asked;
             }
             dst_mega_args[tail_dw_at] = kept.x;
             dst_mega_args[tail_dw_at + 1u] = kept.y;

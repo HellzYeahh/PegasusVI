@@ -64,7 +64,7 @@ fn eval_notch_state(
     if !allowed {
         return false;
     }
-    if veh_class >= 9 && veh_class <= 11 {
+    if (9..=11).contains(&veh_class) {
         return true;
     }
     if in_gear {

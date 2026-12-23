@@ -366,7 +366,7 @@ pub(super) fn stencil_counts(across: usize, down: usize, pitch: usize, rows: &[u
         .filter(|(_, n)| **n != 0)
         .map(|(v, n)| (v, *n))
         .collect();
-    values.sort_by(|a, b| b.1.cmp(&a.1));
+    values.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
     values.truncate(16);
     Stencil {
         values,

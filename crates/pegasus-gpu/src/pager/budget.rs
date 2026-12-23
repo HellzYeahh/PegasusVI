@@ -43,15 +43,16 @@ pub(super) fn ask(bytes: u64) {
 }
 
 /// The pool budget to give the title, or 0 to keep its own: the launch's where it named one;
-/// otherwise, on a card with under 10 GiB of dedicated memory, a third of the smaller of that
-/// memory and the process's current card budget.
+/// otherwise, on a card with under 10 GiB of dedicated memory, half of the smaller of that
+/// memory and the process's current card budget (keeps Series S near its native ~3.9 GiB pool
+/// so streamed mips stay crisp while still downscaling Series X ~41% on 8 GiB cards).
 pub(super) fn pool_budget_for(launch: u64, process_budget: u64, dedicated: u64) -> u64 {
     if launch > 0 {
         launch
     } else if dedicated == 0 || dedicated >= SMALL_CARD {
         0
     } else {
-        (dedicated.min(process_budget) / 3) & WHOLE_PAGES
+        (dedicated.min(process_budget) / 2) & WHOLE_PAGES
     }
 }
 
@@ -87,7 +88,7 @@ pub(super) fn plan_budget(in_: BudgetInputs) -> BudgetPlan {
     let arena_cap = if in_.arena_bytes > 0 {
         ((u128::from(in_.arena_bytes) * 7) / 8) as u64 & WHOLE_PAGES
     } else {
-        u64::MAX & WHOLE_PAGES
+        WHOLE_PAGES
     };
 
     // Explicit CLI override: preserve downscale semantics; allow upscale only when bounded by VA.
@@ -102,14 +103,16 @@ pub(super) fn plan_budget(in_: BudgetInputs) -> BudgetPlan {
         };
     }
 
-    // Small VRAM tier (< 10 GiB): safe downscale.
+    // Small VRAM tier (< 10 GiB): balanced downscale (`eff / 2`, ~3.6 GiB on 8 GiB WDDM
+    // cards) so Series S keeps crisp streamed mips while Series X still scales down ~41%
+    // and `low_vram` enforces real-time ceiling and WDDM shared-spill protection.
     if in_.dedicated_vram > 0 && in_.dedicated_vram < SMALL_CARD {
         let eff = if in_.vram_budget > 0 {
             in_.dedicated_vram.min(in_.vram_budget)
         } else {
             in_.dedicated_vram
         };
-        let target = (eff / 3) & WHOLE_PAGES;
+        let target = (eff / 2) & WHOLE_PAGES;
         if target > 0 && target < in_.title_pool {
             return BudgetPlan::Scale {
                 target,
@@ -232,7 +235,7 @@ pub(super) fn lower() {
         );
         return;
     }
-    write_scaled_budgets(&addresses, title_pool, wanted, origin, 0);
+    write_scaled_budgets(addresses, title_pool, wanted, origin, 0);
 }
 
 /// Applies bidirectional RAGE streaming pool scaling at [`super::open`].
@@ -279,7 +282,7 @@ pub(super) fn apply_budget(arena_bytes: usize) {
             );
         }
         BudgetPlan::Scale { target, reason } => {
-            write_scaled_budgets(&addresses, title_pool, target, reason, arena_bytes as u64);
+            write_scaled_budgets(addresses, title_pool, target, reason, arena_bytes as u64);
         }
     }
 }
@@ -304,14 +307,52 @@ mod tests {
 
     #[test]
     fn bidirectional_budget_scales_across_all_vram_and_ram_tiers() {
-        // 8 GiB VRAM -> safe downscale (~2.67 GiB).
+        // 8 GiB VRAM -> balanced downscale (`eff / 2` = 4 GiB here; ~3.6 GiB on real 90% WDDM).
         match plan_budget(base_inputs(8, 16, false)) {
             BudgetPlan::Scale { target, .. } => {
-                assert_eq!(target, (8 * GIB / 3) & WHOLE_PAGES);
+                assert_eq!(target, (8 * GIB / 2) & WHOLE_PAGES);
                 assert!(target < 8 * GIB);
             }
             other => panic!("expected downscale for 8 GiB card, got {other:?}"),
         }
+
+        // Realistic 8 GiB WDDM (7,372 MiB budget): Series S (~3,977 MiB) trims gently to
+        // ~3,686 MiB (preserving crisp streamed mips), Series X (~6,236 MiB) downscales -41%,
+        // and 6 GiB cards scale cleanly down to ~2,764 MiB.
+        const MIB: u64 = 1 << 20;
+        let mut series_s_8g = base_inputs(8, 16, false);
+        series_s_8g.title_pool = 3_977 * MIB;
+        series_s_8g.vram_budget = 7_372 * MIB;
+        assert_eq!(
+            plan_budget(series_s_8g),
+            BudgetPlan::Scale {
+                target: (7_372 * MIB / 2) & WHOLE_PAGES,
+                reason: "auto downscale for <= 8 GiB VRAM",
+            }
+        );
+        let mut series_x_8g = series_s_8g;
+        series_x_8g.title_pool = 6_236 * MIB;
+        assert_eq!(
+            plan_budget(series_x_8g),
+            BudgetPlan::Scale {
+                target: (7_372 * MIB / 2) & WHOLE_PAGES,
+                reason: "auto downscale for <= 8 GiB VRAM",
+            }
+        );
+        let mut card_6g = base_inputs(6, 16, false);
+        card_6g.title_pool = 3_977 * MIB;
+        card_6g.vram_budget = 5_529 * MIB;
+        assert_eq!(
+            plan_budget(card_6g),
+            BudgetPlan::Scale {
+                target: (5_529 * MIB / 2) & WHOLE_PAGES,
+                reason: "auto downscale for <= 8 GiB VRAM",
+            }
+        );
+        assert_eq!(
+            pool_budget_for(0, 7_372 * MIB, 8 * GIB),
+            (7_372 * MIB / 2) & WHOLE_PAGES
+        );
 
         // 12 GiB & 16 GiB VRAM -> stock Series X pool kept even if Resident requested.
         assert_eq!(

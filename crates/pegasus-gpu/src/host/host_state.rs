@@ -19,6 +19,13 @@ pub(crate) struct Host {
     /// Graphics and compute, indexed by `crate::queues::MAIN` and
     /// `crate::queues::COMPUTE`.
     pub(super) queues: [ID3D12CommandQueue; 2],
+    /// Dedicated high-priority Direct queue for swap-chain presentation and FG blits
+    /// so paced `Synth`/`Native` frames never stall behind Frame `N+1` rendering on `MAIN`.
+    pub(super) present_queue: ID3D12CommandQueue,
+    /// Fence signalled on `present_queue` after each non-FG `Present()` so `queues[MAIN]`
+    /// never overwrites a swap-chain back buffer before `present_queue` finishes presenting it.
+    pub(super) present_sync_fence: ID3D12Fence,
+    pub(super) present_sync_seq: std::sync::atomic::AtomicU64,
     /// One fence per queue, signalled after the work sent to it.
     pub(super) fences: [ID3D12Fence; 2],
     /// Per queue, the newest fence value signalled; read and raised with

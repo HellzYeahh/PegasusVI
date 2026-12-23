@@ -103,8 +103,7 @@ impl DisasmIndex {
     }
 
     fn finish(mut self) -> Result<Vec<Instruction>, ShaderError> {
-        self.decoded
-            .sort_unstable_by(|a, b| a.offset.cmp(&b.offset));
+        self.decoded.sort_unstable_by_key(|a| a.offset);
         if let Some(w) = self
             .decoded
             .windows(2)

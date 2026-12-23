@@ -927,10 +927,10 @@ fn describe_vm_region(address: usize) -> String {
         _ => format!("protection {:#x}", mbi.Protect),
     };
 
-    if mbi.Type == win_mem::MEM_IMAGE {
-        if let Some(mod_loc) = resolve_module_offset(address) {
-            return format!("{prot_label}, in {mod_loc}");
-        }
+    if mbi.Type == win_mem::MEM_IMAGE
+        && let Some(mod_loc) = resolve_module_offset(address)
+    {
+        return format!("{prot_label}, in {mod_loc}");
     }
     prot_label
 }

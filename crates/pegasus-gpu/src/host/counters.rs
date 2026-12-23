@@ -83,8 +83,7 @@ fn read_counters(size: u32) -> (bool, MemoryCounters) {
     (filled != 0, counters)
 }
 
-/// The process's private bytes (taken around the making of lists).
-#[cfg(feature = "diagnostics")]
+/// The process's private committed bytes (`PROCESS_MEMORY_COUNTERS::PagefileUsage`).
 pub(crate) fn commit_bytes() -> u64 {
     read_counters(SHORT_FORM).1.pagefile_usage as u64
 }

@@ -170,7 +170,11 @@ fn query_sys_ram() -> (u64, u64) {
         msx.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         // SAFETY: properly sized `MEMORYSTATUSEX` out-pointer.
         if unsafe { GlobalMemoryStatusEx(&mut msx) } != 0 {
-            return pegasus_core::sim::clamp_physical_ram(msx.ullTotalPhys, msx.ullAvailPhys);
+            return pegasus_core::sim::clamp_physical_ram_for_process(
+                msx.ullTotalPhys,
+                msx.ullAvailPhys,
+                host::resident_private_bytes(),
+            );
         }
     }
     (0, 0)
@@ -500,6 +504,7 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     w.key_u64("fg_no_cam", st.fg_stats.no_cam);
     w.key_u64("fg_fails", st.fg_stats.fails);
     w.key_u64("fg_dropped_gen", st.fg_stats.dropped_gen);
+    w.key_str("fg_movie_gate_mode", st.fg_stats.movie_gate_mode);
     w.key_bool("fg_movie_gate_active", st.fg_stats.movie_gate_active);
     w.key_opt_u32_array(
         "scene_resolution",
@@ -938,6 +943,7 @@ mod tests {
             no_cam: 1,
             fails: 0,
             dropped_gen: 3,
+            movie_gate_mode: "off",
             movie_gate_active: false,
         };
         let json = format_state_json(&st);
@@ -967,6 +973,7 @@ mod tests {
             "\"fg_no_cam\": 1",
             "\"fg_fails\": 0",
             "\"fg_dropped_gen\": 3",
+            "\"fg_movie_gate_mode\": \"off\"",
             "\"fg_movie_gate_active\": false",
             "\"hdr10\": {",
             "\"paper_white_nits\":",

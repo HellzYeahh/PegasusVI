@@ -407,6 +407,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_chain_result(
         &mut self,
         inst: &Inst,

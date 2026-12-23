@@ -215,7 +215,7 @@ mod tests {
             assert_eq!(current(&mut inner_buf), Some("inner panicking context"));
             panic!("simulated failure");
         });
-        assert_eq!(panicked.is_err(), true);
+        assert!(panicked.is_err());
         assert_eq!(current(&mut buf), Some("outer context"));
         drop(_outer);
         assert_eq!(current(&mut buf), None);

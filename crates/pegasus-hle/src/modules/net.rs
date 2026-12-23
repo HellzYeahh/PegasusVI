@@ -493,11 +493,11 @@ fn execute_guarded_ioctl(
     }
 
     let status = provider(&req);
-    if status == 0 {
-        if let Some(replacement) = guarded_ptr {
-            // SAFETY: Validated non-null `out_buf` with room for one pointer above.
-            unsafe { req.out_buf.cast::<*const ()>().write_unaligned(replacement) };
-        }
+    if status == 0
+        && let Some(replacement) = guarded_ptr
+    {
+        // SAFETY: Validated non-null `out_buf` with room for one pointer above.
+        unsafe { req.out_buf.cast::<*const ()>().write_unaligned(replacement) };
     }
     status
 }
@@ -1105,16 +1105,16 @@ pub extern "system" fn WinHttpConnect(
     server_port: u16,
     reserved_word: u32,
 ) -> RawHandle {
-    if let Some(host_str) = read_wide(server_name) {
-        if HostPolicy::EndpointConnect.validate(&host_str).is_err() {
-            record_guard_event(
-                GuardEvent::HttpConnectBlocked,
-                format!("{host_str}:{server_port}"),
-            );
-            // SAFETY: Win32 thread-local last-error setter with no pointer arguments.
-            unsafe { SetLastError(winhttp_const::ERR_CANNOT_CONNECT) };
-            return null_mut();
-        }
+    if let Some(host_str) = read_wide(server_name)
+        && HostPolicy::EndpointConnect.validate(&host_str).is_err()
+    {
+        record_guard_event(
+            GuardEvent::HttpConnectBlocked,
+            format!("{host_str}:{server_port}"),
+        );
+        // SAFETY: Win32 thread-local last-error setter with no pointer arguments.
+        unsafe { SetLastError(winhttp_const::ERR_CANNOT_CONNECT) };
+        return null_mut();
     }
     let forward = host!(
         "winhttp.dll",
@@ -1852,14 +1852,14 @@ mod offline_contract {
         );
         assert_eq!(mac_len, 0);
 
-        let mut reader: *mut c_void = 0x1usize as *mut c_void;
+        let mut reader: *mut c_void = std::ptr::dangling_mut::<c_void>();
         assert_eq!(
             MFCreateSourceReaderFromURL(null(), null_mut(), &mut reader),
             offline_const::MF_E_UNSUPPORTED_SCHEME
         );
         assert!(reader.is_null());
 
-        let mut obj: *mut c_void = 0x1usize as *mut c_void;
+        let mut obj: *mut c_void = std::ptr::dangling_mut::<c_void>();
         assert_eq!(
             CryptRetrieveObjectByUrlW(
                 null(),

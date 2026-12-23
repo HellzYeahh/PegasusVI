@@ -561,6 +561,7 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             &incoming_dests,
         );
     }
+    let phase78_opt = super::phase78_opt_enabled();
     // Each description's scratch address (+0x28); a build's slice runs to the next one's.
     let scratches: Vec<u64> = (0..n)
         .map(|i| {
@@ -571,6 +572,65 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             }
         })
         .collect();
+    let next_scratches = if phase78_opt {
+        Some(compute_next_scratches(&scratches))
+    } else {
+        None
+    };
+
+    // Snapshot standing `RECORDS` metadata for all destinations in ONE shared read lock
+    // instead of acquiring `RECORDS.read()` twice per entry inside the loop. For in-place
+    // non-slab `PERFORM_UPDATE` BLASes, also capture `(buffer, mapping)` so steady-state
+    // refits bypass `try_place` (`bvh::in_arena` + `bvh::handed_out` + `BLOCKS` + `SPARSE`).
+    let mut batched_standing: Vec<Option<StandingBatchEntry>> = if phase78_opt {
+        let mut dest_and_flags: Vec<(u64, bool)> = Vec::with_capacity(n);
+        for (i, row) in rows.iter().enumerate() {
+            let at = row_at(i);
+            let dest = if whole {
+                le64(row, 0)
+            } else {
+                title::<u64>(at).unwrap_or(0)
+            };
+            let raw_flags = if dest != 0 {
+                if whole {
+                    le32(row, 12)
+                } else {
+                    title::<u32>(at + 12).unwrap_or(0)
+                }
+            } else {
+                0
+            };
+            dest_and_flags.push((dest, (raw_flags & PERFORM_UPDATE) != 0));
+        }
+        let guard = map_read();
+        let records = guard.as_ref();
+        dest_and_flags
+            .into_iter()
+            .map(|(dest, wants_update)| {
+                if dest == 0 {
+                    return None;
+                }
+                let s = records?.get(&dest)?;
+                let capture_inplace =
+                    wants_update && !s.is_top && s.takes_updates && s.slab_range.is_none();
+                Some(StandingBatchEntry {
+                    bytes: s.bytes,
+                    address: s.address,
+                    is_top: s.is_top,
+                    takes_updates: s.takes_updates,
+                    has_slab: s.slab_range.is_some(),
+                    omm: (!s.is_top && s.takes_updates)
+                        .then(|| s.omm.clone())
+                        .flatten(),
+                    buffer: capture_inplace.then(|| s.buffer.clone()),
+                    mapping: capture_inplace.then(|| s.mapping.clone()).flatten(),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let policy = super::omm::active_policy();
     let allow_bakes = setup.omm_baker.is_some();
     let mut tasks = Vec::with_capacity(n + 8);
@@ -596,7 +656,7 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
         } else {
             header(at + 8)
         };
-        let Some(mut task) = job_from(dest, inputs) else {
+        let Some(mut task) = job_from(dest, inputs, !phase78_opt) else {
             continue;
         };
         task.size_asks = posts;
@@ -608,12 +668,24 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
         // NPCs (body hair / beard / groom shells), vehicles, and buildings are NEVER OMM-baked.
         let mut slab_backed = false;
         let dynamic_foliage_ok = super::vault::is_foliage_majority(&task.host_geometries);
+        let mut batched_entry = if phase78_opt {
+            batched_standing[i].take()
+        } else {
+            None
+        };
         let standing_info = if !task.top && task.updating() {
-            map_read()
-                .as_ref()
-                .and_then(|r| r.get(&dest))
-                .filter(|s| s.is_top == task.top && s.takes_updates)
-                .map(|s| (s.bytes, s.slab_range.is_some(), s.omm.clone()))
+            if phase78_opt {
+                batched_entry
+                    .as_ref()
+                    .filter(|s| s.is_top == task.top && s.takes_updates)
+                    .map(|s| (s.bytes, s.has_slab, s.omm.clone()))
+            } else {
+                map_read()
+                    .as_ref()
+                    .and_then(|r| r.get(&dest))
+                    .filter(|s| s.is_top == task.top && s.takes_updates)
+                    .map(|s| (s.bytes, s.slab_range.is_some(), s.omm.clone()))
+            }
         } else {
             None
         };
@@ -765,6 +837,11 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             None
         } else if !task.top {
             standing_info.map(|(bytes, _, _)| bytes)
+        } else if phase78_opt {
+            batched_entry
+                .as_ref()
+                .filter(|s| s.is_top == task.top && s.takes_updates)
+                .map(|s| s.bytes)
         } else {
             map_read()
                 .as_ref()
@@ -777,7 +854,11 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             let Some((block, mapping)) = placed(dest, need, what) else {
                 continue;
             };
-            let Some(scratch) = title_scratch(dest, scratches[i], &scratches) else {
+            let scratch = match &next_scratches {
+                Some(ns) => title_scratch_with_next(dest, scratches[i], ns[i]),
+                None => title_scratch(dest, scratches[i], &scratches),
+            };
+            let Some(scratch) = scratch else {
                 continue;
             };
             if superbatch_on || crate::perf_flags::opt_async_rt() {
@@ -793,9 +874,31 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             task.mapping = mapping.map(|m| (m, need));
             task.scratch_slice = Some(scratch);
         } else {
-            match try_place(dest, need) {
+            let placement = if phase78_opt
+                && let Some(entry) = batched_entry.take()
+                && can_reuse_standing_update_placement(
+                    task.updating(),
+                    task.top,
+                    dest,
+                    need,
+                    entry.address,
+                    entry.is_top,
+                    entry.takes_updates,
+                    entry.has_slab,
+                    entry.bytes,
+                    entry.buffer.is_some(),
+                ) {
+                Placement::InBlock(entry.buffer.expect("checked is_some"), entry.mapping)
+            } else {
+                try_place(dest, need)
+            };
+            match placement {
                 Placement::InBlock(block, mapping) => {
-                    let Some(scratch) = title_scratch(dest, scratches[i], &scratches) else {
+                    let scratch = match &next_scratches {
+                        Some(ns) => title_scratch_with_next(dest, scratches[i], ns[i]),
+                        None => title_scratch(dest, scratches[i], &scratches),
+                    };
+                    let Some(scratch) = scratch else {
                         continue;
                     };
                     if superbatch_on || crate::perf_flags::opt_async_rt() {
@@ -1024,6 +1127,94 @@ pub(super) fn flush_batch_jobs(title_list: usize, batch: super::superbatch::Pend
     );
 }
 
+/// Snapshot of a standing `RECORDS` entry captured in one batched `map_read()` pass per `built()` call.
+struct StandingBatchEntry {
+    bytes: u64,
+    address: u64,
+    is_top: bool,
+    takes_updates: bool,
+    has_slab: bool,
+    omm: Option<Arc<super::omm::OmmBundle>>,
+    buffer: Option<ID3D12Resource>,
+    mapping: Option<Arc<ChunkHold>>,
+}
+
+/// Pure predicate gating the in-place `PERFORM_UPDATE` placement fast path in [`built`].
+///
+/// Safe because `xmem_free_bvh -> rt::freed()` immediately removes freed ranges from `RECORDS`,
+/// so a standing non-slab record at `dest` with `need <= standing.bytes` is guaranteed to still
+/// have its backing arena `ID3D12Resource` and `ChunkHold` mapped for `[dest, dest + need)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn can_reuse_standing_update_placement(
+    task_updating: bool,
+    task_top: bool,
+    dest: u64,
+    need: u64,
+    standing_address: u64,
+    standing_is_top: bool,
+    standing_takes_updates: bool,
+    standing_has_slab: bool,
+    standing_bytes: u64,
+    has_buffer: bool,
+) -> bool {
+    task_updating
+        && !task_top
+        && !standing_is_top
+        && standing_takes_updates
+        && !standing_has_slab
+        && standing_address == dest
+        && need <= standing_bytes
+        && has_buffer
+}
+
+/// Computes, for each `scratch_at` in `scratches`, the smallest `other > scratch_at` in
+/// `scratches` (`None` if none exists).
+///
+/// Uses an `O(n)` single pass for the 99.9% RAGE case where non-zero scratch addresses step
+/// monotonically upward, falling back to an `O(n log n)` sorted search for unsorted batches —
+/// matching `scratches.iter().copied().filter(|&o| o > s).reduce(u64::min)` bit-for-bit.
+fn compute_next_scratches(scratches: &[u64]) -> Vec<Option<u64>> {
+    let n = scratches.len();
+    let mut out = vec![None; n];
+    if n <= 1 {
+        return out;
+    }
+    let mut strictly_increasing = true;
+    let mut prev = 0u64;
+    for &s in scratches {
+        if s == 0 {
+            continue;
+        }
+        if prev != 0 && s <= prev {
+            strictly_increasing = false;
+            break;
+        }
+        prev = s;
+    }
+    if strictly_increasing {
+        let mut next_nz: Option<u64> = None;
+        for i in (0..n).rev() {
+            let s = scratches[i];
+            if s != 0 {
+                out[i] = next_nz;
+                next_nz = Some(s);
+            }
+        }
+        return out;
+    }
+    let mut sorted: Vec<u64> = scratches.iter().copied().filter(|&s| s != 0).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    for (i, &s) in scratches.iter().enumerate() {
+        if s != 0 {
+            let pos = sorted.partition_point(|&x| x <= s);
+            out[i] = sorted.get(pos).copied();
+        }
+    }
+    out
+}
+
 /// The slice of the title's scratch buffer given to the build at `dest`: address `at` there
 /// (`rt_BuildBvhBatch_dup` hands each build of a batch the next 256-byte aligned slice, of the
 /// size its prebuild returned, the host's) as the host address of the buffer's card copy, and
@@ -1035,6 +1226,15 @@ pub(super) fn flush_batch_jobs(title_list: usize, batch: super::superbatch::Pend
 /// Refused (counted, the record at `dest` ends) when the description names no scratch, the
 /// address is not in memory the card owns, or the host address is not on 256 bytes.
 fn title_scratch(name: u64, scratch_at: u64, call_scratches: &[u64]) -> Option<(u64, u64)> {
+    let next = call_scratches
+        .iter()
+        .copied()
+        .filter(|&other| other > scratch_at)
+        .reduce(u64::min);
+    title_scratch_with_next(name, scratch_at, next)
+}
+
+fn title_scratch_with_next(name: u64, scratch_at: u64, next: Option<u64>) -> Option<(u64, u64)> {
     let refuse = |reason: Counted| {
         reason.note();
         super::records::forget(name);
@@ -1054,11 +1254,6 @@ fn title_scratch(name: u64, scratch_at: u64, call_scratches: &[u64]) -> Option<(
         return refuse(Counted::ScratchNotOwned);
     };
     let to_end = owned_copy.left(scratch_at);
-    let next = call_scratches
-        .iter()
-        .copied()
-        .filter(|&other| other > scratch_at)
-        .reduce(u64::min);
     let bytes = next.map_or(to_end, |next| (next - scratch_at).min(to_end));
     let host_address = owned_copy.gpu(scratch_at);
     // D3D12 wants a build's scratch on 256 bytes; the title's slices are (its cursor steps by
@@ -1112,7 +1307,7 @@ pub(crate) fn rehydrated(title_list: usize, entries_n: u32, batch: *const u8, he
     let omm_policy = super::omm::active_policy();
     let omm_allow_bakes = setup.omm_baker.is_some();
     for (entry, at, dest) in entries {
-        let Some(mut task) = job_from(dest, header(at + 8)) else {
+        let Some(mut task) = job_from(dest, header(at + 8), true) else {
             continue;
         };
         task.flags &= !PERFORM_UPDATE;
@@ -1605,7 +1800,12 @@ fn copy_positions_on(copies: &Copies, cmd: &ID3D12GraphicsCommandList, from: &Sl
 
 /// The task for the structure at `dest` with the D3D12 inputs `inputs`; `None` (counted, and
 /// any record at `dest` ends) when refused.
-fn job_from(dest: u64, inputs: Result<Header, Rejection>) -> Option<Job> {
+///
+/// `need_vault_key` is `true` for static `rehydrated()` builds (which require per-piece BLAKE3
+/// digests for `BlasVault` and retained `source_shadows` for deferred OMM static rebuilds) and
+/// `false` for dynamic `built()` calls when `PEGASUS_PHASE78_OPT=1` (skipping unused `PIECES`
+/// lock acquisitions and `Arc<Shadow>` clones).
+fn job_from(dest: u64, inputs: Result<Header, Rejection>, need_vault_key: bool) -> Option<Job> {
     let refuse = |why: Rejection| {
         why.refused();
         forget(dest);
@@ -1653,12 +1853,9 @@ fn job_from(dest: u64, inputs: Result<Header, Rejection>) -> Option<Job> {
         super::omm::observe_tlas(descs, count);
         return Some(task);
     }
-    let mut refreshes = Vec::new();
-    for entry in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        let prepared = match prepare_geometry(descs + entry * 56, &mut refreshes) {
-            Ok(p) => p,
-            Err(why) => return refuse(why),
-        };
+    let geom_count = count.min(MOST_GEOMETRIES) as usize;
+    let mut refreshes = Vec::with_capacity(geom_count * 2);
+    let mut push_prepared = |prepared: Prepared| {
         let index = task.host_geometries.len();
         if let Some((source, bias, triangle_count, swap)) = prepared.packed {
             let stream = PackedStream {
@@ -1690,16 +1887,216 @@ fn job_from(dest: u64, inputs: Result<Header, Rejection>) -> Option<Job> {
             });
         }
         task.host_geometries.push(prepared.host_desc);
-        task.geom_keys.push(prepared.geom_key);
+        if need_vault_key {
+            task.geom_keys.push(prepared.geom_key);
+        }
         task.title_ib_vb.push(prepared.title_ib_vb);
         #[cfg(feature = "diagnostics")]
         task.title_sides.push(prepared.title_side);
         #[cfg(not(feature = "diagnostics"))]
         let () = prepared.title_side;
+    };
+
+    // Bulk-read all 56-byte geometry descriptors in a single `safecopy` call for multi-geometry
+    // BLASes (`<= 16` geometries on stack, larger in a thread-local scratch buffer).
+    let mut bulk_handled = false;
+    if super::phase78_opt_enabled() && geom_count >= 2 {
+        const STACK_GEOMS: usize = 16;
+        if geom_count <= STACK_GEOMS {
+            let mut stack_raw = [[0u8; 56]; STACK_GEOMS];
+            // SAFETY: `stack_raw` is contiguous plain bytes of length `geom_count * 56`.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(stack_raw.as_mut_ptr().cast::<u8>(), geom_count * 56)
+            };
+            if title_into(descs, slice) {
+                bulk_handled = true;
+                for raw in &stack_raw[..geom_count] {
+                    let prepared = match prepare_geometry_raw(raw, &mut refreshes, need_vault_key) {
+                        Ok(p) => p,
+                        Err(why) => return refuse(why),
+                    };
+                    push_prepared(prepared);
+                }
+            }
+        } else {
+            thread_local! {
+                static GEOM_DESCS_SCRATCH: RefCell<Vec<[u8; 56]>> = const { RefCell::new(Vec::new()) };
+            }
+            let bulk_result: Option<Result<(), Rejection>> = GEOM_DESCS_SCRATCH.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                if buf.len() < geom_count {
+                    buf.resize(geom_count, [0u8; 56]);
+                }
+                // SAFETY: `buf[..geom_count]` is contiguous plain bytes of length `geom_count * 56`.
+                let slice = unsafe {
+                    std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), geom_count * 56)
+                };
+                if !title_into(descs, slice) {
+                    return None;
+                }
+                for raw in &buf[..geom_count] {
+                    match prepare_geometry_raw(raw, &mut refreshes, need_vault_key) {
+                        Ok(p) => push_prepared(p),
+                        Err(why) => return Some(Err(why)),
+                    }
+                }
+                Some(Ok(()))
+            });
+            match bulk_result {
+                Some(Ok(())) => bulk_handled = true,
+                Some(Err(why)) => return refuse(why),
+                None => {}
+            }
+        }
     }
-    task.source_shadows = refreshes.iter().map(|(c, _, _)| Arc::clone(c)).collect();
+    if !bulk_handled {
+        for entry in 0..geom_count as u64 {
+            let prepared =
+                match prepare_geometry(descs + entry * 56, &mut refreshes, need_vault_key) {
+                    Ok(p) => p,
+                    Err(why) => return refuse(why),
+                };
+            push_prepared(prepared);
+        }
+    }
+    if need_vault_key {
+        task.source_shadows = refreshes.iter().map(|(c, _, _)| Arc::clone(c)).collect();
+    }
     TO_REFRESH.with(|pending| pending.borrow_mut().extend(refreshes));
     Some(task)
+}
+
+/// Exact structural key for a single triangle geometry inside [`PrebuildShapeKey`].
+/// Every non-address field read by D3D12 `GetRaytracingAccelerationStructurePrebuildInfo`
+/// plus the 3 null-vs-non-null address presence bits is represented verbatim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GeomShape {
+    flags: u32,
+    index_format: u32,
+    vertex_format: u32,
+    index_count: u32,
+    vertex_count: u32,
+    stride: u32,
+    /// bit 0 = has_transform, bit 1 = has_index_buffer, bit 2 = has_vertex_buffer.
+    addr_bits: u8,
+}
+
+const PREBUILD_CACHE_MAX_GEOMS: usize = 4;
+const PREBUILD_CACHE_SLOTS: usize = 256;
+
+/// Collision-free exact lookup key for thread-local prebuild size caching.
+///
+/// Covers all TLASes (`geom_count == 0`) and all triangle BLASes with `<= 4` geometries
+/// (~98% of frame builds) using exact `PartialEq` comparison — zero hash-collision risk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrebuildShapeKey {
+    device_raw: usize,
+    top: bool,
+    flags: u32,
+    count: u32,
+    geom_count: u8,
+    geoms: [GeomShape; PREBUILD_CACHE_MAX_GEOMS],
+}
+
+impl PrebuildShapeKey {
+    fn from_job(device_raw: usize, task: &Job) -> Option<Self> {
+        let flags = task.flags & !PERFORM_UPDATE;
+        if task.top {
+            return Some(Self {
+                device_raw,
+                top: true,
+                flags,
+                count: task.count,
+                geom_count: 0,
+                geoms: [GeomShape::default(); PREBUILD_CACHE_MAX_GEOMS],
+            });
+        }
+        let n = task.host_geometries.len();
+        if n > PREBUILD_CACHE_MAX_GEOMS {
+            return None;
+        }
+        let mut transform_mask = 0u8;
+        for t in &task.placed_transforms {
+            if t.geometry < PREBUILD_CACHE_MAX_GEOMS {
+                transform_mask |= 1u8 << t.geometry;
+            }
+        }
+        let mut packed_mask = 0u8;
+        for p in &task.packed_streams {
+            if p.geometry < PREBUILD_CACHE_MAX_GEOMS {
+                packed_mask |= 1u8 << p.geometry;
+            }
+        }
+        let mut quantised_mask = 0u8;
+        for q in &task.quantised_streams {
+            if q.geometry < PREBUILD_CACHE_MAX_GEOMS {
+                quantised_mask |= 1u8 << q.geometry;
+            }
+        }
+        let mut geoms = [GeomShape::default(); PREBUILD_CACHE_MAX_GEOMS];
+        for (idx, g) in task.host_geometries.iter().enumerate() {
+            if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                return None;
+            }
+            // SAFETY: Verified `Type == TRIANGLES` immediately above.
+            let t = unsafe { g.Anonymous.Triangles };
+            let bit = 1u8 << idx;
+            let has_tf = t.Transform3x4 != 0 || (transform_mask & bit) != 0;
+            let has_ib = t.IndexBuffer != 0 || (packed_mask & bit) != 0;
+            let has_vb = t.VertexBuffer.StartAddress != 0 || (quantised_mask & bit) != 0;
+            geoms[idx] = GeomShape {
+                flags: g.Flags.0 as u32,
+                index_format: t.IndexFormat.0 as u32,
+                vertex_format: t.VertexFormat.0 as u32,
+                index_count: t.IndexCount,
+                vertex_count: t.VertexCount,
+                stride: t.VertexBuffer.StrideInBytes as u32,
+                addr_bits: u8::from(has_tf) | (u8::from(has_ib) << 1) | (u8::from(has_vb) << 2),
+            };
+        }
+        Some(Self {
+            device_raw,
+            top: false,
+            flags,
+            count: task.count,
+            geom_count: n as u8,
+            geoms,
+        })
+    }
+
+    #[inline]
+    fn slot(&self) -> usize {
+        let mut h = (self.device_raw as u64)
+            ^ (u64::from(self.flags) << 1)
+            ^ (u64::from(self.count).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ (u64::from(self.top) << 63)
+            ^ (u64::from(self.geom_count) << 56);
+        for g in &self.geoms[..usize::from(self.geom_count)] {
+            let w0 = u64::from(g.index_count) | (u64::from(g.vertex_count) << 32);
+            let w1 = u64::from(g.flags)
+                | (u64::from(g.index_format) << 8)
+                | (u64::from(g.vertex_format) << 16)
+                | (u64::from(g.stride) << 24)
+                | (u64::from(g.addr_bits) << 56);
+            h = (h ^ w0).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h = (h ^ w1).wrapping_mul(0x94D0_49BB_1331_11EB);
+        }
+        h ^= h >> 31;
+        (h as usize) & (PREBUILD_CACHE_SLOTS - 1)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrebuildCacheEntry {
+    key: PrebuildShapeKey,
+    sizes: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+}
+
+thread_local! {
+    static PREBUILD_CACHE: RefCell<Box<[Option<PrebuildCacheEntry>; PREBUILD_CACHE_SLOTS]>> =
+        RefCell::new(Box::new([None; PREBUILD_CACHE_SLOTS]));
+    static SIZED_GEOMS_SCRATCH: RefCell<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// The host's sizes of `task` built in full, into [`Job::sizes`]: the prebuild of the inputs the
@@ -1707,6 +2104,65 @@ fn job_from(dest: u64, inputs: Result<Header, Rejection>) -> Option<Job> {
 /// decoded indices and positions, instances).
 fn size_job(setup: &Setup, task: &mut Job) {
     let marker = setup.empty.gpu;
+    if super::phase78_opt_enabled() {
+        let key = PrebuildShapeKey::from_job(setup.device.as_raw() as usize, task);
+        if let Some(k) = key {
+            let slot = k.slot();
+            if let Some(cached) = PREBUILD_CACHE.with(|c| {
+                c.borrow()[slot]
+                    .filter(|entry| entry.key == k)
+                    .map(|entry| entry.sizes)
+            }) {
+                task.sizes = cached;
+                return;
+            }
+        }
+        SIZED_GEOMS_SCRATCH.with(|cell| {
+            let mut sized = cell.borrow_mut();
+            sized.clear();
+            sized.extend_from_slice(&task.host_geometries);
+            for transform in &task.placed_transforms {
+                sized[transform.geometry].Anonymous.Triangles.Transform3x4 = marker;
+            }
+            for stream in &task.packed_streams {
+                sized[stream.geometry].Anonymous.Triangles.IndexBuffer = marker;
+            }
+            for stream in &task.quantised_streams {
+                sized[stream.geometry]
+                    .Anonymous
+                    .Triangles
+                    .VertexBuffer
+                    .StartAddress = marker;
+            }
+            let instance_descs = if task.top && task.count != 0 {
+                marker
+            } else {
+                0
+            };
+            let sizing_inputs = host_inputs(
+                task.top,
+                task.flags & !PERFORM_UPDATE,
+                task.count,
+                &sized,
+                instance_descs,
+            );
+            // SAFETY: the inputs' descriptions live through the call; the prebuild reads no address.
+            unsafe {
+                setup
+                    .device
+                    .GetRaytracingAccelerationStructurePrebuildInfo(&sizing_inputs, &mut task.sizes)
+            };
+        });
+        if let Some(k) = key {
+            let slot = k.slot();
+            let sizes = task.sizes;
+            PREBUILD_CACHE.with(|c| {
+                c.borrow_mut()[slot] = Some(PrebuildCacheEntry { key: k, sizes });
+            });
+        }
+        return;
+    }
+
     let mut sized = task.host_geometries.clone();
     for transform in &task.placed_transforms {
         sized[transform.geometry].Anonymous.Triangles.Transform3x4 = marker;
@@ -1833,8 +2289,26 @@ struct Prepared {
 fn prepare_geometry(
     at: u64,
     refreshes: &mut Vec<(Arc<Shadow>, u64, u64)>,
+    need_vault_key: bool,
 ) -> Result<Prepared, Rejection> {
     let found = describe(at, 0)?;
+    prepare_geometry_described(found, refreshes, need_vault_key)
+}
+
+fn prepare_geometry_raw(
+    raw: &[u8; 56],
+    refreshes: &mut Vec<(Arc<Shadow>, u64, u64)>,
+    need_vault_key: bool,
+) -> Result<Prepared, Rejection> {
+    let found = describe_from_raw(raw, 0)?;
+    prepare_geometry_described(found, refreshes, need_vault_key)
+}
+
+fn prepare_geometry_described(
+    found: Described,
+    refreshes: &mut Vec<(Arc<Shadow>, u64, u64)>,
+    need_vault_key: bool,
+) -> Result<Prepared, Rejection> {
     let unit = component(found.vertex_format).ok_or(Rejection::BadVertexFormat)?;
     let mut host_copy = |address: u64, len: u64| -> Result<u64, Rejection> {
         let copy = crate::shadow::find(address, len)
@@ -1945,16 +2419,26 @@ fn prepare_geometry(
         vertices: found.vertices,
         indices: found.indices,
     };
-    let geom_key = super::vault::GeometryKeyInfo {
-        vb_piece: (found.vertices != 0)
-            .then(|| crate::pieces::content_digest(found.vb))
-            .flatten(),
-        ib_piece: (found.index_format != INDEX_NONE)
-            .then(|| crate::pieces::content_digest(found.ib))
-            .flatten(),
-        vertex_format: found.vertex_format,
-        index_format: found.index_format,
-        swap: found.swap,
+    let geom_key = if need_vault_key {
+        super::vault::GeometryKeyInfo {
+            vb_piece: (found.vertices != 0)
+                .then(|| crate::pieces::content_digest(found.vb))
+                .flatten(),
+            ib_piece: (found.index_format != INDEX_NONE)
+                .then(|| crate::pieces::content_digest(found.ib))
+                .flatten(),
+            vertex_format: found.vertex_format,
+            index_format: found.index_format,
+            swap: found.swap,
+        }
+    } else {
+        super::vault::GeometryKeyInfo {
+            vb_piece: None,
+            ib_piece: None,
+            vertex_format: found.vertex_format,
+            index_format: found.index_format,
+            swap: found.swap,
+        }
     };
     #[cfg(not(feature = "diagnostics"))]
     let title_side = ();
@@ -2197,13 +2681,13 @@ fn record_batch(
             let mut slice_reqs: Vec<(usize, u64, u64)> = Vec::new();
             let mut slice_tasks: Vec<usize> = Vec::new();
             for (idx, task) in tasks.iter().enumerate() {
-                if let Some((copy, descs, len)) = &task.instance_copy {
-                    if *len > 0 {
-                        let res_raw = copy.buffer.as_raw() as usize;
-                        let src_off = copy.offset(*descs);
-                        slice_reqs.push((res_raw, src_off, *len));
-                        slice_tasks.push(idx);
-                    }
+                if let Some((copy, descs, len)) = &task.instance_copy
+                    && *len > 0
+                {
+                    let res_raw = copy.buffer.as_raw() as usize;
+                    let src_off = copy.offset(*descs);
+                    slice_reqs.push((res_raw, src_off, *len));
+                    slice_tasks.push(idx);
                 }
             }
             let (unique_copies, rep_indices, task_dst_offsets, total_snap) =
@@ -3655,7 +4139,7 @@ fn record_jobs_on(
     }
 
     if planned.is_empty() {
-        if let Some(_) = to_read.first() {
+        if !to_read.is_empty() {
             let mut barriers = vec![
                 uav_barrier_for(&setup.counts.resource),
                 uav_barrier_for(&setup.copies.pool.resource),
@@ -4547,6 +5031,186 @@ mod cursor_tests {
                 zero_init_prefix_bytes: 0,
             }
         );
+    }
+
+    #[test]
+    fn compute_next_scratches_matches_reference_across_monotonic_unsorted_and_zero_cases() {
+        let cases: &[&[u64]] = &[
+            &[],
+            &[0x1000],
+            &[0x1000, 0x2000, 0x3400, 0x8000],
+            &[0x1000, 0, 0x2000, 0, 0x5000],
+            &[0x8000, 0x2000, 0x5000, 0x2000, 0, 0x1000],
+            &[0x4000, 0x4000, 0x4000],
+            &[0, 0, 0],
+        ];
+        for &scratches in cases {
+            let fast = super::compute_next_scratches(scratches);
+            let expected: Vec<Option<u64>> = scratches
+                .iter()
+                .map(|&s| {
+                    if s == 0 {
+                        None
+                    } else {
+                        scratches
+                            .iter()
+                            .copied()
+                            .filter(|&other| other > s)
+                            .reduce(u64::min)
+                    }
+                })
+                .collect();
+            assert_eq!(fast, expected, "mismatch for scratches={scratches:?}");
+        }
+    }
+
+    #[test]
+    fn standing_update_placement_fast_path_rejects_slab_oversized_or_promoted_builds() {
+        assert!(super::can_reuse_standing_update_placement(
+            true, false, 0x10_0000, 4096, 0x10_0000, false, true, false, 4096, true
+        ));
+        assert!(super::can_reuse_standing_update_placement(
+            true, false, 0x10_0000, 2048, 0x10_0000, false, true, false, 4096, true
+        ));
+        // Cleared PERFORM_UPDATE (OMM revert/transition) must NOT reuse standing placement.
+        assert!(!super::can_reuse_standing_update_placement(
+            false, false, 0x10_0000, 4096, 0x10_0000, false, true, false, 4096, true
+        ));
+        // Oversized need must fall back to try_place / slab fallback.
+        assert!(!super::can_reuse_standing_update_placement(
+            true, false, 0x10_0000, 8192, 0x10_0000, false, true, false, 4096, true
+        ));
+        // Slab-backed, TLAS, non-updatable, address mismatch, or missing buffer must decline.
+        assert!(!super::can_reuse_standing_update_placement(
+            true, false, 0x10_0000, 4096, 0x10_0000, false, true, true, 4096, true
+        ));
+        assert!(!super::can_reuse_standing_update_placement(
+            true, true, 0x10_0000, 4096, 0x10_0000, true, true, false, 4096, true
+        ));
+        assert!(!super::can_reuse_standing_update_placement(
+            true, false, 0x10_0000, 4096, 0x10_0000, false, false, false, 4096, true
+        ));
+        assert!(!super::can_reuse_standing_update_placement(
+            true, false, 0x10_0000, 4096, 0x20_0000, false, true, false, 4096, true
+        ));
+        assert!(!super::can_reuse_standing_update_placement(
+            true, false, 0x10_0000, 4096, 0x10_0000, false, true, false, 4096, false
+        ));
+    }
+
+    #[test]
+    fn prebuild_shape_key_is_exact_and_invariant_to_perform_update_and_buffer_addresses() {
+        use super::{Job, PERFORM_UPDATE, PackedStream, PrebuildShapeKey, QuantisedStream};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
+        };
+
+        let make_tri = |vb: u64, ib: u64, tf: u64, vtx: u32, idx: u32, flags: i32| {
+            D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags),
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: tf,
+                        IndexFormat: DXGI_FORMAT_R16_UINT,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: idx,
+                        VertexCount: vtx,
+                        IndexBuffer: ib,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: vb,
+                            StrideInBytes: 12,
+                        },
+                    },
+                },
+            }
+        };
+
+        let mut j1 = Job::new(0x1000, false, 0x05, 1);
+        j1.host_geometries
+            .push(make_tri(0xA000, 0xB000, 0, 300, 900, 1));
+        let mut j2 = Job::new(0x2000, false, 0x05 | PERFORM_UPDATE, 1);
+        j2.host_geometries
+            .push(make_tri(0xC000, 0xD000, 0, 300, 900, 1));
+        let k1 = PrebuildShapeKey::from_job(0x7777, &j1).expect("1-geom key");
+        let k2 = PrebuildShapeKey::from_job(0x7777, &j2).expect("update key");
+        assert_eq!(k1, k2);
+        assert_eq!(k1.slot(), k2.slot());
+
+        // Different vertex count or geometry flag must NOT compare equal.
+        let mut j3 = Job::new(0x3000, false, 0x05, 1);
+        j3.host_geometries
+            .push(make_tri(0xA000, 0xB000, 0, 301, 900, 1));
+        assert_ne!(k1, PrebuildShapeKey::from_job(0x7777, &j3).unwrap());
+
+        // Pre-decode (packed/quantised markers) matches post-decode GPU addresses bit-for-bit.
+        let mut pre_decode = Job::new(0x4000, false, 0x05, 1);
+        pre_decode
+            .host_geometries
+            .push(make_tri(0, 0, 0, 300, 900, 1));
+        pre_decode.packed_streams.push(PackedStream {
+            geometry: 0,
+            source: 0x1000,
+            bias: 0,
+            triangles: 300,
+            swap_corners: false,
+        });
+        pre_decode.quantised_streams.push(QuantisedStream {
+            geometry: 0,
+            source: 0x2000,
+            bias: 0,
+            vertices: 300,
+            stride: 8,
+        });
+        assert_eq!(k1, PrebuildShapeKey::from_job(0x7777, &pre_decode).unwrap());
+
+        // > 4 geometries bypasses fixed-slot cache cleanly (`None`).
+        let mut wide = Job::new(0x5000, false, 0x05, 5);
+        for _ in 0..5 {
+            wide.host_geometries
+                .push(make_tri(0xA000, 0xB000, 0, 30, 90, 1));
+        }
+        assert!(PrebuildShapeKey::from_job(0x7777, &wide).is_none());
+
+        // TLAS key depends strictly on `(device, top, flags & !PERFORM_UPDATE, count)`.
+        let t1 = Job::new(0x6000, true, 0x04, 1234);
+        let t2 = Job::new(0x7000, true, 0x04 | PERFORM_UPDATE, 1234);
+        let t3 = Job::new(0x7000, true, 0x04, 1235);
+        assert_eq!(
+            PrebuildShapeKey::from_job(0x7777, &t1),
+            PrebuildShapeKey::from_job(0x7777, &t2)
+        );
+        assert_ne!(
+            PrebuildShapeKey::from_job(0x7777, &t1),
+            PrebuildShapeKey::from_job(0x7777, &t3)
+        );
+    }
+
+    #[test]
+    fn describe_from_raw_parses_standard_and_packed_quantised_geometries() {
+        use super::super::inputs::{INDEX_PACKED, VERTEX_QUANTISED, describe_from_raw};
+        let mut raw = [0u8; 56];
+        raw[0..4].copy_from_slice(&0u32.to_le_bytes()); // TRIANGLES
+        raw[4..8].copy_from_slice(&1u32.to_le_bytes()); // OPAQUE
+        raw[8..16].copy_from_slice(&0x1000u64.to_le_bytes()); // transform
+        raw[16..20].copy_from_slice(&INDEX_PACKED.to_le_bytes());
+        raw[20..24].copy_from_slice(&VERTEX_QUANTISED.to_le_bytes());
+        raw[24..28].copy_from_slice(&10u32.to_le_bytes()); // 10 -> 9 whole-triangle indices
+        raw[28..32].copy_from_slice(&64u32.to_le_bytes());
+        raw[32..40].copy_from_slice(&0x2000u64.to_le_bytes()); // ib
+        raw[40..48].copy_from_slice(&0x3000u64.to_le_bytes()); // vb
+        raw[48..56].copy_from_slice(&(8u64 | 0x8000).to_le_bytes()); // stride=8, swap=true
+        let d = describe_from_raw(&raw, 0x9999).expect("valid packed+quantised desc");
+        assert!(d.swap);
+        assert_eq!(d.stride, 8);
+        assert_eq!(d.ib, 0x2000);
+        assert_eq!(d.vb, 0x3000);
+        // SAFETY: `describe_from_raw` produces triangle descriptors.
+        let tri = unsafe { d.desc.Anonymous.Triangles };
+        assert_eq!(tri.IndexCount, 9);
+        assert_eq!(tri.VertexBuffer.StrideInBytes, 12);
+        assert_eq!(tri.Transform3x4, 0x9999);
     }
 
     /// Compares the position with a search per job; run with `--ignored --nocapture` in release.

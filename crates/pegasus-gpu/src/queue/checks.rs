@@ -280,7 +280,7 @@ fn markers_keep_their_place_between_waits_and_signals() {
 
     let sent = RefCell::new(Vec::<(Mark, u64)>::new());
     let pass = || {
-        line::run_lines_with(false, |_, mark| {
+        line::run_lines_with(|_, mark| {
             sent.borrow_mut()
                 .push((mark, crate::fence::value(progress)));
         });

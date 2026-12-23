@@ -166,6 +166,12 @@ pub(crate) struct AllocatorLease {
 }
 
 impl AllocatorLease {
+    /// Raw `ID3D12CommandAllocator` COM pointer backing this lease (non-zero while valid).
+    #[inline]
+    pub(crate) fn allocator_raw(&self) -> usize {
+        self.slot.com_alloc.as_raw() as usize
+    }
+
     /// Signals that the command list has been closed so another list on the same
     /// thread may immediately record into the shared allocator.
     pub(crate) fn list_closed(&self) {
@@ -316,6 +322,34 @@ pub(crate) fn open(kind_idx: usize, list: &GraphicsList) -> windows::core::Resul
     acquire_and_run(kind_idx, |alloc| unsafe { list.Reset(alloc, None) }).map(|(lease, ())| lease)
 }
 
+/// Resets an existing closed `list` onto a dedicated unpinned allocator of `kind_idx` that is
+/// never shared through [`THREAD_CACHE`]. Used for presenter and layer-owned command lists so
+/// releasing the list's lease synchronously calls `ID3D12CommandAllocator::Reset` and drops any
+/// swap-chain back-buffer COM references before `ResizeBuffers` or `CreateSwapChainForHwnd`.
+pub(crate) fn open_dedicated(
+    kind_idx: usize,
+    list: &GraphicsList,
+) -> windows::core::Result<AllocatorLease> {
+    let frame_idx = crate::queue::presented();
+    let slot = checkout_idle_or_create(kind_idx, false)?;
+    let _ = try_claim_slot(&slot, frame_idx);
+    let lease = AllocatorLease {
+        slot,
+        recording_open: AtomicBool::new(true),
+    };
+    METRICS.opened_lists.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `list` is closed and `lease.slot` is exclusively owned by this single lease.
+    unsafe { list.Reset(&lease.slot.com_alloc, None) }?;
+    Ok(lease)
+}
+
+/// Unpins and immediately resets all idle command allocators cached on the calling thread.
+/// Called before `ResizeBuffers` and swap-chain retirement/recreation so no pooled allocator
+/// keeps stale back-buffer COM references alive across a live Frame Generation toggle.
+pub(crate) fn flush_current_thread() {
+    let _ = THREAD_CACHE.try_with(|cell| cell.borrow_mut().release_all());
+}
+
 /// Creates a new open graphics command list of `kind_idx` backed by a pooled allocator.
 pub(crate) fn create(
     kind_idx: usize,
@@ -424,6 +458,18 @@ mod tests {
         // Second lease retires (was still recording) -> now ready to reset!
         assert!(state.release_lease(true));
         assert!(!state.currently_recording);
+        assert_eq!(state.active_leases, 0);
+    }
+
+    #[test]
+    fn unpinned_dedicated_slot_resets_immediately_on_lease_drop() {
+        let mut state = SlotLifecycle {
+            pinned_to_thread: false,
+            ..Default::default()
+        };
+        assert_eq!(state.try_acquire(1), Some(true));
+        state.mark_closed();
+        assert!(state.release_lease(false));
         assert_eq!(state.active_leases, 0);
     }
 }

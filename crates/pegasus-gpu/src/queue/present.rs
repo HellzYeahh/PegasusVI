@@ -72,17 +72,9 @@ pub(crate) fn presented() -> u64 {
 /// and placement its parameters give, and its source is expected in the
 /// common state.
 ///
-/// Before anything is shown, every queue's line is sent: first as far as its
-/// waits allow, then the rest, past waits not met. On the console a queue at
-/// a wait stays there, and a present posted behind it on that queue waits
-/// with it. The one wait the title leaves to timing is its CPU gate: the
-/// frame's graphics lists wait on the card for a word a write-back job
-/// stores, and nothing on the title's CPU waits for that job before it posts
-/// the present. Doing that faithfully would mean holding the present in the
-/// line too and showing it from another thread once the line gets there.
-/// The log shows when the forced pass passes a wait: "a present found a
-/// queue waiting for a memory value" (the first 16) and "a present found a
-/// submission still waiting" (once).
+/// Before anything is shown, every standing queue's line is drained cleanly
+/// via [`super::line::release_at_present`], waiting until all pending fence
+/// and memory waits are genuinely satisfied (zero forced bypass).
 pub(super) extern "system" fn present(
     _: This,
     planes: u32,
@@ -97,7 +89,7 @@ pub(super) extern "system" fn present(
         copystat::present_begins();
         passrec::present_begins();
     }
-    super::line::release_at_present(crate::host::sending_ahead());
+    super::line::release_at_present();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         draw_counts(frame);

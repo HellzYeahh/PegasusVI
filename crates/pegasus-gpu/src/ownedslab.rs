@@ -118,16 +118,16 @@ impl<H: Clone> SlabAllocator<H> {
             return None;
         }
         let aligned = req_bytes.next_multiple_of(BUFFER_ALIGN);
-        if let Some(slab) = self.active.as_mut() {
-            if let Some((offset, next_cursor)) = bump_fit(slab.next_free, aligned) {
-                slab.next_free = next_cursor;
-                self.budget.live_bytes.fetch_add(aligned, Ordering::Relaxed);
-                let token = Placed {
-                    slab_token: Arc::clone(&slab.token),
-                    aligned_bytes: aligned,
-                };
-                return Some((slab.memory.clone(), offset, token));
-            }
+        if let Some(slab) = self.active.as_mut()
+            && let Some((offset, next_cursor)) = bump_fit(slab.next_free, aligned)
+        {
+            slab.next_free = next_cursor;
+            self.budget.live_bytes.fetch_add(aligned, Ordering::Relaxed);
+            let token = Placed {
+                slab_token: Arc::clone(&slab.token),
+                aligned_bytes: aligned,
+            };
+            return Some((slab.memory.clone(), offset, token));
         }
 
         // Retire the exhausted active slab; live placed resources keep the COM heap alive.

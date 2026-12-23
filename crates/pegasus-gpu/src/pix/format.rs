@@ -654,7 +654,7 @@ fn render_unsigned(val: u64, base: u32, upper: bool, prec: Option<usize>) -> Str
     let extra = min_digits.saturating_sub(digits.len()).min(WIDTH_PREC_CAP);
     let mut padded = String::with_capacity(extra + digits.len());
     for _ in 0..extra {
-        padded.push_str("0");
+        padded.push('0');
     }
     padded.push_str(&digits);
     padded
@@ -703,7 +703,7 @@ fn render_float(
         } else {
             let mut txt = format!("{mag:.p$}");
             if alt_form && p == 0 && !txt.contains('.') {
-                txt.push_str(".");
+                txt.push('.');
             }
             txt
         }
@@ -712,7 +712,11 @@ fn render_float(
     } else {
         let sig = p.max(1);
         // Zero (and anything not above it) has no decimal exponent of its own.
-        let exp = (mag > 0.0).then(|| mag.log10().floor() as i32).unwrap_or(0);
+        let exp = if mag > 0.0 {
+            mag.log10().floor() as i32
+        } else {
+            0
+        };
         if exp < -4i32 || exp >= sig as i32 {
             let mut txt = render_exponent(mag, sig - 1, upper, alt_form);
             if !alt_form {
@@ -726,15 +730,15 @@ fn render_float(
                 let trimmed = txt.trim_end_matches('0').trim_end_matches('.');
                 txt.truncate(trimmed.len());
             } else if alt_form && !txt.contains('.') {
-                txt.push_str(".");
+                txt.push('.');
             }
             txt
         }
     };
-    if rendered.len() > pix_wire::OUTPUT_CHAR_LIMIT {
-        if let Some((cut, _)) = rendered.char_indices().nth(pix_wire::OUTPUT_CHAR_LIMIT) {
-            rendered.truncate(cut);
-        }
+    if rendered.len() > pix_wire::OUTPUT_CHAR_LIMIT
+        && let Some((cut, _)) = rendered.char_indices().nth(pix_wire::OUTPUT_CHAR_LIMIT)
+    {
+        rendered.truncate(cut);
     }
     FloatParts {
         lead,
@@ -753,7 +757,7 @@ fn render_exponent(mag: f64, prec: usize, upper: bool, alt_form: bool) -> String
     };
     let mut mantissa = raw[..split_pos].to_owned();
     if alt_form && prec == 0 && !mantissa.contains('.') {
-        mantissa.push_str(".");
+        mantissa.push('.');
     }
     let exp_slice = &raw[split_pos + 1..];
     let (sign_ch, digit_str) = match exp_slice.strip_prefix('-') {
@@ -798,7 +802,7 @@ mod tests {
             raw.extend_from_slice(&n.to_le_bytes());
         }
         while pattern.chars().count() < pix_wire::OUTPUT_CHAR_LIMIT + 128 {
-            pattern.push_str("日");
+            pattern.push('日');
         }
         let mut cursor = pix_wire::BlobCursor::new(&raw, raw.len());
         let out = render_pix_format(&pattern, &mut cursor);

@@ -38,6 +38,10 @@ pub(super) const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 pub(super) const SPARE_MOST: u64 = 128 << 20;
 
+/// Reduced spare cap on `< 10 GiB` GPUs or tight host RAM/commit so idle list
+/// scratch does not hoard WDDM-committed upload memory.
+const SPARE_MOST_TIGHT: u64 = 32 << 20;
+
 /// Chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -227,7 +231,11 @@ pub(super) fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut spares = SPARE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let spare_most = if crate::resident::is_active() {
+    let spare_most = if crate::low_vram::is_active()
+        || crate::resident::host_memory_pressure() >= crate::resident::Pressure::SoftCapped
+    {
+        SPARE_MOST_TIGHT
+    } else if crate::resident::is_active() {
         crate::resident::list_scratch_spare_most()
     } else {
         SPARE_MOST

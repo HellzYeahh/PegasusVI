@@ -201,7 +201,7 @@ pub(super) fn generate_default_ini() -> String {
                 pegasus_game::settings::Target::MenuTransparency
                     | pegasus_game::settings::Target::HudTransparency
             ) {
-                "0"
+                "50"
             } else {
                 "default"
             };
@@ -291,10 +291,10 @@ mod ini_file_tests {
     fn default_ini_seeds_hud_transparency_under_menu_transparency() {
         let generated = super::generate_default_ini();
         let menu_pos = generated
-            .find("menu_transparency = 0\n")
+            .find("menu_transparency = 50\n")
             .expect("menu_transparency seeded");
         let hud_pos = generated
-            .find("hud_transparency = 0\n")
+            .find("hud_transparency = 50\n")
             .expect("hud_transparency seeded");
         let lang_pos = generated
             .find("language = default\n")

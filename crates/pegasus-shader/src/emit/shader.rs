@@ -371,6 +371,10 @@ impl Shader {
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
         m.opt_vgpr_diet_off = !super::vgpr_diet();
+        m.opt_p24_mask = super::p24_opt();
+        m.opt_view_heap_limit = view_heap_limit();
+        m.opt_wide_raw_loads = super::host_float_bits() != 0;
+        m.opt_is_pixel = pixel;
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -904,6 +908,12 @@ impl Shader {
         LAST_OP_STATS.with(|cell| {
             if let Some(entry) = cell.borrow_mut().as_mut() {
                 *entry = (self.m.op_stats(), self.m.opportunity_stats());
+            }
+        });
+        #[cfg(test)]
+        LAST_P24_DIAG.with(|cell| {
+            if let Some(entry) = cell.borrow_mut().as_mut() {
+                *entry = self.m.p24_diag_stats();
             }
         });
         let (resources, bindings) = self.declare_resources(ud_size);
@@ -1644,6 +1654,18 @@ thread_local! {
     static LAST_OP_STATS: RefCell<
         Option<((usize, std::collections::HashMap<String, usize>), super::bitcode::OpportunityStats)>,
     > = const { RefCell::new(None) };
+    static LAST_P24_DIAG: RefCell<Option<super::bitcode::P24DiagStats>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn capturing_p24_diag<T>(f: impl FnOnce() -> T) -> (T, super::bitcode::P24DiagStats) {
+    LAST_P24_DIAG.with(|c| *c.borrow_mut() = Some(Default::default()));
+    let out = f();
+    let diag = LAST_P24_DIAG
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_default();
+    (out, diag)
 }
 
 #[cfg(test)]

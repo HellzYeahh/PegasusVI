@@ -260,8 +260,10 @@ mod api {
     }
 
     pub(super) fn coalesce(globals: &[G]) -> Vec<G> {
-        let mut read = super::super::title::Translation::default();
-        read.globals = globals.iter().map(|&g| to_global(g)).collect();
+        let mut read = super::super::title::Translation {
+            globals: globals.iter().map(|&g| to_global(g)).collect(),
+            ..Default::default()
+        };
         read.coalesce();
         read.globals.iter().map(from_global).collect()
     }

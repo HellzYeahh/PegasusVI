@@ -389,9 +389,11 @@ mod tests {
 
     #[test]
     fn omm_geometry_wrapper_preserves_triangles_and_omm_fields() {
-        let mut tri = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC::default();
-        tri.VertexCount = 3;
-        tri.IndexCount = 3;
+        let tri = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+            VertexCount: 3,
+            IndexCount: 3,
+            ..Default::default()
+        };
         let linkage = D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC {
             OpacityMicromapIndexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
                 StartAddress: 0x1000,

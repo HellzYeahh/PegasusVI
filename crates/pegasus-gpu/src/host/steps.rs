@@ -478,7 +478,7 @@ impl HostList {
         copy_mapped(into as *mut u8, from as *const u8, len, true);
         #[cfg(feature = "diagnostics")]
         crate::safecopy::count_step(kind, reading.first_read(), len);
-        drop(reading);
+        let _ = reading;
         // The submission's one write-watch asking learns of it.
         crate::watch::wrote(into, len);
         Some(len)
@@ -530,7 +530,7 @@ impl HostList {
         copy_mapped(into as *mut u8, from as *const u8, len, false);
         #[cfg(feature = "diagnostics")]
         crate::safecopy::count_step(kind, reading.first_read(), len);
-        drop(reading);
+        let _ = reading;
         Some(len)
     }
 

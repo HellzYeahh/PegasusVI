@@ -10,8 +10,9 @@ use std::mem::offset_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
 use windows::Win32::Graphics::Direct3D12::{ID3D12Resource, ID3D12Resource_Vtbl};
-use windows::core::Interface as _;
+use windows::core::{GUID, HRESULT, IUnknown, Interface as _};
 
 /// Pointer-sized entries in the resource's method table.
 const ENTRIES: usize = size_of::<ID3D12Resource_Vtbl>() / size_of::<*const ()>();
@@ -28,6 +29,27 @@ struct Stand {
 unsafe fn stand<'a>(me: *mut c_void) -> &'a Stand {
     // SAFETY: promised by the caller.
     unsafe { &*me.cast::<Stand>() }
+}
+
+unsafe extern "system" fn query_interface(
+    me: *mut c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `out` is non-null; `iid` is a valid GUID pointer per COM ABI.
+    unsafe {
+        if !iid.is_null() && *iid == IUnknown::IID {
+            hold(me);
+            *out = me;
+            S_OK
+        } else {
+            *out = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
 }
 
 unsafe extern "system" fn hold(me: *mut c_void) -> u32 {
@@ -62,6 +84,7 @@ unsafe impl Sync for Table {}
 
 static TABLE: Table = Table({
     let mut entries = [unanswered as *const (); ENTRIES];
+    entries[0] = query_interface as *const ();
     entries[1] = hold as *const ();
     entries[2] = let_go as *const ();
     entries[offset_of!(ID3D12Resource_Vtbl, GetGPUVirtualAddress) / size_of::<*const ()>()] =

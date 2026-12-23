@@ -1352,10 +1352,10 @@ fn detach_aliases_of(table: &mut GuardTable, owner: usize) -> usize {
         owners.remove(&owner);
         if owners.is_empty() {
             table.alias_to_owners.remove(&alias_blk);
-            if !table.guarded.contains(&alias_blk) {
-                if vprotect_blocks(alias_blk, alias_blk + 1, PAGE_READWRITE) {
-                    restored_rw += 1;
-                }
+            if !table.guarded.contains(&alias_blk)
+                && vprotect_blocks(alias_blk, alias_blk + 1, PAGE_READWRITE)
+            {
+                restored_rw += 1;
             }
         }
     }
@@ -2128,7 +2128,7 @@ pub(crate) mod calls {
         let (named, truncated) = guard
             .get_or_insert_with(HashMap::new)
             .entry((lo_pg, hi_pg))
-            .or_insert_with(Default::default);
+            .or_default();
         let span = (from, to);
         if named.len() < MAX_SPANS_PER_RANGE || named.contains(&span) {
             named.insert(span);

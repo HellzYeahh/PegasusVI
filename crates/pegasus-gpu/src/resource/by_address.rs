@@ -76,11 +76,11 @@ pub(super) fn enter_buffer(r: &Resource) {
 /// Title buffer `key` is being freed: remove it from [`BUFFERS`].
 pub(super) fn leave_buffer(key: usize) {
     let mut guard = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = guard.as_mut() {
-        if map.remove(&key).is_some() {
-            BUFFER_COUNT.store(map.len(), Ordering::Release);
-            crate::shadow::bump_barrier_epoch();
-        }
+    if let Some(map) = guard.as_mut()
+        && map.remove(&key).is_some()
+    {
+        BUFFER_COUNT.store(map.len(), Ordering::Release);
+        crate::shadow::bump_barrier_epoch();
     }
 }
 

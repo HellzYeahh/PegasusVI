@@ -889,6 +889,61 @@ pub(crate) const RETAIL_SUBRENDER: WorkerScaleConfig = WorkerScaleConfig {
     added: EXTRA_WORKER_SLOTS,
 };
 
+/// Verified RAGE subrender ring and worker-dispatch hook descriptor for
+/// Longest-Processing-Time-First (LPT) scheduling (`PEGASUS_LPT_DISPATCH`).
+#[derive(Debug, Clone, Copy)]
+pub struct SubrenderSchedSpec {
+    /// `call 0x1455cc030` inside `frame_run_render_phases` initializing slot `r12` (`slot_idx = r9d`).
+    pub slot_init_call: DirectCallSite,
+    /// `call 0x144e9b640` locking the worker ring right before pushing `NULL` end-of-batch sentinels.
+    pub sentinel_lock_call: DirectCallSite,
+    /// `call 0x144e9b640` locking the worker ring inside the Subrender worker pop path.
+    pub worker_pop_lock_call: DirectCallSite,
+    /// `call 0x1443c4370` executing the popped drawlist slot on the Subrender worker thread.
+    pub worker_exec_slot_call: DirectCallSite,
+    /// Image RVA of the 128-entry circular pointer ring (`[usize; 128]`).
+    pub ring_entries_rva: ImgRva,
+    /// Image RVA of the ring consumer read cursor (`u32`, incremented before reading).
+    pub ring_read_idx_rva: ImgRva,
+    /// Image RVA of the ring live item count (`u32`, `0..=128`).
+    pub ring_count_rva: ImgRva,
+    /// Image RVA of the 128-entry parallel slot table (`0x30` stride, drained in `0..r12` order).
+    pub slot_table_rva: ImgRva,
+    /// Number of entries in both the ring buffer and the slot table.
+    pub ring_capacity: usize,
+    /// Byte stride of each entry in the slot table.
+    pub slot_stride: usize,
+    /// Byte offset of `type_id: u32` inside each slot-table entry.
+    pub slot_type_id_offset: usize,
+    /// Byte offset of the worker index byte inside the title's static TLS block (`0` = Worker 0).
+    pub tls_worker_index_offset: usize,
+}
+
+/// Verified LPT subrender scheduling addresses and exact 5-byte call sites for
+/// retail `game_scarlett_master.exe` (1.0.2.1).
+pub const RETAIL_SUBRENDER_SCHED: SubrenderSchedSpec = SubrenderSchedSpec {
+    slot_init_call: call5(0x043C_3C67, [0xE8, 0xC4, 0x83, 0x20, 0x01]),
+    sentinel_lock_call: call5(0x043C_3B41, [0xE8, 0xFA, 0x7A, 0xAD, 0x00]),
+    worker_pop_lock_call: call5(0x043C_42AC, [0xE8, 0x8F, 0x73, 0xAD, 0x00]),
+    worker_exec_slot_call: call5(0x043C_430F, [0xE8, 0x5C, 0x00, 0x00, 0x00]),
+    ring_entries_rva: 0x09C3_BA30,
+    ring_read_idx_rva: 0x09C3_BE4C,
+    ring_count_rva: 0x09C3_BE50,
+    slot_table_rva: 0x09C3_BE60,
+    ring_capacity: 128,
+    slot_stride: 0x30,
+    slot_type_id_offset: 0x08,
+    tls_worker_index_offset: 0x1294,
+};
+
+/// Returns the verified LPT subrender scheduling spec for a known executable build hash.
+#[must_use]
+pub fn subrender_sched(blake3_hex: &str) -> Option<&'static SubrenderSchedSpec> {
+    blake3_hex
+        .eq_ignore_ascii_case(crate::RETAIL_SCARLETT_BLAKE3)
+        .then_some(&RETAIL_SUBRENDER_SCHED)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,6 +965,40 @@ mod tests {
             if let Some(tbl_idx) = item.into {
                 assert!(tbl_idx < cfg.tables.len());
             }
+        }
+    }
+
+    #[test]
+    fn retail_subrender_sched_call_sites_and_targets_are_verified() {
+        let sched = subrender_sched(crate::RETAIL_SCARLETT_BLAKE3).expect("retail sched spec");
+        assert!(subrender_sched("0000").is_none());
+
+        let target_of = |site: DirectCallSite| -> usize {
+            assert_eq!(site.bytes[0], 0xE8);
+            let disp =
+                i32::from_le_bytes([site.bytes[1], site.bytes[2], site.bytes[3], site.bytes[4]]);
+            site.rva.wrapping_add(5).wrapping_add_signed(disp as isize)
+        };
+        assert_eq!(target_of(sched.slot_init_call), 0x055C_C030);
+        assert_eq!(target_of(sched.sentinel_lock_call), 0x04E9_B640);
+        assert_eq!(target_of(sched.worker_pop_lock_call), 0x04E9_B640);
+        assert_eq!(target_of(sched.worker_exec_slot_call), 0x043C_4370);
+        assert_eq!(sched.ring_capacity, 128);
+        assert_eq!(sched.slot_stride, 0x30);
+        assert_eq!(sched.slot_type_id_offset, 0x08);
+        assert_eq!(sched.tls_worker_index_offset, 0x1294);
+
+        // Verify none of the scheduler ring/slot globals overlap relocated worker-scaling tables.
+        let ring_lo = sched.ring_entries_rva;
+        let slot_hi = sched.slot_table_rva + sched.ring_capacity * sched.slot_stride;
+        for tbl in RETAIL_SUBRENDER.tables {
+            let tbl_hi = tbl.rva + tbl.len;
+            assert!(
+                tbl_hi <= ring_lo || tbl.rva >= slot_hi,
+                "relocated table {:#x}..{:#x} overlaps subrender ring/slot globals",
+                tbl.rva,
+                tbl_hi
+            );
         }
     }
 }

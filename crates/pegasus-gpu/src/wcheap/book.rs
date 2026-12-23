@@ -64,8 +64,7 @@ pub(crate) fn meeting(
 ) -> impl Iterator<Item = (usize, &BookEntry)> {
     let reaching_in = map
         .range(..from)
-        .rev()
-        .next()
+        .next_back()
         .filter(|(at, buf)| **at + buf.bytes > from);
     let starting_in = map.range(from..to);
     reaching_in

@@ -1,8 +1,10 @@
 //! Tab 2: 1-Click PC Health & Auto-Fix diagnostics.
 
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::hardware::{GpuVendor, HardwareProfile, VramTier};
 use crate::runtime::{LauncherConfig, format_bytes, pegasus_exe_path};
@@ -391,18 +393,47 @@ pub fn upscaler_health_check(
     }
 }
 
-/// Inspects NVIDIA's 2 GiB driver shader heap status by querying `pegasus.exe nv-profile` silently.
+/// Returns `true` only when `path` is a regular file beginning with a valid PE `MZ` header,
+/// avoiding spawning truncated or placeholder files during startup health checks.
+fn has_pe_mz_header(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+}
+
+/// Inspects NVIDIA's 2 GiB driver shader heap status by querying `pegasus.exe nv-profile` silently
+/// with a strict 5-second timeout so a stalled or broken child binary can never hang startup.
 fn probe_nvidia_heap_status(runtime_root: &Path) -> Option<(bool, String)> {
     let exe = pegasus_exe_path(runtime_root);
-    if !exe.is_file() {
+    if !exe.is_file() || !has_pe_mz_header(&exe) {
         return None;
     }
-    let output = Command::new(&exe)
+    let mut child = Command::new(&exe)
         .arg("nv-profile")
         .current_dir(runtime_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .spawn()
         .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
@@ -435,14 +466,13 @@ fn check_system_dll(bin_dir: &Path, dll_name: &str) -> bool {
     if bin_dir.join(dll_name).is_file() {
         return true;
     }
-    if let Ok(sys_root) = std::env::var("SystemRoot") {
-        if Path::new(&sys_root)
+    if let Ok(sys_root) = std::env::var("SystemRoot")
+        && Path::new(&sys_root)
             .join("System32")
             .join(dll_name)
             .is_file()
-        {
-            return true;
-        }
+    {
+        return true;
     }
     false
 }

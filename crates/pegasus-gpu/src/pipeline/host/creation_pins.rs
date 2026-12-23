@@ -135,9 +135,9 @@ fn layout(stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)], compute: boo
     let (layout, bound) = super::root::Layout::of(stages).expect("laid out");
     let mut text = String::new();
     for stage in &bound {
-        let _ = write!(
+        let _ = writeln!(
             text,
-            "{} user {:?} cbv {:?} srv {:?} uav {:?} walks {} heap {} quad {}\n",
+            "{} user {:?} cbv {:?} srv {:?} uav {:?} walks {} heap {} quad {}",
             stage.shader.hash,
             stage.user_data,
             stage.root_cbvs,
@@ -876,7 +876,9 @@ fn space2_visibility_overlap_rejected_and_1m_2m_heap_parity_holds() {
     );
     // Verify 1M (1_000_000) and 2M (2_097_152) view heap configurations produce identical
     // root signatures because space2 bindings carry no heap-size constants.
-    assert!(crate::descriptor::host::PORTABLE_VIEWS < crate::descriptor::host::UNCAPPED_VIEWS);
+    const {
+        assert!(crate::descriptor::host::PORTABLE_VIEWS < crate::descriptor::host::UNCAPPED_VIEWS);
+    }
     let bytes_2m = layout_1m.serialize(false).expect("2M serializes");
     assert_eq!(bytes_1m, bytes_2m);
 }

@@ -853,7 +853,7 @@ impl Card {
     fn filled(&self, data: &[u8]) -> (ID3D12Resource, ID3D12Resource) {
         // Every buffer of a case has bytes, so the copy below always moves the buffer out of
         // its common state into the copy destination state the caller's barrier starts from.
-        assert!(data.len() > 0, "an empty buffer in a case");
+        assert!(!data.is_empty(), "an empty buffer in a case");
         let upload = D3D12_RESOURCE_STATE_GENERIC_READ;
         let staging = self.buffer(D3D12_HEAP_TYPE_UPLOAD, data.len(), upload);
         let target = self.buffer(

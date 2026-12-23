@@ -48,6 +48,7 @@ ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHea
 Buffer<uint> heap_buffer(uint i) { Buffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_rwbuffer(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_texture(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+Texture2D<uint4> heap_utexture(uint i) { Texture2D<uint4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2DArray<float4> heap_texture_array(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtexture(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
@@ -68,6 +69,7 @@ uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i,
 uint typed_rw_x(uint e, uint i) { return asuint(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)].x); }
 
 Texture2D<float4> tex(uint e) { return heap_texture(min(e, NULL_SLOT)); }
+Texture2D<uint4> tex_u(uint e) { return heap_utexture(min(e, NULL_SLOT)); }
 Texture2DArray<float4> tex_array(uint e) { return heap_texture_array(min(e, NULL_SLOT)); }
 RWTexture2D<float4> rwtex(uint e) { return heap_rwtexture(min(e, NULL_SLOT)); }
 Texture2D<float4> heap_tex(uint x) { return heap_texture(min(x >> 5u, TITLE_SLOTS_END)); }
@@ -225,7 +227,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         { float4 t = tex(e_0_3c0).Load(int3(int(v19), int(v14), 0)); v2 = asuint(t.w); } // 00198
         { float4 t = tex(e_0_560).Load(int3(int(v19), int(v14), 0)); v21 = asuint(t.x); v22 = asuint(t.z); v23 = asuint(t.w); } // 001a4
         { float4 t = tex(e_0_540).Load(int3(int(v19), int(v14), 0)); v3 = asuint(t.x); } // 001b4
-        { float4 t = tex(e_0_320).Load(int3(int(v19), int(v14), 0)); v10 = asuint(t.y); } // 001c0
+        { uint4 t = tex_u(e_0_320).Load(int3(int(v19), int(v14), 0)); v10 = t.y; } // 001c0
         { float4 t = tex(e_0_440).Load(int3(int(v19), int(v14), 0)); v26 = asuint(t.y); v27 = asuint(t.z); v28 = asuint(t.w); } // 001cc
         { uint2 w = cbv_at(e_1_120, 0u); s8 = view_dword(w, 0u); s9 = view_dword(w, 1u); s10 = view_dword(w, 2u); s11 = view_dword(w, 3u); s12 = view_dword(w, 4u); s13 = view_dword(w, 5u); s14 = view_dword(w, 6u); s15 = view_dword(w, 7u); } // 001e8
         { uint2 w = cbv_at(e_1_120, 0x40u); s16 = view_dword(w, 0u); s17 = view_dword(w, 1u); } // 001f0
@@ -901,11 +903,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                                 { float4 t = tex(e_0_6a0).Load(int3(int(v28), int(v29), 0)); v31 = asuint(t.x); } // 01474
                                 { float4 t = tex(e_0_6a0).Load(int3(int(v25), int(v24), 0)); v32 = asuint(t.x); } // 01480
                                 { float4 t = tex(e_0_6a0).Load(int3(int(v23), int(v24), 0)); v33 = asuint(t.x); } // 0148c
-                                { float4 t = tex(e_0_6e0).Load(int3(int(v28), int(v29), 0)); v28 = asuint(t.x); } // 01498
-                                { float4 t = tex(e_0_6e0).Load(int3(int(v23), int(v27), 0)); v27 = asuint(t.x); } // 014a4
-                                { float4 t = tex(e_0_6e0).Load(int3(int(v25), int(v24), 0)); v25 = asuint(t.x); } // 014b0
-                                { float4 t = tex(e_0_6e0).Load(int3(int(v23), int(v24), 0)); v23 = asuint(t.x); } // 014bc
-                                { float4 t = tex(e_0_6e0).Load(int3(int(v19), int(v14), 0)); v14 = asuint(t.x); } // 014c8
+                                { uint4 t = tex_u(e_0_6e0).Load(int3(int(v28), int(v29), 0)); v28 = t.x; } // 01498
+                                { uint4 t = tex_u(e_0_6e0).Load(int3(int(v23), int(v27), 0)); v27 = t.x; } // 014a4
+                                { uint4 t = tex_u(e_0_6e0).Load(int3(int(v25), int(v24), 0)); v25 = t.x; } // 014b0
+                                { uint4 t = tex_u(e_0_6e0).Load(int3(int(v23), int(v24), 0)); v23 = t.x; } // 014bc
+                                { uint4 t = tex_u(e_0_6e0).Load(int3(int(v19), int(v14), 0)); v14 = t.x; } // 014c8
                                 v24 = asuint(rcp_(abs(asfloat(v30)))); // 014d8
                                 v19 = asuint(rcp_(abs(asfloat(v31)))); // 014e4
                                 v31 = asuint(float(v28 & 0xffu)); // 014f0
@@ -969,7 +971,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                                 v14 = select(vcc, v14, v19); // 01660
                                 v3 = asuint(mul_legacy(asfloat(v14), asfloat(v3))); // 01664
                             } else {
-                                { float4 t = tex(e_0_6e0).Load(int3(int(v19), int(v14), 0)); v14 = asuint(t.x); } // 01670
+                                { uint4 t = tex_u(e_0_6e0).Load(int3(int(v19), int(v14), 0)); v14 = t.x; } // 01670
                                 v14 = asuint(float(v14 & 0xffu)); // 01680
                                 v19 = asuint(mul_legacy(asfloat(0x3b808081u), asfloat(v14))); // 01684
                                 v22 = asuint(saturate(fmad(asfloat(v19), asfloat(v19), asfloat(v22)))); // 0168c
@@ -2163,11 +2165,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     { float4 t = tex(e_0_6a0).Load(int3(int(v28), int(v29), 0)); v31 = asuint(t.x); } // 03688
                     { float4 t = tex(e_0_6a0).Load(int3(int(v25), int(v24), 0)); v32 = asuint(t.x); } // 03694
                     { float4 t = tex(e_0_6a0).Load(int3(int(v23), int(v24), 0)); v33 = asuint(t.x); } // 036a0
-                    { float4 t = tex(e_0_6e0).Load(int3(int(v28), int(v29), 0)); v28 = asuint(t.x); } // 036ac
-                    { float4 t = tex(e_0_6e0).Load(int3(int(v23), int(v27), 0)); v27 = asuint(t.x); } // 036b8
-                    { float4 t = tex(e_0_6e0).Load(int3(int(v25), int(v24), 0)); v25 = asuint(t.x); } // 036c4
-                    { float4 t = tex(e_0_6e0).Load(int3(int(v23), int(v24), 0)); v23 = asuint(t.x); } // 036d0
-                    { float4 t = tex(e_0_6e0).Load(int3(int(v19), int(v14), 0)); v14 = asuint(t.x); } // 036dc
+                    { uint4 t = tex_u(e_0_6e0).Load(int3(int(v28), int(v29), 0)); v28 = t.x; } // 036ac
+                    { uint4 t = tex_u(e_0_6e0).Load(int3(int(v23), int(v27), 0)); v27 = t.x; } // 036b8
+                    { uint4 t = tex_u(e_0_6e0).Load(int3(int(v25), int(v24), 0)); v25 = t.x; } // 036c4
+                    { uint4 t = tex_u(e_0_6e0).Load(int3(int(v23), int(v24), 0)); v23 = t.x; } // 036d0
+                    { uint4 t = tex_u(e_0_6e0).Load(int3(int(v19), int(v14), 0)); v14 = t.x; } // 036dc
                     v24 = asuint(rcp_(abs(asfloat(v30)))); // 036ec
                     v19 = asuint(rcp_(abs(asfloat(v31)))); // 036f8
                     v31 = asuint(float(v28 & 0xffu)); // 03704
@@ -2231,7 +2233,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     v14 = select(vcc, v14, v19); // 03874
                     v3 = asuint(mul_legacy(asfloat(v14), asfloat(v3))); // 03878
                 } else {
-                    { float4 t = tex(e_0_6e0).Load(int3(int(v19), int(v14), 0)); v14 = asuint(t.x); } // 03884
+                    { uint4 t = tex_u(e_0_6e0).Load(int3(int(v19), int(v14), 0)); v14 = t.x; } // 03884
                     v14 = asuint(float(v14 & 0xffu)); // 03894
                     v19 = asuint(mul_legacy(asfloat(0x3b808081u), asfloat(v14))); // 03898
                     v22 = asuint(saturate(fmad(asfloat(v19), asfloat(v19), asfloat(v22)))); // 038a0

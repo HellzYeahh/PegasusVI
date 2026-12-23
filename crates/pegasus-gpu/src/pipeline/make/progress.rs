@@ -281,7 +281,6 @@ fn report_drained() {
     }
     let read = |n: &AtomicU64| n.load(Ordering::Relaxed);
     let blobs = blob_counts();
-    let past = &super::waits::PAST_SHARE;
     let short = &super::waits::SHORT_EPISODES;
     let resident_gb = crate::host::resident_private_bytes() as f64 / 1e9;
     tracing::debug!(
@@ -292,9 +291,6 @@ fn report_drained() {
         kept_compute = read(&TALLY.kept_compute),
         released_unasked = read(&TALLY.released),
         passed_over_blob_on_disk = blobs.skipped,
-        long_waits_built = read(&past[0]),
-        long_waits_lost = read(&past[1]),
-        long_wait_ms = read(&past[2]),
         created_graphics = read(&TALLY.created[0]),
         created_compute = read(&TALLY.created[1]),
         short_wait_episodes = read(&short[0]),

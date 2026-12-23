@@ -507,7 +507,10 @@ fn a_failed_list_append_keeps_the_containers_and_puts_the_records_back() {
     std::fs::create_dir(dir.join(PSO_LIST_FILE)).unwrap();
     assert!(matches!(save_queue(&dir, &mut index, &q), Some(Err(_))));
     let stored = std::fs::read(dir.join(SHADER_STORE_FILE)).unwrap();
-    assert_eq!(read_shader_file(&stored).0, [shader.hash.clone()]);
+    assert_eq!(
+        read_shader_file(&stored).0,
+        std::slice::from_ref(&shader.hash)
+    );
     assert_eq!(waiting_in(&q), [1, 0, 0, 0]);
     std::fs::remove_dir(dir.join(PSO_LIST_FILE)).unwrap();
     assert!(matches!(save_queue(&dir, &mut index, &q), Some(Ok((1, 1)))));
@@ -534,16 +537,16 @@ fn the_save_index_of_a_shader_file_stops_at_a_torn_length_or_a_wrong_tag() {
     let file = new_file(SHADER_STORE_MAGIC, &[b"one", b"two"]);
     let names: HashSet<String> = read_shader_file(&file).0.into_iter().collect();
     for tail in [&[][..], &[5, 0], &[5, 0, 0, 0, 1]] {
-        std::fs::write(&path, [&file[..], tail].concat()).unwrap();
+        std::fs::write(path, [&file[..], tail].concat()).unwrap();
         assert_eq!(
-            index_shader_file(&path),
+            index_shader_file(path),
             (names.clone(), file.len() as u64),
             "{tail:?}"
         );
     }
-    std::fs::write(&path, b"VICPSHD").unwrap();
-    assert_eq!(index_shader_file(&path), (HashSet::new(), 0));
-    std::fs::write(&path, [&b"VICPSHD2"[..], &file[8..]].concat()).unwrap();
-    assert_eq!(index_shader_file(&path), (HashSet::new(), 0));
+    std::fs::write(path, b"VICPSHD").unwrap();
+    assert_eq!(index_shader_file(path), (HashSet::new(), 0));
+    std::fs::write(path, [&b"VICPSHD2"[..], &file[8..]].concat()).unwrap();
+    assert_eq!(index_shader_file(path), (HashSet::new(), 0));
     let _ = std::fs::remove_dir_all(&dir);
 }

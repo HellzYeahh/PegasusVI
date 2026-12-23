@@ -242,19 +242,19 @@ fn probe_gpu() -> GpuProbe {
 
         // Fast read-only ReBAR GPU_UPLOAD heap support probe via D3D12 Options16.
         let mut dev: Option<ID3D12Device> = None;
-        if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok() {
-            if let Some(device) = dev {
-                let mut opts16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-                if device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS16,
-                        (&raw mut opts16).cast(),
-                        size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>() as u32,
-                    )
-                    .is_ok()
-                {
-                    chosen.rebar_gpu_upload = Some(opts16.GPUUploadHeapSupported.as_bool());
-                }
+        if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok()
+            && let Some(device) = dev
+        {
+            let mut opts16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            if device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut opts16).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>() as u32,
+                )
+                .is_ok()
+            {
+                chosen.rebar_gpu_upload = Some(opts16.GPUUploadHeapSupported.as_bool());
             }
         }
 

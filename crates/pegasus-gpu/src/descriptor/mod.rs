@@ -59,7 +59,8 @@ pub(crate) use records::{
 };
 use records::{VIEW_TAG, write_words};
 pub(crate) use routes::{
-    mirror_now, release_dynamic, remake, structure_view_at, unmake_shown, view_slot_returning,
+    mirror_now, release_dynamic, release_dynamic_batch, remake, structure_view_at, unmake_shown,
+    view_slot_returning,
 };
 pub use routes::{view_slot_freed, view_slot_freeing};
 #[cfg(test)]

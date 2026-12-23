@@ -29,10 +29,23 @@ use super::tally::*;
 /// Most upload bytes the reader thread lets wait for a submission; past it
 /// an event's bytes are read and detiled at the drain instead.
 const READ_AHEAD_LIMIT: u64 = 256 << 20;
+/// Reduced read-ahead limit on `< 10 GiB` GPUs to bound WDDM-committed upload staging.
+const READ_AHEAD_LIMIT_LOW_VRAM: u64 = 64 << 20;
 /// Upload memory comes from slabs of this size; anything over
 /// [`OWN_BUFFER_ABOVE`] gets a buffer of its own.
 const SLAB_BYTES: u64 = 32 << 20;
+/// Reduced upload slab size on `< 10 GiB` GPUs (still >= 2x `OWN_BUFFER_ABOVE`).
+const SLAB_BYTES_LOW_VRAM: u64 = 16 << 20;
 const OWN_BUFFER_ABOVE: u64 = 8 << 20;
+
+#[inline]
+fn slab_bytes() -> u64 {
+    if crate::low_vram::is_active() {
+        SLAB_BYTES_LOW_VRAM
+    } else {
+        SLAB_BYTES
+    }
+}
 
 /// How far a deferred upload's bytes have got.
 enum Progress {
@@ -119,6 +132,7 @@ struct Slab {
     buffer: ID3D12Resource,
     base: *mut u8,
     bytes_cut: u64,
+    capacity: u64,
     is_bar: bool,
 }
 
@@ -165,7 +179,7 @@ fn create(lacking: Lacking, write_only_bar: bool) -> Option<Created> {
     let host = crate::host::host()?;
     let size = match lacking {
         Supply::OwnBuffer(size) => size,
-        Supply::NewSlab(()) => SLAB_BYTES,
+        Supply::NewSlab(()) => slab_bytes(),
     };
     let (buffer, base, is_bar) = if write_only_bar
         && crate::resident::use_bar_upload(size)
@@ -191,6 +205,7 @@ fn create(lacking: Lacking, write_only_bar: bool) -> Option<Created> {
                 buffer,
                 base,
                 bytes_cut: 0,
+                capacity: size,
                 is_bar,
             })
         }
@@ -261,7 +276,7 @@ impl Outbox {
         } else {
             &mut self.slab
         };
-        let has_room = matches!(slot, Some(slab) if slab.bytes_cut + rounded <= SLAB_BYTES);
+        let has_room = matches!(slot, Some(slab) if slab.bytes_cut + rounded <= slab.capacity);
         let unused = match (has_room, created) {
             (true, spare) => spare,
             (false, Some(Supply::NewSlab(slab))) => slot.replace(slab).map(Supply::NewSlab),
@@ -272,7 +287,7 @@ impl Outbox {
         };
         let offset = slab.bytes_cut;
         slab.bytes_cut += rounded;
-        // SAFETY: within the slab's mapping of `SLAB_BYTES` bytes.
+        // SAFETY: within the slab's mapping of `slab.capacity` bytes.
         let write_at = unsafe { slab.base.add(offset as usize) };
         Ok((
             ((slab.buffer.clone(), offset, write_at), slab.is_bar),
@@ -514,7 +529,9 @@ fn read_into_upload(job: &Deferred, side: ReadBy) {
         }
         return;
     }
-    let read_ahead_limit = if crate::resident::is_active() {
+    let read_ahead_limit = if crate::low_vram::is_active() {
+        READ_AHEAD_LIMIT_LOW_VRAM
+    } else if crate::resident::is_active() {
         crate::resident::tex_read_ahead_limit(crate::host::available_physical_ram())
     } else {
         READ_AHEAD_LIMIT

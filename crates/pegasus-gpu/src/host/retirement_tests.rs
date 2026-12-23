@@ -399,7 +399,7 @@ fn when_idle_nothing_takes_a_lock() {
     let _fixture = Fixture::at(120, 120);
     {
         let gate = IdleGate::try_enter();
-        assert!(matches!(gate, Some(_)));
+        assert!(gate.is_some());
         assert_eq!(gates_now(), 1);
     }
     assert_eq!(gates_now(), 0);
@@ -573,12 +573,12 @@ fn under_contention_nothing_is_dropped_while_a_submission_may_use_it() {
                     index,
                     alive: alive.clone(),
                 };
-                if (round + retirer as u64) % 2 == 0 {
+                if (round + retirer as u64).is_multiple_of(2) {
                     retire(object);
                 } else {
                     retire_for_reaper(32, object);
                 }
-                if round % 16 == 0 {
+                if round.is_multiple_of(16) {
                     let _ = waiting();
                 }
                 round += 1;
@@ -808,7 +808,7 @@ fn gate_holds_back_a_submitter(base: u64, retire_it: fn(SlowDrop)) {
 
 #[test]
 fn a_submitter_waits_until_an_inline_drop_is_over() {
-    gate_holds_back_a_submitter(320, |object| retire(object));
+    gate_holds_back_a_submitter(320, retire);
     gate_holds_back_a_submitter(330, |object| retire_for_reaper(128, object));
 }
 

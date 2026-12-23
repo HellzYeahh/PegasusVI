@@ -66,7 +66,7 @@ impl HostHeap {
         let [start, end] = &self.heap_view.range;
         let offset_in = |from: u64, to: u64| {
             let inside = address >= from && address + u64::from(len) <= to;
-            (inside && (address - from) % 16 == 0).then(|| ((address - from) / 16) as u32)
+            (inside && (address - from).is_multiple_of(16)).then(|| ((address - from) / 16) as u32)
         };
         // The end is published last: when it is there, so is the start.
         let shown_to = end.load(Acquire);

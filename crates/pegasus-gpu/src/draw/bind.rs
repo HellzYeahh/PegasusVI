@@ -1145,10 +1145,8 @@ impl State {
         compute: bool,
         title_heap: &crate::descriptor::Heap,
     ) -> Option<[u32; 8]> {
-        let &Root::Table(table_addr) = self
-            .roots_ref(compute)
-            .get(usize::from(binding.table_slot))?
-        else {
+        let slot = usize::from(binding.table_slot);
+        let &Root::Table(table_addr) = self.roots_ref(compute).get(slot)? else {
             return None;
         };
         if table_addr == 0 {
@@ -1156,6 +1154,20 @@ impl State {
         }
         let handle = table_addr.checked_add(4 * u64::from(binding.table_dword))?;
         title_heap.index(handle)?;
+        // A transient table (`TableSource::Filled`) is filled whole by this thread right
+        // before bind and never written afterwards (`tablefill.rs`), so one plain unaligned
+        // load suffices without seqlock stripe checks (matching `draw/tables/build.rs`).
+        if super::bind_opt_enabled()
+            && self.tables.roots[usize::from(compute)]
+                .get(slot)
+                .is_some_and(|r| {
+                    r.table == table_addr
+                        && matches!(r.described, crate::tablefill::TableSource::Filled(_))
+                })
+        {
+            // SAFETY: `title_heap.index(handle)` verified the 32-byte slot lies inside `title_heap`.
+            return Some(unsafe { (handle as *const [u32; 8]).read_unaligned() });
+        }
         Some(crate::descriptor::read_record::<8>(handle))
     }
 
@@ -1671,7 +1683,7 @@ impl State {
 
         // Phase 2: Commit any newly staged dynamic runs & run `make_readable` on cache misses.
         if !staged_runs.is_empty() {
-            self.dynamic.extend(staged_runs.drain(..));
+            self.dynamic.append(&mut staged_runs);
             self.promoted_slots_used = self.promoted_slots_used.saturating_add(staged_slots_added);
         }
         for (k, mut entry) in staged_inserts.drain(..) {
@@ -1880,7 +1892,10 @@ impl State {
         }
         self.host_pipeline = pso;
         if self.first_in_list(list.id(), pso) {
-            list.used_pipeline_arc(&pipeline.name);
+            let name_key = std::sync::Arc::as_ptr(&pipeline.name) as *const () as usize;
+            if !super::bind_opt_enabled() || self.kept_pipeline_names.insert(name_key) {
+                list.used_pipeline_arc(&pipeline.name);
+            }
             // The title may release the pipeline before it submits the list.
             list.keep_pair(&pipeline.pso, &pipeline.root);
         }
@@ -1888,12 +1903,22 @@ impl State {
 
     /// Whether host pipeline `pso` is set for the first time in list
     /// `list_id`; the set is emptied when another list comes.
+    #[inline]
     fn first_in_list(&mut self, list_id: u64, pso: usize) -> bool {
         if self.kept_list_id != list_id {
             self.kept_list_id = list_id;
+            self.kept_pso_recent = [0; 4];
+            self.kept_pso_cursor = 0;
             self.kept_pipelines.clear();
+            self.kept_pipeline_names.clear();
+        } else if super::bind_opt_enabled() && pso != 0 && self.kept_pso_recent.contains(&pso) {
+            return false;
         }
-        self.kept_pipelines.insert(pso)
+        let inserted = self.kept_pipelines.insert(pso);
+        let idx = usize::from(self.kept_pso_cursor) & 3;
+        self.kept_pso_recent[idx] = pso;
+        self.kept_pso_cursor = self.kept_pso_cursor.wrapping_add(1);
+        inserted
     }
 
     /// Pre-bind validation and table list preparation for one stage.
@@ -2099,10 +2124,16 @@ impl State {
                 RootType::Other(kind) => {
                     self.host_word(compute, kind, entry.slot, entry.dword, memory)
                 }
-                RootType::Table => match made.iter().find(|&&(slot, _)| slot == entry.slot) {
-                    Some(&(_, offset)) => offset,
-                    None => self.user_value(compute, entry.slot, entry.root, entry.dword),
-                },
+                RootType::Table => {
+                    if made.is_empty() {
+                        self.user_value(compute, entry.slot, entry.root, entry.dword)
+                    } else {
+                        match made.iter().find(|&&(slot, _)| slot == entry.slot) {
+                            Some(&(_, offset)) => offset,
+                            None => self.user_value(compute, entry.slot, entry.root, entry.dword),
+                        }
+                    }
+                }
                 _ => self.user_value(compute, entry.slot, entry.root, entry.dword),
             };
             words[entry.index as usize] = word;
@@ -3156,5 +3187,24 @@ mod fg_hazard_tests {
         );
         assert!(!unknown_write.hard_opaque_write);
         assert!(unknown_write.dag_opaque_write);
+    }
+
+    #[test]
+    fn first_in_list_recent_cache_matches_full_set_and_resets_per_list() {
+        let mut st = super::State::default();
+        // First occurrence of each distinct PSO returns true; repeat returns false.
+        for p in [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000] {
+            assert!(st.first_in_list(1, p));
+            assert!(!st.first_in_list(1, p));
+        }
+        // Evicted from 4-slot recent array still deduplicated by `kept_pipelines` backing set.
+        assert!(!st.first_in_list(1, 0x1000));
+        assert!(!st.first_in_list(1, 0x2000));
+        // Switching to a new host list resets both recent cache and backing sets.
+        assert!(st.first_in_list(2, 0x1000));
+        assert!(!st.first_in_list(2, 0x1000));
+        // Defensive: zero sentinel never false-hits uninitialized `[0; 4]` slots.
+        assert!(st.first_in_list(3, 0));
+        assert!(!st.first_in_list(3, 0));
     }
 }

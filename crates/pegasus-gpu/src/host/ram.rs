@@ -30,7 +30,13 @@ pub(crate) fn commit_status() -> Option<CommitStatus> {
         .map_or((perf.PhysicalTotal as u64).saturating_mul(page), |s| {
             s.ullTotalPhys
         });
-    let (committed, sim_limit) = pegasus_core::sim::clamp_commit(committed, limit, real_total_phys);
+    let proc_commit = if pegasus_core::sim::envelope().active {
+        super::commit_bytes()
+    } else {
+        0
+    };
+    let (committed, sim_limit) =
+        pegasus_core::sim::clamp_commit_for_process(committed, limit, real_total_phys, proc_commit);
     Some(CommitStatus {
         committed,
         limit: sim_limit,
@@ -60,15 +66,24 @@ fn raw_memory_status() -> Option<windows_sys::Win32::System::SystemInformation::
 
 fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     let mut status = raw_memory_status()?;
+    if !pegasus_core::sim::envelope().active {
+        return Some(status);
+    }
     let real_total = status.ullTotalPhys;
-    let (sim_total, sim_avail) =
-        pegasus_core::sim::clamp_physical_ram(real_total, status.ullAvailPhys);
+    let proc_resident = super::resident_private_bytes();
+    let proc_commit = super::commit_bytes();
+    let (sim_total, sim_avail) = pegasus_core::sim::clamp_physical_ram_for_process(
+        real_total,
+        status.ullAvailPhys,
+        proc_resident,
+    );
     status.ullTotalPhys = sim_total;
     status.ullAvailPhys = sim_avail;
-    status.ullAvailPageFile = pegasus_core::sim::clamp_avail_pagefile(
+    status.ullAvailPageFile = pegasus_core::sim::clamp_avail_pagefile_for_process(
         status.ullAvailPageFile,
         status.ullTotalPageFile,
         real_total,
+        proc_commit,
     );
     Some(status)
 }

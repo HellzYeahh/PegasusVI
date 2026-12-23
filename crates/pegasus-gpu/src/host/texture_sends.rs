@@ -259,6 +259,7 @@ impl Host {
             }
             let alone = self.send_off(
                 list,
+                small.0.allocator_raw(),
                 &mut gathered,
                 "the texture events' uploads could not be sent",
             );
@@ -375,6 +376,7 @@ impl Host {
         }
         let alone = self.send_off(
             list,
+            small.0.allocator_raw(),
             &mut gathered,
             "the mip handles' copies could not be sent",
         );
@@ -460,6 +462,7 @@ impl Host {
         crate::barriers::record_textures(list, &out_again);
         let alone = self.send_off(
             list,
+            small.0.allocator_raw(),
             &mut gathered,
             "the texture events' uploads into texture objects could not be sent",
         );

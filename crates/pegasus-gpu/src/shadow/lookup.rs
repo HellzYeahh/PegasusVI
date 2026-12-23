@@ -38,6 +38,8 @@ struct Remembered {
     starts_from: u64,
     starts_before: u64,
     ends_by: u64,
+    // Thread-local `Rc` avoids atomic refcount contention across recording threads.
+    #[allow(clippy::redundant_allocation)]
     copy: Rc<Arc<Shadow>>,
 }
 
@@ -106,6 +108,8 @@ pub(super) fn kept<R>(
 pub(crate) struct Found(HeldBy);
 
 enum HeldBy {
+    // Thread-local `Rc` avoids atomic refcount contention across recording threads.
+    #[allow(clippy::redundant_allocation)]
     ThreadLocal(Rc<Arc<Shadow>>),
     Counted(Arc<Shadow>),
 }
@@ -763,14 +767,40 @@ fn loose_guard() -> std::sync::MutexGuard<'static, BTreeMap<(u64, u64), Arc<Shad
     LOOSE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// How many windows alive that start no more than [`WINDOW`] below `start`
-/// reach past it, among those starting below `end`.
-pub(super) fn windows_meeting(start: u64, end: u64) -> usize {
-    let lowest = start.saturating_sub(WINDOW);
-    loose_guard()
+/// Evicts any live loose windows overlapping `[start, end)` when a GPU-owned buffer or
+/// buffer object takes over that address span (e.g., during a live settings frame reset).
+/// Invalidates staged descriptors over each evicted window and returns them for retirement.
+pub(super) fn evict_windows_meeting(start: u64, end: u64) -> Vec<Arc<Shadow>> {
+    if start >= end || LOOSE_COUNT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let max_len = LOOSE_MAX_LEN.load(Ordering::Acquire);
+    if max_len == 0 {
+        return Vec::new();
+    }
+    let lowest = start.saturating_sub(max_len);
+    let mut alive = loose_guard();
+    let doomed: Vec<(u64, u64)> = alive
         .range((lowest, 0)..(end, 0))
-        .filter(|((at, len), _)| at + len > start)
-        .count()
+        .filter(|((at, len), _)| at.saturating_add(*len) > start)
+        .map(|(&key, _)| key)
+        .collect();
+    if doomed.is_empty() {
+        return Vec::new();
+    }
+    let mut evicted = Vec::with_capacity(doomed.len());
+    for key in &doomed {
+        if let Some(win) = alive.remove(key) {
+            evicted.push(win);
+        }
+    }
+    set_loose_count(alive.len());
+    bump_loose_stamp();
+    drop(alive);
+    for (at, len) in doomed {
+        crate::descriptor::stage::changed(at, at.saturating_add(len));
+    }
+    evicted
 }
 
 /// The window holding `[address, end)`, made if it is not yet.

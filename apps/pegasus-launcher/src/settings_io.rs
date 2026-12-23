@@ -7,31 +7,62 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use pegasus_game::settings::{OptionSpec, SETTINGS as TITLE_SETTINGS, SettingTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsoleProfile {
-    SeriesX,
     SeriesS,
+    SeriesX,
     Ps5Pro,
 }
 
 impl ConsoleProfile {
-    // Display order is independent of the legacy numeric settings.
-    pub const ALL: [Self; 3] = [Self::SeriesX, Self::Ps5Pro, Self::SeriesS];
+    // Ascending hardware tier order for the launcher Console Preset switcher.
+    pub const ALL: [Self; 3] = [Self::SeriesS, Self::SeriesX, Self::Ps5Pro];
 
     pub fn as_ini(self) -> &'static str {
         match self {
-            Self::SeriesX => "series-x",
             Self::SeriesS => "series-s",
+            Self::SeriesX => "series-x",
             Self::Ps5Pro => "ps5-pro",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::SeriesX => "Series X",
-            Self::SeriesS => "Series S",
+            Self::SeriesS => "Xbox Series S",
+            Self::SeriesX => "Xbox Series X",
             Self::Ps5Pro => "PS5 Pro",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::SeriesS => "Series S",
+            Self::SeriesX => "Series X",
+            Self::Ps5Pro => "PS5 Pro",
+        }
+    }
+
+    pub fn preset_hash(self) -> &'static str {
+        match self {
+            Self::SeriesS => "0xDEADBEEF",
+            Self::SeriesX => "0xBEEFBABE",
+            Self::Ps5Pro => "0xCAFEBABE",
+        }
+    }
+
+    pub fn spec_summary(self) -> &'static str {
+        match self {
+            Self::SeriesS => {
+                "1080p out · 720p internal (2/3) · Low BVH/Trees/Shadows · Med GI/Pop · 7.6 GiB pool"
+            }
+            Self::SeriesX => {
+                "4K out · 1440p internal (2/3) · High BVH/Shadows/Pop · Med GI/Trees · 13.5 GiB pool"
+            }
+            Self::Ps5Pro => {
+                "4K out · 1440p internal (2/3) · Ultra BVH · High GI · RT Sun+Local Shadows · Full Alpha · 1.5x Blur"
+            }
         }
     }
 
@@ -44,6 +75,152 @@ impl ConsoleProfile {
             | "playstation 5 pro" => Self::Ps5Pro,
             _ => Self::SeriesX,
         }
+    }
+}
+
+/// Live 1:1 console parity audit derived directly from `settings.ini` against
+/// `pegasus_game::settings::SETTINGS`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConsoleParityStatus {
+    pub override_keys: Vec<String>,
+}
+
+impl ConsoleParityStatus {
+    pub fn override_count(&self) -> usize {
+        self.override_keys.len()
+    }
+
+    pub fn is_one_to_one(&self) -> bool {
+        self.override_keys.is_empty()
+    }
+
+    pub fn overrides_summary(&self, max_listed: usize) -> String {
+        if self.override_keys.is_empty() {
+            return String::new();
+        }
+        let shown = self.override_keys.len().min(max_listed.max(1));
+        let listed = self.override_keys[..shown].join(", ");
+        let remaining = self.override_keys.len() - shown;
+        if remaining > 0 {
+            format!("{listed} (+{remaining} more)")
+        } else {
+            listed
+        }
+    }
+}
+
+/// Returns `true` when `spec` alters console visual/fidelity parity and must be reset to
+/// `default` when switching console presets or restoring 1:1 console parity.
+///
+/// Exhaustively matches [`SettingTarget`] so any newly added title/layer setting in
+/// `pegasus-game` requires an explicit parity classification at compile time.
+pub fn is_console_fidelity_setting(spec: &OptionSpec) -> bool {
+    match spec.target {
+        // Native title graphics/advanced/display visual fields (preserve frame cap & VSync).
+        SettingTarget::Field { .. } => !matches!(spec.key, "frame_rate" | "sync_interval"),
+        // Output/internal resolution and visual fidelity layer overrides.
+        SettingTarget::OutputSize { .. }
+        | SettingTarget::RenderResolution
+        | SettingTarget::UpscalerScale
+        | SettingTarget::RayReconstruction
+        | SettingTarget::DlssNr
+        | SettingTarget::DlssNrPreset
+        | SettingTarget::DlssNrScale
+        | SettingTarget::DlssNrStyle
+        | SettingTarget::DlssNrIntensity
+        | SettingTarget::DisableLocalExposure
+        | SettingTarget::Sharpening
+        | SettingTarget::Exposure
+        | SettingTarget::TextureDetail
+        | SettingTarget::FgRtWater
+        | SettingTarget::FgRtLights
+        | SettingTarget::Timecycle(_) => true,
+        // Preserved PC UX, upscaler/FG provider, display/HDR, overlay, and profile preferences.
+        SettingTarget::ConsoleProfile
+        | SettingTarget::Upscaler
+        | SettingTarget::UpscalerModel
+        | SettingTarget::FrameGenerator
+        | SettingTarget::FrameGenerationEnabled
+        | SettingTarget::FrameGeneration
+        | SettingTarget::Reflex
+        | SettingTarget::HighVramResident
+        | SettingTarget::Hdr10
+        | SettingTarget::HdrPaperWhite
+        | SettingTarget::HdrPeakNits
+        | SettingTarget::PerfOverlay
+        | SettingTarget::OverlayStyle
+        | SettingTarget::MenuTransparency
+        | SettingTarget::HudTransparency
+        | SettingTarget::Language
+        | SettingTarget::GameplayViewWidth
+        | SettingTarget::HudSafeframe => false,
+    }
+}
+
+fn is_bool_off(lower: &str) -> bool {
+    matches!(lower, "off" | "0" | "false" | "no")
+}
+
+fn is_bool_on(lower: &str) -> bool {
+    matches!(lower, "on" | "1" | "true" | "yes")
+}
+
+fn is_zero_number(trimmed: &str) -> bool {
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .is_some_and(|v| v.is_finite() && v.abs() < 1e-6)
+}
+
+fn is_fidelity_value_untouched(spec: &OptionSpec, raw: &str, dlss_nr_active: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match spec.target {
+        // Title block fields, output size, and upscaler scale vary per console SKU or override
+        // Rockstar's 2/3 console internal scale; only `default` keeps 1:1 console parity.
+        SettingTarget::Field { .. }
+        | SettingTarget::OutputSize { .. }
+        | SettingTarget::UpscalerScale => false,
+        SettingTarget::RenderResolution => {
+            matches!(lower.as_str(), "auto" | "auto (upscaler)" | "0")
+        }
+        SettingTarget::RayReconstruction
+        | SettingTarget::DlssNr
+        | SettingTarget::DisableLocalExposure
+        | SettingTarget::FgRtWater
+        | SettingTarget::FgRtLights => is_bool_off(&lower),
+        SettingTarget::DlssNrPreset => {
+            !dlss_nr_active
+                || matches!(
+                    lower.as_str(),
+                    "0" | "2" | "auto" | "b" | "preset_b" | "fast"
+                )
+        }
+        SettingTarget::DlssNrScale => !dlss_nr_active || lower == "67%",
+        SettingTarget::DlssNrStyle => !dlss_nr_active || matches!(lower.as_str(), "0" | "natural"),
+        SettingTarget::DlssNrIntensity => {
+            !dlss_nr_active || matches!(lower.as_str(), "100%" | "1" | "1.0")
+        }
+        SettingTarget::Sharpening | SettingTarget::Exposure => {
+            is_bool_off(&lower) || is_zero_number(trimmed)
+        }
+        SettingTarget::TextureDetail => matches!(lower.as_str(), "full" | "0"),
+        SettingTarget::Timecycle(dial) => {
+            if matches!(
+                lower.as_str(),
+                "console_default" | "console default" | "console"
+            ) {
+                true
+            } else if dial.is_scale_dial() {
+                false
+            } else {
+                is_bool_off(&lower)
+            }
+        }
+        _ => true,
     }
 }
 
@@ -204,6 +381,7 @@ impl HudMode {
 pub struct QuickSettings {
     pub high_vram_resident: bool,
     pub console_profile: ConsoleProfile,
+    pub parity: ConsoleParityStatus,
     pub upscaler: Provider,
     pub upscaler_mode: Option<&'static str>,
     pub frame_generator: Provider,
@@ -213,29 +391,42 @@ pub struct QuickSettings {
     pub hud_transparency: u8,
 }
 
+impl QuickSettings {
+    pub fn fidelity_override_count(&self) -> usize {
+        self.parity.override_count()
+    }
+
+    pub fn is_console_parity(&self) -> bool {
+        self.parity.is_one_to_one()
+    }
+}
+
 impl Default for QuickSettings {
     fn default() -> Self {
         Self {
             high_vram_resident: false,
             console_profile: ConsoleProfile::SeriesX,
+            parity: ConsoleParityStatus::default(),
             // Legacy launcher presets only. They are never written by unrelated edits.
             upscaler: Provider::Dlss,
             upscaler_mode: Some("quality"),
             frame_generator: Provider::Auto,
             frame_gen: FrameGenPreset::Off,
             hud_mode: HudMode::Off,
-            menu_transparency: 0,
-            hud_transparency: 0,
+            menu_transparency: DEFAULT_TRANSPARENCY,
+            hud_transparency: DEFAULT_TRANSPARENCY,
         }
     }
 }
 
+pub const DEFAULT_TRANSPARENCY: u8 = 50;
 pub const MENU_TRANSPARENCIES: [u8; 8] = [0, 10, 20, 30, 40, 50, 60, 70];
 
 /// Carry only the user's edit. The INI may have changed since the UI last read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickEdit {
     Console(ConsoleProfile),
+    RestoreConsoleParity,
     Upscaler(Provider),
     Scale(&'static str),
     Generator(Provider),
@@ -244,6 +435,13 @@ pub enum QuickEdit {
     Hud(HudMode),
     MenuTransparency(u8),
     HudTransparency(u8),
+}
+
+/// Result of committing a [`QuickEdit`] to `settings.ini`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickEditResult {
+    pub settings: QuickSettings,
+    pub cleared_overrides: usize,
 }
 
 /// Comment-preserving line document for `settings.ini`.
@@ -327,6 +525,48 @@ impl LosslessIni {
         out
     }
 
+    /// Audits every `pegasus_game::settings::SETTINGS` visual/fidelity entry present in this
+    /// INI document and lists keys currently overriding 1:1 console parity.
+    pub fn compute_parity_status(&self) -> ConsoleParityStatus {
+        let dlss_nr_active = self
+            .get("dlss_nr")
+            .is_some_and(|v| is_bool_on(&v.trim().to_ascii_lowercase()));
+        let mut override_keys = Vec::new();
+        for spec in TITLE_SETTINGS {
+            if !is_console_fidelity_setting(spec) {
+                continue;
+            }
+            if let Some(raw) = self.get(spec.key)
+                && !is_fidelity_value_untouched(spec, raw, dlss_nr_active)
+            {
+                override_keys.push(spec.key.to_owned());
+            }
+        }
+        ConsoleParityStatus { override_keys }
+    }
+
+    /// Resets every active visual/fidelity override already present in this INI document back
+    /// to `default` in place (preserving inline comments, sections, and all non-fidelity PC UX
+    /// preferences). Never inserts new lines for absent keys.
+    pub fn reset_fidelity_overrides(&mut self) -> usize {
+        let overrides = self.compute_parity_status().override_keys;
+        if overrides.is_empty() {
+            return 0;
+        }
+        for key in &overrides {
+            for line in &mut self.lines {
+                if parse_assignment(line).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                    let mut replacement = format!("{key} = default");
+                    if let Some(pos) = line.find([';', '#']) {
+                        replacement.push_str(&line[line[..pos].trim_end().len()..]);
+                    }
+                    *line = replacement;
+                }
+            }
+        }
+        overrides.len()
+    }
+
     pub fn to_quick_settings(&self) -> QuickSettings {
         let high_vram_resident = self.get("high_vram_resident").is_some_and(|v| {
             matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes")
@@ -335,6 +575,7 @@ impl LosslessIni {
             .get("console_profile")
             .map(ConsoleProfile::parse)
             .unwrap_or(ConsoleProfile::SeriesX);
+        let parity = self.compute_parity_status();
         let (upscaler, upscaler_mode) = match (self.get("upscaler"), self.get("upscaler_mode")) {
             (None, None) => {
                 let defaults = QuickSettings::default();
@@ -352,6 +593,7 @@ impl LosslessIni {
         QuickSettings {
             high_vram_resident,
             console_profile,
+            parity,
             upscaler,
             upscaler_mode,
             frame_generator,
@@ -361,20 +603,22 @@ impl LosslessIni {
                 .get("menu_transparency")
                 .and_then(|value| value.parse().ok())
                 .filter(|value| MENU_TRANSPARENCIES.contains(value))
-                .unwrap_or(0),
+                .unwrap_or(DEFAULT_TRANSPARENCY),
             hud_transparency: self
                 .get("hud_transparency")
                 .and_then(|value| value.parse().ok())
                 .filter(|value| MENU_TRANSPARENCIES.contains(value))
-                .unwrap_or(0),
+                .unwrap_or(DEFAULT_TRANSPARENCY),
         }
     }
 
-    fn apply_edit(&mut self, edit: QuickEdit) {
+    fn apply_edit(&mut self, edit: QuickEdit) -> usize {
         match edit {
             QuickEdit::Console(profile) => {
-                self.set("graphics", "console_profile", profile.as_ini())
+                self.set("graphics", "console_profile", profile.as_ini());
+                self.reset_fidelity_overrides()
             }
+            QuickEdit::RestoreConsoleParity => self.reset_fidelity_overrides(),
             QuickEdit::Upscaler(provider) | QuickEdit::Generator(provider) => {
                 if let Some(value) = provider.token() {
                     let key = if matches!(edit, QuickEdit::Upscaler(_)) {
@@ -384,48 +628,62 @@ impl LosslessIni {
                     };
                     self.set("display", key, value);
                 }
+                0
             }
-            QuickEdit::Scale(value) => self.set("display", "upscaler_mode", value),
+            QuickEdit::Scale(value) => {
+                self.set("display", "upscaler_mode", value);
+                0
+            }
             QuickEdit::FrameGen(FrameGenPreset::Off) => {
                 // Preserve the generator and its multiplier for later use.
                 self.set("display", "frame_generation_enabled", "off");
+                0
             }
             QuickEdit::FrameGen(mult) => {
                 self.set("display", "frame_generation_enabled", "on");
                 self.set("display", "frame_generation", mult.label());
+                0
             }
-            QuickEdit::Resident(on) => self.set(
-                "graphics",
-                "high_vram_resident",
-                if on { "on" } else { "off" },
-            ),
+            QuickEdit::Resident(on) => {
+                self.set(
+                    "graphics",
+                    "high_vram_resident",
+                    if on { "on" } else { "off" },
+                );
+                0
+            }
             QuickEdit::MenuTransparency(value) => {
                 if MENU_TRANSPARENCIES.contains(&value) {
                     self.set("overlay", "menu_transparency", &value.to_string());
                 }
+                0
             }
             QuickEdit::HudTransparency(value) => {
                 if MENU_TRANSPARENCIES.contains(&value) {
                     self.set("overlay", "hud_transparency", &value.to_string());
                 }
+                0
             }
-            QuickEdit::Hud(mode) => match mode {
-                HudMode::Off => {
-                    self.set("overlay", "perf_overlay", "off");
+            QuickEdit::Hud(mode) => {
+                match mode {
+                    HudMode::Off => {
+                        self.set("overlay", "perf_overlay", "off");
+                    }
+                    HudMode::Minimal => {
+                        self.set("overlay", "perf_overlay", "on");
+                        self.set("overlay", "overlay_style", "simple");
+                    }
+                    HudMode::Medium => {
+                        self.set("overlay", "perf_overlay", "on");
+                        self.set("overlay", "overlay_style", "medium");
+                    }
+                    HudMode::Extended => {
+                        self.set("overlay", "perf_overlay", "on");
+                        self.set("overlay", "overlay_style", "extended");
+                    }
                 }
-                HudMode::Minimal => {
-                    self.set("overlay", "perf_overlay", "on");
-                    self.set("overlay", "overlay_style", "simple");
-                }
-                HudMode::Medium => {
-                    self.set("overlay", "perf_overlay", "on");
-                    self.set("overlay", "overlay_style", "medium");
-                }
-                HudMode::Extended => {
-                    self.set("overlay", "perf_overlay", "on");
-                    self.set("overlay", "overlay_style", "extended");
-                }
-            },
+                0
+            }
         }
     }
 }
@@ -437,8 +695,9 @@ pub fn load_quick_settings(ini_path: &Path) -> QuickSettings {
     }
 }
 
-/// Atomically updates `settings.ini` while preserving every comment and untouched key.
-pub fn save_quick_setting(ini_path: &Path, edit: QuickEdit) -> Result<QuickSettings> {
+/// Atomically updates `settings.ini` while preserving every comment and untouched key,
+/// returning both the refreshed [`QuickSettings`] and the count of visual overrides cleared.
+pub fn save_quick_setting(ini_path: &Path, edit: QuickEdit) -> Result<QuickEditResult> {
     let mut doc = if ini_path.is_file() {
         let src = fs::read_to_string(ini_path)
             .with_context(|| format!("reading {}", ini_path.display()))?;
@@ -452,7 +711,7 @@ pub fn save_quick_setting(ini_path: &Path, edit: QuickEdit) -> Result<QuickSetti
              [advanced]\n",
         )
     };
-    doc.apply_edit(edit);
+    let cleared_overrides = doc.apply_edit(edit);
     if let Some(parent) = ini_path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
@@ -464,7 +723,10 @@ pub fn save_quick_setting(ini_path: &Path, edit: QuickEdit) -> Result<QuickSetti
             fs::remove_file(&tmp)
         })
         .with_context(|| format!("committing {}", ini_path.display()))?;
-    Ok(doc.to_quick_settings())
+    Ok(QuickEditResult {
+        settings: doc.to_quick_settings(),
+        cleared_overrides,
+    })
 }
 
 #[cfg(test)]
@@ -473,10 +735,12 @@ mod tests {
 
     #[test]
     fn transparency_edits_only_its_numeric_overlay_value() {
+        assert_eq!(QuickSettings::default().menu_transparency, 50);
+        assert_eq!(QuickSettings::default().hud_transparency, 50);
         let mut doc = LosslessIni::parse(
             "[overlay]\r\nmenu_transparency = custom ; retain\r\nfuture = x\r\n",
         );
-        assert_eq!(doc.to_quick_settings().menu_transparency, 0);
+        assert_eq!(doc.to_quick_settings().menu_transparency, 50);
         doc.apply_edit(QuickEdit::Resident(true));
         assert_eq!(doc.get("menu_transparency"), Some("custom"));
         for value in MENU_TRANSPARENCIES {
@@ -505,7 +769,7 @@ mod tests {
             "[overlay]\r\nmenu_transparency = 30\r\nhud_transparency = custom ; keep\r\nfuture = x\r\n",
         );
         assert_eq!(doc.to_quick_settings().menu_transparency, 30);
-        assert_eq!(doc.to_quick_settings().hud_transparency, 0);
+        assert_eq!(doc.to_quick_settings().hud_transparency, 50);
         doc.apply_edit(QuickEdit::Resident(true));
         assert_eq!(doc.get("hud_transparency"), Some("custom"));
         for value in MENU_TRANSPARENCIES {
@@ -567,29 +831,373 @@ mod tests {
     }
 
     #[test]
-    fn console_profiles_roundtrip_as_canonical_launch_arguments() {
+    fn console_profiles_roundtrip_and_enforce_one_to_one_parity() {
         use ConsoleProfile::*;
+        assert_eq!(ConsoleProfile::ALL, [SeriesS, SeriesX, Ps5Pro]);
         let mut doc = LosslessIni::parse(
-            "[graphics]\r\n; user note\r\nconsole_profile = 1  # profile\r\nbvh_quality = high\r\n",
+            "[graphics]\r\n; user note\r\nconsole_profile = 1  # profile\r\nbvh_quality = high ; keep note\r\nhigh_vram_resident = on\r\n",
         );
-        assert_eq!(doc.to_quick_settings().console_profile, SeriesS);
+        let initial = doc.to_quick_settings();
+        assert_eq!(initial.console_profile, SeriesS);
+        assert_eq!(initial.fidelity_override_count(), 1);
+        assert_eq!(initial.parity.override_keys, vec!["bvh_quality"]);
+
+        // Switching to PS5 Pro clears stale visual overrides while keeping comments & PC UX.
+        let cleared = doc.apply_edit(QuickEdit::Console(Ps5Pro));
+        assert_eq!(cleared, 1);
+        let out = doc.serialize();
+        assert!(out.contains("; user note\r\nconsole_profile = ps5-pro  # profile\r\n"));
+        assert!(out.contains("bvh_quality = default ; keep note\r\n"));
+        assert!(out.contains("high_vram_resident = on\r\n"));
+
         for (profile, token) in [
             (Ps5Pro, "ps5-pro"),
             (SeriesX, "series-x"),
             (SeriesS, "series-s"),
         ] {
-            doc.apply_edit(QuickEdit::Console(profile));
+            let cleared_again = doc.apply_edit(QuickEdit::Console(profile));
+            assert_eq!(cleared_again, 0);
             let out = doc.serialize();
             assert_eq!(profile.as_ini(), token);
             assert!(out.contains(&format!(
                 "; user note\r\nconsole_profile = {token}  # profile\r\n"
             )));
-            assert!(out.contains("bvh_quality = high\r\n"));
-            assert_eq!(
-                LosslessIni::parse(&out).to_quick_settings().console_profile,
-                profile
+            let parsed = LosslessIni::parse(&out).to_quick_settings();
+            assert_eq!(parsed.console_profile, profile);
+            assert_eq!(parsed.fidelity_override_count(), 0);
+            assert!(parsed.is_console_parity());
+        }
+    }
+
+    #[test]
+    fn console_preset_switch_clears_all_visual_overrides_and_preserves_pc_ux() {
+        let sample = "\
+; User header comment
+[display]
+resolution = 2560x1440 ; output override
+render_resolution = 1920x1080
+upscaler = dlss
+upscaler_model = transformer
+upscaler_mode = performance
+upscaler_sharpening = 0.6
+internal_sharpen = off
+sharpen_intensity = 0.8
+exposure = +0.5
+dlss_nr = on
+dlss_nr_style = vivid
+frame_generator = dlss
+frame_generation_enabled = on
+frame_generation = 4x
+frame_rate = unlocked
+sync_interval = 1
+reflex = boost
+hdr_enabled = on
+hdr_paper_white = 250
+hdr_peak_nits = 1000
+gameplay_view_width = 110
+hud_safeframe = centered
+tc_film_grain = off
+
+[overlay]
+perf_overlay = on
+overlay_style = extended
+menu_transparency = 20
+hud_transparency = 30
+language = en
+
+[graphics]
+; Keep graphics comment
+console_profile = series-x
+disable_local_exposure = on
+texture_detail = 1 level down
+high_vram_resident = on
+fg_rt_water = on
+fg_rt_lights = on
+global_illumination_quality = ultra
+tree_quality = high
+lod_scale = 2
+tc_crystal_water = ultra
+
+[advanced]
+bvh_quality = extreme
+rt_directional_shadows = on
+manual_mip_bias = -1
+tc_rt_bvh_distance = high
+";
+        let mut doc = LosslessIni::parse(sample);
+        let before = doc.to_quick_settings();
+        assert_eq!(before.console_profile, ConsoleProfile::SeriesX);
+        assert!(!before.is_console_parity());
+        assert_eq!(before.fidelity_override_count(), 22);
+        for expected_key in [
+            "resolution",
+            "render_resolution",
+            "upscaler_mode",
+            "upscaler_sharpening",
+            "internal_sharpen",
+            "sharpen_intensity",
+            "exposure",
+            "dlss_nr",
+            "dlss_nr_style",
+            "tc_film_grain",
+            "disable_local_exposure",
+            "texture_detail",
+            "fg_rt_water",
+            "fg_rt_lights",
+            "global_illumination_quality",
+            "tree_quality",
+            "lod_scale",
+            "tc_crystal_water",
+            "bvh_quality",
+            "rt_directional_shadows",
+            "manual_mip_bias",
+            "tc_rt_bvh_distance",
+        ] {
+            assert!(
+                before
+                    .parity
+                    .override_keys
+                    .iter()
+                    .any(|k| k == expected_key),
+                "missing expected override {expected_key} in {:?}",
+                before.parity.override_keys
             );
         }
+
+        let cleared = doc.apply_edit(QuickEdit::Console(ConsoleProfile::SeriesS));
+        assert_eq!(cleared, before.fidelity_override_count());
+
+        let after_str = doc.serialize();
+        let after = LosslessIni::parse(&after_str).to_quick_settings();
+        assert_eq!(after.console_profile, ConsoleProfile::SeriesS);
+        assert_eq!(after.fidelity_override_count(), 0);
+        assert!(after.is_console_parity());
+        assert_eq!(after.upscaler_mode, Some("default"));
+
+        // Comments and inline comments preserved.
+        assert!(after_str.contains("; User header comment"));
+        assert!(after_str.contains("; Keep graphics comment"));
+        assert!(after_str.contains("resolution = default ; output override"));
+
+        // All visual/fidelity keys reset to default.
+        for reset_key in [
+            "resolution",
+            "render_resolution",
+            "upscaler_mode",
+            "upscaler_sharpening",
+            "internal_sharpen",
+            "sharpen_intensity",
+            "exposure",
+            "dlss_nr",
+            "dlss_nr_style",
+            "tc_film_grain",
+            "disable_local_exposure",
+            "texture_detail",
+            "fg_rt_water",
+            "fg_rt_lights",
+            "global_illumination_quality",
+            "tree_quality",
+            "lod_scale",
+            "tc_crystal_water",
+            "bvh_quality",
+            "rt_directional_shadows",
+            "manual_mip_bias",
+            "tc_rt_bvh_distance",
+        ] {
+            assert_eq!(doc.get(reset_key), Some("default"), "{reset_key}");
+        }
+
+        // All PC UX, provider, HDR, overlay, and residency preferences preserved verbatim.
+        for (preserved_key, expected_val) in [
+            ("upscaler", "dlss"),
+            ("upscaler_model", "transformer"),
+            ("frame_generator", "dlss"),
+            ("frame_generation_enabled", "on"),
+            ("frame_generation", "4x"),
+            ("frame_rate", "unlocked"),
+            ("sync_interval", "1"),
+            ("reflex", "boost"),
+            ("hdr_enabled", "on"),
+            ("hdr_paper_white", "250"),
+            ("hdr_peak_nits", "1000"),
+            ("gameplay_view_width", "110"),
+            ("hud_safeframe", "centered"),
+            ("perf_overlay", "on"),
+            ("overlay_style", "extended"),
+            ("menu_transparency", "20"),
+            ("hud_transparency", "30"),
+            ("language", "en"),
+            ("high_vram_resident", "on"),
+        ] {
+            assert_eq!(
+                doc.get(preserved_key),
+                Some(expected_val),
+                "PC UX key {preserved_key} must be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_ini_never_bloats_on_console_switch_and_restore_parity_preserves_profile() {
+        let mut minimal = LosslessIni::parse("[graphics]\nconsole_profile = series-x\n");
+        assert_eq!(minimal.to_quick_settings().fidelity_override_count(), 0);
+        let cleared = minimal.apply_edit(QuickEdit::Console(ConsoleProfile::Ps5Pro));
+        assert_eq!(cleared, 0);
+        assert_eq!(
+            minimal.serialize(),
+            "[graphics]\nconsole_profile = ps5-pro\n"
+        );
+
+        let mut custom = LosslessIni::parse(
+            "[display]\nupscaler = fsr\nupscaler_mode = balanced\nframe_generation_enabled = on\nframe_generation = 2x\n\n\
+             [graphics]\nconsole_profile = ps5-pro\nglobal_illumination_quality = ultra\n\n\
+             [advanced]\nbvh_quality = low\n",
+        );
+        let qs_before = custom.to_quick_settings();
+        assert_eq!(qs_before.console_profile, ConsoleProfile::Ps5Pro);
+        assert_eq!(qs_before.fidelity_override_count(), 3);
+
+        let restored = custom.apply_edit(QuickEdit::RestoreConsoleParity);
+        assert_eq!(restored, 3);
+        let qs_after = custom.to_quick_settings();
+        assert_eq!(qs_after.console_profile, ConsoleProfile::Ps5Pro);
+        assert_eq!(qs_after.fidelity_override_count(), 0);
+        assert_eq!(qs_after.upscaler, Provider::Fsr);
+        assert_eq!(qs_after.upscaler_mode, Some("default"));
+        assert_eq!(qs_after.frame_gen, FrameGenPreset::X2);
+        assert_eq!(custom.get("global_illumination_quality"), Some("default"));
+        assert_eq!(custom.get("bvh_quality"), Some("default"));
+        // Still zero extra keys injected.
+        assert_eq!(custom.get("tree_quality"), None);
+        assert_eq!(custom.get("resolution"), None);
+    }
+
+    #[test]
+    fn parity_classification_matches_every_title_settings_catalog_entry() {
+        // Every non-frame-pacing title block Field, OutputSize, and Timecycle dial must be
+        // classified as a console fidelity setting; every PC UX control must be preserved.
+        for spec in TITLE_SETTINGS {
+            let expected = match spec.target {
+                SettingTarget::Field { .. } => !matches!(spec.key, "frame_rate" | "sync_interval"),
+                SettingTarget::OutputSize { .. }
+                | SettingTarget::RenderResolution
+                | SettingTarget::UpscalerScale
+                | SettingTarget::RayReconstruction
+                | SettingTarget::DlssNr
+                | SettingTarget::DlssNrPreset
+                | SettingTarget::DlssNrScale
+                | SettingTarget::DlssNrStyle
+                | SettingTarget::DlssNrIntensity
+                | SettingTarget::DisableLocalExposure
+                | SettingTarget::Sharpening
+                | SettingTarget::Exposure
+                | SettingTarget::TextureDetail
+                | SettingTarget::FgRtWater
+                | SettingTarget::FgRtLights
+                | SettingTarget::Timecycle(_) => true,
+                _ => false,
+            };
+            assert_eq!(
+                is_console_fidelity_setting(spec),
+                expected,
+                "unexpected parity classification for {}",
+                spec.key
+            );
+        }
+
+        // Untouched layer defaults and default-valued fidelity keys report 0 overrides.
+        let clean = LosslessIni::parse(
+            "[display]\n\
+             upscaler_mode = default\n\
+             render_resolution = auto\n\
+             upscaler_sharpening = off\n\
+             exposure = 0.0\n\
+             dlss_nr = off\n\
+             dlss_nr_style = vivid\n\
+             ray_reconstruction = off\n\
+             tc_film_grain = console_default\n\
+             [graphics]\n\
+             console_profile = series-s\n\
+             disable_local_exposure = off\n\
+             texture_detail = full\n\
+             fg_rt_water = off\n\
+             fg_rt_lights = off\n\
+             tc_crystal_water = off\n\
+             bvh_quality = default\n",
+        );
+        assert_eq!(clean.to_quick_settings().fidelity_override_count(), 0);
+
+        // Duplicate fidelity entries follow last-wins semantics and clear cleanly.
+        let mut dup = LosslessIni::parse(
+            "[advanced]\nbvh_quality = ultra ; old\nbvh_quality = high ; active\n",
+        );
+        assert_eq!(dup.to_quick_settings().fidelity_override_count(), 1);
+        assert_eq!(dup.apply_edit(QuickEdit::RestoreConsoleParity), 1);
+        let dup_out = dup.serialize();
+        assert!(dup_out.contains("bvh_quality = default ; old\n"));
+        assert!(dup_out.contains("bvh_quality = default ; active\n"));
+        assert_eq!(dup.to_quick_settings().fidelity_override_count(), 0);
+    }
+
+    #[test]
+    fn save_quick_setting_disk_roundtrip_enforces_console_parity_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus-launcher-parity-disk-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ini = dir.join("data").join("7952987A").join("settings.ini");
+        fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        fs::write(
+            &ini,
+            "; Keep me\r\n\
+             [display]\r\n\
+             upscaler = dlss\r\n\
+             upscaler_mode = performance\r\n\
+             frame_generation_enabled = on\r\n\
+             frame_generation = 4x\r\n\
+             [graphics]\r\n\
+             console_profile = series-x\r\n\
+             lod_scale = 2\r\n\
+             [advanced]\r\n\
+             bvh_quality = ultra\r\n",
+        )
+        .unwrap();
+
+        let initial = load_quick_settings(&ini);
+        assert_eq!(initial.console_profile, ConsoleProfile::SeriesX);
+        assert_eq!(initial.fidelity_override_count(), 3);
+
+        let res = save_quick_setting(&ini, QuickEdit::Console(ConsoleProfile::SeriesS)).unwrap();
+        assert_eq!(res.cleared_overrides, 3);
+        assert_eq!(res.settings.console_profile, ConsoleProfile::SeriesS);
+        assert!(res.settings.is_console_parity());
+        assert_eq!(res.settings.upscaler, Provider::Dlss);
+        assert_eq!(res.settings.upscaler_mode, Some("default"));
+        assert_eq!(res.settings.frame_gen, FrameGenPreset::X4);
+
+        let reloaded = load_quick_settings(&ini);
+        assert_eq!(reloaded, res.settings);
+
+        let saved_custom = save_quick_setting(&ini, QuickEdit::Scale("native")).unwrap();
+        assert_eq!(saved_custom.cleared_overrides, 0);
+        assert_eq!(saved_custom.settings.fidelity_override_count(), 1);
+        assert_eq!(
+            saved_custom.settings.parity.override_keys,
+            vec!["upscaler_mode"]
+        );
+
+        let restored = save_quick_setting(&ini, QuickEdit::RestoreConsoleParity).unwrap();
+        assert_eq!(restored.cleared_overrides, 1);
+        assert_eq!(restored.settings.console_profile, ConsoleProfile::SeriesS);
+        assert!(restored.settings.is_console_parity());
+        let text = fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("; Keep me\r\n"));
+        assert!(text.contains("console_profile = series-s\r\n"));
+        assert!(text.contains("upscaler_mode = default\r\n"));
+        assert!(text.contains("frame_generation = 4x\r\n"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

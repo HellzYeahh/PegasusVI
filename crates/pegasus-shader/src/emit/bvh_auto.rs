@@ -921,7 +921,7 @@ fn analyze_triangle_and_body(
         if !in_walk[b] {
             continue;
         }
-        for (_i, inst) in prog.blocks[b].insts.iter().enumerate() {
+        for inst in prog.blocks[b].insts.iter() {
             if inst.name() == "v_rcp_f32"
                 && let Some(&(_, rv)) = inst.writes.first()
             {
@@ -1143,7 +1143,7 @@ fn analyze_triangle_and_body(
         if !in_walk[b] {
             continue;
         }
-        for (_i, inst) in prog.blocks[b].insts.iter().enumerate() {
+        for inst in prog.blocks[b].insts.iter() {
             if inst.name() == "v_and_or_b32"
                 && let Fields::Valu(v) = &inst.fields
                 && v.src.get(1).and_then(decode_int_const) == Some(1)
@@ -1244,19 +1244,17 @@ fn analyze_triangle_and_body(
                     // Find the commit `v_cmp_eq_u32` / `v_cmp_ne_u32` + `v_cndmask_b32` at the end of `jb`.
                     if let Some((j_i, dec_v, commit_rule, mask_reg, commit_on_true)) =
                         find_body_rejoin_in_block(a, jb, 0, c_coord, in_walk, anchor.entry_b)
-                    {
-                        if let Some(bmask) =
+                        && let Some(bmask) =
                             compute_body_mask(prog, in_walk, anchor.entry_b, c_coord, (jb, j_i))
-                        {
-                            body_span = Some(RawBodySpan {
-                                c_coord,
-                                j_coord: (jb, j_i),
-                                decision: dec_v,
-                                commit: commit_rule,
-                                block_mask: bmask,
-                            });
-                            commit_block_and_mask = Some((jb, j_i, mask_reg, commit_on_true));
-                        }
+                    {
+                        body_span = Some(RawBodySpan {
+                            c_coord,
+                            j_coord: (jb, j_i),
+                            decision: dec_v,
+                            commit: commit_rule,
+                            block_mask: bmask,
+                        });
+                        commit_block_and_mask = Some((jb, j_i, mask_reg, commit_on_true));
                     }
                 }
             }
@@ -1270,30 +1268,28 @@ fn analyze_triangle_and_body(
             let c_coord = (ob, c_start_i);
             if let Some((j_i, dec_v, commit_rule, mask_reg, commit_on_true)) =
                 find_body_rejoin_in_block(a, ob, c_start_i, c_coord, in_walk, anchor.entry_b)
-            {
-                if let Some(bmask) =
+                && let Some(bmask) =
                     compute_body_mask(prog, in_walk, anchor.entry_b, c_coord, (ob, j_i))
+            {
+                // For inline facing body, `cand_hk_vgpr` before `hk_xor_coord` is the input HitKind!
+                if let (Some((hb, hi)), Some((xb, xi))) = (cand_hk_coord, hk_xor_coord)
+                    && hb == ob
+                    && xb == ob
+                    && hi < c_start_i
+                    && xi >= c_start_i
+                    && xi < j_i
+                    && let Some(&(Reg::V(pre_hk), _)) = prog.blocks[hb].insts[hi].writes.first()
                 {
-                    // For inline facing body, `cand_hk_vgpr` before `hk_xor_coord` is the input HitKind!
-                    if let (Some((hb, hi)), Some((xb, xi))) = (cand_hk_coord, hk_xor_coord)
-                        && hb == ob
-                        && xb == ob
-                        && hi < c_start_i
-                        && xi >= c_start_i
-                        && xi < j_i
-                        && let Some(&(Reg::V(pre_hk), _)) = prog.blocks[hb].insts[hi].writes.first()
-                    {
-                        cand_hk_vgpr = Some(pre_hk);
-                    }
-                    body_span = Some(RawBodySpan {
-                        c_coord,
-                        j_coord: (ob, j_i),
-                        decision: dec_v,
-                        commit: commit_rule,
-                        block_mask: bmask,
-                    });
-                    commit_block_and_mask = Some((ob, j_i, mask_reg, commit_on_true));
+                    cand_hk_vgpr = Some(pre_hk);
                 }
+                body_span = Some(RawBodySpan {
+                    c_coord,
+                    j_coord: (ob, j_i),
+                    decision: dec_v,
+                    commit: commit_rule,
+                    block_mask: bmask,
+                });
+                commit_block_and_mask = Some((ob, j_i, mask_reg, commit_on_true));
             }
         }
     }
@@ -1671,9 +1667,12 @@ fn classify_hit_and_inst_selects(
                     && matches!(imm, 52 | 60 | 112)
                 {
                     let bonus = if matches!(imm, 60 | 112) { 200 } else { 80 };
-                    if anchor.in_walk[b] && addr_traces_to_vals(a, inst, &cand_vals) {
-                        score += bonus;
-                    } else if !anchor.in_walk[b] && addr_traces_to_vals(a, inst, &out_vals) {
+                    let target_vals = if anchor.in_walk[b] {
+                        &cand_vals
+                    } else {
+                        &out_vals
+                    };
+                    if addr_traces_to_vals(a, inst, target_vals) {
                         score += bonus;
                     }
                 }
@@ -3067,16 +3066,14 @@ fn classify_bvh_field_load(
                             byte_offs.push(k);
                         }
                     }
-                } else if op == "v_cndmask_b32"
+                } else if (op == "v_cndmask_b32"
                     && vv
                         .src
                         .iter()
                         .take(2)
-                        .any(|o| decode_int_const(o) == Some(52))
-                {
-                    has_tri_prim_sel = true;
-                } else if op == "v_lshl_add_u32"
-                    && vv.src.get(2).and_then(decode_int_const) == Some(52)
+                        .any(|o| decode_int_const(o) == Some(52)))
+                    || (op == "v_lshl_add_u32"
+                        && vv.src.get(2).and_then(decode_int_const) == Some(52))
                 {
                     has_tri_prim_sel = true;
                 }
@@ -4617,25 +4614,25 @@ mod recon_tests {
                         b.edges.push((lbl, None));
                     }
                 }
-            } else if let Some(sw) = rhs.strip_prefix("switch ") {
-                if let Some((ty, rest)) = sw.split_once(", ") {
-                    let sid = ty
-                        .strip_prefix("i32 ")
-                        .and_then(|s| status_names.get(s).copied());
-                    if let Some(lbl) = parse_lbl(rest) {
-                        b.edges.push((lbl, None));
+            } else if let Some(sw) = rhs.strip_prefix("switch ")
+                && let Some((ty, rest)) = sw.split_once(", ")
+            {
+                let sid = ty
+                    .strip_prefix("i32 ")
+                    .and_then(|s| status_names.get(s).copied());
+                if let Some(lbl) = parse_lbl(rest) {
+                    b.edges.push((lbl, None));
+                }
+                for row in lines.by_ref() {
+                    let r = row.split(';').next().unwrap().trim();
+                    if r.starts_with(']') {
+                        break;
                     }
-                    for row in lines.by_ref() {
-                        let r = row.split(';').next().unwrap().trim();
-                        if r.starts_with(']') {
-                            break;
-                        }
-                        if let Some((val, dest)) = r.split_once(", ")
-                            && let Some(lbl) = parse_lbl(dest)
-                        {
-                            b.edges
-                                .push((lbl, (val == "i32 1").then_some(sid).flatten()));
-                        }
+                    if let Some((val, dest)) = r.split_once(", ")
+                        && let Some(lbl) = parse_lbl(dest)
+                    {
+                        b.edges
+                            .push((lbl, (val == "i32 1").then_some(sid).flatten()));
                     }
                 }
             }
@@ -4940,8 +4937,8 @@ mod recon_tests {
                     })
                     .unwrap_or(0);
                 for (k, auto_s) in rec.sites.iter().enumerate() {
-                    if let Some(cat_s) = sites::site(base_ord + k as u32) {
-                        if auto_s.entry != cat_s.entry
+                    if let Some(cat_s) = sites::site(base_ord + k as u32)
+                        && (auto_s.entry != cat_s.entry
                             || auto_s.exit != cat_s.exit
                             || auto_s.test != cat_s.test
                             || auto_s.bottom != cat_s.bottom
@@ -4958,40 +4955,39 @@ mod recon_tests {
                                 != cat_s
                                     .body
                                     .as_ref()
-                                    .map(|b| (b.decision, b.commit, b.loads.len()))
-                        {
-                            return Err(format!(
-                                "ORACLE DIFF {label}[{k}]: auto(E={:#x},X={:#x},view={:#x},flags={:#x},mask={:?},tmin={:?},loads={},body={:?}) != cat(E={:#x},X={:#x},view={:#x},flags={:#x},mask={:?},tmin={:?},loads={},body={:?})",
-                                auto_s.entry,
-                                auto_s.exit,
-                                auto_s.view,
-                                auto_s.flags.static_flags,
-                                auto_s.mask,
-                                auto_s.tmin,
-                                auto_s.loads.len(),
-                                auto_s.body.as_ref().map(|b| (
-                                    b.c,
-                                    b.j,
-                                    b.decision,
-                                    b.commit,
-                                    b.loads.len()
-                                )),
-                                cat_s.entry,
-                                cat_s.exit,
-                                cat_s.view,
-                                cat_s.flags.static_flags,
-                                cat_s.mask,
-                                cat_s.tmin,
-                                cat_s.loads.len(),
-                                cat_s.body.as_ref().map(|b| (
-                                    b.c,
-                                    b.j,
-                                    b.decision,
-                                    b.commit,
-                                    b.loads.len()
-                                )),
-                            ));
-                        }
+                                    .map(|b| (b.decision, b.commit, b.loads.len())))
+                    {
+                        return Err(format!(
+                            "ORACLE DIFF {label}[{k}]: auto(E={:#x},X={:#x},view={:#x},flags={:#x},mask={:?},tmin={:?},loads={},body={:?}) != cat(E={:#x},X={:#x},view={:#x},flags={:#x},mask={:?},tmin={:?},loads={},body={:?})",
+                            auto_s.entry,
+                            auto_s.exit,
+                            auto_s.view,
+                            auto_s.flags.static_flags,
+                            auto_s.mask,
+                            auto_s.tmin,
+                            auto_s.loads.len(),
+                            auto_s.body.as_ref().map(|b| (
+                                b.c,
+                                b.j,
+                                b.decision,
+                                b.commit,
+                                b.loads.len()
+                            )),
+                            cat_s.entry,
+                            cat_s.exit,
+                            cat_s.view,
+                            cat_s.flags.static_flags,
+                            cat_s.mask,
+                            cat_s.tmin,
+                            cat_s.loads.len(),
+                            cat_s.body.as_ref().map(|b| (
+                                b.c,
+                                b.j,
+                                b.decision,
+                                b.commit,
+                                b.loads.len()
+                            )),
+                        ));
                     }
                 }
             }

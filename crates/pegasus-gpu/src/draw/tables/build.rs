@@ -181,10 +181,9 @@ impl State {
         let mut rewritten = !carry_over;
         let mut kept_n = 0u64;
         let mut byte_at = 0;
+        let mut owed_count = 0u32;
+        let words_bitmap_len = tl.words.len().div_ceil(64);
         tl.found.clear();
-        if carry_over {
-            tl.found.resize(tl.words.len().div_ceil(64), 0);
-        }
         for ix in 0..tl.entries.len() {
             let m = tl.entries[ix];
             let pos = mark::slot(m);
@@ -229,7 +228,21 @@ impl State {
                             byte_place,
                         );
                     }
-                    tl.entries[ix] = mark::after_move(m, emptied, opened);
+                    let next_m = if emptied || opened {
+                        let updated = mark::after_move(m, emptied, opened);
+                        tl.entries[ix] = updated;
+                        updated
+                    } else {
+                        m
+                    };
+                    if mark::owed(next_m) {
+                        if owed_count == 0 {
+                            tl.owing.clear();
+                            tl.owing.resize(words_bitmap_len, 0);
+                        }
+                        tl.owing[pos as usize >> 6] |= 1u64 << (pos & 63);
+                        owed_count += 1;
+                    }
                     if byte_place {
                         tl.bytes.push(pos);
                     }
@@ -243,7 +256,10 @@ impl State {
                 }
             }
             if carry_over {
-                tl.found[pos as usize / 64] |= 1 << (pos % 64);
+                if tl.found.is_empty() {
+                    tl.found.resize(words_bitmap_len, 0);
+                }
+                tl.found[pos as usize >> 6] |= 1u64 << (pos & 63);
             }
             let record = raw.and_then(crate::descriptor::record_from_words);
             let walk = match record.as_ref().and_then(|r| bytes_word(list, bind.host, r)) {
@@ -265,13 +281,27 @@ impl State {
             };
             rewritten |= walk.slot_word != tl.words[pos as usize];
             tl.words[pos as usize] = walk.slot_word;
-            tl.at[pos as usize] = ix as u16 + 1;
+            if !carry_over {
+                tl.at[pos as usize] = ix as u16 + 1;
+            }
             if let Some(raw) = raw {
                 tl.records[ix] = raw;
             }
-            tl.entries[ix] = mark::stamp(m, walk.kind, walk.owed, walk.keeps, raw.is_some());
+            let stamped = mark::stamp(m, walk.kind, walk.owed, walk.keeps, raw.is_some());
+            tl.entries[ix] = stamped;
+            if walk.owed {
+                if owed_count == 0 {
+                    tl.owing.clear();
+                    tl.owing.resize(words_bitmap_len, 0);
+                }
+                tl.owing[pos as usize >> 6] |= 1u64 << (pos & 63);
+                owed_count += 1;
+            }
         }
-        tl.owe();
+        if owed_count == 0 {
+            tl.owing.clear();
+        }
+        tl.owed = owed_count;
         if rewritten {
             (tl.chunk, tl.offset) = self.put(list, bind.heap_id, bind.host, &tl.words)?;
         }

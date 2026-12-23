@@ -104,8 +104,8 @@ impl Host {
         back: &[Declared],
         flown: bool,
         host_queue: usize,
-        mut pre_lists: Option<&mut Vec<Option<ID3D12CommandList>>>,
-        mut pre_wait_rt: Option<&mut Option<u64>>,
+        mut pre_lists: super::send_lists::Ahead<'_>,
+        pre_wait_rt: Option<&mut Option<u64>>,
     ) -> (Option<CardPlan>, Option<MutexGuard<'static, u64>>) {
         let _zone = pegasus_tracy::zone!("card_before: copies in the card's memory up");
         let carded: Vec<Declared> = back
@@ -174,7 +174,7 @@ impl Host {
             }
             if let Some(hazard) = crate::pegasus_async::hazard_fence_for(&written) {
                 if pre_lists.is_some()
-                    && let Some(slot) = pre_wait_rt.as_deref_mut()
+                    && let Some(slot) = pre_wait_rt
                 {
                     *slot = Some(slot.map_or(hazard, |cur| cur.max(hazard)));
                 } else {
@@ -204,7 +204,7 @@ impl Host {
             match sent {
                 Ok(Some(made)) => {
                     if let Some(out) = pre_lists.as_deref_mut() {
-                        out.push(Some(made));
+                        out.push(Some(made), pair.0.as_raw() as usize);
                         riding = true;
                     }
                 }
@@ -246,8 +246,8 @@ impl Host {
             );
             match sent {
                 Ok(Some(made)) => {
-                    if let Some(out) = pre_lists.as_deref_mut() {
-                        out.push(Some(made));
+                    if let Some(out) = pre_lists {
+                        out.push(Some(made), pair.0.as_raw() as usize);
                         riding = true;
                     }
                 }

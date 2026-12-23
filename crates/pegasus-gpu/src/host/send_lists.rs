@@ -28,9 +28,36 @@ use crate::allocators::{AllocatorLease, COMPUTE, COPY, DIRECT};
 use crate::cardzones;
 use crate::shadow::Shadow;
 
+/// Lists gathered to ride in front of a submission, paired 1:1 with their backing
+/// `ID3D12CommandAllocator` raw pointers so `pegasus-submit` can verify allocator
+/// disjointness before prefetching subsequent chunks.
+#[derive(Default)]
+pub(super) struct AheadLists {
+    pub(super) lists: Vec<Option<ID3D12CommandList>>,
+    pub(super) allocators: Vec<usize>,
+}
+
+impl AheadLists {
+    #[inline]
+    pub(super) fn push(&mut self, list: Option<ID3D12CommandList>, allocator_raw: usize) {
+        self.lists.push(list);
+        self.allocators.push(allocator_raw);
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.lists.len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.lists.is_empty()
+    }
+}
+
 /// Where a graphics send's closed list goes: into the submission's own
 /// call (`Some`, the lists gathered for it), or alone, now.
-pub(super) type Ahead<'a> = Option<&'a mut Vec<Option<ID3D12CommandList>>>;
+pub(super) type Ahead<'a> = Option<&'a mut AheadLists>;
 
 /// An entry of a short-list pool: the submission it went ahead of, the
 /// allocator lease it still holds, and the list.
@@ -169,6 +196,7 @@ impl Host {
     pub(super) fn send_off(
         &self,
         list: &GraphicsList,
+        allocator_raw: usize,
         gathered: &mut Ahead<'_>,
         failed: &str,
     ) -> bool {
@@ -190,7 +218,7 @@ impl Host {
         match closed {
             Ok(Some(whole)) => {
                 if let Some(gathered) = gathered.as_deref_mut() {
-                    gathered.push(Some(whole));
+                    gathered.push(Some(whole), allocator_raw);
                 }
                 false
             }

@@ -267,8 +267,15 @@ fn a_sync_list_is_kept_for_its_submission_whatever_it_recorded() {
         );
         assert!(pool[0].1.is_some());
         assert!(pool[0].3.is_empty(), "it names no copies");
+        let (sync_list, sync_alloc) = sync.unwrap();
+        assert_ne!(sync_alloc, 0, "sync list must report its backing allocator");
         assert_eq!(
-            sync.unwrap().as_raw(),
+            sync_alloc,
+            pool[0].1.as_ref().unwrap().allocator_raw(),
+            "reported allocator matches the kept lease"
+        );
+        assert_eq!(
+            sync_list.as_raw(),
             pool[0].2.as_raw(),
             "the list handed out is the one kept"
         );
@@ -295,7 +302,7 @@ fn sends_with_nothing_waiting_send_nothing() {
     host.copy_send_refs(5, &[]);
     host.pieces_send(5);
     host.small_send(5);
-    let mut ahead: Vec<Option<ID3D12CommandList>> = Vec::new();
+    let mut ahead = super::send_lists::AheadLists::default();
     host.small_and_heap_send(5, Some(&mut ahead));
     host.small_and_heap_send(5, None);
     host.texture_send(5, Some(&mut ahead));

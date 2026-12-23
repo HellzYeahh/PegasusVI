@@ -310,7 +310,6 @@ impl Bound {
         let listed = u64::from_str_radix(hash, 16).ok().and_then(sites::program);
         if let Some(program) = listed {
             PROGRAM_BANKS[program].add(self as usize, 1);
-            return;
         }
         #[cfg(feature = "diagnostics")]
         if !matches!(self, Bound::Walks) {

@@ -20,6 +20,9 @@ impl HostList {
         lease: Option<crate::allocators::AllocatorLease>,
     ) -> HostList {
         let open = lease.is_some();
+        let list_alloc_raw = lease
+            .as_ref()
+            .map_or(0, crate::allocators::AllocatorLease::allocator_raw);
         let leases = [lease, None, None];
         HostList {
             list,
@@ -28,6 +31,11 @@ impl HostList {
             for_title: bool::default(),
             recorded_into: AtomicBool::new(open),
             leases: Mutex::new(leases),
+            allocator_raws: [
+                AtomicUsize::new(list_alloc_raw),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ],
             id: AtomicU64::new(next_unique_id()),
             _alive: Counted::new(),
             prelude: OnceLock::default(),

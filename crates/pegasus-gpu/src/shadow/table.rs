@@ -14,7 +14,7 @@ use std::sync::{PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::bufobj::{BufferObject, LockClose};
 
-use super::lookup::{kept, windows_meeting};
+use super::lookup::{evict_windows_meeting, kept};
 use super::uploads::{Upload, owned_upload};
 use super::*;
 
@@ -354,9 +354,8 @@ pub(crate) enum RegisteredAs {
 /// resource `resource`. Inside the title's creation of a GPU-heap buffer or
 /// a buffer object (`crate::wcheap::registering`) it takes its bytes over
 /// before anything can ask for them: other buffers still registered there
-/// leave the table with their copies, and for a GPU-heap buffer the windows
-/// outside buffers already over it are counted
-/// (`crate::regions::FellBack::WindowAtTake`).
+/// leave the table with their copies, and overlapping loose windows outside
+/// buffers are evicted cleanly so CPU mirrors never shadow GPU-owned memory.
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let how = crate::wcheap::registering(start as usize, len as usize);
     insert(resource, start, len, how);
@@ -443,11 +442,12 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, how: RegisteredAs) {
     for copy in pushed_out {
         crate::host::retire(copy);
     }
-    if gpu_heap {
-        let already = windows_meeting(start, end);
-        let refuse =
-            |_| crate::regions::refused(crate::regions::FellBack::WindowAtTake, span.0, span.1);
-        (0..already).for_each(refuse);
+    if gpu_heap || object {
+        // Evict any loose windows overlapping the newly GPU-owned / object span so
+        // staged views and refreshes never read stale CPU title memory across it.
+        for window in evict_windows_meeting(start, end) {
+            crate::host::retire(window);
+        }
     }
 }
 
@@ -651,7 +651,7 @@ pub(crate) fn view_extent(origin: u64, described: u64, elements_end: u64) -> u64
 }
 
 fn trimmed_width(base: u64, width: u64, read_end: u64) -> Option<u64> {
-    if width == 0 || width % 16 != 0 {
+    if width == 0 || !width.is_multiple_of(16) {
         return None;
     }
     let end = base.checked_add(width)?;

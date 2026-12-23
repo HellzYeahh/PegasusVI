@@ -888,7 +888,6 @@ mod tests {
 
             let fixed_packed = pack_2_6_shadow(0, sum9 * (1.0f32 / 9.0f32));
             assert_eq!(fixed_packed >> 6, 0, "sample_count bits must stay 0");
-            assert!((fixed_packed & 63) <= 63);
             let fixed_unpacked = unpack_2_6_to_linear_u8(fixed_packed);
             assert!(
                 fixed_unpacked >= prev_fixed,

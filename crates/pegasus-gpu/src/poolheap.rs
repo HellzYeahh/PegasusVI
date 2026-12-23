@@ -176,19 +176,20 @@ pub(crate) fn hold(placed: &ID3D12Resource, backing: &ID3D12Heap) -> bool {
 
 /// Builds the canonical row-major UAV buffer descriptor for `byte_size` bytes.
 pub(crate) fn buffer_desc(byte_size: u64) -> D3D12_RESOURCE_DESC {
-    let mut desc = D3D12_RESOURCE_DESC::default();
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = byte_size.max(1);
-    desc.Height = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.SampleDesc = DXGI_SAMPLE_DESC {
-        Count: 1,
-        Quality: 0,
-    };
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    desc
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: byte_size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    }
 }
 
 fn shapes_equal(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
@@ -541,18 +542,19 @@ fn query_castable_footprint(
         return None;
     }
     let dev12: ID3D12Device12 = host.device.cast().ok()?;
-    let mut desc1 = D3D12_RESOURCE_DESC1::default();
-    desc1.Dimension = desc.Dimension;
-    desc1.Alignment = desc.Alignment;
-    desc1.Width = desc.Width;
-    desc1.Height = desc.Height;
-    desc1.DepthOrArraySize = desc.DepthOrArraySize;
-    desc1.MipLevels = desc.MipLevels;
-    desc1.Format = desc.Format;
-    desc1.SampleDesc = desc.SampleDesc;
-    desc1.Layout = desc.Layout;
-    desc1.Flags = desc.Flags;
-    desc1.SamplerFeedbackMipRegion = D3D12_MIP_REGION::default();
+    let desc1 = D3D12_RESOURCE_DESC1 {
+        Dimension: desc.Dimension,
+        Alignment: desc.Alignment,
+        Width: desc.Width,
+        Height: desc.Height,
+        DepthOrArraySize: desc.DepthOrArraySize,
+        MipLevels: desc.MipLevels,
+        Format: desc.Format,
+        SampleDesc: desc.SampleDesc,
+        Layout: desc.Layout,
+        Flags: desc.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
     let fmts: Vec<DXGI_FORMAT> = cast_formats
         .iter()
         .map(|&f| DXGI_FORMAT(f as i32))

@@ -113,7 +113,7 @@ pub fn cycle_style() -> OverlayStyle {
     let cur_epoch = current_epoch();
     let cur_style = style();
     let _guard = telemetry::lock_collector();
-    if cur_epoch % 2 == 0 {
+    if cur_epoch.is_multiple_of(2) {
         VISIBILITY_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
     let next = cur_style.next();
@@ -124,19 +124,19 @@ pub fn cycle_style() -> OverlayStyle {
 
 /// Returns whether the F2 performance HUD is currently visible.
 pub fn is_shown() -> bool {
-    current_epoch() % 2 != 0
+    !current_epoch().is_multiple_of(2)
 }
 
 /// Explicitly shows or hides the F2 performance HUD.
 pub fn set_shown(show: bool) {
     let _ = current_epoch();
     let _guard = telemetry::lock_collector();
-    let visible = VISIBILITY_EPOCH.load(Ordering::Acquire) % 2 != 0;
+    let visible = !VISIBILITY_EPOCH.load(Ordering::Acquire).is_multiple_of(2);
     if visible != show {
         let updated = VISIBILITY_EPOCH
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        if updated % 2 == 0 {
+        if updated.is_multiple_of(2) {
             crate::overlay::clear_corner_card();
         }
     }
@@ -150,7 +150,7 @@ pub fn toggle_hud() {
     let updated = VISIBILITY_EPOCH
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
-    if updated % 2 == 0 {
+    if updated.is_multiple_of(2) {
         crate::overlay::clear_corner_card();
     }
 }
@@ -226,6 +226,8 @@ mod telemetry {
 
     const ALERT_CRIMSON: [u8; 3] = [224, 108, 98];
     const GENERATED_MINT: [u8; 3] = [126, 201, 154];
+    const FRAMETIME_GRAPH_CEIL_MS: f32 = 50.0;
+    const GRAPH_FRAMETIME_COLOUR: [u8; 3] = [223, 175, 94];
     const GRAPH_FPS_COLOUR: [u8; 3] = [223, 175, 94];
     const GRAPH_CPU_COLOUR: [u8; 3] = [217, 120, 85];
     const GRAPH_RAM_COLOUR: [u8; 3] = [229, 200, 139];
@@ -282,6 +284,7 @@ mod telemetry {
         pub(super) pipelines_waiting: u64,
         pub(super) specs: [String; 4],
         pub(super) fps_ceiling: u32,
+        pub(super) hist_frametime: Vec<u8>,
         pub(super) hist_fps: Vec<u8>,
         pub(super) hist_cpu: Vec<u8>,
         pub(super) hist_ram: Vec<u8>,
@@ -314,12 +317,12 @@ mod telemetry {
     }
 
     pub(crate) fn on_frame() {
-        if current_epoch() % 2 == 0 {
+        if current_epoch().is_multiple_of(2) {
             return;
         }
         let mut guard = lock_collector();
         let epoch = VISIBILITY_EPOCH.load(Ordering::Acquire);
-        if epoch % 2 == 0 {
+        if epoch.is_multiple_of(2) {
             return;
         }
         let rev = STYLE_REVISION.load(Ordering::Acquire);
@@ -412,6 +415,22 @@ mod telemetry {
         ring.push_back(v);
     }
 
+    /// Encodes the raw per-frame `recent_ms` ring (`0..=FRAMETIME_GRAPH_CEIL_MS`) into
+    /// `0..=255` strip-graph samples without temporal averaging so period-2 sawtooth
+    /// oscillations and single-frame hitches stay immediately visible.
+    fn encode_frametime_history(recent_ms: &VecDeque<f32>) -> Vec<u8> {
+        recent_ms
+            .iter()
+            .map(|&ms| {
+                if !ms.is_finite() || ms <= 0.0 {
+                    0
+                } else {
+                    ((ms / FRAMETIME_GRAPH_CEIL_MS).clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+            })
+            .collect()
+    }
+
     fn sample_cpu_ticks() -> (u64, u64, u64) {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{
@@ -457,12 +476,16 @@ mod telemetry {
         msx.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         // SAFETY: properly sized MEMORYSTATUSEX pointer.
         if unsafe { GlobalMemoryStatusEx(&mut msx) } != 0 {
-            let (total, avail) =
-                pegasus_core::sim::clamp_physical_ram(msx.ullTotalPhys, msx.ullAvailPhys);
-            let avail_pf = pegasus_core::sim::clamp_avail_pagefile(
+            let (total, avail) = pegasus_core::sim::clamp_physical_ram_for_process(
+                msx.ullTotalPhys,
+                msx.ullAvailPhys,
+                crate::host::resident_private_bytes(),
+            );
+            let avail_pf = pegasus_core::sim::clamp_avail_pagefile_for_process(
                 msx.ullAvailPageFile,
                 msx.ullTotalPageFile,
                 msx.ullTotalPhys,
+                crate::host::commit_bytes(),
             );
             (avail, total, avail_pf)
         } else {
@@ -700,6 +723,7 @@ mod telemetry {
                 pipelines_waiting: pso_waiting,
                 specs: super::super::specs::lines(COLS_EXTENDED as usize),
                 fps_ceiling,
+                hist_frametime: encode_frametime_history(&self.recent_ms),
                 hist_fps: self.hist_fps.iter().copied().collect(),
                 hist_cpu: self.hist_cpu.iter().copied().collect(),
                 hist_ram: self.hist_ram.iter().copied().collect(),
@@ -1159,6 +1183,15 @@ mod telemetry {
                 .map_or_else(|| "-".to_owned(), fmt_fps_and_ms),
             Shade::Dim,
         ));
+        rows.push(Line {
+            look: RowStyle::StripGraph {
+                label: "FT/50ms".to_owned(),
+                samples: snap.hist_frametime.clone(),
+                capacity: HISTORY_CAP,
+                colour: GRAPH_FRAMETIME_COLOUR,
+            },
+            pieces: Vec::new(),
+        });
 
         rows.push(divider_row());
         let scene_text = snap
@@ -1626,6 +1659,7 @@ mod telemetry {
                     "GPU EXAMPLE GRAPHICS  32 GB".to_owned(),
                 ],
                 fps_ceiling: 60,
+                hist_frametime: wave(0.42, 0.06, 0.4),
                 hist_fps: wave(0.70, 0.08, 0.0),
                 hist_cpu: wave(0.56, 0.10, 1.1),
                 hist_ram: wave(0.47, 0.03, 2.2),
@@ -1693,11 +1727,21 @@ mod telemetry {
 
             assert_eq!(simple.rows.len(), 1);
             assert!(matches!(simple.rows[0].look, RowStyle::Pill(ref segs) if segs.len() >= 6));
+            let medium_strips = medium
+                .rows
+                .iter()
+                .filter(|r| matches!(r.look, RowStyle::StripGraph { .. }))
+                .count();
+            assert_eq!(medium_strips, 1);
+            assert!(medium.rows.iter().any(|r| matches!(
+                &r.look,
+                RowStyle::StripGraph { label, .. } if label == "FT/50ms"
+            )));
             assert!(
-                !medium.rows.iter().any(|r| matches!(
-                    r.look,
-                    RowStyle::StripGraph { .. } | RowStyle::Meter { .. }
-                ))
+                !medium
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r.look, RowStyle::Meter { .. }))
             );
             let strip_count = extended
                 .rows
@@ -1839,6 +1883,38 @@ mod telemetry {
             }
             if std::env::var_os("PEGASUS_VISUAL_PROOF_DIR").is_some() {
                 write_png("hud_spikes.png", &panel, 1.0);
+            }
+        }
+
+        #[test]
+        fn medium_frametime_graph_preserves_per_frame_sawtooth_and_renders_cleanly() {
+            let mut recent = VecDeque::with_capacity(HISTORY_CAP);
+            for i in 0..HISTORY_CAP {
+                recent.push_back(if i % 2 == 0 { 7.6 } else { 34.0 });
+            }
+            let encoded = encode_frametime_history(&recent);
+            assert_eq!(encoded.len(), HISTORY_CAP);
+            let low = ((7.6_f32 / FRAMETIME_GRAPH_CEIL_MS) * 255.0).round() as u8;
+            let high = ((34.0_f32 / FRAMETIME_GRAPH_CEIL_MS) * 255.0).round() as u8;
+            assert_eq!(encoded[0], low);
+            assert_eq!(encoded[1], high);
+            assert_eq!(encoded[HISTORY_CAP - 2], low);
+            assert_eq!(encoded[HISTORY_CAP - 1], high);
+            assert!(high - low > 100, "sawtooth contrast must stay sharp");
+
+            // Clamping: negative/NaN -> 0, >= 50ms -> 255.
+            let edges = VecDeque::from([-1.0_f32, f32::NAN, 0.0, 25.0, 50.0, 120.0]);
+            assert_eq!(
+                encode_frametime_history(&edges),
+                vec![0, 0, 0, 128, 255, 255]
+            );
+
+            let mut snap = sample_snapshot();
+            snap.hist_frametime = encoded;
+            let card = build_medium(&snap);
+            for scale in [0.75_f32, 1.0, 1.25, 1.5, 2.0] {
+                let pic = raster_panel(&card, scale);
+                assert!(pic.width > 120 && pic.height > 200);
             }
         }
 

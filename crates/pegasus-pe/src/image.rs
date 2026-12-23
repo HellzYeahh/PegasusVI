@@ -327,7 +327,7 @@ impl<'a> AddressSpace<'a> {
             if thunk == 0 {
                 return Ok(entries);
             }
-            if cur_slot % 8 != 0 {
+            if !cur_slot.is_multiple_of(8) {
                 return Err(PeError::malformed(format!(
                     "misaligned 64-bit IAT slot RVA {cur_slot:#x}"
                 )));

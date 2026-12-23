@@ -789,6 +789,7 @@ fn predict_u8(base: u8, residual_code: u8) -> u8 {
     base.wrapping_add(decode_zigzag16(u16::from(residual_code)) as u8)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_color_plane(
     rec: &[u8],
     ep_pred: &PlainBlockState,
@@ -822,6 +823,7 @@ fn pack_color_plane(
     word
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_alpha_plane(
     rec: &[u8],
     ep_pred: &PlainBlockState,
@@ -1917,7 +1919,7 @@ fn select_bc1_simd_tier() -> Bc1SimdTier {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi2") {
             return Bc1SimdTier::Avx2Bmi2;
         }
-        return Bc1SimdTier::Sse2;
+        Bc1SimdTier::Sse2
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -2226,7 +2228,7 @@ fn decode_bc1_tiled(
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let profile = FormatLaneProfile::for_bc(bc)?;
     let block_bytes = profile.block_bytes();
-    if dst.is_empty() || dst.len() % block_bytes != 0 {
+    if dst.is_empty() || !dst.len().is_multiple_of(block_bytes) {
         return Err(Error("destination is not a whole number of blocks"));
     }
     if bc == 1 {
@@ -2249,14 +2251,14 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         )?;
         let records = scratch.chunks_exact(stride);
         let blocks = dst.chunks_exact_mut(block_bytes);
-        let outcome = match bc {
+
+        match bc {
             3 => decode_plain_blocks::<3>(records, blocks, &tables.dicts.bc3_dict, tables),
             4 => decode_plain_blocks::<4>(records, blocks, &tables.dicts.bc4_dict, tables),
             5 => decode_plain_blocks::<5>(records, blocks, &tables.dicts.bc5_dict, tables),
             6 => decode_bc6_blocks(records, blocks, &tables.dicts.bc6_dict),
             _ => decode_bc7_blocks(records, blocks, tables),
-        };
-        outcome
+        }
     })
 }
 

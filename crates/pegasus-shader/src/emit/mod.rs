@@ -70,8 +70,9 @@
 //!   layout) with the title's pixel shader. The thread group is the
 //!   console's in lanes (`[numthreads]` in the DXIL), the vertex and
 //!   primitive maxima its own, triangles only, no wave size required. The
-//!   console numbers groups in x only: the draw path passes the title's
-//!   count as `DispatchMesh(x, 1, 1)`. Per-primitive outputs (`PSG1`) are
+//!   draw path propagates all three dimensions via `DispatchMesh(x, y, z)`
+//!   (and `DispatchMeshX` with indirect arguments via `ExecuteIndirect`).
+//!   Per-primitive outputs (`PSG1`) are
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
 //!   console never exports them).
 //! * **Rectangle lists** ([`rect_list_gs`], `gs_6_6`): the console draws a
@@ -210,27 +211,38 @@ pub use shader::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 pub use shader::{USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK};
 pub use shader::{USER_VIEW_ADDRESS, USER_VIEW_BIAS};
 
-/// The loop limit without an override: 2^20.
+/// The default loop limit without an override: `0` (uncapped).
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
 /// The iteration count after which a translated loop is left, per lane and
-/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
+/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`] (`0` = uncapped by default).
 ///
-/// With the `diagnostics` feature, `PEGASUS_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) overrides it. Changing this value alters emitted DXIL,
-/// so `pegasus-gpu`'s shader cache keys on it.
+/// In both release and diagnostics builds, `PEGASUS_SHADER_LOOP_LIMIT`
+/// (decimal or `0x` hex; `0` or unset = uncapped, positive integer = explicit
+/// per-loop iteration cap for TDR triage) overrides it. Changing this value
+/// alters emitted DXIL, so `pegasus-gpu`'s shader cache keys on it.
 pub fn loop_limit() -> u32 {
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        DEFAULT_LOOP_LIMIT
+    #[cfg(test)]
+    if let Some(forced) = LOOP_LIMIT_OVERRIDE.with(Cell::get) {
+        return forced;
     }
-    #[cfg(feature = "diagnostics")]
-    {
-        static LIMIT: OnceLock<u32> = OnceLock::new();
-        *LIMIT.get_or_init(|| {
-            parse_loop_limit(crate::env_var("PEGASUS_SHADER_LOOP_LIMIT").ok().as_deref())
-        })
+    static LIMIT: OnceLock<u32> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_loop_limit(crate::env_var("PEGASUS_SHADER_LOOP_LIMIT").ok().as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_loop_limit<R>(limit: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOOP_LIMIT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
     }
+    let prev = LOOP_LIMIT_OVERRIDE.with(|slot| slot.replace(Some(limit)));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// Enables GPU loop-guard trip reporting (`diagnostics` feature + non-zero
@@ -273,7 +285,58 @@ pub fn vgpr_diet() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    static LOOP_LIMIT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
     static MS_DYNAMIC_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static P24_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Pass 24B Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`, default [`P24_ALL`]):
+/// - [`P24_T252_BOUNDS`] (`0x01`): `t252` (`SLOT_TABLES`) host-invariant bounds (`CONSTANTS_REACH` & `view_heap_limit`).
+/// - [`P24_RAW_COALESCE`] (`0x02`): same-block adjacent `rawBufferLoad` vector coalescing (wide-load hosts).
+/// - [`P24_BOOL_SELECT`] (`0x04`): boolean `select.i1` canonicalization (`and`/`or`) & branch/guard propagation.
+/// - [`P24_BITCAST_DIET`] (`0x08`): typed load retyping, net-positive partial `Phi`/`Select` bitcast webs, & wave/quad `FpRange`.
+/// - [`P24_CBUF_HOIST`] (`0x10`): pressure-budgeted `cbufferLoadLegacy` loop LICM & short-span sibling dedup.
+/// - [`P24_VGPR_DIET_V2`] (`0x20`): VGPR Diet v2 (sibling-sink anchor fix, bottom-up LCA sinking, intra-block sinking, uniform wave-read elision).
+/// - [`P24_CS_CBVS_8`] (`0x40`): raise compute Tier-1 `space2` CBV promotion cap from `4` to `8`.
+pub const P24_T252_BOUNDS: u32 = 1 << 0;
+pub const P24_RAW_COALESCE: u32 = 1 << 1;
+pub const P24_BOOL_SELECT: u32 = 1 << 2;
+pub const P24_BITCAST_DIET: u32 = 1 << 3;
+pub const P24_CBUF_HOIST: u32 = 1 << 4;
+pub const P24_VGPR_DIET_V2: u32 = 1 << 5;
+pub const P24_CS_CBVS_8: u32 = 1 << 6;
+pub const P24_ALL: u32 = P24_T252_BOUNDS
+    | P24_RAW_COALESCE
+    | P24_BOOL_SELECT
+    | P24_BITCAST_DIET
+    | P24_CBUF_HOIST
+    | P24_VGPR_DIET_V2
+    | P24_CS_CBVS_8;
+
+/// Active Pass 24B Compiler 3.x optimization bitmask from `PEGASUS_P24_OPT`
+/// (unset defaults to [`P24_ALL`]; `0` disables all Pass 24B sub-passes;
+/// decimal or `0x` hex selects individual sub-passes). Included in `SWITCHES`.
+#[inline]
+pub fn p24_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = P24_OPT_OVERRIDE.with(Cell::get) {
+        return forced & P24_ALL;
+    }
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| parse_p24_opt(crate::env_var("PEGASUS_P24_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_p24_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            P24_OPT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = P24_OPT_OVERRIDE.with(|slot| slot.replace(Some(mask & P24_ALL)));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// Enables dynamic `setMeshOutputCounts` & double-emit elimination for mesh shaders
@@ -308,7 +371,10 @@ pub(crate) fn with_ms_dynamic_counts<R>(enabled: bool, f: impl FnOnce() -> R) ->
 
 fn parse_u32_setting(raw: Option<&str>) -> Option<u32> {
     let trimmed = raw?.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x") {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         u32::from_str_radix(hex, 16).ok()
     } else {
         trimmed.parse().ok()
@@ -319,25 +385,47 @@ fn parse_shader_opt(raw: Option<&str>) -> u32 {
     parse_u32_setting(raw).map_or(bitcode::opt::ALL, |mask| mask & bitcode::opt::ALL)
 }
 
-#[cfg(any(feature = "diagnostics", test))]
-fn parse_loop_limit(raw: Option<&str>) -> u32 {
-    match parse_u32_setting(raw) {
-        Some(limit) if limit > 0 => limit,
-        _ => lower::LOOP_LIMIT,
-    }
+fn parse_p24_opt(raw: Option<&str>) -> u32 {
+    parse_u32_setting(raw).map_or(P24_ALL, |mask| mask & P24_ALL)
 }
 
 #[test]
-fn loop_limit_uses_positive_overrides_only_in_diagnostics() {
-    for raw in [None, Some("bad"), Some("0"), Some("0x100000000")] {
-        assert_eq!(parse_loop_limit(raw), DEFAULT_LOOP_LIMIT);
+fn p24_opt_kill_switch_parses_defaults_hex_and_override() {
+    assert_eq!(parse_p24_opt(None), P24_ALL);
+    assert_eq!(parse_p24_opt(Some("bad")), P24_ALL);
+    assert_eq!(parse_p24_opt(Some("0")), 0);
+    assert_eq!(parse_p24_opt(Some("0x15")), 0x15);
+    assert_eq!(parse_p24_opt(Some("0XFF")), P24_ALL);
+    assert_eq!(parse_p24_opt(Some("64")), P24_CS_CBVS_8);
+    assert_eq!(with_p24_opt(0, p24_opt), 0);
+    assert_eq!(
+        with_p24_opt(P24_T252_BOUNDS | P24_BITCAST_DIET, p24_opt),
+        0x09
+    );
+}
+
+fn parse_loop_limit(raw: Option<&str>) -> u32 {
+    parse_u32_setting(raw).unwrap_or(lower::LOOP_LIMIT)
+}
+
+#[test]
+fn loop_limit_defaults_uncapped_and_honors_override_in_all_builds() {
+    assert_eq!(DEFAULT_LOOP_LIMIT, 0);
+    for raw in [
+        None,
+        Some("bad"),
+        Some("0"),
+        Some("0x0"),
+        Some("0x100000000"),
+    ] {
+        assert_eq!(parse_loop_limit(raw), 0, "{raw:?}");
     }
     assert_eq!(parse_loop_limit(Some("0x20")), 32);
+    assert_eq!(parse_loop_limit(Some("64")), 64);
     assert_eq!(parse_loop_limit(Some("15")), 15);
-    #[cfg(feature = "diagnostics")]
+    assert_eq!(with_loop_limit(0, loop_limit), 0);
+    assert_eq!(with_loop_limit(64, loop_limit), 64);
     let expected = parse_loop_limit(crate::env_var("PEGASUS_SHADER_LOOP_LIMIT").ok().as_deref());
-    #[cfg(not(feature = "diagnostics"))]
-    let expected = DEFAULT_LOOP_LIMIT;
     assert_eq!(loop_limit(), expected);
     assert_eq!(loop_limit(), expected);
 }
@@ -780,10 +868,14 @@ impl EmitDriver<'_> {
             return Ok(recovered);
         }
 
-        // Recover native-width compute shaders (e.g. AMD Wave64) blocked on whole-wave
-        // convergence (such as `Op::AddH` half-float reductions or `MASK_ELSEWHERE` ballots).
+        // Recover native-width compute shaders (e.g. AMD Wave64, or native Wave32 shaders
+        // needing intra-wave LDS convergence) blocked on whole-wave convergence.
+        let single_wave_group = matches!(
+            self.native.io,
+            StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= 32
+        );
         if self.native.stage == HwStage::Cs
-            && !wave64_on_32_cs
+            && (!wave64_on_32_cs || single_wave_group)
             && matches!(
                 &baseline,
                 Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
@@ -792,6 +884,17 @@ impl EmitDriver<'_> {
         {
             return Ok(recovered);
         }
+
+        // If irreducible intra-wave LDS divergence could not be widened, fall back to
+        // converged-only LDS barriers and still feed the outcome into `LANE_MASK` recovery.
+        let baseline = match baseline {
+            Err(ShaderError::Unsupported { what, .. })
+                if self.native.stage == HwStage::Cs && what == lower::INTRA_WAVE_LDS_DIVERGENT =>
+            {
+                lower::with_divergent_intra_wave_lds(|| self.emit_baseline())
+            }
+            other => other,
+        };
 
         // Recover compute shaders blocked on divergent lane-mask/descriptor joins.
         let resolved = match baseline {
@@ -811,7 +914,21 @@ impl EmitDriver<'_> {
                     Some((self.st, self.io, self.res)),
                 ) {
                     Ok(ok_res) => Ok(ok_res),
-                    Err(_) => lower::with_split_joins(|| self.emit_baseline()),
+                    Err(_) => match lower::with_split_joins(|| self.emit_baseline()) {
+                        Err(ShaderError::Unsupported { what, .. })
+                            if what == lower::INTRA_WAVE_LDS_DIVERGENT =>
+                        {
+                            if let Some(recovered) =
+                                lower::with_split_joins(|| self.recover_native_wave_compute())
+                            {
+                                return Ok(recovered);
+                            }
+                            lower::with_split_joins(|| {
+                                lower::with_divergent_intra_wave_lds(|| self.emit_baseline())
+                            })
+                        }
+                        other => other,
+                    },
                 }
             }
             other => other,
@@ -1046,7 +1163,7 @@ impl EmitDriver<'_> {
         let split_wave64 = self.native.wave64 && host_uses_wave32();
         match self.native.io {
             StageIo::Cs(_) if !split_wave64 => {}
-            StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+            StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= 64 => {}
             _ => return Err(MULTI_WAVE_ERR),
         }
 

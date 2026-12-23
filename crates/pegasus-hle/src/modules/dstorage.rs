@@ -1202,13 +1202,23 @@ fn shutdown_queue(queue_id: u64) {
 }
 
 /// Active title DirectStorage streaming workers feed visible world geometry, bridges, roads,
-/// and LOD meshes on demand, so they MUST run at `NORMAL` priority (strictly below XMA/audio
-/// `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS `"Pro Audio"`, while never starving behind busy
-/// render/worker threads on 6C/8C/16T CPUs). Non-critical disk-cache persistence stays
-/// `BELOW_NORMAL` in `dstorage/store.rs`.
+/// DirectStorage workers stream textures, foliage, and LOD meshes on demand, so they MUST
+/// run as cooperative peers of render/job workers (`ABOVE_NORMAL` when `PEGASUS_CPU_PRIO_FIX`
+/// elevates render/Pool 0-1 workers to `+1`, or `NORMAL` when disabled), strictly below
+/// `+2` `pegasus-frame-pacer` / XMA audio `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS `"Pro Audio"`.
+/// Non-critical disk-cache persistence stays `BELOW_NORMAL` in `dstorage/store.rs`.
 #[cfg(windows)]
-const fn dstorage_worker_priority() -> i32 {
-    windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+const fn dstorage_worker_priority_for(prio_fix_enabled: bool) -> i32 {
+    if prio_fix_enabled {
+        windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL
+    } else {
+        windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+    }
+}
+
+#[cfg(windows)]
+fn dstorage_worker_priority() -> i32 {
+    dstorage_worker_priority_for(super::placement::cpu_prio_fix_enabled())
 }
 
 fn worker_main(pool: &'static WorkerPool) {
@@ -1419,11 +1429,11 @@ impl WorkerScratch {
 
     fn trim_oversized(&mut self) {
         if self.source_buf.capacity() > WORKER_SCRATCH_RETAIN_CAP {
-            self.source_buf.truncate(0);
+            self.source_buf.clear();
             self.source_buf.shrink_to(WORKER_SCRATCH_RETAIN_CAP);
         }
         if self.inter_buf.capacity() > WORKER_SCRATCH_RETAIN_CAP {
-            self.inter_buf.truncate(0);
+            self.inter_buf.clear();
             self.inter_buf.shrink_to(WORKER_SCRATCH_RETAIN_CAP);
         }
     }
@@ -2208,11 +2218,20 @@ mod unit_tests {
 
     #[cfg(windows)]
     #[test]
-    fn dstorage_workers_run_at_normal_priority_below_realtime_audio() {
+    fn dstorage_workers_match_render_tier_and_stay_below_pacer_and_audio() {
         use windows_sys::Win32::System::Threading::{
-            THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+            THREAD_PRIORITY_TIME_CRITICAL,
         };
-        assert_eq!(dstorage_worker_priority(), THREAD_PRIORITY_NORMAL);
+        assert_eq!(
+            super::dstorage_worker_priority_for(true),
+            THREAD_PRIORITY_ABOVE_NORMAL
+        );
+        assert_eq!(
+            super::dstorage_worker_priority_for(false),
+            THREAD_PRIORITY_NORMAL
+        );
+        assert!(dstorage_worker_priority() < THREAD_PRIORITY_HIGHEST);
         assert!(dstorage_worker_priority() < THREAD_PRIORITY_TIME_CRITICAL);
     }
 

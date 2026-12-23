@@ -23,8 +23,8 @@ fn texture_flags_by_bit() {
         assert_eq!(for_texture_flags(flags), want, "flags {flags:#x}");
     }
     assert_eq!(for_texture_flags(u32::MAX), Some(Rank::Critical));
-    assert_eq!(for_texture_flags(u32::MAX & !0b11), Some(Rank::Elevated));
-    assert_eq!(for_texture_flags(u32::MAX & !0b111), None);
+    assert_eq!(for_texture_flags(!0b11), Some(Rank::Elevated));
+    assert_eq!(for_texture_flags(!0b111), None);
 }
 
 #[test]

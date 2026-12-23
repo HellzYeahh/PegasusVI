@@ -384,22 +384,22 @@ impl State {
         self.tally(list, ran);
     }
 
-    /// A mesh dispatch of `x` groups (the title's mesh programs run in one
-    /// dimension).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// A mesh dispatch of `(x, y, z)` thread groups.
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         if list.is_compute_type() || self.quad_masked_out() || self.csm_cascade_skipped(list) {
             return;
         }
-        // D3D12 leaves more than 65,535 groups in a dimension undefined:
-        // the count is cut to that, with one warning for the run.
-        const MOST: u32 = 65_535;
-        let groups = x.min(MOST);
-        if groups < x {
+        // D3D12 leaves more than 65,535 groups in any dimension undefined:
+        // clamp each dimension to 65,535, warning once if exceeded.
+        let [gx, gy, gz] = clamp_mesh_groups([x, y, z]);
+        if gx < x || gy < y || gz < z {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 tracing::warn!(
-                    groups = x,
-                    "a mesh dispatch over 65,535 groups is cut to 65,535"
+                    x,
+                    y,
+                    z,
+                    "a mesh dispatch over 65,535 groups in a dimension is cut to 65,535"
                 )
             });
         }
@@ -410,9 +410,9 @@ impl State {
             && let Some(host) = host_opt
         {
             let tail = crate::mega_indirect::MegaDrawTail::DirectMesh {
-                x: groups,
-                y: 1,
-                z: 1,
+                x: gx,
+                y: gy,
+                z: gz,
             };
             if self
                 .capture_mega_draw(
@@ -433,26 +433,26 @@ impl State {
             host_opt.is_some_and(|h| !h.compute && h.is_strictly_opaque_reorderable());
         self.flush_before_ineligible_draw(list, incoming_opaque);
         #[cfg(feature = "diagnostics")]
-        self.trace("mesh", groups, 0);
+        self.trace("mesh", gx, 0);
         let ran = self.prepare(list, Feed::Mesh);
         if ran {
             if crate::diag_snapshot::is_recording() {
                 crate::cardzones::set_current_forensic_meta(list, |m| {
                     m.kind = crate::diag_snapshot::passes::PassKind::Mesh;
-                    m.grid_dims = Some([groups, 1, 1]);
+                    m.grid_dims = Some([gx, gy, gz]);
                 });
             }
             self.issue_draw(
                 list,
                 "mesh",
-                || format!("mesh {groups}"),
-                || format!("mesh {groups}"),
+                || format!("mesh {gx}x{gy}x{gz}"),
+                || format!("mesh {gx}x{gy}x{gz}"),
                 || {
-                    if !list.coalesce.push_dispatch_mesh(list, groups, 1, 1) {
+                    if !list.coalesce.push_dispatch_mesh(list, gx, gy, gz) {
                         // SAFETY: the list is open, `d3d_list_v7()` materializes any
                         // captured stream and inherits `List6::DispatchMesh`, and the
                         // draw's state is set.
-                        unsafe { list.d3d_list_v7().DispatchMesh(groups, 1, 1) };
+                        unsafe { list.d3d_list_v7().DispatchMesh(gx, gy, gz) };
                     }
                 },
             );
@@ -886,9 +886,41 @@ pub(super) fn drawn_span(vertices: u32, first: u32, expanded: bool) -> (u32, u32
     }
 }
 
+/// Clamps each dimension of a 3D mesh dispatch to D3D12's `65,535` per-axis limit
+/// while preserving all three dimensions `(x, y, z)`.
+#[inline]
+pub(crate) const fn clamp_mesh_groups(dims: [u32; 3]) -> [u32; 3] {
+    const MOST: u32 = 65_535;
+    const fn clamp(n: u32) -> u32 {
+        if n > MOST { MOST } else { n }
+    }
+    [clamp(dims[0]), clamp(dims[1]), clamp(dims[2])]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::rect_bytes;
+    use super::{clamp_mesh_groups, rect_bytes};
+
+    #[test]
+    fn dispatch_mesh_preserves_and_clamps_all_three_dimensions() {
+        assert_eq!(clamp_mesh_groups([16, 8, 4]), [16, 8, 4]);
+        assert_eq!(clamp_mesh_groups([70_000, 3, 99_999]), [65_535, 3, 65_535]);
+        assert_eq!(clamp_mesh_groups([0, 0, 0]), [0, 0, 0]);
+
+        // Verify MegaIndirect DirectMesh record packing carries full 3D (x, y, z)
+        // into the 12-byte D3D12_DISPATCH_MESH_ARGUMENTS tail without squashing y/z to 1.
+        let plan = crate::mega_indirect::MegaLayoutPlan::from_parts(
+            crate::mega_indirect::MegaDrawKind::DispatchMesh,
+            &[],
+            &[],
+            &[(0, 2)],
+        )
+        .expect("mesh layout plan");
+        let [gx, gy, gz] = clamp_mesh_groups([32, 12, 5]);
+        let mut packed = vec![0u32; plan.stride_dwords as usize];
+        plan.pack_direct_record_into(&[0xAA, 0xBB], &[gx, gy, gz], &mut packed);
+        assert_eq!(packed, vec![0xAA, 0xBB, 32, 12, 5]);
+    }
 
     /// Sizes that fit are the plain products `rects * 3 * stride` (what is
     /// read) and `rects * 6 * stride` (what is written).

@@ -220,3 +220,80 @@ impl HostHeap {
         retired.into_iter().for_each(crate::host::retire);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_ring_scales_cleanly_to_amd_2m_uncapped_view_heap() {
+        use super::super::layout::{SINGLES, STAGED, UNCAPPED_VIEWS, title_end};
+
+        // AMD RDNA 2/3/4 uncapped 2M view heap geometry:
+        // total = 2,097,152, title_end = 1,703,934, ring_base = 1,703,935,
+        // SINGLES = 131,072, STAGED = 262,144, held_slots = 2,097,151.
+        let ring_base = title_end(UNCAPPED_VIEWS) + 1;
+        let held_slots = (ring_base + SINGLES + STAGED) as usize;
+        assert_eq!(ring_base, 1_703_935);
+        assert_eq!(held_slots, 2_097_151);
+
+        let ring = SlotRing::new(ring_base, SINGLES, 1);
+        let mut guard = ring.taken.lock().unwrap();
+        assert!(guard.slots[0], "slot 0 reserved for heap_view");
+        assert!(!guard.slots[1]);
+        assert!(!guard.slots[(SINGLES - 1) as usize]);
+
+        let low_pos = find_free_run(&guard.slots, 0, SINGLES as usize, 16, true).expect("low run");
+        assert_eq!(low_pos, 1);
+        for busy in &mut guard.slots[low_pos..low_pos + 16] {
+            *busy = true;
+        }
+
+        let high_start = (SINGLES - 32) as usize;
+        let high_pos =
+            find_free_run(&guard.slots, high_start, SINGLES as usize, 32, true).expect("tail run");
+        assert_eq!(high_pos, high_start);
+        for busy in &mut guard.slots[high_pos..high_pos + 32] {
+            *busy = true;
+        }
+        drop(guard);
+
+        let cells: Vec<Mutex<Option<u32>>> = (0..held_slots).map(|_| Mutex::new(None)).collect();
+        let low_slot = (ring_base as usize) + low_pos;
+        let high_slot = (ring_base as usize) + high_pos;
+        let staged_tail = held_slots - 1;
+        *cells[low_slot].lock().unwrap() = Some(low_slot as u32);
+        *cells[high_slot].lock().unwrap() = Some(high_slot as u32);
+        *cells[staged_tail].lock().unwrap() = Some(staged_tail as u32);
+
+        let mut freed_low = 0u32;
+        let drained_low = give_back(
+            &ring.taken,
+            &cells,
+            ring_base,
+            SINGLES,
+            low_pos as u32,
+            16,
+            |n| freed_low = n,
+        );
+        assert_eq!(freed_low, 16);
+        assert_eq!(drained_low, vec![low_slot as u32]);
+
+        let mut freed_high = 0u32;
+        let drained_high = give_back(
+            &ring.taken,
+            &cells,
+            ring_base,
+            SINGLES,
+            high_pos as u32,
+            32,
+            |n| freed_high = n,
+        );
+        assert_eq!(freed_high, 32);
+        assert_eq!(drained_high, vec![high_slot as u32]);
+        assert_eq!(
+            *cells[staged_tail].lock().unwrap(),
+            Some(staged_tail as u32)
+        );
+    }
+}

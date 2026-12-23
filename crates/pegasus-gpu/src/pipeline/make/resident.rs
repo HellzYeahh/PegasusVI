@@ -116,25 +116,70 @@ pub(super) fn under_floor(spare: u64) -> bool {
     spare < DRAWN_FLOOR
 }
 
-/// Looks at the commit headroom and pauses retention for good when it is
-/// under the proportional commit floor.
-pub(super) fn recheck() {
-    if PAUSED.load(Ordering::Relaxed) {
-        return;
+/// Abundant physical RAM threshold (`3 GiB`): above this, transient Windows pagefile-growth
+/// commit dips (`256..1024 MiB`) do not trip pipeline-retention pause.
+const ABUNDANT_PHYS_RAM: u64 = 3 << 30;
+/// Hard commit ceiling floor (`256 MiB`) that still pauses retention even with abundant RAM.
+const HARD_COMMIT_FLOOR: u64 = 256 << 20;
+/// Recovery hysteresis (`512 MiB`) above the pause threshold before retention resumes.
+const RESUME_HYSTERESIS: u64 = 512 << 20;
+
+/// Pure pause/resume policy for drawn-pipeline and quad-variant retention.
+///
+/// Prevents a single `< 1s` transient Windows pagefile-growth commit dip (while `>= 3 GiB`
+/// physical RAM is free) from permanently disabling pipeline retention for the entire session,
+/// and automatically resumes retention with `512 MiB` hysteresis once commit headroom recovers.
+pub(super) const fn should_pause_retention(
+    spare: u64,
+    avail_phys: Option<u64>,
+    floor: u64,
+    was_paused: bool,
+) -> bool {
+    let ram_abundant = matches!(avail_phys, Some(a) if a >= ABUNDANT_PHYS_RAM);
+    let effective_floor = if ram_abundant {
+        HARD_COMMIT_FLOOR
+    } else {
+        floor
+    };
+    if was_paused {
+        let resume_at = effective_floor.saturating_add(RESUME_HYSTERESIS);
+        spare < resume_at
+    } else {
+        spare < effective_floor
     }
+}
+
+/// Looks at live commit headroom and free physical RAM, pausing or resuming drawn-pipeline
+/// retention with hysteresis so transient pagefile expansions never permanently disable it.
+pub(super) fn recheck() {
     let Some(commit) = Commit::read() else { return };
     let floor = drawn_floor_for(crate::host::total_physical_ram());
-    if commit.spare() >= floor {
+    let avail_phys = crate::host::available_physical_ram();
+    let was_paused = PAUSED.load(Ordering::Relaxed);
+    let next_paused = should_pause_retention(commit.spare(), avail_phys, floor, was_paused);
+    if next_paused == was_paused {
         return;
     }
-    PAUSED.store(true, Ordering::Relaxed);
-    if !PAUSE_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
+    PAUSED.store(next_paused, Ordering::Relaxed);
+    if next_paused {
+        if !PAUSE_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                used_mib = commit.committed >> 20,
+                limit_mib = commit.ceiling >> 20,
+                spare_mib = commit.spare() >> 20,
+                avail_phys_mib = avail_phys.unwrap_or(0) >> 20,
+                floor_mib = floor >> 20,
+                "pipelines: commit headroom under retention floor; pausing drawn pipeline and quad mask variant retention until headroom recovers"
+            );
+        }
+    } else {
+        PAUSE_SAID.store(false, Ordering::Relaxed);
+        tracing::info!(
             used_mib = commit.committed >> 20,
             limit_mib = commit.ceiling >> 20,
             spare_mib = commit.spare() >> 20,
-            floor_mib = floor >> 20,
-            "pipelines: commit headroom under proportional floor; drawn pipelines and quad mask variants are no longer kept"
+            avail_phys_mib = avail_phys.unwrap_or(0) >> 20,
+            "pipelines: commit headroom recovered; resuming drawn pipeline and quad mask variant retention"
         );
     }
 }
@@ -205,8 +250,7 @@ impl Watch {
             }
             self.warned = low;
         }
-        if drawn_retention() && commit.spare() < drawn_floor_for(crate::host::total_physical_ram())
-        {
+        if drawn_retention() {
             recheck();
         }
     }

@@ -55,7 +55,8 @@ uint load_list_count(uint table1, uint group_idx)
     uint word = read_table_slot(table1, 0u); // UAV 54 at table 1 + 0x00
     bool is_inline = (word >> 31u) != 0u;
     uint base_byte = is_inline ? (word << 4u) : read_view_shift(word);
-    RWByteAddressBuffer counts = ResourceDescriptorHeap[min(word, NULL_SLOT)];
+    RWByteAddressBuffer counts =
+        ResourceDescriptorHeap[min(is_inline ? HEAP_VIEW_SLOT : word, NULL_SLOT)];
     uint raw_off = group_idx << 5u;
     uint shifted = raw_off + base_byte;
     uint final_off = min(shifted < base_byte ? raw_off : shifted, MAX_RAW_BYTE);
@@ -142,8 +143,9 @@ void main(uint3 group_id : SV_GroupID, uint tid : SV_GroupIndex)
         uint bin = (~(val >> 16u)) & 0xFFu;
         uint dst_local;
         InterlockedAdd(g_offsets[bin], 1u, dst_local);
-        scratch_buf[min(list_base + dst_local, MAX_TYPED_ELEM)] =
-            asfloat(uint4(val, val, val, val));
+        uint dst_idx = min(list_base + dst_local, MAX_TYPED_ELEM);
+        float4 dst = scratch_buf[dst_idx];
+        scratch_buf[dst_idx] = float4(asfloat(val), dst.y, dst.z, dst.w);
     }
 
     g_hist[tid] = 0u;
@@ -166,7 +168,8 @@ void main(uint3 group_id : SV_GroupID, uint tid : SV_GroupIndex)
         uint bin = (~(val >> 24u)) & 0xFFu;
         uint dst_local;
         InterlockedAdd(g_offsets[bin], 1u, dst_local);
-        primary_buf[min(list_base + dst_local, MAX_TYPED_ELEM)] =
-            asfloat(uint4(val, val, val, val));
+        uint dst_idx = min(list_base + dst_local, MAX_TYPED_ELEM);
+        float4 dst = primary_buf[dst_idx];
+        primary_buf[dst_idx] = float4(asfloat(val), dst.y, dst.z, dst.w);
     }
 }

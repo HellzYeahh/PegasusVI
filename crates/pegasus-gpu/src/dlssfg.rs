@@ -12,8 +12,12 @@ use std::sync::atomic::{self, Ordering};
 use std::sync::{self, Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12 as d3d12;
 use windows::Win32::Graphics::Dxgi::{self as win_dxgi, Common as dxgi};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, WaitForSingleObject,
+};
 use windows::core::Interface;
 
 use crate::dlss::{self, NgxParameter, ParamTable};
@@ -52,11 +56,73 @@ const CONSECUTIVE_FAIL_LIMIT: u32 = 8;
 
 const STATE_INPUT_IDLE: d3d12::D3D12_RESOURCE_STATES =
     d3d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-const STATE_PICTURE_IDLE: d3d12::D3D12_RESOURCE_STATES = d3d12::D3D12_RESOURCE_STATES(
-    d3d12::D3D12_RESOURCE_STATE_COPY_SOURCE.0 | d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
-);
-const STATE_OVERLAY_IDLE: d3d12::D3D12_RESOURCE_STATES =
-    d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+// Both `queues[MAIN]` and `Host::present_queue` are DIRECT queues; resting FG output and
+// overlay textures in `COMMON` guarantees strict D3D12 cross-queue legality with zero debug errors.
+const STATE_PICTURE_IDLE: d3d12::D3D12_RESOURCE_STATES = d3d12::D3D12_RESOURCE_STATE_COMMON;
+const STATE_OVERLAY_IDLE: d3d12::D3D12_RESOURCE_STATES = d3d12::D3D12_RESOURCE_STATE_COMMON;
+
+/// Upper bound (ms) when waiting on GPU eval/present fences inside the FG pacer or resize drain.
+const FG_FENCE_WAIT_MS: u32 = 2_000;
+
+/// Number of ping-pong FG output surface slots.
+///
+/// Using 2 slots lets `Host::present_queue` finish blitting & presenting Frame `N`'s
+/// `Native` output concurrently while `queues[MAIN]` runs Copy + `DLSS-G`/`FSR-FG` for
+/// Frame `N+1` into the opposite slot — preventing 8 GiB / low-VRAM GPUs from stalling
+/// `rage-render-main` on `PACER_IDLE` mid-frame (~16–66 MiB total extra VRAM).
+/// Set `PEGASUS_FG_SINGLE_SLOT=1` to force 1 slot on ultra-constrained systems.
+fn fg_surface_slot_count(single_slot_override: bool) -> usize {
+    if single_slot_override { 1 } else { 2 }
+}
+
+fn single_slot_override_enabled() -> bool {
+    static SINGLE_SLOT: OnceLock<bool> = OnceLock::new();
+    *SINGLE_SLOT.get_or_init(|| {
+        pegasus_core::env::var("PEGASUS_FG_SINGLE_SLOT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// Bounded FIFO of submitted post-`DLSS-G`/`FSR-FG` `eval_fence` values used to pace native
+/// frame arrivals strictly against complete GPU frames (`Render + FG`) without ever allowing
+/// DWM/DXGI `Present()` latency to drop a fence and trigger a `[C, 2G - C]` limit cycle.
+#[derive(Default)]
+struct EvalFencePacer {
+    in_flight: VecDeque<u64>,
+}
+
+impl EvalFencePacer {
+    fn prune(&mut self, completed: u64) {
+        while self.in_flight.front().is_some_and(|&f| f <= completed) {
+            self.in_flight.pop_front();
+        }
+    }
+
+    fn fence_to_wait(&mut self, max_in_flight: usize, completed: u64) -> Option<u64> {
+        self.prune(completed);
+        if max_in_flight == 0 || self.in_flight.len() < max_in_flight {
+            return None;
+        }
+        let idx = self.in_flight.len() - max_in_flight;
+        self.in_flight.get(idx).copied()
+    }
+
+    fn record_submitted(&mut self, fence: u64, completed: u64) {
+        self.prune(completed);
+        if fence == 0 || self.in_flight.back().is_some_and(|&last| last >= fence) {
+            return;
+        }
+        while self.in_flight.len() >= 8 {
+            self.in_flight.pop_front();
+        }
+        self.in_flight.push_back(fence);
+    }
+
+    fn clear(&mut self) {
+        self.in_flight.clear();
+    }
+}
 
 /// Frame generation backend provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -569,6 +635,7 @@ pub(crate) struct FgTelemetrySnapshot {
     pub(crate) no_cam: u64,
     pub(crate) fails: u64,
     pub(crate) dropped_gen: u64,
+    pub(crate) movie_gate_mode: &'static str,
     pub(crate) movie_gate_active: bool,
 }
 
@@ -589,6 +656,7 @@ pub(crate) fn telemetry_snapshot() -> FgTelemetrySnapshot {
             .saturating_add(STAT_FAILS[1].load(Ordering::Relaxed))
             .saturating_add(xess::FAILS.load(Ordering::Relaxed)),
         dropped_gen: STAT_DROPPED_GEN.load(Ordering::Relaxed),
+        movie_gate_mode: movie_gate_mode().label(),
         movie_gate_active: movie_gate_active(),
     }
 }
@@ -1374,23 +1442,56 @@ impl Drop for NgxFgHandle {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameSlot {
     Synth(usize),
     Native,
 }
 
+#[derive(Default)]
+struct SurfaceSlot {
+    surfaces: Option<Arc<OutputSurfaces>>,
+    last_present_fence: u64,
+    in_pacer_queue: bool,
+}
+
+struct FramePacket {
+    surfs: Arc<OutputSurfaces>,
+    slot_idx: usize,
+    eval_fence: u64,
+    gen_cnt: u32,
+    interval: Duration,
+    win_spec: ([u32; 2], dxgi::DXGI_FORMAT),
+    swap: win_dxgi::IDXGISwapChain3,
+}
+
+// SAFETY: D3D12/DXGI COM interfaces held by `FramePacket` are free-threaded and owned exclusively
+// by the pacer until retired after `present_fence` completion.
+unsafe impl Send for FramePacket {}
+
 struct PacerSession {
     swap: win_dxgi::IDXGISwapChain3,
     win_spec: ([u32; 2], dxgi::DXGI_FORMAT),
-    fence: d3d12::ID3D12Fence,
-    fence_seq: u64,
-    cmd_pool: Vec<CmdSlot>,
-    surfaces: Option<Arc<OutputSurfaces>>,
+    /// Signalled on `queues[MAIN]` after each Copy + DLSS-G/FSR-FG evaluation.
+    eval_fence: d3d12::ID3D12Fence,
+    eval_seq: u64,
+    eval_cmd_pool: Vec<CmdSlot>,
+    eval_retire_queue: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    eval_pacer: EvalFencePacer,
+    /// Signalled on `Host::present_queue` after each blit + overlay presentation list.
+    present_fence: d3d12::ID3D12Fence,
+    present_seq: u64,
+    present_cmd_pool: Vec<CmdSlot>,
+    present_retire_queue: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// Ping-pong FG output surface slots (2 on > 10 GiB VRAM, 1 on low-VRAM).
+    surface_slots: Vec<SurfaceSlot>,
+    next_surface_slot: usize,
     active_feat: Option<Arc<FgFeature>>,
     rejected_key: Option<FeatureKey>,
-    retire_queue: Vec<(u64, Box<dyn std::any::Any + Send>)>,
-    pending_presents: VecDeque<(Instant, FrameSlot)>,
+    /// Strictly ordered FIFO of GPU-evaluated frames awaiting paced presentation on `present_queue`.
+    pending_frames: VecDeque<FramePacket>,
+    pacer_active: bool,
+    draining: bool,
     prev_present_at: Option<Instant>,
     smoothed_interval: Duration,
     prev_cam: Option<CameraTransform>,
@@ -1398,7 +1499,6 @@ struct PacerSession {
     last_raw_step: Duration,
     consecutive_fails: u32,
     bypass_streak: BypassStreakTracker,
-    gen_anchor: Option<(u64, Instant)>,
 }
 
 // SAFETY: D3D12 COM objects and synchronized session state are accessed exclusively under `SESSION_LOCK`.
@@ -1406,6 +1506,102 @@ unsafe impl Send for PacerSession {}
 
 static SESSION_LOCK: Mutex<Option<PacerSession>> = Mutex::new(None);
 static PACER_WAKE: Condvar = Condvar::new();
+static PACER_IDLE: Condvar = Condvar::new();
+static DRAINING_FLAG: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// `eval_fence` target of the oldest queued `FramePacket` waiting behind the currently-active
+/// packet, read locklessly by `pacer_thread_main` to avoid building presentation backlog when
+/// GPU frame time suddenly drops.
+static NEXT_EVAL_READY_TARGET: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
+fn wait_fence_event(fence: &d3d12::ID3D12Fence, target: u64, event: Option<HANDLE>) {
+    if target == 0 {
+        return;
+    }
+    // SAFETY: live D3D12 fence.
+    if unsafe { fence.GetCompletedValue() } >= target {
+        return;
+    }
+    if let Some(ev) = event {
+        // SAFETY: live fence and auto-reset Win32 event handle.
+        if unsafe { fence.SetEventOnCompletion(target, ev) }.is_ok() {
+            // SAFETY: live Win32 event handle.
+            unsafe {
+                WaitForSingleObject(ev, FG_FENCE_WAIT_MS);
+            }
+            return;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(u64::from(FG_FENCE_WAIT_MS));
+    // SAFETY: live fence queried within bounded timeout.
+    while unsafe { fence.GetCompletedValue() } < target && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// Paces `rage-render-main` against the previous frame's post-DLSS-G/FSR-FG GPU completion
+/// fence (`eval_fence`), returning wait duration in microseconds for hitch telemetry.
+/// Never holds `SESSION_LOCK` while waiting.
+pub(crate) fn wait_for_frame_pacing(max_in_flight: usize, event: Option<HANDLE>) -> u64 {
+    if max_in_flight == 0 {
+        return 0;
+    }
+    let wait_pair = {
+        let mut guard = lock_unpoison(&SESSION_LOCK);
+        let Some(sess) = guard.as_mut() else {
+            return 0;
+        };
+        // SAFETY: live eval fence.
+        let completed = unsafe { sess.eval_fence.GetCompletedValue() };
+        sess.eval_pacer
+            .fence_to_wait(max_in_flight, completed)
+            .map(|target| (sess.eval_fence.clone(), target))
+    };
+    let Some((fence, target)) = wait_pair else {
+        return 0;
+    };
+    let t0 = Instant::now();
+    let _zone = pegasus_tracy::zone!("pegasus FG pace eval fence");
+    wait_fence_event(&fence, target, event);
+    t0.elapsed().as_micros() as u64
+}
+
+fn drain_pacer_under_lock(
+    mut guard: sync::MutexGuard<'_, Option<PacerSession>>,
+) -> sync::MutexGuard<'_, Option<PacerSession>> {
+    let has_work = guard
+        .as_ref()
+        .is_some_and(|s| s.pacer_active || !s.pending_frames.is_empty());
+    if !has_work {
+        return guard;
+    }
+    DRAINING_FLAG.store(true, Ordering::Release);
+    NEXT_EVAL_READY_TARGET.store(0, Ordering::Release);
+    if let Some(sess) = guard.as_mut() {
+        sess.draining = true;
+        while let Some(pkt) = sess.pending_frames.pop_front() {
+            if let Some(slot) = sess.surface_slots.get_mut(pkt.slot_idx) {
+                slot.in_pacer_queue = false;
+            }
+            STAT_DROPPED_GEN.fetch_add(u64::from(pkt.gen_cnt), Ordering::Relaxed);
+            sess.present_retire_queue
+                .push((sess.present_seq, Box::new(pkt.surfs)));
+        }
+    }
+    PACER_WAKE.notify_all();
+    let deadline = Instant::now() + Duration::from_millis(u64::from(FG_FENCE_WAIT_MS));
+    while guard.as_ref().is_some_and(|s| s.pacer_active) && Instant::now() < deadline {
+        guard = PACER_IDLE
+            .wait_timeout(guard, Duration::from_millis(50))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+    DRAINING_FLAG.store(false, Ordering::Release);
+    if let Some(sess) = guard.as_mut() {
+        sess.draining = false;
+        sess.eval_pacer.clear();
+    }
+    guard
+}
 
 impl PacerSession {
     fn init(
@@ -1413,23 +1609,42 @@ impl PacerSession {
         sc: &win_dxgi::IDXGISwapChain3,
         win_spec: ([u32; 2], dxgi::DXGI_FORMAT),
     ) -> Option<Self> {
-        // SAFETY: valid fence creation on live host device.
-        let fence = unsafe {
-            gpu.device
+        // SAFETY: valid fence creations on live host device.
+        let (eval_fence, present_fence) = unsafe {
+            let ef = gpu
+                .device
                 .CreateFence::<d3d12::ID3D12Fence>(0, d3d12::D3D12_FENCE_FLAG_NONE)
+                .ok()?;
+            let pf = gpu
+                .device
+                .CreateFence::<d3d12::ID3D12Fence>(0, d3d12::D3D12_FENCE_FLAG_NONE)
+                .ok()?;
+            (ef, pf)
+        };
+        let slot_count = fg_surface_slot_count(single_slot_override_enabled());
+        let mut surface_slots = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            surface_slots.push(SurfaceSlot::default());
         }
-        .ok()?;
         Some(PacerSession {
             swap: sc.clone(),
             win_spec,
-            fence,
-            fence_seq: 0,
-            cmd_pool: Vec::new(),
-            surfaces: None,
+            eval_fence,
+            eval_seq: 0,
+            eval_cmd_pool: Vec::new(),
+            eval_retire_queue: Vec::new(),
+            eval_pacer: EvalFencePacer::default(),
+            present_fence,
+            present_seq: 0,
+            present_cmd_pool: Vec::new(),
+            present_retire_queue: Vec::new(),
+            surface_slots,
+            next_surface_slot: 0,
             active_feat: None,
             rejected_key: None,
-            retire_queue: Vec::new(),
-            pending_presents: VecDeque::new(),
+            pending_frames: VecDeque::new(),
+            pacer_active: false,
+            draining: false,
             prev_present_at: None,
             smoothed_interval: Duration::from_micros(33_333),
             prev_cam: None,
@@ -1437,7 +1652,6 @@ impl PacerSession {
             last_raw_step: Duration::from_micros(33_333),
             consecutive_fails: 0,
             bypass_streak: BypassStreakTracker::default(),
-            gen_anchor: None,
         })
     }
 
@@ -1461,55 +1675,56 @@ impl PacerSession {
         }
     }
 
-    fn execute(
+    fn acquire_cmd_slot(gpu: &Host, pool: &mut Vec<CmdSlot>, completed: u64) -> Option<usize> {
+        if let Some(idx) = pool.iter().position(|c| c.fence_val <= completed) {
+            return Some(idx);
+        }
+        // SAFETY: create direct command allocator and closed command list on live device.
+        let new_slot = unsafe {
+            (|| -> windows::core::Result<CmdSlot> {
+                let allocator: d3d12::ID3D12CommandAllocator = gpu
+                    .device
+                    .CreateCommandAllocator(d3d12::D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: d3d12::ID3D12GraphicsCommandList = gpu.device.CreateCommandList(
+                    0,
+                    d3d12::D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                let list_v7 = list.cast::<d3d12::ID3D12GraphicsCommandList7>().ok();
+                list.Close()?;
+                Ok(CmdSlot {
+                    alloc: allocator,
+                    list,
+                    list_v7,
+                    fence_val: 0,
+                })
+            })()
+        };
+        match new_slot {
+            Ok(slot) => {
+                pool.push(slot);
+                Some(pool.len() - 1)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "pegasus FG: failed to allocate command list");
+                None
+            }
+        }
+    }
+
+    fn execute_eval(
         &mut self,
         gpu: &Host,
         emit: impl FnOnce(&d3d12::ID3D12GraphicsCommandList, Option<&d3d12::ID3D12GraphicsCommandList7>),
-    ) -> bool {
-        // SAFETY: live fence.
-        let completed = unsafe { self.fence.GetCompletedValue() };
-        self.retire_queue.retain(|(fv, _)| *fv > completed);
+    ) -> Option<u64> {
+        // SAFETY: live eval fence.
+        let completed = unsafe { self.eval_fence.GetCompletedValue() };
+        self.eval_retire_queue.retain(|(fv, _)| *fv > completed);
 
-        let slot_idx = match self.cmd_pool.iter().position(|c| c.fence_val <= completed) {
-            Some(idx) => idx,
-            None => {
-                // SAFETY: create direct command allocator and closed command list.
-                let new_slot = unsafe {
-                    (|| -> windows::core::Result<CmdSlot> {
-                        let allocator: d3d12::ID3D12CommandAllocator = gpu
-                            .device
-                            .CreateCommandAllocator(d3d12::D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: d3d12::ID3D12GraphicsCommandList = gpu.device.CreateCommandList(
-                            0,
-                            d3d12::D3D12_COMMAND_LIST_TYPE_DIRECT,
-                            &allocator,
-                            None,
-                        )?;
-                        let list_v7 = list.cast::<d3d12::ID3D12GraphicsCommandList7>().ok();
-                        list.Close()?;
-                        Ok(CmdSlot {
-                            alloc: allocator,
-                            list,
-                            list_v7,
-                            fence_val: 0,
-                        })
-                    })()
-                };
-                match new_slot {
-                    Ok(slot) => {
-                        self.cmd_pool.push(slot);
-                        self.cmd_pool.len() - 1
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "pegasus FG: failed to allocate command list");
-                        return false;
-                    }
-                }
-            }
-        };
-
-        let slot = &mut self.cmd_pool[slot_idx];
-        let next_fv = self.fence_seq + 1;
+        let slot_idx = Self::acquire_cmd_slot(gpu, &mut self.eval_cmd_pool, completed)?;
+        let slot = &mut self.eval_cmd_pool[slot_idx];
+        let next_fv = self.eval_seq + 1;
         // SAFETY: allocator & list are idle (`fence_val <= completed`), reset, recorded, closed, and submitted.
         let submit_res = unsafe {
             (|| -> windows::core::Result<()> {
@@ -1517,41 +1732,93 @@ impl PacerSession {
                 slot.list.Reset(&slot.alloc, None)?;
                 emit(&slot.list, slot.list_v7.as_ref());
                 slot.list.Close()?;
-                gpu.run_own(&slot.list, &self.fence, next_fv)
+                gpu.run_own(&slot.list, &self.eval_fence, next_fv)
             })()
         };
         match submit_res {
             Ok(()) => {
-                self.fence_seq = next_fv;
+                self.eval_seq = next_fv;
                 slot.fence_val = next_fv;
-                true
+                Some(next_fv)
             }
             Err(err) => {
-                tracing::warn!(error = %err, "pegasus FG: command list execution failed");
-                false
+                tracing::warn!(error = %err, "pegasus FG: eval command list execution failed");
+                None
             }
         }
     }
 
-    fn defer_drop(&mut self, obj: Box<dyn std::any::Any + Send>) {
-        self.retire_queue.push((self.fence_seq, obj));
+    fn defer_eval_drop(&mut self, obj: Box<dyn std::any::Any + Send>) {
+        self.eval_retire_queue.push((self.eval_seq, obj));
     }
 
-    fn blit_and_present(&mut self, host: &Host, which: FrameSlot) {
-        let Some(surfs) = self.surfaces.clone() else {
-            return;
+    fn execute_present(
+        &mut self,
+        gpu: &Host,
+        wait_eval_fv: u64,
+        emit: impl FnOnce(&d3d12::ID3D12GraphicsCommandList),
+    ) -> Option<u64> {
+        // SAFETY: live present fence.
+        let completed = unsafe { self.present_fence.GetCompletedValue() };
+        self.present_retire_queue.retain(|(fv, _)| *fv > completed);
+
+        let slot_idx = Self::acquire_cmd_slot(gpu, &mut self.present_cmd_pool, completed)?;
+        let slot = &mut self.present_cmd_pool[slot_idx];
+        let next_fv = self.present_seq + 1;
+        // SAFETY: allocator & list are idle (`fence_val <= completed`), reset, recorded, closed,
+        // and submitted on the dedicated high-priority `present_queue`.
+        let submit_res = unsafe {
+            (|| -> windows::core::Result<()> {
+                slot.alloc.Reset()?;
+                slot.list.Reset(&slot.alloc, None)?;
+                emit(&slot.list);
+                slot.list.Close()?;
+                gpu.run_present_list(
+                    &slot.list,
+                    Some((&self.eval_fence, wait_eval_fv)),
+                    &self.present_fence,
+                    next_fv,
+                )
+            })()
         };
+        match submit_res {
+            Ok(()) => {
+                self.present_seq = next_fv;
+                slot.fence_val = next_fv;
+                Some(next_fv)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "pegasus FG: present command list execution failed");
+                None
+            }
+        }
+    }
+
+    fn defer_present_drop(&mut self, obj: Box<dyn std::any::Any + Send>) {
+        self.present_retire_queue.push((self.present_seq, obj));
+    }
+
+    /// Blits one FG frame slot (`Synth(i)` or `Native`) + UI/overlay planes onto the current
+    /// swap-chain back buffer on `Host::present_queue`. Returns the `present_fence` value if
+    /// submitted; the caller MUST release `SESSION_LOCK` before calling `present_swap_chain`.
+    fn blit_slot_on_present_queue(
+        &mut self,
+        host: &Host,
+        pkt: &FramePacket,
+        which: FrameSlot,
+    ) -> Option<u64> {
+        let surfs = &pkt.surfs;
         let src_tex = match which {
             FrameSlot::Native => &surfs.native_copy,
-            FrameSlot::Synth(i) => &surfs.synth_frames[i],
+            FrameSlot::Synth(i) => surfs.synth_frames.get(i)?,
         };
-        // SAFETY: live swap chain back buffer lookup.
+        // SAFETY: live swap chain back buffer lookup (exclusive owner while `pacer_active == true`).
         let back_res = unsafe {
-            let idx = self.swap.GetCurrentBackBufferIndex();
-            self.swap.GetBuffer::<d3d12::ID3D12Resource>(idx)
+            let idx = pkt.swap.GetCurrentBackBufferIndex();
+            pkt.swap.GetBuffer::<d3d12::ID3D12Resource>(idx)
         };
-        let Ok(back) = back_res else { return };
-        let (win_dims, win_fmt) = self.win_spec;
+        let Ok(back) = back_res else { return None };
+        let (win_dims, win_fmt) = pkt.win_spec;
 
         let dims_match = [surfs.color_sig.0, surfs.color_sig.1] == win_dims;
         let exposure_off = !crate::planes::exposure_active();
@@ -1560,7 +1827,7 @@ impl PacerSession {
         let direct_copy = dims_match && exposure_off && copy_permitted && full_viewport;
 
         let mut overlay_hold = None;
-        let ok = self.execute(host, |cmd, _| {
+        let pfv = self.execute_present(host, pkt.eval_fence, |cmd| {
             let mut cur_state = d3d12::D3D12_RESOURCE_STATE_PRESENT;
             let switch_back = |st: &mut d3d12::D3D12_RESOURCE_STATES,
                                next: d3d12::D3D12_RESOURCE_STATES| {
@@ -1570,15 +1837,31 @@ impl PacerSession {
                     *st = next;
                 }
             };
-            // SAFETY: open command list, live back buffer and FG surface textures in idle states.
+            // SAFETY: open command list, live back buffer and FG surface textures resting in
+            // `COMMON` (`STATE_PICTURE_IDLE` / `STATE_OVERLAY_IDLE`) for clean cross-queue handoff.
             unsafe {
                 if direct_copy {
+                    cmd.ResourceBarrier(&[host::transition(
+                        src_tex,
+                        STATE_PICTURE_IDLE,
+                        d3d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
                     switch_back(&mut cur_state, d3d12::D3D12_RESOURCE_STATE_COPY_DEST);
                     cmd.CopyResource(&back, src_tex);
+                    cmd.ResourceBarrier(&[host::transition(
+                        src_tex,
+                        d3d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        STATE_PICTURE_IDLE,
+                    )]);
                 }
                 if !direct_copy || !surfs.overlay_planes.is_empty() {
                     switch_back(&mut cur_state, d3d12::D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !direct_copy {
+                        cmd.ResourceBarrier(&[host::transition(
+                            src_tex,
+                            STATE_PICTURE_IDLE,
+                            d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        )]);
                         crate::planes::record(
                             host,
                             cmd,
@@ -1589,11 +1872,26 @@ impl PacerSession {
                             dxgi::DXGI_FORMAT(surfs.color_sig.2),
                             false,
                         );
+                        cmd.ResourceBarrier(&[host::transition(
+                            src_tex,
+                            d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            STATE_PICTURE_IDLE,
+                        )]);
                     }
                     for (ov_tex, ov_fmt) in &surfs.overlay_planes {
+                        cmd.ResourceBarrier(&[host::transition(
+                            ov_tex,
+                            STATE_OVERLAY_IDLE,
+                            d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        )]);
                         crate::planes::record(
                             host, cmd, &back, win_dims, win_fmt, ov_tex, *ov_fmt, true,
                         );
+                        cmd.ResourceBarrier(&[host::transition(
+                            ov_tex,
+                            d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            STATE_OVERLAY_IDLE,
+                        )]);
                     }
                 }
                 crate::overlay::note_output_size(win_dims[0], win_dims[1]);
@@ -1608,47 +1906,25 @@ impl PacerSession {
         });
 
         if let Some(hold) = overlay_hold {
-            self.defer_drop(Box::new(hold));
+            self.defer_present_drop(Box::new(hold));
         }
-        if ok {
-            self.present_swap_chain();
-        }
-    }
-
-    fn present_swap_chain(&self) {
-        let _zone = pegasus_tracy::zone!("pegasus FG swap Present");
-        // SAFETY: live swap chain with completed back-buffer blit queued ahead.
-        let hr = unsafe { self.swap.Present(0, host::present_flags()) };
-        host::note_present_result(hr);
-        STAT_PRESENTS.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn flush_remaining(&mut self, host: &Host) {
-        self.gen_anchor = None;
-        let leftover = std::mem::take(&mut self.pending_presents);
-        for (_, slot) in leftover {
-            match slot {
-                FrameSlot::Synth(_) => {
-                    STAT_DROPPED_GEN.fetch_add(1, Ordering::Relaxed);
-                }
-                FrameSlot::Native => {
-                    STAT_LATE_KEPT.fetch_add(1, Ordering::Relaxed);
-                    self.blit_and_present(host, FrameSlot::Native);
-                }
-            }
-        }
+        pfv
     }
 
     fn drain_gpu(&self) {
-        let limit = Instant::now() + Duration::from_millis(2_000);
-        // SAFETY: live fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.fence_seq && Instant::now() < limit {
-            std::thread::sleep(Duration::from_nanos(200_000));
+        let limit = Instant::now() + Duration::from_millis(u64::from(FG_FENCE_WAIT_MS));
+        // SAFETY: live eval and present fences.
+        while (unsafe { self.eval_fence.GetCompletedValue() } < self.eval_seq
+            || unsafe { self.present_fence.GetCompletedValue() } < self.present_seq)
+            && Instant::now() < limit
+        {
+            std::thread::sleep(Duration::from_micros(200));
         }
     }
 
-    fn ensure_surfaces(
+    fn ensure_surfaces_in_slot(
         &mut self,
+        slot_idx: usize,
         dims: [u32; 2],
         fmt: dxgi::DXGI_FORMAT,
         gen_cnt: usize,
@@ -1656,7 +1932,7 @@ impl PacerSession {
     ) -> Option<Arc<OutputSurfaces>> {
         let color_sig = (dims[0], dims[1], fmt.0);
         // Steady-state fast path: validate overlay signatures without allocating Vecs.
-        if let Some(existing) = self.surfaces.as_ref().filter(|s| {
+        if let Some(existing) = self.surface_slots[slot_idx].surfaces.as_ref().filter(|s| {
             s.color_sig == color_sig
                 && s.synth_frames.len() == gen_cnt
                 && s.overlay_sigs.len() == overlays.len()
@@ -1687,7 +1963,7 @@ impl PacerSession {
             ..Default::default()
         };
         let native_copy = fg_texture(&tex_desc, STATE_PICTURE_IDLE)?;
-        let mut synth_frames = Vec::with_capacity(gen_cnt as usize);
+        let mut synth_frames = Vec::with_capacity(gen_cnt);
         for _ in 0..gen_cnt {
             synth_frames.push(fg_texture(&tex_desc, STATE_PICTURE_IDLE)?);
         }
@@ -1706,11 +1982,23 @@ impl PacerSession {
             color_sig,
             overlay_sigs: ov_sigs,
         });
-        if let Some(old) = self.surfaces.replace(Arc::clone(&fresh)) {
-            self.defer_drop(Box::new(old));
+        if let Some(old) = self.surface_slots[slot_idx]
+            .surfaces
+            .replace(Arc::clone(&fresh))
+        {
+            self.defer_eval_drop(Box::new(Arc::clone(&old)));
+            self.defer_present_drop(Box::new(old));
         }
         Some(fresh)
     }
+}
+
+fn present_swap_chain(swap: &win_dxgi::IDXGISwapChain3) {
+    let _zone = pegasus_tracy::zone!("pegasus FG swap Present");
+    // SAFETY: live swap chain with completed back-buffer blit queued ahead on `present_queue`.
+    let hr = unsafe { swap.Present(0, host::present_flags()) };
+    host::note_present_result(hr);
+    STAT_PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
 fn build_fg_feature(cmd: &d3d12::ID3D12GraphicsCommandList, key: FeatureKey) -> Option<FgFeature> {
@@ -2051,30 +2339,30 @@ fn clear_cached_inputs() {
     *lock_unpoison(&INPUT_CACHE) = None;
 }
 
-fn reconcile_session(
-    session_opt: &mut Option<PacerSession>,
+fn reconcile_session<'a>(
+    mut guard: sync::MutexGuard<'a, Option<PacerSession>>,
     gpu_host: &Host,
     sc: &win_dxgi::IDXGISwapChain3,
     win_spec: ([u32; 2], dxgi::DXGI_FORMAT),
     (provider_kind, target_n): (FgProvider, u32),
-) -> u32 {
+) -> (sync::MutexGuard<'a, Option<PacerSession>>, u32) {
     let cur_n = extra_frames();
     if target_n == cur_n && (target_n == 0 || active_provider() == Some(provider_kind)) {
-        return cur_n;
+        return (guard, cur_n);
     }
     if target_n == 0 {
-        if let Some(mut sess) = session_opt.take() {
-            sess.flush_remaining(gpu_host);
+        guard = drain_pacer_under_lock(guard);
+        if let Some(sess) = guard.take() {
             sess.drain_gpu();
         }
         clear_cached_inputs();
         LIVE_COUNT.store(0, Ordering::Relaxed);
         LIVE_GEN.store(0, Ordering::Relaxed);
         tracing::info!("pegasus FG turned off");
-        return 0;
+        return (guard, 0);
     }
 
-    match session_opt {
+    match guard.as_mut() {
         Some(sess) => {
             sess.need_reset = true;
             sess.prev_cam = None;
@@ -2084,9 +2372,9 @@ fn reconcile_session(
             clear_cached_inputs();
             let Some(sess) = PacerSession::init(gpu_host, sc, win_spec) else {
                 disable_provider(provider_kind, String::from("fence creation failed"));
-                return 0;
+                return (guard, 0);
             };
-            *session_opt = Some(sess);
+            *guard = Some(sess);
             static SPAWN_PACER: Once = Once::new();
             SPAWN_PACER.call_once(|| {
                 let _ = std::thread::Builder::new()
@@ -2104,7 +2392,28 @@ fn reconcile_session(
         rate_x = target_n + 1,
         "pegasus FG active"
     );
-    target_n
+    (guard, target_n)
+}
+
+fn finish_bypass(
+    mut guard: sync::MutexGuard<'_, Option<PacerSession>>,
+    stat: &atomic::AtomicU64,
+) -> bool {
+    stat.fetch_add(1, Ordering::Relaxed);
+    let had_active_pacer = guard
+        .as_ref()
+        .is_some_and(|s| s.pacer_active || !s.pending_frames.is_empty());
+    if had_active_pacer {
+        guard = drain_pacer_under_lock(guard);
+    }
+    if let Some(sess) = guard.as_mut() {
+        if had_active_pacer {
+            sess.drain_gpu();
+        }
+        sess.need_reset = true;
+        sess.prev_cam = None;
+    }
+    false
 }
 
 /// Handles a title Present call under Frame Generation.
@@ -2130,10 +2439,10 @@ pub(crate) fn present(
         return false;
     }
 
-    let mut guard = lock_unpoison(&SESSION_LOCK);
+    let guard = lock_unpoison(&SESSION_LOCK);
     let _zone = pegasus_tracy::zone!("pegasus FG present");
-    let gen_cnt = reconcile_session(
-        &mut guard,
+    let (mut guard, gen_cnt) = reconcile_session(
+        guard,
         gpu_host,
         sc,
         (win_dims, swap_fmt),
@@ -2143,44 +2452,44 @@ pub(crate) fn present(
     if gen_cnt == 0 {
         return false;
     }
-    let Some(sess) = guard.as_mut() else {
+    if guard.is_none() {
         return false;
-    };
-
-    if sess.swap != *sc {
-        sess.swap = sc.clone();
     }
-    sess.flush_remaining(gpu_host);
-    sess.win_spec = (win_dims, swap_fmt);
-    STAT_NATIVE_FRAMES.fetch_add(1, Ordering::Relaxed);
 
     let now = Instant::now();
-    if let Some(prev_t) = sess.prev_present_at.replace(now) {
-        sess.last_raw_step = now.duration_since(prev_t);
-        sess.smoothed_interval = smooth_frame_interval(sess.smoothed_interval, sess.last_raw_step);
+    {
+        let sess = guard.as_mut().unwrap();
+        if sess.swap != *sc {
+            sess.swap = sc.clone();
+        }
+        sess.win_spec = (win_dims, swap_fmt);
+        STAT_NATIVE_FRAMES.fetch_add(1, Ordering::Relaxed);
+        if let Some(prev_t) = sess.prev_present_at.replace(now) {
+            sess.last_raw_step = now.duration_since(prev_t);
+            sess.smoothed_interval =
+                smooth_frame_interval(sess.smoothed_interval, sess.last_raw_step);
+        }
     }
 
     let inputs_opt = lock_unpoison(&READY_INPUTS).take().filter(|i| !i.xess);
     let has_inputs = inputs_opt.is_some();
-    let bypass = |s: &mut PacerSession, stat: &atomic::AtomicU64| {
-        stat.fetch_add(1, Ordering::Relaxed);
-        s.need_reset = true;
-        s.prev_cam = None;
-        false
-    };
 
-    if force_plain || movie_gate_active() {
+    if force_plain || movie_gate_active_for_frame(has_inputs) {
         let reason = if force_plain {
             BypassReason::ForcePlain
         } else {
             BypassReason::MovieGate
         };
-        sess.record_bypass_streak(has_inputs, reason, provider_kind, gen_cnt);
-        return bypass(sess, &STAT_BYPASSED);
+        if let Some(sess) = guard.as_mut() {
+            sess.record_bypass_streak(has_inputs, reason, provider_kind, gen_cnt);
+        }
+        return finish_bypass(guard, &STAT_BYPASSED);
     }
     let Some(inputs) = inputs_opt else {
-        sess.bypass_streak.note_non_3d();
-        return bypass(sess, &STAT_NO_INPUT);
+        if let Some(sess) = guard.as_mut() {
+            sess.bypass_streak.note_non_3d();
+        }
+        return finish_bypass(guard, &STAT_NO_INPUT);
     };
     let Some(cam) = inputs
         .cam_snapshot
@@ -2191,8 +2500,10 @@ pub(crate) fn present(
         if !WARNED_CAM.swap(true, Ordering::Relaxed) {
             tracing::warn!(camera = ?inputs.cam_snapshot, planes = ?inputs.clip_planes, fov = inputs.fov_rad, "pegasus FG: camera mismatch");
         }
-        sess.record_bypass_streak(true, BypassReason::NoCam, provider_kind, gen_cnt);
-        return bypass(sess, &STAT_NO_CAM);
+        if let Some(sess) = guard.as_mut() {
+            sess.record_bypass_streak(true, BypassReason::NoCam, provider_kind, gen_cnt);
+        }
+        return finish_bypass(guard, &STAT_NO_CAM);
     };
     static LOGGED_FIRST_INPUTS: atomic::AtomicBool = atomic::AtomicBool::new(false);
     if !LOGGED_FIRST_INPUTS.swap(true, Ordering::Relaxed) {
@@ -2234,17 +2545,54 @@ pub(crate) fn present(
             0
         },
     };
-    if sess.rejected_key == Some(feat_key) {
-        sess.record_bypass_streak(true, BypassReason::EvalFail, provider_kind, gen_cnt);
-        return bypass(sess, fail_counter);
+    if guard
+        .as_ref()
+        .is_some_and(|s| s.rejected_key == Some(feat_key))
+    {
+        if let Some(sess) = guard.as_mut() {
+            sess.record_bypass_streak(true, BypassReason::EvalFail, provider_kind, gen_cnt);
+        }
+        return finish_bypass(guard, fail_counter);
     }
 
-    let Some(surfs) = sess.ensure_surfaces(color_dims, swap_fmt, gen_cnt as usize, overlays) else {
+    // Acquire a ping-pong surface slot not currently queued on `pegasus-frame-pacer`.
+    // Releases `SESSION_LOCK` cleanly if all slots are momentarily active (e.g., 1-slot override).
+    let slot_deadline = Instant::now() + Duration::from_millis(u64::from(FG_FENCE_WAIT_MS));
+    let slot_idx = loop {
+        let Some(sess) = guard.as_ref() else {
+            return false;
+        };
+        let n_slots = sess.surface_slots.len();
+        let free = (0..n_slots).find_map(|off| {
+            let idx = (sess.next_surface_slot + off) % n_slots;
+            (!sess.surface_slots[idx].in_pacer_queue).then_some(idx)
+        });
+        if let Some(idx) = free {
+            break idx;
+        }
+        if Instant::now() >= slot_deadline {
+            break sess.next_surface_slot % n_slots;
+        }
+        guard = PACER_IDLE
+            .wait_timeout(guard, Duration::from_millis(5))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    };
+
+    let Some(sess) = guard.as_mut() else {
+        return false;
+    };
+    let slot_busy_pv = sess.surface_slots[slot_idx].last_present_fence;
+    let _ = gpu_host.wait_main_on_fence(&sess.present_fence, slot_busy_pv);
+
+    let Some(surfs) =
+        sess.ensure_surfaces_in_slot(slot_idx, color_dims, swap_fmt, gen_cnt as usize, overlays)
+    else {
         disable_provider(
             provider_kind,
             String::from("output surface allocation failed"),
         );
-        return bypass(sess, fail_counter);
+        return finish_bypass(guard, fail_counter);
     };
 
     let reset_hist = sess.need_reset || inputs.reset_hist || sess.prev_cam.is_none();
@@ -2261,7 +2609,7 @@ pub(crate) fn present(
         None
     };
 
-    let submitted_ok = sess.execute(gpu_host, |cmd, cmd_v7| {
+    let eval_fv_opt = sess.execute_eval(gpu_host, |cmd, cmd_v7| {
         if active_feat.is_none() {
             newly_built = Some(build_fg_feature(cmd, feat_key).map(Arc::new));
             active_feat = newly_built.clone().flatten();
@@ -2400,7 +2748,7 @@ pub(crate) fn present(
         }
     });
 
-    sess.defer_drop(Box::new((
+    sess.defer_eval_drop(Box::new((
         Arc::clone(&surfs),
         Arc::clone(&inputs.surfaces),
         active_feat.clone(),
@@ -2410,23 +2758,27 @@ pub(crate) fn present(
     match newly_built {
         Some(Some(feat)) => {
             if let Some(old) = sess.active_feat.replace(feat) {
-                sess.defer_drop(Box::new(old));
+                sess.defer_eval_drop(Box::new(old));
             }
         }
         Some(None) => sess.rejected_key = Some(feat_key),
         None => {}
     }
 
-    if !submitted_ok {
+    let Some(eval_fv) = eval_fv_opt else {
         disable_provider(
             provider_kind,
             String::from("command list submission failed"),
         );
         sess.record_bypass_streak(true, BypassReason::EvalFail, provider_kind, gen_cnt);
-        return bypass(sess, fail_counter);
-    }
+        return finish_bypass(guard, fail_counter);
+    };
 
-    if active_feat.is_none() || eval_err.is_some() {
+    // SAFETY: live eval fence.
+    let eval_completed = unsafe { sess.eval_fence.GetCompletedValue() };
+    sess.eval_pacer.record_submitted(eval_fv, eval_completed);
+
+    let packet_gen_cnt = if active_feat.is_none() || eval_err.is_some() {
         fail_counter.fetch_add(1, Ordering::Relaxed);
         sess.record_bypass_streak(true, BypassReason::EvalFail, provider_kind, gen_cnt);
         if let Some(err_str) = eval_err {
@@ -2447,51 +2799,81 @@ pub(crate) fn present(
         }
         sess.need_reset = true;
         sess.prev_cam = None;
-        sess.blit_and_present(gpu_host, FrameSlot::Native);
-        return true;
-    }
+        0
+    } else {
+        sess.consecutive_fails = 0;
+        sess.bypass_streak.note_generated();
+        sess.need_reset = false;
+        sess.prev_cam = Some(cam);
+        STAT_RESETS.fetch_add(u64::from(reset_hist), Ordering::Relaxed);
+        STAT_GEN[provider_kind.slot()].fetch_add(u64::from(gen_cnt), Ordering::Relaxed);
+        gen_cnt
+    };
 
-    sess.consecutive_fails = 0;
-    sess.bypass_streak.note_generated();
-    sess.need_reset = false;
-    sess.prev_cam = Some(cam);
-    STAT_RESETS.fetch_add(u64::from(reset_hist), Ordering::Relaxed);
-    STAT_GEN[provider_kind.slot()].fetch_add(u64::from(gen_cnt), Ordering::Relaxed);
-
-    sess.blit_and_present(gpu_host, FrameSlot::Synth(0));
-    sess.gen_anchor = pace_from_made_enabled().then_some((sess.fence_seq, now));
-    let sub_step = sess.smoothed_interval / (gen_cnt + 1);
-    for k in 1..gen_cnt {
-        sess.pending_presents
-            .push_back((now + sub_step * k, FrameSlot::Synth(k as usize)));
+    sess.surface_slots[slot_idx].in_pacer_queue = true;
+    sess.next_surface_slot = (slot_idx + 1) % sess.surface_slots.len();
+    sess.pending_frames.push_back(FramePacket {
+        surfs,
+        slot_idx,
+        eval_fence: eval_fv,
+        gen_cnt: packet_gen_cnt,
+        interval: sess.smoothed_interval,
+        win_spec: sess.win_spec,
+        swap: sess.swap.clone(),
+    });
+    if sess.pending_frames.len() == 1 {
+        NEXT_EVAL_READY_TARGET.store(eval_fv, Ordering::Release);
     }
-    sess.pending_presents
-        .push_back((now + sub_step * gen_cnt, FrameSlot::Native));
     drop(guard);
     PACER_WAKE.notify_one();
     true
 }
 
-/// Flushes pending synthetic presents and drains the FG fence before a swap-chain resize.
+/// Flushes pending synthetic presents and drains both FG fences before a swap-chain resize.
+/// Resets `present_cmd_pool` allocators so zero swap-chain back-buffer COM references linger
+/// during `IDXGISwapChain::ResizeBuffers`.
 pub(crate) fn release_before_resize() {
-    // drain pacer before swap-chain resize
     crate::reflex::set_fg_active(false);
     let mut guard = lock_unpoison(&SESSION_LOCK);
+    guard = drain_pacer_under_lock(guard);
     let Some(sess) = guard.as_mut() else { return };
-    STAT_DROPPED_GEN.fetch_add(sess.pending_presents.len() as u64, Ordering::Relaxed);
-    sess.pending_presents.clear();
-    sess.gen_anchor = None;
     sess.need_reset = true;
     sess.prev_cam = None;
     sess.drain_gpu();
+    for slot in &mut sess.present_cmd_pool {
+        // SAFETY: `drain_gpu()` waited for all work on `present_fence`.
+        let _ = unsafe { slot.alloc.Reset() };
+        slot.fence_val = 0;
+    }
+    sess.eval_retire_queue.clear();
+    sess.present_retire_queue.clear();
 }
 
-fn pace_from_made_enabled() -> bool {
-    static PACE_FROM_MADE: OnceLock<bool> = OnceLock::new();
-    let enabled = PACE_FROM_MADE.get_or_init(|| {
-        pegasus_core::env::var("PEGASUS_FG_PACE_MADE").map_or(true, |v| v.trim() != "0")
-    });
-    *enabled
+/// Completely tears down any active [`PacerSession`] before destroying and recreating the
+/// host swap chain on the same `HWND` (e.g. live Frame Generation ON <-> OFF toggle or
+/// oversize tearing transition). Ensures `PacerSession.swap` (`IDXGISwapChain3`), all
+/// `present_cmd_pool` allocators, and any FG SDK feature references are 100% released
+/// before `IDXGIFactory2::CreateSwapChainForHwnd` runs.
+pub(crate) fn release_for_swap_chain_recreate() {
+    crate::reflex::set_fg_active(false);
+    let mut guard = lock_unpoison(&SESSION_LOCK);
+    guard = drain_pacer_under_lock(guard);
+    if let Some(mut sess) = guard.take() {
+        sess.drain_gpu();
+        for slot in &mut sess.present_cmd_pool {
+            // SAFETY: `drain_gpu()` completed all work on `present_fence`.
+            let _ = unsafe { slot.alloc.Reset() };
+            slot.fence_val = 0;
+        }
+        for slot in &mut sess.eval_cmd_pool {
+            // SAFETY: `drain_gpu()` completed all work on `eval_fence`.
+            let _ = unsafe { slot.alloc.Reset() };
+            slot.fence_val = 0;
+        }
+        sess.eval_retire_queue.clear();
+        sess.present_retire_queue.clear();
+        drop(sess);
+    }
 }
 
 fn clamp_frame_step(raw: Duration) -> Duration {
@@ -2509,117 +2891,210 @@ fn smooth_frame_interval(prev: Duration, raw: Duration) -> Duration {
     Duration::from_nanos(blended_ns.min(u128::from(u64::MAX)) as u64)
 }
 
-/// Minimum tail headroom left between the final paced `FrameSlot::Native` present and the
-/// expected arrival of the next native frame (`1/6` of native period, clamped to `2..6 ms`).
+/// Builds the exact post-GPU-completion presentation schedule for one evaluated frame packet.
 ///
-/// Guarantees `FrameSlot::Native` finishes presenting on `pegasus-frame-pacer` before the next
-/// native frame enters `dlssfg::present()`, eliminating `flush_remaining()` back-to-back
-/// `swap.Present(0, 0)` flip-queue stalls on non-tearing (`4K->1440p` / VSync) swapchains.
-fn tail_guard_for(interval: Duration) -> Duration {
-    (interval / 6).clamp(Duration::from_millis(2), Duration::from_millis(6))
-}
-
-fn anchor_wait_cap(interval: Duration, gen_cnt: u32) -> Duration {
-    let slot = interval / (gen_cnt.max(1) + 1);
-    let guard_margin = Duration::from_millis(1).min(slot / 4);
-    slot.saturating_sub(guard_margin)
-}
-
-/// Re-spaces every pending paced slot (`Synth(1..gen_cnt)` + `Native`) after `Synth(0)` finishes
-/// on GPU at `anchor = started_at + elapsed`, strictly inside `[anchor, started_at + interval - tail_guard]`.
-///
-/// Unlike raw `*due_at += elapsed` (which added GPU latency ON TOP of `started_at + sub_step * gen_cnt`,
-/// pushing `Native` to `started_at + interval - 1 ms` and colliding with the next frame), this keeps
-/// remaining slots evenly spaced while ALWAYS preserving `tail_guard` before the next frame arrival.
-fn reschedule_anchored_presents(
-    started_at: Instant,
-    elapsed: Duration,
-    smoothed_interval: Duration,
-    pending: &mut VecDeque<(Instant, FrameSlot)>,
-) {
-    let remaining = pending.len() as u32;
-    if remaining == 0 {
-        return;
+/// Once `eval_fence` completes at `ready_at`, every output (`Synth(0..gen_cnt)` and `Native`)
+/// is already materialized in VRAM. Presenting `Synth(0)` immediately at `ready_at` and spacing
+/// each subsequent slot by `interval / (gen_cnt + 1)` aligns displayed frame intervals uniformly
+/// (`Synth(0) @ 0`, `Native @ T/2`, next `Synth(0) @ T` for 2x; `0, T/3, 2T/3` for 3x;
+/// `0, T/4, 2T/4, 3T/4` for 4x; `0..5T/6` for 6x) with a full slot of headroom before `N+1`.
+fn schedule_post_gpu_presents(
+    ready_at: Instant,
+    interval: Duration,
+    gen_cnt: u32,
+) -> Vec<(Instant, FrameSlot)> {
+    let clamped = clamp_frame_step(interval);
+    if gen_cnt == 0 {
+        return vec![(ready_at, FrameSlot::Native)];
     }
-    let anchor = started_at + elapsed;
-    let guard = tail_guard_for(smoothed_interval);
-    let max_last_due = started_at + smoothed_interval.saturating_sub(guard);
-    let ideal_step = smoothed_interval / (remaining + 1);
-    let step = match max_last_due.checked_duration_since(anchor) {
-        Some(avail) => (avail / remaining).min(ideal_step),
-        None => Duration::ZERO,
-    };
-    for (idx, (due_at, _)) in pending.iter_mut().enumerate() {
-        *due_at = anchor + step * (idx as u32 + 1);
+    let count = gen_cnt.min(MAX_GENERATED_FRAMES);
+    let step = clamped / (count + 1);
+    let mut out = Vec::with_capacity(count as usize + 1);
+    for k in 0..count {
+        out.push((ready_at + step * k, FrameSlot::Synth(k as usize)));
+    }
+    out.push((ready_at + step * count, FrameSlot::Native));
+    out
+}
+
+struct OwnedEvent(HANDLE);
+
+impl OwnedEvent {
+    fn create() -> Option<Self> {
+        // SAFETY: creates an unnamed auto-reset Win32 event owned by the pacer thread.
+        unsafe { CreateEventW(None, false, false, None) }
+            .ok()
+            .map(Self)
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        // SAFETY: owned Win32 event handle.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 
 fn pacer_thread_main() {
     host::mark_frame_thread();
+    // Elevate above NORMAL (0) title/streaming workers and ABOVE_NORMAL (+1) `pegasus-submit`
+    // so paced FG flips hit their target timestamps cleanly on saturated CPUs.
+    // SAFETY: current thread handle is always valid for `SetThreadPriority`.
+    let prio_ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) }.is_ok();
+    tracing::info!(
+        elevated = prio_ok,
+        "pegasus FG: async present-queue pacer thread active (THREAD_PRIORITY_HIGHEST)"
+    );
     let Some(gpu_host) = host::host() else { return };
-    let mut guard = lock_unpoison(&SESSION_LOCK);
+    let eval_event = OwnedEvent::create();
+    let eval_handle = eval_event.as_ref().map(OwnedEvent::handle);
+
+    let mut prev_ready_at: Option<Instant> = None;
+    let mut gpu_interval = Duration::from_micros(33_333);
+
     loop {
-        if let Some(sess) = guard.as_mut()
-            && let Some((fence_target, started_at)) = sess.gen_anchor
+        let (pkt, eval_fence) = {
+            let mut guard = lock_unpoison(&SESSION_LOCK);
+            loop {
+                let popped = guard.as_mut().and_then(|sess| {
+                    if sess.draining {
+                        return None;
+                    }
+                    let pkt = sess.pending_frames.pop_front()?;
+                    sess.pacer_active = true;
+                    let next_target = sess.pending_frames.front().map_or(0, |p| p.eval_fence);
+                    NEXT_EVAL_READY_TARGET.store(next_target, Ordering::Release);
+                    Some((pkt, sess.eval_fence.clone()))
+                });
+                if let Some(item) = popped {
+                    break item;
+                }
+                guard = PACER_WAKE.wait(guard).unwrap_or_else(|p| p.into_inner());
+            }
+        };
+
+        // Wait outside `SESSION_LOCK` for GPU `Render + Copy + DLSS-G/FSR-FG` completion.
         {
-            // SAFETY: live fence.
-            let gpu_done = unsafe { sess.fence.GetCompletedValue() } >= fence_target;
-            let elapsed = started_at.elapsed();
-            let queued = sess.pending_presents.len() as u32;
-            let count = queued.max(extra_frames()).max(1);
-            let max_shift = anchor_wait_cap(sess.smoothed_interval, count);
-            if gpu_done || elapsed >= max_shift {
-                sess.gen_anchor = None;
-                let delta = elapsed.min(max_shift);
-                reschedule_anchored_presents(
-                    started_at,
-                    delta,
-                    sess.smoothed_interval,
-                    &mut sess.pending_presents,
-                );
+            let _zone = pegasus_tracy::zone!("pegasus FG pacer wait eval");
+            wait_fence_event(&eval_fence, pkt.eval_fence, eval_handle);
+        }
+
+        let mut last_pfv = 0u64;
+        if DRAINING_FLAG.load(Ordering::Acquire) {
+            STAT_DROPPED_GEN.fetch_add(u64::from(pkt.gen_cnt), Ordering::Relaxed);
+            prev_ready_at = None;
+        } else {
+            let ready_at = Instant::now();
+            if let Some(prev) = prev_ready_at.replace(ready_at) {
+                let raw_gpu_dt = ready_at.duration_since(prev);
+                if raw_gpu_dt <= Duration::from_millis(200) {
+                    gpu_interval = smooth_frame_interval(gpu_interval, raw_gpu_dt);
+                } else {
+                    gpu_interval = pkt.interval;
+                }
             } else {
-                let (next_guard, _) = PACER_WAKE
-                    .wait_timeout(guard, Duration::from_micros(500))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard = next_guard;
-                continue;
+                gpu_interval = pkt.interval;
+            }
+
+            let schedule = schedule_post_gpu_presents(ready_at, gpu_interval, pkt.gen_cnt);
+            let total_slots = schedule.len();
+            for (idx, (due_at, slot)) in schedule.into_iter().enumerate() {
+                if DRAINING_FLAG.load(Ordering::Acquire) {
+                    let rem_synth = total_slots.saturating_sub(idx + 1) as u64;
+                    STAT_DROPPED_GEN.fetch_add(rem_synth, Ordering::Relaxed);
+                    prev_ready_at = None;
+                    break;
+                }
+
+                let mut next_ready_early = false;
+                while Instant::now() < due_at {
+                    if DRAINING_FLAG.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let next_fv = NEXT_EVAL_READY_TARGET.load(Ordering::Acquire);
+                    // SAFETY: live eval fence.
+                    if next_fv != 0 && unsafe { eval_fence.GetCompletedValue() } >= next_fv {
+                        next_ready_early = true;
+                        break;
+                    }
+                    let rem = due_at.saturating_duration_since(Instant::now());
+                    const PRECISE_TAIL: Duration = Duration::from_micros(1_500);
+                    if rem <= PRECISE_TAIL {
+                        crate::frame::sleep_until_precise(due_at);
+                        break;
+                    }
+                    std::thread::sleep((rem - PRECISE_TAIL).min(Duration::from_millis(1)));
+                }
+
+                if DRAINING_FLAG.load(Ordering::Acquire) {
+                    let rem_synth = total_slots.saturating_sub(idx + 1) as u64;
+                    STAT_DROPPED_GEN.fetch_add(rem_synth, Ordering::Relaxed);
+                    prev_ready_at = None;
+                    break;
+                }
+
+                if next_ready_early {
+                    match slot {
+                        FrameSlot::Synth(_) => {
+                            STAT_DROPPED_GEN.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        FrameSlot::Native => {
+                            STAT_LATE_KEPT.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+
+                let pfv = {
+                    let _zone = pegasus_tracy::zone!("pegasus FG blit present_queue");
+                    let mut guard = lock_unpoison(&SESSION_LOCK);
+                    guard.as_mut().and_then(|sess| {
+                        let fv = sess.blit_slot_on_present_queue(gpu_host, &pkt, slot)?;
+                        if let Some(s) = sess.surface_slots.get_mut(pkt.slot_idx) {
+                            s.last_present_fence = fv;
+                        }
+                        Some(fv)
+                    })
+                };
+                if let Some(fv) = pfv {
+                    last_pfv = fv;
+                    // Call `swap.Present()` OUTSIDE `SESSION_LOCK` so DWM/DXGI scanout latency
+                    // can NEVER block `rage-render-main` from submitting Frame `N+1`!
+                    present_swap_chain(&pkt.swap);
+                }
             }
         }
 
-        let next_due = guard
-            .as_ref()
-            .and_then(|s| s.pending_presents.front().map(|&(t, _)| t));
-        guard = match next_due {
-            None => PACER_WAKE.wait(guard).unwrap_or_else(|p| p.into_inner()),
-            Some(due_at) => {
-                let now = Instant::now();
-                if due_at > now {
-                    let rem = due_at - now;
-                    const PRECISE_TAIL: Duration = Duration::from_micros(2_000);
-                    if rem > PRECISE_TAIL {
-                        PACER_WAKE
-                            .wait_timeout(guard, rem - PRECISE_TAIL)
-                            .unwrap_or_else(|p| p.into_inner())
-                            .0
-                    } else {
-                        // Release `SESSION_LOCK` during the <=2 ms precision tail so a new
-                        // native frame never stalls on the pacer, then re-verify `front()`
-                        // under the lock before presenting.
-                        drop(guard);
-                        crate::frame::sleep_until_precise(due_at);
-                        lock_unpoison(&SESSION_LOCK)
-                    }
-                } else {
-                    if let Some(sess) = guard.as_mut()
-                        && let Some((_, slot)) = sess.pending_presents.pop_front()
-                    {
-                        let _zone = pegasus_tracy::zone!("pegasus FG paced present");
-                        sess.blit_and_present(gpu_host, slot);
-                    }
-                    guard
+        let FramePacket {
+            surfs,
+            slot_idx,
+            swap,
+            ..
+        } = pkt;
+        // Release the pacer thread's `IDXGISwapChain3` clone BEFORE clearing `pacer_active`
+        // and notifying `PACER_IDLE` so `release_for_swap_chain_recreate` never races with
+        // a still-live swap-chain reference on this stack frame.
+        drop(swap);
+        {
+            let mut guard = lock_unpoison(&SESSION_LOCK);
+            if let Some(sess) = guard.as_mut() {
+                if let Some(slot) = sess.surface_slots.get_mut(slot_idx) {
+                    slot.in_pacer_queue = false;
                 }
+                let retire_fv = last_pfv.max(sess.present_seq);
+                sess.present_retire_queue.push((retire_fv, Box::new(surfs)));
+                sess.pacer_active = false;
+                let next_target = sess.pending_frames.front().map_or(0, |p| p.eval_fence);
+                NEXT_EVAL_READY_TARGET.store(next_target, Ordering::Release);
             }
-        };
+        }
+        PACER_IDLE.notify_all();
     }
 }
 
@@ -2724,27 +3199,126 @@ pub(crate) fn report(frame_count: f64) {
     );
 }
 
-/// Legacy Bink2 movie gate: **opt-in** (`PEGASUS_MOVIE_GATE=1|on|true`), defaulting to
-/// `false`. Open-world GTA VI continuously plays in-world Bink2 TVs/billboards (~4/f),
-/// which previously latched `LAST_VIDEO_MS` and permanently suppressed Multi-FG to 1x.
-/// Genuine fullscreen pre-rendered FMVs do not run the 3D upscaler, so `READY_INPUTS`
-/// (`STAT_NO_INPUT`) natively suspends FG without false positives.
-fn movie_gate_enabled_from(raw: Option<&str>) -> bool {
-    raw.is_some_and(|val| {
+/// Active time window (ms) after a qualifying Bink2 plane write-back during
+/// which Multi-FG suspends to prevent 30 FPS pre-rendered FMV motion-vector
+/// smearing.
+const MOVIE_GATE_WINDOW_MS: u64 = 500;
+
+/// Policy for `PEGASUS_MOVIE_GATE` shared by DLSS-FG, FSR-FG, and XeSS-FG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MovieGateMode {
+    /// Disabled (`0`, `off`, `false`, `no`).
+    Off,
+    /// **Default** (`unset`, `""`, `1`, `on`, `true`, `surgical`, `fmv`, or
+    /// unrecognized value): Tray 14 deterministic 131-clip opaque fullscreen
+    /// 16:9 Bink2 FMV gate (`1920×1080`/`1088`, `2560×1440`, `3840×2160` without
+    /// alpha plane). Keeps Multi-FG active on all 384 in-world TVs, 9:16 social
+    /// reels, billboards, square VFX, and `BINKALPHA` HUD/transition wipes.
+    Surgical,
+    /// Legacy blanket gate (`legacy`, `all`, `blanket`): suppresses FG on any
+    /// Bink2 decode activity within [`MOVIE_GATE_WINDOW_MS`].
+    LegacyAll,
+}
+
+impl MovieGateMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Surgical => "surgical",
+            Self::LegacyAll => "legacy_all",
+        }
+    }
+
+    fn parse_env(raw: Option<&str>) -> (Self, bool) {
+        let Some(val) = raw else {
+            return (Self::Off, true);
+        };
         let t = val.trim();
-        t == "1" || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true")
+        if t.is_empty()
+            || t == "0"
+            || t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("false")
+            || t.eq_ignore_ascii_case("no")
+        {
+            (Self::Off, true)
+        } else if t == "1"
+            || t.eq_ignore_ascii_case("on")
+            || t.eq_ignore_ascii_case("true")
+            || t.eq_ignore_ascii_case("surgical")
+            || t.eq_ignore_ascii_case("fmv")
+        {
+            (Self::Surgical, true)
+        } else if t.eq_ignore_ascii_case("legacy")
+            || t.eq_ignore_ascii_case("all")
+            || t.eq_ignore_ascii_case("blanket")
+        {
+            (Self::LegacyAll, true)
+        } else {
+            (Self::Off, false)
+        }
+    }
+
+    #[cfg(test)]
+    fn from_env_value(raw: Option<&str>) -> Self {
+        Self::parse_env(raw).0
+    }
+}
+
+fn movie_gate_mode() -> MovieGateMode {
+    static GATE_MODE: OnceLock<MovieGateMode> = OnceLock::new();
+    *GATE_MODE.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_MOVIE_GATE").ok();
+        let (mode, recognized) = MovieGateMode::parse_env(raw.as_deref());
+        if !recognized && let Some(val) = raw.as_deref() {
+            tracing::warn!(
+                raw = val,
+                fallback = mode.label(),
+                "pegasus FG: unrecognized PEGASUS_MOVIE_GATE value, defaulting to off"
+            );
+        }
+        tracing::info!(
+            mode = mode.label(),
+            window_ms = MOVIE_GATE_WINDOW_MS,
+            "pegasus FG: Bink2 fullscreen movie gate"
+        );
+        mode
     })
 }
 
+const fn eval_movie_gate_with_inputs(
+    mode: MovieGateMode,
+    has_3d_inputs: bool,
+    surgical_active: bool,
+    legacy_active: bool,
+) -> bool {
+    match mode {
+        MovieGateMode::Off => false,
+        // Surgical FMV mode must never suppress FG when live 3D upscaler inputs
+        // are present (in-world Vice City billboards/TVs decode opaque 1080p Bink2
+        // during live gameplay, whereas true fullscreen FMV cutscenes produce no 3D inputs).
+        MovieGateMode::Surgical => !has_3d_inputs && surgical_active,
+        MovieGateMode::LegacyAll => legacy_active,
+    }
+}
+
 fn movie_gate_active() -> bool {
-    static GATE_ON: OnceLock<bool> = OnceLock::new();
-    let on = *GATE_ON.get_or_init(|| {
-        let raw = pegasus_core::env::var("PEGASUS_MOVIE_GATE").ok();
-        let enabled = movie_gate_enabled_from(raw.as_deref());
-        tracing::info!(enabled, "pegasus FG: Bink2 fullscreen movie gate (opt-in)");
-        enabled
-    });
-    on && crate::texevents::bink_written_within(500)
+    match movie_gate_mode() {
+        MovieGateMode::Off => false,
+        MovieGateMode::Surgical => {
+            crate::texevents::bink_fullscreen_fmv_within(MOVIE_GATE_WINDOW_MS)
+        }
+        MovieGateMode::LegacyAll => crate::texevents::bink_written_within(MOVIE_GATE_WINDOW_MS),
+    }
+}
+
+fn movie_gate_active_for_frame(has_3d_inputs: bool) -> bool {
+    let mode = movie_gate_mode();
+    let surgical_active = matches!(mode, MovieGateMode::Surgical)
+        && !has_3d_inputs
+        && crate::texevents::bink_fullscreen_fmv_within(MOVIE_GATE_WINDOW_MS);
+    let legacy_active = matches!(mode, MovieGateMode::LegacyAll)
+        && crate::texevents::bink_written_within(MOVIE_GATE_WINDOW_MS);
+    eval_movie_gate_with_inputs(mode, has_3d_inputs, surgical_active, legacy_active)
 }
 
 #[cfg(test)]
@@ -2767,20 +3341,121 @@ fn failed_fg_eval_includes_ngx_result_name() {
 
 #[cfg(test)]
 mod movie_gate_tests {
-    use super::{BypassReason, BypassStreakTracker, CONSECUTIVE_BYPASS_WARN_THRESHOLD};
+    use super::{
+        BypassReason, BypassStreakTracker, CONSECUTIVE_BYPASS_WARN_THRESHOLD, MovieGateMode,
+        eval_movie_gate_with_inputs,
+    };
 
     #[test]
-    fn movie_gate_defaults_off_and_supports_explicit_opt_in() {
-        // Default off so in-world Bink2 TVs/billboards never suppress 3D Multi-FG.
-        assert!(!super::movie_gate_enabled_from(None));
-        assert!(!super::movie_gate_enabled_from(Some("")));
-        assert!(!super::movie_gate_enabled_from(Some("0")));
-        assert!(!super::movie_gate_enabled_from(Some(" off ")));
-        assert!(!super::movie_gate_enabled_from(Some("FALSE")));
-        // Explicit opt-in legacy override remains available.
-        assert!(super::movie_gate_enabled_from(Some("1")));
-        assert!(super::movie_gate_enabled_from(Some(" on ")));
-        assert!(super::movie_gate_enabled_from(Some("TRUE")));
+    fn movie_gate_mode_parses_default_off_surgical_and_legacy_all() {
+        // Default / unset / empty / explicit off -> Off (native STAT_NO_INPUT suspends FMVs).
+        for raw in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some(" off "),
+            Some("FALSE"),
+            Some("No"),
+        ] {
+            assert_eq!(
+                MovieGateMode::parse_env(raw),
+                (MovieGateMode::Off, true),
+                "raw={raw:?}"
+            );
+            assert_eq!(MovieGateMode::from_env_value(raw), MovieGateMode::Off);
+        }
+
+        // Unrecognized values fail safely to default Off mode.
+        assert_eq!(
+            MovieGateMode::parse_env(Some("bogus")),
+            (MovieGateMode::Off, false)
+        );
+        assert_eq!(
+            MovieGateMode::from_env_value(Some("bogus")),
+            MovieGateMode::Off
+        );
+
+        // Explicit opt-in surgical mode.
+        for raw in [
+            Some("1"),
+            Some(" on "),
+            Some("TRUE"),
+            Some("surgical"),
+            Some(" FMV "),
+        ] {
+            assert_eq!(
+                MovieGateMode::parse_env(raw),
+                (MovieGateMode::Surgical, true),
+                "raw={raw:?}"
+            );
+            assert_eq!(MovieGateMode::from_env_value(raw), MovieGateMode::Surgical);
+        }
+
+        // Legacy blanket mode overrides.
+        for raw in [Some("legacy"), Some(" ALL "), Some("Blanket")] {
+            assert_eq!(
+                MovieGateMode::parse_env(raw),
+                (MovieGateMode::LegacyAll, true),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn movie_gate_eval_routes_each_mode_and_never_suppresses_3d_in_surgical() {
+        for has_3d in [false, true] {
+            for surgical in [false, true] {
+                for legacy in [false, true] {
+                    assert!(!eval_movie_gate_with_inputs(
+                        MovieGateMode::Off,
+                        has_3d,
+                        surgical,
+                        legacy
+                    ));
+                    assert_eq!(
+                        eval_movie_gate_with_inputs(
+                            MovieGateMode::Surgical,
+                            has_3d,
+                            surgical,
+                            legacy
+                        ),
+                        !has_3d && surgical
+                    );
+                    assert_eq!(
+                        eval_movie_gate_with_inputs(
+                            MovieGateMode::LegacyAll,
+                            has_3d,
+                            surgical,
+                            legacy
+                        ),
+                        legacy
+                    );
+                }
+            }
+        }
+        // Regression test: in-world 1080p Bink2 billboard/TV during live 3D gameplay
+        // (`has_3d=true`, `surgical=true`) must NEVER suppress Multi-FG under Surgical.
+        assert!(!eval_movie_gate_with_inputs(
+            MovieGateMode::Surgical,
+            true,
+            true,
+            true
+        ));
+        // True fullscreen FMV with no 3D upscaler inputs (`has_3d=false`, `surgical=true`)
+        // still activates when explicitly opted into Surgical.
+        assert!(eval_movie_gate_with_inputs(
+            MovieGateMode::Surgical,
+            false,
+            true,
+            true
+        ));
+        assert!(eval_movie_gate_with_inputs(
+            MovieGateMode::LegacyAll,
+            true,
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -2825,8 +3500,8 @@ mod movie_gate_tests {
 #[cfg(test)]
 mod frame_pacer_tests {
     use super::{
-        Duration, FrameSlot, Instant, VecDeque, anchor_wait_cap, clamp_frame_step,
-        reschedule_anchored_presents, smooth_frame_interval, tail_guard_for,
+        Duration, EvalFencePacer, FrameSlot, Instant, clamp_frame_step, fg_surface_slot_count,
+        schedule_post_gpu_presents, smooth_frame_interval,
     };
 
     #[test]
@@ -2844,66 +3519,106 @@ mod frame_pacer_tests {
     }
 
     #[test]
-    fn anchor_cap_leaves_headroom_before_next_native_frame() {
-        let intervals_us = [16_667u64, 33_333, 66_667, 160_000];
-        for us in intervals_us {
-            let period = Duration::from_micros(us);
-            for gen_n in 1..=5u32 {
-                let slot_step = period / (gen_n + 1);
-                let limit = anchor_wait_cap(period, gen_n);
-                assert!(slot_step * gen_n + limit < period);
-                assert!(limit > Duration::ZERO);
+    fn fg_surface_slot_count_enables_ping_pong_with_override() {
+        assert_eq!(fg_surface_slot_count(false), 2);
+        assert_eq!(fg_surface_slot_count(true), 1);
+    }
+
+    #[test]
+    fn eval_fence_pacer_enforces_exact_in_flight_depth() {
+        let mut pacer = EvalFencePacer::default();
+        assert_eq!(pacer.fence_to_wait(1, 0), None);
+        pacer.record_submitted(1, 0);
+        assert_eq!(pacer.fence_to_wait(1, 0), Some(1));
+        assert_eq!(pacer.fence_to_wait(1, 1), None);
+        pacer.record_submitted(2, 1);
+        pacer.record_submitted(3, 1);
+        assert_eq!(pacer.fence_to_wait(2, 1), Some(2));
+        assert_eq!(pacer.fence_to_wait(1, 1), Some(3));
+        assert_eq!(pacer.fence_to_wait(0, 1), None);
+        pacer.clear();
+        assert_eq!(pacer.fence_to_wait(1, 1), None);
+    }
+
+    #[test]
+    fn post_gpu_schedule_spaces_all_multipliers_evenly_without_tail_collision() {
+        let t0 = Instant::now();
+        // Zero generated frames (eval fallback): present Native immediately.
+        assert_eq!(
+            schedule_post_gpu_presents(t0, Duration::from_millis(20), 0),
+            vec![(t0, FrameSlot::Native)]
+        );
+        for period_ms in [16u64, 20, 24, 33, 48] {
+            let period = Duration::from_millis(period_ms);
+            for gen_cnt in 1..=5u32 {
+                let sched = schedule_post_gpu_presents(t0, period, gen_cnt);
+                assert_eq!(sched.len(), gen_cnt as usize + 1);
+                assert_eq!(sched[0], (t0, FrameSlot::Synth(0)));
+                assert_eq!(sched.last().unwrap().1, FrameSlot::Native);
+
+                let expected_step = period / (gen_cnt + 1);
+                for idx in 1..sched.len() {
+                    let gap = sched[idx].0.duration_since(sched[idx - 1].0);
+                    assert_eq!(
+                        gap,
+                        expected_step,
+                        "uneven gap for {period_ms}ms {}x slot {idx}",
+                        gen_cnt + 1
+                    );
+                }
+                // Full slot headroom remains before expected arrival of Frame N+1 at `t0 + period`.
+                let tail_headroom =
+                    (t0 + period).saturating_duration_since(sched.last().unwrap().0);
+                assert!(
+                    tail_headroom >= expected_step,
+                    "tail_headroom={tail_headroom:?} < step={expected_step:?}"
+                );
             }
-        }
-        for (ms, n, expect_ms) in [(66u64, 1u32, 32u64), (34, 1, 16), (64, 3, 15)] {
-            assert_eq!(
-                anchor_wait_cap(Duration::from_millis(ms), n),
-                Duration::from_millis(expect_ms)
-            );
         }
     }
 
     #[test]
-    fn anchored_reschedule_never_collides_with_next_native_frame() {
-        let t0 = Instant::now();
-        for period_ms in [16u64, 28, 34, 48] {
-            let period = Duration::from_millis(period_ms);
-            let guard = tail_guard_for(period);
-            let deadline = t0 + period.saturating_sub(guard);
-            for gen_cnt in 1..=5u32 {
-                let max_shift = anchor_wait_cap(period, gen_cnt);
-                for elapsed in [
-                    Duration::ZERO,
-                    Duration::from_millis(2),
-                    max_shift / 2,
-                    max_shift,
-                ] {
-                    let mut pending = VecDeque::new();
-                    for k in 1..gen_cnt {
-                        pending.push_back((t0, FrameSlot::Synth(k as usize)));
-                    }
-                    pending.push_back((t0, FrameSlot::Native));
-                    reschedule_anchored_presents(t0, elapsed, period, &mut pending);
+    fn async_eval_pacing_never_bifurcates_into_period2_sawtooth() {
+        // Discrete-time simulation of the Pass 23 failure regime:
+        // Fast CPU (C = 7.0 ms) feeding a saturated GPU (G = 20.0 ms, DLSS-G 2x).
+        // With async present_queue decoupling, `T_dlssfg_present = 0.15 ms << G - C`,
+        // so `eval_fence` pacing locks native intervals smoothly at G = 20.0 ms with 0 sawtooth.
+        let cpu_ms = 7.0f64;
+        let gpu_ms = 20.0f64;
+        let submit_ms = 0.15f64;
 
-                    // Monotonic non-decreasing spacing, anchored >= t0 + elapsed,
-                    // and final Native slot ALWAYS finishes >= tail_guard before next frame.
-                    let mut prev = t0 + elapsed;
-                    for &(due, _) in &pending {
-                        assert!(
-                            due >= prev,
-                            "non-monotonic due for {period_ms}ms {gen_cnt}x"
-                        );
-                        prev = due;
-                    }
-                    let last = pending.back().unwrap().0;
-                    assert!(
-                        last <= deadline + Duration::from_micros(5),
-                        "last={:?} exceeded deadline={:?} (period={period_ms}ms gen={gen_cnt} elapsed={elapsed:?})",
-                        last.saturating_duration_since(t0),
-                        deadline.saturating_duration_since(t0),
-                    );
-                }
+        let mut pacer = EvalFencePacer::default();
+        let mut cpu_now = 0.0f64;
+        let mut gpu_done_at: Vec<f64> = vec![0.0]; // index = fence value
+        let mut present_times: Vec<f64> = Vec::new();
+
+        for frame_idx in 1..=60u64 {
+            cpu_now += cpu_ms;
+            let completed = gpu_done_at.iter().rposition(|&t| t <= cpu_now).unwrap_or(0) as u64;
+            if let Some(wait_fv) = pacer.fence_to_wait(1, completed) {
+                cpu_now = cpu_now.max(gpu_done_at[wait_fv as usize]);
             }
+            let gpu_start = cpu_now.max(*gpu_done_at.last().unwrap());
+            let gpu_finish = gpu_start + gpu_ms;
+            gpu_done_at.push(gpu_finish);
+
+            let completed_after =
+                gpu_done_at.iter().rposition(|&t| t <= cpu_now).unwrap_or(0) as u64;
+            pacer.record_submitted(frame_idx, completed_after);
+            cpu_now += submit_ms;
+            present_times.push(cpu_now);
+        }
+
+        let dts: Vec<f64> = present_times.windows(2).map(|w| w[1] - w[0]).collect();
+        // Steady-state intervals (after first frame warmup) stay rock-flat at G = 20.0 ms.
+        for pair in dts[2..].windows(2) {
+            let delta = (pair[1] - pair[0]).abs();
+            assert!(
+                delta < 0.25,
+                "period-2 sawtooth detected: dt0={:.2} ms dt1={:.2} ms",
+                pair[0],
+                pair[1]
+            );
         }
     }
 

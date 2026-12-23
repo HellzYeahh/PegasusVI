@@ -8,8 +8,7 @@
 //! become met: after a submission and after a signal (a list's bottom-of-pipe
 //! write may be the fence or memory value waited for), after the host lands
 //! work, from the thread that watches memory values, and at every present,
-//! which forces each line through to its end (a wait is not kept across
-//! frames).
+//! which waits cleanly without forced bypass until all standing waits are met.
 //!
 //! Locks, always taken in this order: the pass lock ([`PASS`]), a queue's
 //! line, the list of standing queues ([`STANDING`]).
@@ -227,7 +226,7 @@ fn watch_memory() {
                 );
             }
             let asker = PassReleaser::Watcher;
-            release_held(false, asker);
+            release_held(asker);
         }
     }
 }
@@ -269,18 +268,18 @@ fn memory_met(gate: &crate::list::ValueWait) -> Option<[u64; 2]> {
 enum Front {
     /// Nothing to take: the line is empty or its front waits.
     Stop,
-    /// The front goes; for a memory wait, what met it (`None` when not met,
-    /// which only a forced pass lets through).
+    /// The front goes; for a met memory wait, the host fence values it must
+    /// follow (if met by an in-flight write).
     Go(Option<[u64; 2]>),
 }
 
-/// Looks at a line's front. `forced` lets every wait through. Sets
-/// `at_memory` when the front is a memory wait that holds the line.
-fn front(line: &[Pending], forced: bool, at_memory: &mut bool) -> Front {
+/// Looks at a line's front. Unmet fence and memory waits always stop the line
+/// (no forced bypass). Sets `at_memory` when the front is an unmet memory wait.
+fn front(line: &[Pending], at_memory: &mut bool) -> Front {
     match line.first() {
         None => Front::Stop,
         Some(Pending::Fence { fence, value }) => {
-            if forced || crate::fence::value(*fence as This) >= *value {
+            if crate::fence::value(*fence as This) >= *value {
                 Front::Go(None)
             } else {
                 Front::Stop
@@ -288,7 +287,7 @@ fn front(line: &[Pending], forced: bool, at_memory: &mut bool) -> Front {
         }
         Some(Pending::Memory(wait)) => {
             let met = memory_met(wait);
-            if met.is_none() && !forced {
+            if met.is_none() {
                 *at_memory = true;
                 Front::Stop
             } else {
@@ -300,9 +299,9 @@ fn front(line: &[Pending], forced: bool, at_memory: &mut bool) -> Front {
 }
 
 /// One pass: sends everything the lines allow, queue after queue, again
-/// until a round moves nothing. `forced` (at a present) lets every wait
-/// through. `on_mark` gets the PIX markers taken off the lines.
-fn run_lines(forced: bool, on_mark: &mut impl FnMut(&Queue, Mark)) {
+/// until a round moves nothing. `on_mark` gets the PIX markers taken off
+/// the lines.
+fn run_lines(on_mark: &mut impl FnMut(&Queue, Mark)) {
     let mut left_at_memory;
     loop {
         left_at_memory = false;
@@ -313,9 +312,9 @@ fn run_lines(forced: bool, on_mark: &mut impl FnMut(&Queue, Mark)) {
             // [`PASS`] held, which every pass holds (`release`).
             let q = unsafe { &*(at as *const Queue) };
             let mut line = lock(&q.line);
-            while let Front::Go(met) = front(&line, forced, &mut left_at_memory) {
+            while let Front::Go(met) = front(&line, &mut left_at_memory) {
                 let taken = line.remove(0);
-                take(q, at, taken, met, &mut line, forced, on_mark);
+                take(q, at, taken, met, &mut line, on_mark);
                 progressed = true;
             }
             if line.is_empty() {
@@ -336,12 +335,11 @@ fn take(
     taken: Pending,
     met: Option<[u64; 2]>,
     line: &mut [Pending],
-    forced: bool,
     on_mark: &mut impl FnMut(&Queue, Mark),
 ) {
     match taken {
         Pending::Fence { .. } => {}
-        Pending::Memory(wait) => {
+        Pending::Memory(_wait) => {
             // The part behind the wait follows the write that met it, on
             // whichever host queue that write is.
             if let Some(met) = met
@@ -352,22 +350,12 @@ fn take(
                     *mine = (*mine).max(theirs);
                 }
             }
-            if forced && met.is_none() {
-                static PASSED_UNMET: AtomicU64 = AtomicU64::new(0);
-                if first_few(&PASSED_UNMET, 16) {
-                    tracing::warn!(
-                        queue = format_args!("{at:#x}"),
-                        ?wait,
-                        "queues: a present found a queue waiting for a memory value that never came; the queue goes on without it"
-                    );
-                }
-            }
         }
         Pending::Lists {
             lists,
             order,
             follows,
-        } => send_part(q, at, lists, order, follows, line, forced),
+        } => send_part(q, at, lists, order, follows, line),
         // Behind the work sent to the card without waiting, if there is any;
         // otherwise at once.
         Pending::Signal { fence, value } => {
@@ -388,7 +376,6 @@ fn send_part(
     order: Vec<usize>,
     follows: [u64; 2],
     line: &[Pending],
-    forced: bool,
 ) {
     // Diagnostics: the fed heap's check names the lists of a part sent from
     // a line (`crate::heapfeed::Released`).
@@ -397,10 +384,7 @@ fn send_part(
     #[cfg(feature = "diagnostics")]
     {
         crate::capture::op(at, || {
-            format!(
-                "RUN a part from the line, {} lists (forced {forced})",
-                order.len()
-            )
+            format!("RUN a part from the line, {} lists", order.len())
         });
         // The next part stands only at waits met already: the two could have
         // gone to the host as one submission.
@@ -433,40 +417,29 @@ fn send_part(
             crate::list::recycle(lists, &order);
         }
     }
-    if forced {
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::Forced, 1);
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                "queues: a present found a submission still waiting in a queue's line; its wait was not met"
-            );
-        }
-    }
 }
 
 /// The pass the code outside asks for, with markers sent to the host.
-fn run_lines_sending(forced: bool) {
-    run_lines(forced, &mut super::send_mark);
+fn run_lines_sending() {
+    run_lines(&mut super::send_mark);
 }
 
 /// A pass over the queues' lines, run where a wait may have become met:
-/// after a signal and after a submission, never from inside one. `all`
-/// forces every line through. `by` says who asks, for the count of waits
-/// for the pass lock.
+/// after a signal and after a submission, never from inside one. `asker` says
+/// who asks, for the count of waits for the pass lock.
 ///
-/// With `PEGASUS_OPT_RELEASE_HELD` on (the default), a pass that is not
-/// forced and not asked for by a fence signal or a present does not wait
-/// for another pass: it leaves [`LOOK_AGAIN`] set and returns, and the pass
-/// holding the lock goes round once more. Fence signals always wait, so no
-/// value a fence passes through is missed, and presents always wait.
-pub(crate) fn release_held(force: bool, asker: PassReleaser) {
+/// With `PEGASUS_OPT_RELEASE_HELD` on (the default), a pass not asked for by a
+/// fence signal or a present does not wait for another pass: it leaves
+/// [`LOOK_AGAIN`] set and returns, and the pass holding the lock goes round
+/// once more. Fence signals always wait, so no value a fence passes through is
+/// missed, and presents always wait.
+pub(crate) fn release_held(asker: PassReleaser) {
     if lock(&STANDING).is_empty() {
         return;
     }
     let may_skip = crate::perf_flags::opt_release_held();
     let _zone = submitzones::enter(Place::Release);
-    let must_wait = force || matches!(asker, PassReleaser::Fence | PassReleaser::TitlePresent);
+    let must_wait = matches!(asker, PassReleaser::Fence | PassReleaser::TitlePresent);
     let mut pass = if may_skip && !must_wait {
         LOOK_AGAIN.store(true, Ordering::SeqCst);
         match PASS.try_lock() {
@@ -479,7 +452,7 @@ pub(crate) fn release_held(force: bool, asker: PassReleaser) {
     };
     loop {
         LOOK_AGAIN.store(false, Ordering::SeqCst);
-        run_lines_sending(force);
+        run_lines_sending();
         drop(pass);
         let go_round = crate::perf_flags::opt_release_held() && LOOK_AGAIN.load(Ordering::SeqCst);
         if !go_round {
@@ -493,24 +466,70 @@ pub(crate) fn release_held(force: bool, asker: PassReleaser) {
     }
 }
 
-/// The present's pass: an ordinary pass first (with work sent late), then
-/// the forced one, both under one hold of [`PASS`], so a producer that is
-/// ready goes before any consumer is forced past its wait.
-pub(super) fn release_at_present(late: bool) {
+/// The present's pass: drains standing queues faithfully without ever forcing
+/// past an unmet `Pending::Fence` or `Pending::Memory` wait.
+///
+/// While any standing queue still waits, [`PASS`] is released between polls so
+/// concurrent `Signal`, `release_held`, relay helper, and CPU write-back
+/// threads can satisfy pending waits without deadlocking. Any queued async
+/// submissions are also drained while unlocked so GPU-produced fences and
+/// bottom-of-pipe writes complete and wake the relay.
+pub(super) fn release_at_present() {
     if lock(&STANDING).is_empty() {
         return;
     }
     let _zone = submitzones::enter(Place::Release);
-    let pass = take_pass(PassReleaser::TitlePresent);
-    LOOK_AGAIN.store(false, Ordering::SeqCst);
-    if late {
-        run_lines_sending(false);
-    }
-    run_lines_sending(true);
-    drop(pass);
-    if crate::perf_flags::opt_release_held() && LOOK_AGAIN.load(Ordering::SeqCst) {
-        let asker = PassReleaser::TitlePresent;
-        release_held(false, asker);
+    let mut waited_since: Option<std::time::Instant> = None;
+    let mut stall_note: Option<crate::stall::WaitGuard> = None;
+    let mut warned = false;
+    let mut sleep_ticks: u32 = 0;
+    loop {
+        let pass = take_pass(PassReleaser::TitlePresent);
+        LOOK_AGAIN.store(false, Ordering::SeqCst);
+        run_lines_sending();
+        let still_standing = !lock(&STANDING).is_empty();
+        drop(pass);
+        if !still_standing {
+            drop(stall_note);
+            if crate::perf_flags::opt_release_held() && LOOK_AGAIN.load(Ordering::SeqCst) {
+                release_held(PassReleaser::TitlePresent);
+            }
+            return;
+        }
+        // PASS is unlocked here: flush buffered async submissions so GPU
+        // producers can finish and land writes/signals while we wait.
+        crate::pegasus_submit::drain();
+        if stall_note.is_none() {
+            stall_note = Some(crate::stall::doing(crate::stall::Doing::LineWait, 0));
+        }
+        let start = *waited_since.get_or_insert_with(std::time::Instant::now);
+        let elapsed = start.elapsed();
+        if elapsed < std::time::Duration::from_micros(50) {
+            std::hint::spin_loop();
+        } else if elapsed < std::time::Duration::from_micros(250) {
+            std::thread::yield_now();
+        } else {
+            sleep_ticks = sleep_ticks.wrapping_add(1);
+            // Poll device health every ~50 ms so a TDR/device-removed never hangs Present.
+            if sleep_ticks.is_multiple_of(250)
+                && let Some(h) = host::host_if_made()
+                // SAFETY: plain device-removal status query.
+                && unsafe { h.device.GetDeviceRemovedReason() }.is_err()
+            {
+                host::end_on_gpu_failure(format_args!(
+                    "host GPU device removed while present waited on standing queue(s)"
+                ));
+            }
+            if !warned && elapsed >= std::time::Duration::from_secs(5) {
+                warned = true;
+                tracing::warn!(
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    queues = ?standing_report(),
+                    "queues: present is still waiting for unmet queue wait(s)"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
     }
 }
 
@@ -581,6 +600,6 @@ fn describe_line(at: usize, kind: u32, line: &[Pending]) -> String {
 }
 
 #[cfg(test)]
-pub(super) fn run_lines_with(forced: bool, mut on_mark: impl FnMut(&Queue, Mark)) {
-    run_lines(forced, &mut on_mark);
+pub(super) fn run_lines_with(mut on_mark: impl FnMut(&Queue, Mark)) {
+    run_lines(&mut on_mark);
 }

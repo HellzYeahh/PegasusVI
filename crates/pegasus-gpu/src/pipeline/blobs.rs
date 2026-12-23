@@ -279,7 +279,7 @@ pub(crate) fn set_up_host_cache() {
     }
     let current = std::env::var("VKD3D_CONFIG").unwrap_or_default();
     if current
-        .split(|sep| sep == ',' || sep == ';')
+        .split([',', ';'])
         .any(|tok| tok.trim() == VKD3D_APP_CACHE_OPTION)
     {
         return;

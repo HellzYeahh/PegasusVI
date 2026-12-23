@@ -640,8 +640,113 @@ const LOCK_COUNTS: EventCounts = EventCounts {
 /// `WAITING`) gets its copy made here, after the statement is recorded and
 /// with no objects lock held: its making fills it ([`object_made`]).
 fn feed(at: u64, targets: Vec<TextureAt>, event: Fill, counts: &EventCounts, first: u32) -> usize {
+    feed_inner(at, targets, event, counts, first, false).0
+}
+
+/// Fallback Y-plane texture description kept on the stack when resolving luma
+/// dimensions for [`video_plane`] (zero heap allocations).
+enum FallbackLumaDesc {
+    None,
+    /// Live title-owned `ID3D12Resource` (`!for_views`) at this address; takes
+    /// precedence over long-lived placed views (`for_views == true`).
+    TitleObject(crate::resource::ResourceDesc),
+    /// Single placed view (`for_views == true`) with no title object present.
+    SinglePlaced(crate::resource::ResourceDesc),
+    /// Multiple placed views with no title object; fail open if jobs disagree.
+    AmbiguousPlaced,
+}
+
+/// Pure luma-dimension selector shared by [`resolve_luma_dims`] and unit tests.
+///
+/// Prefers the newest live title-owned object (`is_title_object == true`,
+/// matching `ADDRESSED` insertion order) over long-lived placed views (`PLACED`
+/// entries stay registered for the entire run). When only placed views exist,
+/// accepts their dimensions only if every active view agrees; otherwise returns
+/// `None` so unknown/recycled addresses fail open to [`MovieClass::InWorldKeepFg`].
+pub(super) fn select_luma_dims<F1, F2>(
+    job_candidates: impl DoubleEndedIterator<Item = (bool, (u32, u32))> + Clone,
+    resolve_title_fallback: F1,
+    resolve_single_placed: F2,
+) -> Option<(u32, u32)>
+where
+    F1: FnOnce() -> Option<(u32, u32)>,
+    F2: FnOnce() -> Option<(u32, u32)>,
+{
+    // 1. Live title-owned `ID3D12Resource` already planned as a job (0 extra work).
+    if let Some((_, dims)) = job_candidates.clone().rev().find(|&(is_title, _)| is_title) {
+        return Some(dims);
+    }
+    // 2. Live title-owned `ID3D12Resource` present at this address without a host
+    //    copy yet (RAGE draws planes via placed views): overrides any stale placed
+    //    view left behind by an earlier movie at a recycled address.
+    if let Some(dims) = resolve_title_fallback() {
+        return Some(dims);
+    }
+    // 3. No live title object: accept placed-view jobs iff they unanimously agree.
+    let mut iter = job_candidates;
+    if let Some((_, first)) = iter.next() {
+        return iter.all(|(_, dims)| dims == first).then_some(first);
+    }
+    // 4. Frame 0 before any host copy exists for a placed-only texture.
+    resolve_single_placed()
+}
+
+fn fallback_desc_for_luma(targets: &[TextureAt]) -> FallbackLumaDesc {
+    if let Some(own) = targets.iter().rev().find(|t| !t.for_views) {
+        FallbackLumaDesc::TitleObject(own.desc)
+    } else if targets.len() == 1 {
+        FallbackLumaDesc::SinglePlaced(targets[0].desc)
+    } else {
+        FallbackLumaDesc::AmbiguousPlaced
+    }
+}
+
+fn dims_from_desc(desc: &crate::resource::ResourceDesc) -> Option<(u32, u32)> {
+    let laid = crate::resource::texture_layout(desc)?;
+    let plane0 = laid.planes.first()?;
+    Some((plane0.layout.desc.width, plane0.layout.desc.height))
+}
+
+fn resolve_luma_dims(jobs: &[Job], fallback: FallbackLumaDesc) -> Option<(u32, u32)> {
+    let candidates = jobs.iter().map(|job| {
+        (
+            job.side == 1,
+            (job.layout.desc.width, job.layout.desc.height),
+        )
+    });
+    select_luma_dims(
+        candidates,
+        || match fallback {
+            FallbackLumaDesc::TitleObject(desc) => dims_from_desc(&desc),
+            _ => None,
+        },
+        || match fallback {
+            FallbackLumaDesc::SinglePlaced(desc) => dims_from_desc(&desc),
+            _ => None,
+        },
+    )
+}
+
+fn feed_inner(
+    at: u64,
+    targets: Vec<TextureAt>,
+    event: Fill,
+    counts: &EventCounts,
+    first: u32,
+    capture_luma_dims: bool,
+) -> (usize, Option<(u32, u32)>) {
+    let fallback = if capture_luma_dims {
+        fallback_desc_for_luma(&targets)
+    } else {
+        FallbackLumaDesc::None
+    };
     let mut copyless = Vec::new();
     let jobs = plan_jobs(targets, counts, first, &mut copyless);
+    let luma_dims = if capture_luma_dims {
+        resolve_luma_dims(&jobs, fallback)
+    } else {
+        None
+    };
     let fed_count = upload_jobs(at, jobs, event, counts, first);
     for object in copyless {
         let made_now = crate::resource::host_copy_stated(object);
@@ -653,7 +758,7 @@ fn feed(at: u64, targets: Vec<TextureAt>, event: Fill, counts: &EventCounts, fir
         #[cfg(not(feature = "diagnostics"))]
         let _ = made_now;
     }
-    fed_count
+    (fed_count, luma_dims)
 }
 
 /// One target worked out for an upload.
@@ -906,6 +1011,66 @@ fn stated(at: u64, fill: Fill, first_level: u32) {
     });
 }
 
+/// Bink2 `BINKFRAMEPLANESET` plane index for full-resolution luma (`YPlane`),
+/// always allocated (`Allocate = 1`). Verified against
+/// `Bink2Scarlett.dll!BinkGetFrameBuffersInfo` (`RVA 0x3140`) and
+/// `game_scarlett_master.exe` (`0x14532F140`).
+pub(super) const BINK_PLANE_Y: u32 = 0;
+
+/// Bink2 `BINKFRAMEPLANESET` plane index for full-resolution alpha (`APlane`),
+/// allocated iff `BINKALPHA` (`0x0010_0000`, bit 20) is set. Verified against
+/// `Bink2Scarlett.dll!BinkGetFrameBuffersInfo` (`shr ecx, 20; and ecx, 1`) and
+/// `game_scarlett_master.exe` (`0x14442EC22`, `[rdi + 0xA8]` -> `player + 0x201`).
+pub(super) const BINK_PLANE_ALPHA: u32 = 3;
+
+/// Deterministic Frame Generation classification for a decoded Bink2 clip
+/// (Tray 14 exhaustive 515-clip `movies.rpf` census).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MovieClass {
+    /// Opaque fullscreen 16:9 pre-rendered 30 FPS FMV (`131 / 515` clips:
+    /// `116` FHD `1920×1080`, `14` QHD `2560×1440`, `1` UHD `3840×2160`) ->
+    /// suppress Multi-FG to avoid motion-vector-less 30 FPS FMV smearing.
+    FullscreenSuppressFg,
+    /// In-world TV (`246` `1280×720`), vertical 9:16 phone/social reel
+    /// (`67` `720×1280`), square/panoramic billboard (`31`), or `BINKALPHA`
+    /// transparent HUD/transition wipe (`40`, incl. `14` `1920×1080` wipes)
+    /// (`384 / 515` clips) -> keep Multi-FG active.
+    InWorldKeepFg,
+}
+
+/// Classifies a decoded Bink2 frame from its Y-plane luma dimensions and
+/// whether an active alpha plane ([`BINK_PLANE_ALPHA`], index `3`) is present.
+///
+/// `Bink2Scarlett.dll!BinkGetFrameBuffersInfo` (`RVA 0x3140`, helper `0x23350`)
+/// rounds `YABufferWidth` up to a multiple of 32 and `YABufferHeight` up to a
+/// multiple of 16 for every `KB2f..KB2n` stream (`515/515` clips in `movies.rpf`).
+/// That pads `1920×1080` to `1920×1088` while leaving `2560×1440` and
+/// `3840×2160` exact; zero other clips in `movies.rpf` map to `(1920, 1088)`,
+/// so accepting both `(1920, 1080)` and `(1920, 1088)` preserves the exact
+/// `131` suppress / `384` keep-FG split with zero false positives.
+#[inline]
+pub(super) const fn classify_bink_movie_planes(
+    luma_width: u32,
+    luma_height: u32,
+    has_alpha_plane: bool,
+) -> MovieClass {
+    if has_alpha_plane {
+        return MovieClass::InWorldKeepFg;
+    }
+    match (luma_width, luma_height) {
+        (1920, 1080) | (1920, 1088) | (2560, 1440) | (3840, 2160) => {
+            MovieClass::FullscreenSuppressFg
+        }
+        _ => MovieClass::InWorldKeepFg,
+    }
+}
+
+/// Whether the write-back plane list carries an active alpha plane (`APlane`).
+#[inline]
+pub(super) fn has_bink_alpha_plane(planes: &[(u32, usize)]) -> bool {
+    planes.iter().any(|&(plane, _)| plane == BINK_PLANE_ALPHA)
+}
+
 /// Milliseconds since the first ask, plus one (0 stays "never").
 fn video_clock_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -913,8 +1078,33 @@ fn video_clock_ms() -> u64 {
     since.as_millis() as u64 + 1
 }
 
-/// When a video set was last written back ([`video_clock_ms`]; 0 never).
+/// When any video set was last written back ([`video_clock_ms`]; 0 never).
 static LAST_VIDEO_MS: AtomicU64 = AtomicU64::new(0);
+
+/// When an opaque fullscreen 16:9 Bink2 FMV ([`MovieClass::FullscreenSuppressFg`])
+/// was last written back ([`video_clock_ms`]; 0 never).
+static LAST_FULLSCREEN_FMV_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Records write-back timestamps into `(any_ms, fmv_ms)`: always stamps `any_ms`,
+/// and stamps `fmv_ms` only when `luma_dims` classifies as
+/// [`MovieClass::FullscreenSuppressFg`] (failing open to [`MovieClass::InWorldKeepFg`]
+/// when luma dimensions are unknown).
+pub(super) fn record_bink_writeback_clocks(
+    any_ms: &AtomicU64,
+    fmv_ms: &AtomicU64,
+    now_ms: u64,
+    luma_dims: Option<(u32, u32)>,
+    has_alpha_plane: bool,
+) -> MovieClass {
+    any_ms.store(now_ms, Relaxed);
+    let class = luma_dims.map_or(MovieClass::InWorldKeepFg, |(w, h)| {
+        classify_bink_movie_planes(w, h, has_alpha_plane)
+    });
+    if class == MovieClass::FullscreenSuppressFg {
+        fmv_ms.store(now_ms, Relaxed);
+    }
+    class
+}
 
 /// Whether a write-back at `last_ms` (0: none) lies within `window_ms` of
 /// `now_ms`.
@@ -922,10 +1112,34 @@ pub(super) fn bink_active_at(last_ms: u64, now_ms: u64, window_ms: u64) -> bool 
     last_ms > 0 && now_ms.saturating_sub(last_ms) <= window_ms
 }
 
-/// Whether [`video_written`] saw a Bink frame within `window_ms` (the frame
-/// generation movie gate pauses generation during cutscenes).
+/// Whether [`video_written`] saw any Bink frame within `window_ms`
+/// (diagnostics and legacy blanket movie gate).
 pub(crate) fn bink_written_within(window_ms: u64) -> bool {
     bink_active_at(LAST_VIDEO_MS.load(Relaxed), video_clock_ms(), window_ms)
+}
+
+/// Whether [`video_written`] saw an opaque fullscreen 16:9 Bink2 FMV
+/// ([`MovieClass::FullscreenSuppressFg`]) within `window_ms` (default surgical
+/// Frame Generation movie gate).
+pub(crate) fn bink_fullscreen_fmv_within(window_ms: u64) -> bool {
+    bink_active_at(
+        LAST_FULLSCREEN_FMV_MS.load(Relaxed),
+        video_clock_ms(),
+        window_ms,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn set_bink_test_clocks(any_ms: u64, fmv_ms: u64) -> (u64, u64) {
+    (
+        LAST_VIDEO_MS.swap(any_ms, Relaxed),
+        LAST_FULLSCREEN_FMV_MS.swap(fmv_ms, Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn current_video_clock_ms() -> u64 {
+    video_clock_ms()
 }
 
 /// The video player wrote back set `set` of `player`
@@ -946,21 +1160,43 @@ pub fn video_written(
     let _zone = pegasus_tracy::zone!("texture events: video planes written back");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
-    LAST_VIDEO_MS.store(video_clock_ms(), Relaxed);
+    let now_ms = video_clock_ms();
+    LAST_VIDEO_MS.store(now_ms, Relaxed);
     add(VIDEO_SETS, 1);
     if with_book(|book| book.video_sets.insert(player, set)) == Some(set) {
         add(VIDEO_REPEAT_SET, 1);
     }
+    let has_alpha_plane = has_bink_alpha_plane(planes);
+    let mut luma_dims: Option<(u32, u32)> = None;
     for &(plane, window_a) in planes {
         let window_b = windows.bound(window_a) as u64;
-        video_plane(window_b, window_a, plane, set);
+        let capture_luma_dims = plane == BINK_PLANE_Y && !has_alpha_plane;
+        let plane_dims = video_plane(window_b, window_a, plane, set, capture_luma_dims);
+        if capture_luma_dims {
+            luma_dims = plane_dims;
+        }
     }
+    let _ = record_bink_writeback_clocks(
+        &LAST_VIDEO_MS,
+        &LAST_FULLSCREEN_FMV_MS,
+        now_ms,
+        luma_dims,
+        has_alpha_plane,
+    );
     #[cfg(feature = "diagnostics")]
     add(VIDEO_MICROS, began.elapsed().as_micros() as u64);
 }
 
 /// One plane of [`video_written`], at window-B `at` (window-A `window_a`).
-fn video_plane(at: u64, window_a: usize, plane: u32, set: u32) {
+/// When `capture_luma_dims` is true, returns the Y-plane texture's `(width, height)`
+/// resolved from the same `textures_at(at)` lookup without extra table queries.
+fn video_plane(
+    at: u64,
+    window_a: usize,
+    plane: u32,
+    set: u32,
+    capture_luma_dims: bool,
+) -> Option<(u32, u32)> {
     let targets = crate::resource::textures_at(at);
     if targets.is_empty() {
         add(VIDEO_NOWHERE, 1);
@@ -975,12 +1211,14 @@ fn video_plane(at: u64, window_a: usize, plane: u32, set: u32) {
                 "texture events: a video plane was written back with no title-filled texture at its address"
             );
         }
-        return;
+        return None;
     }
     let fill = Fill::VideoPlane { plane, set };
-    if feed(at, targets, fill, &VIDEO_COUNTS, 0) > 0 {
+    let (fed_count, luma_dims) = feed_inner(at, targets, fill, &VIDEO_COUNTS, 0, capture_luma_dims);
+    if fed_count > 0 {
         add(VIDEO_PLANES_FED, 1);
     }
+    luma_dims
 }
 
 /// Whether `object`'s host copy is fed by the title's events ([`feed`]),

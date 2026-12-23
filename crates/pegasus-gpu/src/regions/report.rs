@@ -382,7 +382,7 @@ fn runs(numbers: impl Iterator<Item = usize>) -> String {
 pub(super) fn log_pool(texture_spans: &[(usize, usize, u64)], all: &[(usize, usize, u64, usize)]) {
     let mib = |bytes: u64| bytes as f64 / f64::from(1u32 << 20);
     let pool = super::alias_pool_ranges();
-    if pool.first().is_none() {
+    if pool.is_empty() {
         tracing::debug!("alias pool memory: none of its reservations is alive");
         return;
     }

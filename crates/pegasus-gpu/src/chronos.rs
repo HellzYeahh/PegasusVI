@@ -17,12 +17,12 @@
 //!      `ExecuteCommandLists` kernel/driver submission overhead.
 //!
 //! 2. **`pegasus_submit` Ring-3 waiter hot window** (`pegasus_submit.rs`):
-//!    - **`CpuStarved`**: modestly raises the Ring-3 `MWAITX`/`UMWAIT` window
-//!      (`1500 -> 2500 us`) **only while frame submissions are actively
-//!      in-flight** so intra-frame RAGE recording gaps avoid cold `Condvar`
-//!      wakes without burning idle CPU between `Present` calls or in menus.
-//!    - **`Balanced`**: preserves the baseline `1500 us` window.
-//!    - **`GpuBound`**: conservatively trims the hot window (`1500 -> 750 us`)
+//!    - **`CpuStarved`**: keeps the Ring-3 `MWAITX`/`UMWAIT` window tight
+//!      (`250 us` active / `150 us` idle) so back-to-back intra-frame bursts
+//!      avoid cold `Condvar` wakes without holding an SMT sibling across
+//!      multi-millisecond `DRAIN_DL_WAIT` blackouts.
+//!    - **`Balanced`**: uses `200 us` active / `150 us` idle.
+//!    - **`GpuBound`**: trims the hot window (`150 us` active / `100 us` idle)
 //!      so `pegasus-submit` parks sooner and yields SMT/L3 headroom to RAGE
 //!      workers.
 //!
@@ -47,8 +47,8 @@ pub(crate) const MIN_FLUSH_CHUNK_LISTS: usize = 1;
 pub(crate) const MAX_FLUSH_CHUNK_LISTS: usize = 16;
 
 /// Hard lower/upper safety bounds for `pegasus_submit` Ring-3 wait window (µs).
-pub(crate) const MIN_HOT_WINDOW_US: u64 = 250;
-pub(crate) const MAX_HOT_WINDOW_US: u64 = 3_000;
+pub(crate) const MIN_HOT_WINDOW_US: u64 = 100;
+pub(crate) const MAX_HOT_WINDOW_US: u64 = 500;
 
 /// Per-regime `Coalesce 2.0` flush chunk limits.
 pub(crate) const CHUNK_LIMIT_CPU_STARVED: usize = 4;
@@ -56,10 +56,14 @@ pub(crate) const CHUNK_LIMIT_BALANCED: usize = MAX_EXEC_CHUNK_LISTS; // 8
 pub(crate) const CHUNK_LIMIT_GPU_BOUND: usize = 12;
 
 /// Per-regime `pegasus_submit` Ring-3 hot wait windows (µs).
-pub(crate) const HOT_WINDOW_CPU_STARVED_ACTIVE_US: u64 = 2_500;
-pub(crate) const HOT_WINDOW_CPU_STARVED_IDLE_US: u64 = DEFAULT_HOT_WINDOW_US; // 1_500
-pub(crate) const HOT_WINDOW_BALANCED_US: u64 = DEFAULT_HOT_WINDOW_US; // 1_500
-pub(crate) const HOT_WINDOW_GPU_BOUND_US: u64 = 750;
+/// Bounded strictly to `100..=250 µs` so `pegasus-submit` never holds an SMT
+/// sibling across multi-millisecond `DRAIN_DL_WAIT` blackouts.
+pub(crate) const HOT_WINDOW_CPU_STARVED_ACTIVE_US: u64 = 250;
+pub(crate) const HOT_WINDOW_CPU_STARVED_IDLE_US: u64 = 150;
+pub(crate) const HOT_WINDOW_BALANCED_ACTIVE_US: u64 = DEFAULT_HOT_WINDOW_US; // 200
+pub(crate) const HOT_WINDOW_BALANCED_IDLE_US: u64 = 150;
+pub(crate) const HOT_WINDOW_GPU_BOUND_ACTIVE_US: u64 = 150;
+pub(crate) const HOT_WINDOW_GPU_BOUND_IDLE_US: u64 = 100;
 
 /// Consecutive qualifying frames required before switching regimes
 /// (~0.5-0.6s sustained confirmation at 40-46 FPS).
@@ -155,8 +159,20 @@ impl ChronosRegime {
                     HOT_WINDOW_CPU_STARVED_IDLE_US
                 }
             }
-            Self::Balanced => HOT_WINDOW_BALANCED_US,
-            Self::GpuBound => HOT_WINDOW_GPU_BOUND_US,
+            Self::Balanced => {
+                if frame_in_flight {
+                    HOT_WINDOW_BALANCED_ACTIVE_US
+                } else {
+                    HOT_WINDOW_BALANCED_IDLE_US
+                }
+            }
+            Self::GpuBound => {
+                if frame_in_flight {
+                    HOT_WINDOW_GPU_BOUND_ACTIVE_US
+                } else {
+                    HOT_WINDOW_GPU_BOUND_IDLE_US
+                }
+            }
         };
         if raw < MIN_HOT_WINDOW_US {
             MIN_HOT_WINDOW_US
@@ -285,7 +301,7 @@ impl ChronosController {
     #[inline]
     pub(crate) const fn hot_window_us(&self, frame_in_flight: bool) -> u64 {
         if matches!(self.mode, ChronosMode::Off) {
-            HOT_WINDOW_BALANCED_US
+            ChronosRegime::Balanced.hot_window_us(frame_in_flight)
         } else {
             self.regime.hot_window_us(frame_in_flight)
         }
@@ -446,8 +462,8 @@ static CONTROLLER: OnceLock<Mutex<ChronosController>> = OnceLock::new();
 static PUBLISHED_ENABLED: AtomicBool = AtomicBool::new(true);
 static PUBLISHED_REGIME: AtomicU8 = AtomicU8::new(ChronosRegime::Balanced as u8);
 static PUBLISHED_CHUNK_LIMIT: AtomicUsize = AtomicUsize::new(CHUNK_LIMIT_BALANCED);
-static PUBLISHED_HOT_ACTIVE_US: AtomicU64 = AtomicU64::new(HOT_WINDOW_BALANCED_US);
-static PUBLISHED_HOT_IDLE_US: AtomicU64 = AtomicU64::new(HOT_WINDOW_BALANCED_US);
+static PUBLISHED_HOT_ACTIVE_US: AtomicU64 = AtomicU64::new(HOT_WINDOW_BALANCED_ACTIVE_US);
+static PUBLISHED_HOT_IDLE_US: AtomicU64 = AtomicU64::new(HOT_WINDOW_BALANCED_IDLE_US);
 static PUBLISHED_TRANSITIONS: AtomicU64 = AtomicU64::new(0);
 static PUBLISHED_EMA_UNSENT_BITS: AtomicU64 = AtomicU64::new(0);
 static PUBLISHED_EMA_GPU_ACTIVE_BITS: AtomicU64 = AtomicU64::new(0);
@@ -600,12 +616,12 @@ mod tests {
         assert_eq!(ctrl.regime(), ChronosRegime::Balanced);
         assert_eq!(ctrl.flush_chunk_limit(), MAX_EXEC_CHUNK_LISTS);
         assert_eq!(ctrl.hot_window_us(true), DEFAULT_HOT_WINDOW_US);
-        assert_eq!(ctrl.hot_window_us(false), DEFAULT_HOT_WINDOW_US);
+        assert_eq!(ctrl.hot_window_us(false), HOT_WINDOW_BALANCED_IDLE_US);
         let snap = ctrl.snapshot();
         assert!(snap.enabled);
         assert_eq!(snap.regime, "balanced");
         assert_eq!(snap.flush_chunk_limit, 8);
-        assert_eq!(snap.hot_window_us, 1_500);
+        assert_eq!(snap.hot_window_us, 200);
         assert_eq!(snap.transitions, 0);
     }
 
@@ -662,7 +678,7 @@ mod tests {
         assert_eq!(ctrl.regime(), ChronosRegime::Balanced);
         assert_eq!(ctrl.flush_chunk_limit(), MAX_EXEC_CHUNK_LISTS);
         assert_eq!(ctrl.hot_window_us(true), DEFAULT_HOT_WINDOW_US);
-        assert_eq!(ctrl.hot_window_us(false), DEFAULT_HOT_WINDOW_US);
+        assert_eq!(ctrl.hot_window_us(false), HOT_WINDOW_BALANCED_IDLE_US);
         let snap = ctrl.snapshot();
         assert!(!snap.enabled);
         assert_eq!(snap.transitions, 0);
@@ -672,8 +688,8 @@ mod tests {
     fn forced_modes_hold_target_regime_and_gate_cpu_starved_hot_window() {
         let mut cpu = ChronosController::new(ChronosMode::Force(ChronosRegime::CpuStarved));
         assert_eq!(cpu.flush_chunk_limit(), 4);
-        assert_eq!(cpu.hot_window_us(true), 2_500);
-        assert_eq!(cpu.hot_window_us(false), 1_500);
+        assert_eq!(cpu.hot_window_us(true), 250);
+        assert_eq!(cpu.hot_window_us(false), 150);
         for _ in 0..30 {
             assert_eq!(cpu.observe(sample(0.70, 2.46, 16.84, 21.6)), None);
         }
@@ -681,14 +697,16 @@ mod tests {
 
         let mut gpu = ChronosController::new(ChronosMode::Force(ChronosRegime::GpuBound));
         assert_eq!(gpu.flush_chunk_limit(), 12);
-        assert_eq!(gpu.hot_window_us(true), 750);
-        assert_eq!(gpu.hot_window_us(false), 750);
+        assert_eq!(gpu.hot_window_us(true), 150);
+        assert_eq!(gpu.hot_window_us(false), 100);
         for _ in 0..30 {
             assert_eq!(gpu.observe(sample(6.88, 8.05, 7.59, 23.0)), None);
         }
         assert_eq!(gpu.regime(), ChronosRegime::GpuBound);
 
         let mut bal = ChronosController::new(ChronosMode::Force(ChronosRegime::Balanced));
+        assert_eq!(bal.hot_window_us(true), 200);
+        assert_eq!(bal.hot_window_us(false), 150);
         for _ in 0..30 {
             assert_eq!(bal.observe(sample(6.88, 8.05, 7.59, 23.0)), None);
         }
@@ -717,8 +735,8 @@ mod tests {
             Some((ChronosRegime::Balanced, ChronosRegime::CpuStarved))
         );
         assert_eq!(ctrl.flush_chunk_limit(), 4);
-        assert_eq!(ctrl.hot_window_us(true), 2_500);
-        assert_eq!(ctrl.hot_window_us(false), 1_500);
+        assert_eq!(ctrl.hot_window_us(true), 250);
+        assert_eq!(ctrl.hot_window_us(false), 150);
         assert_eq!(ctrl.snapshot().transitions, 1);
 
         // Settling inside the widened deadband (1.75 ms unsent, ratio ~0.13) must NOT chatter back!
@@ -810,7 +828,7 @@ mod tests {
         assert_eq!(chatter_after_lock, 0, "noisy Scene B must not chatter");
         assert_eq!(ctrl.regime(), ChronosRegime::CpuStarved);
         assert_eq!(ctrl.flush_chunk_limit(), 4);
-        assert_eq!(ctrl.hot_window_us(true), 2_500);
+        assert_eq!(ctrl.hot_window_us(true), 250);
         assert_eq!(ctrl.snapshot().transitions, 1);
     }
 
@@ -866,7 +884,8 @@ mod tests {
         assert_eq!(chatter_after_lock, 0, "noisy Gear Up must not chatter");
         assert_eq!(ctrl.regime(), ChronosRegime::GpuBound);
         assert_eq!(ctrl.flush_chunk_limit(), 12);
-        assert_eq!(ctrl.hot_window_us(true), 750);
+        assert_eq!(ctrl.hot_window_us(true), 150);
+        assert_eq!(ctrl.hot_window_us(false), 100);
         assert_eq!(ctrl.snapshot().transitions, 1);
     }
 
@@ -913,7 +932,8 @@ mod tests {
         }
         assert_eq!(ctrl.regime(), ChronosRegime::GpuBound);
         assert_eq!(ctrl.flush_chunk_limit(), 12);
-        assert_eq!(ctrl.hot_window_us(true), 750);
+        assert_eq!(ctrl.hot_window_us(true), 150);
+        assert_eq!(ctrl.hot_window_us(false), 100);
 
         // 4. Pause / fast menu frames -> drops safely back to Balanced.
         let menu = sample(1.4, 1.5, 0.8, 3.0);
@@ -922,7 +942,8 @@ mod tests {
         }
         assert_eq!(ctrl.regime(), ChronosRegime::Balanced);
         assert_eq!(ctrl.flush_chunk_limit(), 8);
-        assert_eq!(ctrl.hot_window_us(true), 1_500);
+        assert_eq!(ctrl.hot_window_us(true), 200);
+        assert_eq!(ctrl.hot_window_us(false), 150);
     }
 
     #[test]

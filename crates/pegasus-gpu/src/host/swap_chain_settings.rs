@@ -9,15 +9,63 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use windows::Win32::Graphics::Dxgi as dxgi;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// Back buffers in the swap chain: triple-buffered flip-discard so one buffer can scan out
-/// while one is queued for DWM/display and one is free for recording or FG blit without DXGI
-/// stalls.
+/// Baseline back-buffer count for XeSS proxy swap chains (3 triple-buffered flip-discard).
 pub(super) const BUFFERS: u32 = 3;
 
-/// Maximum queued frames allowed by the waitable swap chain (`SetMaximumFrameLatency`).
-/// Keeps DXGI's flip queue tightly bounded (at most `BUFFERS - 1` frames) on all GPU vendors
-/// without starving the card between consecutive frames.
+/// Back-buffer count for standard and Multi-FG non-XeSS swap chains on `> 10 GiB` GPUs:
+/// 5 buffers leave 4 writable slots beyond DWM's 1 scanout buffer so `2x..4x` FG never
+/// hits DXGI backbuffer stalls on non-tearing (`4K->1440p` / VSync) displays.
+pub(super) const PRESENT_BUFFERS_STANDARD: u32 = 5;
+
+/// Back-buffer count for low-VRAM (`<= 10 GiB`) GPUs: 4 buffers save ~33 MiB at 4K while
+/// still providing 3 writable slots beyond DWM scanout for smooth `2x` FG.
+pub(super) const PRESENT_BUFFERS_LOW_VRAM: u32 = 4;
+
+/// Dedicated VRAM ceiling (`<= 10 GiB`) below/at which dedicated `present_queue` swap chains
+/// step back from 5 to 4 back buffers.
+pub(super) const LOW_VRAM_SWAPCHAIN_MAX_BYTES: u64 = 10 << 30;
+
+/// Baseline maximum queued frames for a 3-buffer swap chain (`BUFFERS - 1`).
 pub(super) const MAX_SWAPCHAIN_LATENCY: u32 = 2;
+
+/// Pure `<= 10 GiB` low-VRAM swap-chain classifier: catches both `< 10 GiB` cards where
+/// `low_vram::is_active()` is armed and exact `10 GiB` cards / cold-boot swap-chain creation
+/// before the first `cardmem::figures()` poll.
+pub(super) const fn swap_chain_is_low_vram(dedicated_bytes: u64, low_vram_active: bool) -> bool {
+    low_vram_active || (dedicated_bytes > 0 && dedicated_bytes <= LOW_VRAM_SWAPCHAIN_MAX_BYTES)
+}
+
+/// Pure multi-hardware swap-chain back-buffer count selector.
+///
+/// - Native (FG OFF) and XeSS proxy swap chains run on `queues[MAIN]` with 3 triple-buffered
+///   flip-discard buffers (zero cross-queue WDDM context-switch overhead).
+/// - DLSS-FG / FSR-FG swap chains run on dedicated `Host::present_queue` with 5 buffers
+///   (`> 10 GiB` VRAM) or 4 buffers (`<= 10 GiB` low-VRAM) so multi-Present pacing never
+///   blocks on DWM scanout backbuffers.
+pub(super) const fn swap_chain_buffer_count(low_vram: bool, dedicated_present_fg: bool) -> u32 {
+    if !dedicated_present_fg {
+        BUFFERS
+    } else if low_vram {
+        PRESENT_BUFFERS_LOW_VRAM
+    } else {
+        PRESENT_BUFFERS_STANDARD
+    }
+}
+
+/// Pure DXGI waitable frame-latency ceiling (`buffers - 1`, minimum `2`) so DXGI's waitable
+/// semaphore never artificially stalls multi-Present FG frames while PegasusVI's own GPU fence
+/// pacer strictly bounds native frames in flight.
+pub(super) const fn swap_chain_max_latency(buffers: u32) -> u32 {
+    let lat = buffers.saturating_sub(1);
+    if lat < MAX_SWAPCHAIN_LATENCY {
+        MAX_SWAPCHAIN_LATENCY
+    } else {
+        lat
+    }
+}
+
+/// Active swap-chain back-buffer count so every `ResizeBuffers` passes the matching count.
+pub(super) static ACTIVE_BUFFERS: AtomicU32 = AtomicU32::new(BUFFERS);
 
 /// Set when the swap chain is made: presents need not wait for the screen's refresh, and may
 /// tear, because the system offers it (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`), nobody turned it

@@ -5,7 +5,7 @@
 //!    Replaces 28–40 integer bit-manipulation instructions per normalized vertex
 //!    channel with 3 (`Unorm`) or 4 (`Snorm`) hardware FP32 ops (`UiToFp`/`SiToFp`
 //!    + `FMul(r_lo)` + `FMad(r_hi)`), mathematically proven 0-ULP-error across
-//!    every code `0..=(2^w - 1)` for all `w = 1..=16`.
+//!      every code `0..=(2^w - 1)` for all `w = 1..=16`.
 //! 2. **Native SM 6.2 `half` (`f16`) lowering**:
 //!    Computes RDNA2 `v_*_f16` and `v_pk_*_f16` arithmetic directly on DXIL
 //!    `TypeDef::Half` (`FAdd`/`FSub`/`FMul`/`FMad.f16`/`FMax.f16`/`FMin.f16`/

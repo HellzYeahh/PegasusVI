@@ -94,11 +94,16 @@ impl State {
         }
         put(side, slot, Root::Table(handle));
         if changed {
+            self.tables.note_root_table_change(compute);
             self.bump_state_epoch();
         }
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, gpu_address: u64, bytes: u64) {
+        let was_table = matches!(
+            self.roots_ref(compute).get(slot as usize),
+            Some(Root::Table(_))
+        );
         let side = self.side_mut(compute);
         let unchanged = matches!(
             side.get(slot as usize),
@@ -108,6 +113,9 @@ impl State {
             return;
         }
         put(side, slot, Root::Address(gpu_address, bytes));
+        if was_table {
+            self.tables.note_root_table_change(compute);
+        }
         self.bump_state_epoch();
     }
 
@@ -115,8 +123,9 @@ impl State {
     /// word `offset` on. Any other kind of argument there is replaced by
     /// constants; words not written keep their value (0 when new).
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
-        let side = self.side_mut(compute);
         let at = slot as usize;
+        let was_table = matches!(self.roots_ref(compute).get(at), Some(Root::Table(_)));
+        let side = self.side_mut(compute);
         let mut changed = false;
         if !matches!(side.get(at), Some(Root::Constants(_))) {
             put(side, slot, Root::Constants(Vec::new()));
@@ -134,6 +143,9 @@ impl State {
             return;
         }
         words[span].copy_from_slice(values);
+        if was_table {
+            self.tables.note_root_table_change(compute);
+        }
         self.bump_state_epoch();
     }
 

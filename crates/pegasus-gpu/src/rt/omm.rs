@@ -1040,7 +1040,7 @@ pub(super) fn observe_tlas(title_descs_addr: u64, count: u32) {
     // Scan every 8th TLAS during initial world streaming warm-up (first 256 TLASes), then throttle
     // to every 64th TLAS in steady state so recording threads pay ~0.005 ms/frame average CPU.
     let stride = if tick < 256 { 8 } else { 64 };
-    if tick % stride != 0 {
+    if !tick.is_multiple_of(stride) {
         return;
     }
 
@@ -1071,9 +1071,7 @@ pub(super) fn observe_tlas(title_descs_addr: u64, count: u32) {
             return None;
         }
         let shapes_guard = BLAS_SHAPES.read().unwrap_or_else(|e| e.into_inner());
-        let Some(shapes) = shapes_guard.as_ref() else {
-            return None;
-        };
+        let shapes = shapes_guard.as_ref()?;
         let mut obs_guard = BLAS_OBSERVED.write().unwrap_or_else(|e| e.into_inner());
         let observed = obs_guard.get_or_insert_with(|| HashMap::with_capacity(4096));
         Some(merge_tlas_observations(
@@ -1424,9 +1422,9 @@ impl OmmBundle {
             let Some(entry) = slot else { continue };
             let d = entry.poll_decision();
             let was_forced = self.force_opaque.get(i).copied().unwrap_or(false);
-            if d == DECISION_FORCE_OPAQUE && !was_forced {
-                changed = true;
-            } else if d == DECISION_PLAIN && self.uses_omm_triangles {
+            if (d == DECISION_FORCE_OPAQUE && !was_forced)
+                || (d == DECISION_PLAIN && self.uses_omm_triangles)
+            {
                 changed = true;
             }
         }

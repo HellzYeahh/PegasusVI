@@ -366,10 +366,7 @@ impl TitleMemory {
                     return Some(veh_ptr);
                 }
             }
-            let Some((alt_comp, _)) = self.ped_component(ped_handle, title_abi::COMP_PED_VEH_ALT)
-            else {
-                return None;
-            };
+            let (alt_comp, _) = self.ped_component(ped_handle, title_abi::COMP_PED_VEH_ALT)?;
             if (((alt_comp + 0xdb2) as *const u8).read() & 1) == 0 {
                 return None;
             }

@@ -39,7 +39,7 @@ const ENTRY_BYTES: usize = 32;
 /// Our environment variables, named after their `PEGASUS_` prefix, that
 /// change only scheduling, logging or the interface: never translated DXIL,
 /// root signatures or cached pipeline blob names.
-const RUNTIME_ONLY_KNOBS: [&str; 77] = [
+const RUNTIME_ONLY_KNOBS: [&str; 87] = [
     "PRELOAD",
     "KEEP_GRAPHICS_PIPELINES",
     "KEEP_DRAWN_PIPELINES",
@@ -117,6 +117,16 @@ const RUNTIME_ONLY_KNOBS: [&str; 77] = [
     "FAST_INDIRECT",
     "PRUNE_REDUNDANT_BARRIERS",
     "RDNA2_RT_SAFE",
+    "CPU_PRIO_FIX",
+    "JOB_POOL_TRIM",
+    "SUBMIT_HOT_US",
+    "LPT_DISPATCH",
+    "PHASE78_OPT",
+    "EARLY_REPLAY",
+    "BIND_OPT",
+    "MAX_FRAMES_IN_FLIGHT",
+    "FG_PACE_MADE",
+    "FG_SINGLE_SLOT",
 ];
 
 /// Families of such variables, by what follows `PEGASUS_`.
@@ -1159,5 +1169,44 @@ mod tests {
                 .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         );
         assert_eq!(base_env, with_rdna2_safe);
+    }
+
+    #[test]
+    fn pass23_runtime_knobs_never_invalidate_manifest() {
+        for var in [
+            "PEGASUS_CPU_PRIO_FIX",
+            "PEGASUS_JOB_POOL_TRIM",
+            "PEGASUS_SUBMIT_HOT_US",
+            "PEGASUS_OPT_REFLEX_NO_STARVE",
+            "PEGASUS_LPT_DISPATCH",
+            "PEGASUS_PHASE78_OPT",
+            "PEGASUS_EARLY_REPLAY",
+            "PEGASUS_BIND_OPT",
+        ] {
+            assert!(
+                runtime_only(var),
+                "{var} must be classified as runtime_only"
+            );
+            assert!(
+                !env_key_affects_pso_blobs(OsStr::new(var)),
+                "{var} must never invalidate PEGMAN02"
+            );
+        }
+        let base_env = collect_blob_affecting_env(std::iter::empty());
+        let with_pass23 = collect_blob_affecting_env(
+            [
+                ("PEGASUS_CPU_PRIO_FIX", "0"),
+                ("PEGASUS_JOB_POOL_TRIM", "1"),
+                ("PEGASUS_SUBMIT_HOT_US", "200"),
+                ("PEGASUS_OPT_REFLEX_NO_STARVE", "0"),
+                ("PEGASUS_LPT_DISPATCH", "1"),
+                ("PEGASUS_PHASE78_OPT", "1"),
+                ("PEGASUS_EARLY_REPLAY", "1"),
+                ("PEGASUS_BIND_OPT", "1"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        assert_eq!(base_env, with_pass23);
     }
 }

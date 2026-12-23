@@ -163,13 +163,14 @@ pub(crate) fn capture_before_hud_draw(
     let Some(host_tex) = crate::resource::host_copy(guest_rt) else {
         return;
     };
-    let Some(cur_layout) = cmd_list.layout_now(&host_tex) else {
+    let Some(tracked_layout) = cmd_list.layout_now(&host_tex) else {
         static WARNED_MULTI: atomic::AtomicBool = atomic::AtomicBool::new(false);
         if !WARNED_MULTI.swap(true, Ordering::Relaxed) {
             tracing::warn!("pegasus hudless: multi-subresource presented surface skipped");
         }
         return;
     };
+    let cur_layout = hudless_target_layout(tracked_layout);
 
     let Some(dst_tex) = allocate_free_snapshot(host_res, seq_id) else {
         return;
@@ -332,6 +333,20 @@ pub(crate) fn presented(presented_tex: &d3d12::ID3D12Resource) -> Option<d3d12::
     chosen.map(|c| c.snapshot)
 }
 
+fn hudless_target_layout(tracked_layout: u32) -> u32 {
+    let rt = d3d12::D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32;
+    if tracked_layout == rt {
+        tracked_layout
+    } else {
+        // `capture_before_hud_draw` only runs immediately before an active RTV0 draw
+        // targeting `host_res`. When the title transitioned `host_res` to `RENDER_TARGET`
+        // in an earlier unsubmitted list of the same frame, `layout_now` falls back to
+        // the stale submitted layout (`COMMON`); using `COMMON` in `bar::around` would
+        // emit `COPY_SOURCE -> COMMON` right before `DrawInstanced` (D3D12 error id=1334).
+        rt
+    }
+}
+
 fn emit_periodic_telemetry() {
     static LAST_REPORT: Mutex<Option<Instant>> = Mutex::new(None);
     let now = Instant::now();
@@ -356,5 +371,18 @@ fn emit_periodic_telemetry() {
             pool_exhausted = drain(HudStat::PoolExhausted),
             "pegasus hudless 10s stats"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hudless_target_layout_always_restores_render_target() {
+        let rt = d3d12::D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32;
+        let common = d3d12::D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+        assert_eq!(hudless_target_layout(rt), rt);
+        assert_eq!(hudless_target_layout(common), rt);
     }
 }

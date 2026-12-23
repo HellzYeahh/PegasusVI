@@ -75,11 +75,11 @@ impl PrivacyScrubber {
                 }
             }
         }
-        if let Some(raw_user) = username {
-            if raw_user.len() >= 2 {
-                replacements.push((format!("\\{raw_user}\\"), "\\<user>\\"));
-                replacements.push((format!("/{raw_user}/"), "/<user>/"));
-            }
+        if let Some(raw_user) = username
+            && raw_user.len() >= 2
+        {
+            replacements.push((format!("\\{raw_user}\\"), "\\<user>\\"));
+            replacements.push((format!("/{raw_user}/"), "/<user>/"));
         }
         Self { replacements }
     }
@@ -215,10 +215,8 @@ fn collect_bundle_sources(bin_dir: &Path, root: &Path, data_dir: &Path) -> Vec<(
                 && candidate
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("log"));
-            if is_log {
-                if let Some(leaf) = candidate.file_name() {
-                    found.push((format!("logs/{}", leaf.to_string_lossy()), candidate));
-                }
+            if is_log && let Some(leaf) = candidate.file_name() {
+                found.push((format!("logs/{}", leaf.to_string_lossy()), candidate));
             }
         }
     }
@@ -319,8 +317,8 @@ mod ziplogs_tests {
 
     #[test]
     fn privacy_scrubber_strips_profile_and_username_variants() {
-        let scrubber = PrivacyScrubber::new(Some(r"D:\Users\Alice"), Some("Alice"));
-        let input = r"Path D:\Users\Alice\AppData and d:\users\alice/logs and /Alice/save";
+        let scrubber = PrivacyScrubber::new(Some(r"C:\Users\Alice"), Some("Alice"));
+        let input = r"Path C:\Users\Alice\AppData and c:\users\alice/logs and /Alice/save";
         let cleaned = scrubber.scrub(input);
         assert!(!cleaned.contains("Alice"));
         assert!(!cleaned.contains("alice"));

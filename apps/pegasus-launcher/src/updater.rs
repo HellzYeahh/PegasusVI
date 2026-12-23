@@ -169,8 +169,8 @@ pub fn is_newer_version(remote_tag: &str, local_ver: &str) -> bool {
 /// this launcher's major series, then any stable release, then highest SemVer overall.
 pub fn select_latest_release(releases: &[ReleaseInfo]) -> Option<&ReleaseInfo> {
     let local_major = parse_semver(pegasus_core::VERSION).map(|v| v.major);
-    if let Some(major) = local_major {
-        if let Some(found) = releases
+    if let Some(major) = local_major
+        && let Some(found) = releases
             .iter()
             .filter(|r| !r.prerelease)
             .filter_map(|r| {
@@ -180,9 +180,8 @@ pub fn select_latest_release(releases: &[ReleaseInfo]) -> Option<&ReleaseInfo> {
             })
             .max_by_key(|(v, _)| *v)
             .map(|(_, r)| r)
-        {
-            return Some(found);
-        }
+    {
+        return Some(found);
     }
     releases
         .iter()
@@ -971,6 +970,7 @@ fn resolve_core_expected_sha256(
 
 /// The existing Updates tab uses snapshots for core updates. Its optional
 /// DLSS actions go through the same restricted installer as Easy Setup.
+#[allow(clippy::too_many_arguments)]
 pub fn download_and_apply_asset_with_context<F>(
     runtime_root: &Path,
     asset: &ReleaseAsset,

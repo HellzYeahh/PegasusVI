@@ -299,11 +299,11 @@ impl WindowApp {
         let res = unsafe { rt_base.EndDraw(None, None) };
         self.animate(self.motion.active && res.is_ok());
         self.update_hover();
-        if let Err(err) = res {
-            if err.code().0 == D2DERR_RECREATE_TARGET_HR {
-                self.discard_target();
-                self.invalidate();
-            }
+        if let Err(err) = res
+            && err.code().0 == D2DERR_RECREATE_TARGET_HR
+        {
+            self.discard_target();
+            self.invalidate();
         }
     }
 
@@ -417,12 +417,46 @@ impl WindowApp {
             return;
         }
         match settings_io::save_quick_setting(&ini, edit) {
-            Ok(current) => {
+            Ok(res) => {
+                let cleared = res.cleared_overrides;
+                let active_profile = res.settings.console_profile;
                 self.state.invalidate_preparation();
-                self.state.quick_settings = current;
+                self.state.quick_settings = res.settings;
                 self.generator_request = generator_request(&self.state);
-                self.state
-                    .set_toast(ToastTone::Success, format!("Saved {label} to settings.ini"));
+                let toast = match edit {
+                    QuickEdit::Console(profile) => {
+                        if cleared > 0 {
+                            let noun = if cleared == 1 {
+                                "override"
+                            } else {
+                                "overrides"
+                            };
+                            format!(
+                                "Applied 1:1 {} preset (cleared {cleared} visual {noun})",
+                                profile.label()
+                            )
+                        } else {
+                            format!("Active: 1:1 {} console preset", profile.label())
+                        }
+                    }
+                    QuickEdit::RestoreConsoleParity => {
+                        if cleared > 0 {
+                            let noun = if cleared == 1 {
+                                "override"
+                            } else {
+                                "overrides"
+                            };
+                            format!(
+                                "Restored 1:1 {} parity (cleared {cleared} visual {noun})",
+                                active_profile.label()
+                            )
+                        } else {
+                            format!("Active: 1:1 {} console preset", active_profile.label())
+                        }
+                    }
+                    _ => format!("Saved {label} to settings.ini"),
+                };
+                self.state.set_toast(ToastTone::Success, toast);
             }
             Err(e) => self
                 .state
@@ -538,6 +572,10 @@ impl WindowApp {
             }
             ActionId::SetConsoleProfile(profile) => {
                 self.persist_quick_setting(QuickEdit::Console(profile), profile.label());
+                self.invalidate();
+            }
+            ActionId::RestoreConsoleParity => {
+                self.persist_quick_setting(QuickEdit::RestoreConsoleParity, "1:1 console parity");
                 self.invalidate();
             }
             ActionId::SetUpscaler(provider) => {
@@ -1497,11 +1535,11 @@ impl WindowApp {
 pub fn focus_existing_instance() {
     // SAFETY: Standard Win32 window lookup and foreground activation.
     unsafe {
-        if let Ok(hwnd) = FindWindowW(WINDOW_CLASS_NAME, PCWSTR::null()) {
-            if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-            }
+        if let Ok(hwnd) = FindWindowW(WINDOW_CLASS_NAME, PCWSTR::null())
+            && !hwnd.0.is_null()
+        {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
         }
     }
 }
@@ -1516,7 +1554,7 @@ pub fn run_gui_window(runtime_root: PathBuf) -> Result<()> {
 
         let icon = LoadImageW(
             Some(hinst),
-            PCWSTR(1usize as *const u16),
+            PCWSTR(std::ptr::dangling::<u16>()),
             IMAGE_ICON,
             0,
             0,

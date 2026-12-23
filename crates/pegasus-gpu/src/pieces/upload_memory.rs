@@ -8,16 +8,28 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use super::{Ledger, ledger};
 
-/// Bytes of each shared upload buffer.
+/// Bytes of each shared upload buffer on `>= 10 GiB` GPUs.
 const SHARED: u64 = 32 << 20;
+/// Reduced shared upload slab size on `< 10 GiB` GPUs (still >= 2x `ALONE`).
+const SHARED_LOW_VRAM: u64 = 16 << 20;
 /// A request over this many bytes gets a buffer of its own.
 const ALONE: u64 = 8 << 20;
+
+#[inline]
+fn shared_slab_bytes() -> u64 {
+    if crate::low_vram::is_active() {
+        SHARED_LOW_VRAM
+    } else {
+        SHARED
+    }
+}
 
 /// The shared upload buffer being cut: its mapping and how far it is used.
 pub(super) struct Shared {
     buffer: ID3D12Resource,
     mapped: *mut u8,
     next_free: u64,
+    capacity: u64,
     is_bar: bool,
 }
 
@@ -55,7 +67,7 @@ impl Ledger {
         }
         let step = len.next_multiple_of(16);
         let full = match &self.staging {
-            Some(shared) => shared.next_free + step > SHARED,
+            Some(shared) => shared.next_free + step > shared.capacity,
             None => true,
         };
         let unused = if full {
@@ -69,7 +81,7 @@ impl Ledger {
         let shared = self.staging.as_mut().ok_or(Missing::Shared)?;
         let offset = shared.next_free;
         shared.next_free += step;
-        // SAFETY: `offset + step` is within the buffer's `SHARED` mapped bytes.
+        // SAFETY: `offset + step` is within the buffer's `shared.capacity` mapped bytes.
         let at = unsafe { shared.mapped.add(offset as usize) };
         Ok(((shared.buffer.clone(), offset, at, shared.is_bar), unused))
     }
@@ -99,12 +111,14 @@ fn make(missing: Missing) -> Option<Fresh> {
             Some(Fresh::Alone(buffer, mapped, is_bar))
         }
         Missing::Shared => {
-            let (buffer, mapped, is_bar) = alloc_upload_buffer(host, SHARED)?;
+            let cap = shared_slab_bytes();
+            let (buffer, mapped, is_bar) = alloc_upload_buffer(host, cap)?;
             crate::host::name(&buffer, || "upload memory for streamed pieces".into());
             Some(Fresh::Shared(Shared {
                 buffer,
                 mapped,
                 next_free: 0,
+                capacity: cap,
                 is_bar,
             }))
         }

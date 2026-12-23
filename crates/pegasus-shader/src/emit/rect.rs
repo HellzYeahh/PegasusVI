@@ -288,6 +288,7 @@ mod tests {
     use super::*;
     use crate::emit::validator::Validator;
 
+    #[allow(clippy::too_many_arguments)]
     fn sig_elem(
         name: &str,
         index: u32,

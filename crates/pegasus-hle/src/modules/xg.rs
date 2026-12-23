@@ -86,6 +86,7 @@ impl ResourceDesc {
         }
     }
 
+    #[allow(clippy::wrong_self_convention)]
     fn to_texture_desc(&self) -> Result<TextureDesc, Error> {
         let dimension = match self.resource_dim {
             DIM_TEXTURE_1D => Dimension::Tex1d,
@@ -364,6 +365,7 @@ impl Computer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_subresource(
         &self,
         into_tiled: bool,
@@ -671,6 +673,7 @@ extern "system" fn computer_unimplemented(this: This) -> HRESULT {
     E_NOTIMPL
 }
 
+#[allow(clippy::erasing_op, clippy::eq_op)]
 const fn build_computer_vtable() -> ComputerVtable {
     let mut slots = [computer_unimplemented as *const (); 13];
     slots[0x00 / 8] = computer_add_ref as *const ();

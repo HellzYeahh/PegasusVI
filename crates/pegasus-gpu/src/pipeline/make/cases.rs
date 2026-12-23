@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use super::super::manifest::warm_decision as decide;
 use super::super::manifest::{ManifestMode, WarmChoice};
-use super::resident::{Commit, DRAWN_FLOOR, drawn_floor_for, keeps_variant, under_floor};
+use super::resident::{
+    Commit, DRAWN_FLOOR, drawn_floor_for, keeps_variant, should_pause_retention, under_floor,
+};
 use super::settings::*;
 use super::test_support::one_shader;
 use super::*;
@@ -85,6 +87,51 @@ fn drawn_retention_is_on_unless_refused_and_has_a_commit_floor() {
     assert_eq!(drawn_floor_for(Some(24 << 30)), 1 << 30);
     assert_eq!(drawn_floor_for(Some(32 << 30)), 1 << 30);
     assert_eq!(drawn_floor_for(Some(64 << 30)), 1280 << 20);
+    // Transient pagefile-expansion dip (585 MiB commit spare with 8 GiB free RAM) must NOT pause!
+    assert!(!should_pause_retention(
+        585 << 20,
+        Some(8 << 30),
+        1 << 30,
+        false
+    ));
+    // Hard commit ceiling (< 256 MiB even with abundant RAM) pauses, and recovers with 512 MiB hysteresis.
+    assert!(should_pause_retention(
+        200 << 20,
+        Some(8 << 30),
+        1 << 30,
+        false
+    ));
+    assert!(should_pause_retention(
+        500 << 20,
+        Some(8 << 30),
+        1 << 30,
+        true
+    ));
+    assert!(!should_pause_retention(
+        768 << 20,
+        Some(8 << 30),
+        1 << 30,
+        true
+    ));
+    // Constrained physical RAM (< 3 GiB) pauses below proportional 1 GiB floor and resumes at 1.5 GiB.
+    assert!(should_pause_retention(
+        900 << 20,
+        Some(2 << 30),
+        1 << 30,
+        false
+    ));
+    assert!(should_pause_retention(
+        1200 << 20,
+        Some(2 << 30),
+        1 << 30,
+        true
+    ));
+    assert!(!should_pause_retention(
+        1536 << 20,
+        Some(2 << 30),
+        1 << 30,
+        true
+    ));
 }
 
 #[test]
@@ -131,7 +178,39 @@ fn variants_skip_a_budget_and_a_lost_draw_ends_capping() {
 }
 
 #[test]
-fn variants_are_not_waited_for_by_default() {
+fn variants_are_waited_for_by_default_and_allow_explicit_opt_out() {
+    // Default (unset) and yes/non-no values wait for quad mask variants.
+    for on in [
+        None,
+        Some(""),
+        Some("1"),
+        Some("on"),
+        Some("true"),
+        Some("yes"),
+    ] {
+        assert!(quad_variants_waited_from(on), "{on:?}");
+    }
+    for off in ["0", "off", "FALSE", " no "] {
+        assert!(!quad_variants_waited_from(Some(off)), "{off:?}");
+    }
+
+    // With default settings (no wait budget, quad variant wait enabled),
+    // both primary and quad mask pipelines take unconditional WaitPlan::Usual.
+    let default_quad_wait = quad_variants_waited_from(None);
+    assert!(default_quad_wait);
+    for loss_lasts in [false, true] {
+        for variant in [false, true] {
+            for lost in [false, true] {
+                assert_eq!(
+                    plan_wait(loss_lasts, variant, lost, None, default_quad_wait),
+                    WaitPlan::Usual
+                );
+            }
+        }
+    }
+
+    // Explicit opt-out (`PEGASUS_QUAD_VARIANT_WAIT=0`) still skips waiting for
+    // non-lasting quad variants while keeping loss_lasts variants on WaitPlan::Usual.
     let cap = Some(Duration::from_millis(8));
     for budget in [None, cap] {
         for lost in [false, true] {
@@ -139,7 +218,6 @@ fn variants_are_not_waited_for_by_default() {
                 plan_wait(false, true, lost, budget, false),
                 WaitPlan::NoWait
             );
-            // A loss_lasts variant (one baking into a kept target) still waits.
             assert_eq!(plan_wait(true, true, lost, budget, false), WaitPlan::Usual);
         }
     }
@@ -148,6 +226,27 @@ fn variants_are_not_waited_for_by_default() {
     assert_eq!(
         plan_wait(false, false, false, cap, false),
         WaitPlan::Capped(Duration::from_millis(8))
+    );
+}
+
+#[test]
+fn wait_as_planned_waits_unconditionally_for_quad_variant_without_watchdog() {
+    let base = one_shader("pixel", "quad_base_unbounded", 8);
+    let variant = Arc::new(Pending::quad_of(&base));
+    variant.place.store(lanes::TAKEN, Ordering::Relaxed);
+
+    let worker_v = Arc::clone(&variant);
+    let builder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = worker_v.built.set(None);
+        announce_built();
+    });
+
+    wait_as_planned(&variant, 1);
+    builder.join().expect("builder thread panicked");
+    assert!(
+        variant.built.get().is_some(),
+        "default WaitPlan::Usual must wait for quad mask variants to finish compiling"
     );
 }
 
@@ -354,4 +453,18 @@ fn the_manifest_never_passes_over_a_resident_pipeline() {
         decide(ManifestMode::On, p.blob_only(false), true, true),
         WarmChoice::Skip
     );
+}
+
+#[test]
+fn no_pipeline_including_glass_prepass_is_silently_skipped_by_default() {
+    let glass = one_shader("pixel", "cad3ecfdcdcf2a7d", 16);
+    assert_eq!(
+        never_built(glass.prepare_stages()),
+        None,
+        "cad3ecfdcdcf2a7d must not be silently skipped on any GPU vendor by default"
+    );
+    assert_eq!(glass.prepare_exclusion(), None);
+
+    let upper = one_shader("pixel", "CAD3ECFDCDCF2A7D", 16);
+    assert_eq!(never_built(upper.prepare_stages()), None);
 }

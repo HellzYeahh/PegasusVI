@@ -164,8 +164,7 @@ fn submit_masked_wait(queue: &Made, newer: bool, watched: &'static Watched, mask
 
 /// Lets the queues send what they can.
 fn release_ready() {
-    let forced = false;
-    release_held(forced, PassReleaser::QueueCall);
+    release_held(PassReleaser::QueueCall);
 }
 
 fn signalled(gpu: &Host) -> u64 {

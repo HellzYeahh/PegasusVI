@@ -41,6 +41,7 @@ impl Rect {
 }
 
 /// Flat row-major RGB8 surface (`width * height * 3` bytes) ready for host upload.
+#[derive(Clone)]
 pub struct Surface {
     pub width: u32,
     pub height: u32,
@@ -49,12 +50,27 @@ pub struct Surface {
 
 impl Surface {
     pub fn new(width: u32, height: u32, bg: [u8; 3]) -> Self {
-        let px_count = (width as usize) * (height as usize);
-        let mut rgb = Vec::with_capacity(px_count * 3);
-        for _ in 0..px_count {
-            rgb.extend_from_slice(&bg);
+        let mut surf = Self {
+            width: 0,
+            height: 0,
+            rgb: Vec::new(),
+        };
+        surf.reset(width, height, bg);
+        surf
+    }
+
+    /// Reuses this surface's backing RGB allocation when dimensions match,
+    /// resizing only when the panel geometry changes, and clears all pixels to `bg`.
+    pub fn reset(&mut self, width: u32, height: u32, bg: [u8; 3]) {
+        let bytes = (width as usize) * (height as usize) * 3;
+        self.width = width;
+        self.height = height;
+        if self.rgb.len() != bytes {
+            self.rgb.resize(bytes, 0);
         }
-        Self { width, height, rgb }
+        for px in self.rgb.chunks_exact_mut(3) {
+            px.copy_from_slice(&bg);
+        }
     }
 
     #[inline]
@@ -86,6 +102,21 @@ impl Surface {
         let y0 = rect.y.max(0) as u32;
         let x1 = rect.right().min(self.width as i32).max(0) as u32;
         let y1 = rect.bottom().min(self.height as i32).max(0) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if alpha >= 0.998 {
+            let stride = self.width as usize * 3;
+            let start_b = x0 as usize * 3;
+            let end_b = x1 as usize * 3;
+            for y in y0..y1 {
+                let row = y as usize * stride;
+                for px in self.rgb[row + start_b..row + end_b].chunks_exact_mut(3) {
+                    px.copy_from_slice(&col);
+                }
+            }
+            return;
+        }
         for y in y0..y1 {
             for x in x0..x1 {
                 self.blend_at(x, y, col, alpha);
@@ -144,8 +175,17 @@ impl Surface {
                         self.blend_at(x, y, col, (0.5 - d).clamp(0.0, 1.0) * alpha);
                     }
                 }
-                for x in x_in0..x_in1 {
-                    self.blend_at(x, y, col, alpha);
+                if alpha >= 0.998 {
+                    let row = y as usize * self.width as usize * 3;
+                    for px in self.rgb[row + x_in0 as usize * 3..row + x_in1 as usize * 3]
+                        .chunks_exact_mut(3)
+                    {
+                        px.copy_from_slice(&col);
+                    }
+                } else {
+                    for x in x_in0..x_in1 {
+                        self.blend_at(x, y, col, alpha);
+                    }
                 }
                 for x in x_in1..x1 {
                     let d = sd_rounded_box(x as f32 + 0.5, py, cx, cy, hx, hy, r);

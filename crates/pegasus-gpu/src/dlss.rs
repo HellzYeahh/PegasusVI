@@ -6,6 +6,8 @@
 //! to dynamically loaded NGX, FidelityFX, or XeSS runtimes, and commits live
 //! menu changes atomically at the render thread's frame-reset boundary.
 
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -32,6 +34,12 @@ const BACKEND_AUTO: u32 = u32::MAX;
 pub const MODEL_AUTO: u32 = 0;
 pub const MODEL_CNN: u32 = 1;
 pub const MODEL_TRANSFORMER: u32 = 2;
+
+/// Console-accurate default upscaler render scale (`2/3` = Quality, matching
+/// `game_scarlett_master.exe` `.rdata:0x14615d95c`: `0.6666666865348816`, giving
+/// `1280x720` on Series S 1080p and `2560x1440` on Series X 4K).
+pub const DEFAULT_SCALE: f32 = 2.0 / 3.0;
+pub const DEFAULT_SCALE_F64: f64 = 2.0 / 3.0;
 
 const TILE_QUANTUM: i32 = 16;
 const FEATURE_STALE_FRAMES: u64 = 600;
@@ -71,7 +79,7 @@ struct SettingsSnapshot {
 }
 
 static WANTED_BACKEND: AtomicU32 = AtomicU32::new(BACKEND_AUTO);
-static WANTED_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F00_0000); // 0.5f32
+static WANTED_SCALE_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SCALE.to_bits());
 static WANTED_DIMS_PACKED: AtomicU32 = AtomicU32::new(0);
 static WANTED_MODEL: AtomicU32 = AtomicU32::new(MODEL_AUTO);
 static WANTED_RR: AtomicBool = AtomicBool::new(false);
@@ -79,7 +87,7 @@ static WANTED_RR: AtomicBool = AtomicBool::new(false);
 static ACTIVE_READY: AtomicBool = AtomicBool::new(false);
 static ACTIVE_LOCK: Mutex<()> = Mutex::new(());
 static ACTIVE_BACKEND: AtomicU32 = AtomicU32::new(OWN);
-static ACTIVE_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ACTIVE_SCALE_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SCALE.to_bits());
 static ACTIVE_DIMS_PACKED: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_MODEL: AtomicU32 = AtomicU32::new(MODEL_AUTO);
 static ACTIVE_RR: AtomicBool = AtomicBool::new(false);
@@ -436,17 +444,17 @@ fn check_scheduled_rr_toggle() {
         (std::time::Instant::now(), vals)
     });
     let idx = CURSOR.load(Ordering::Relaxed) as usize;
-    if let Some(&sec) = marks.get(idx) {
-        if started.elapsed().as_secs_f32() >= sec {
-            CURSOR.store((idx + 1) as u32, Ordering::Relaxed);
-            let next = !WANTED_RR.load(Ordering::Relaxed);
-            tracing::info!(
-                next,
-                frame = crate::frame::frame_index(),
-                "pegasus dlss: scheduled RR toggle"
-            );
-            ask_ray_reconstruction(next);
-        }
+    if let Some(&sec) = marks.get(idx)
+        && started.elapsed().as_secs_f32() >= sec
+    {
+        CURSOR.store((idx + 1) as u32, Ordering::Relaxed);
+        let next = !WANTED_RR.load(Ordering::Relaxed);
+        tracing::info!(
+            next,
+            frame = crate::frame::frame_index(),
+            "pegasus dlss: scheduled RR toggle"
+        );
+        ask_ray_reconstruction(next);
     }
 }
 
@@ -554,16 +562,17 @@ pub fn resolve_render_size(
     out_w: i32,
     out_h: i32,
 ) -> (i32, i32) {
-    if let Some((req_w, req_h)) = explicit {
-        if req_w > 0 && req_h > 0 {
-            let align_explicit = |req: u32, bound: i32| -> i32 {
-                let max_t = (bound / TILE_QUANTUM).max(1);
-                let capped = (req as i32).min(bound.max(TILE_QUANTUM));
-                let tiles = (capped + TILE_QUANTUM / 2) / TILE_QUANTUM;
-                tiles.clamp(1, max_t) * TILE_QUANTUM
-            };
-            return (align_explicit(req_w, out_w), align_explicit(req_h, out_h));
-        }
+    if let Some((req_w, req_h)) = explicit
+        && req_w > 0
+        && req_h > 0
+    {
+        let align_explicit = |req: u32, bound: i32| -> i32 {
+            let max_t = (bound / TILE_QUANTUM).max(1);
+            let capped = (req as i32).min(bound.max(TILE_QUANTUM));
+            let tiles = (capped + TILE_QUANTUM / 2) / TILE_QUANTUM;
+            tiles.clamp(1, max_t) * TILE_QUANTUM
+        };
+        return (align_explicit(req_w, out_w), align_explicit(req_h, out_h));
     }
     let align_scaled = |bound: i32| -> i32 {
         let max_t = (bound / TILE_QUANTUM).max(1);
@@ -1450,16 +1459,16 @@ pub extern "system" fn query(ctx_slot: *mut *mut c_void, desc: *mut u8) -> u32 {
     // SAFETY: Null for context-free query, otherwise live `UpscalerContext` from `create_context`.
     let ctx_ref = unsafe { raw_ctx.cast::<UpscalerContext>().as_ref() };
 
-    if let Some(fsr) = ctx_ref.and_then(|c| c.fsr_ctx.as_ref()) {
-        if let Some(rc) = crate::fsr::query(fsr, desc) {
-            let bucket = match ffx_desc_tag(desc) {
-                FFX_TAG_QUERY_PHASES => 0,
-                FFX_TAG_QUERY_JITTER => 1,
-                _ => 2,
-            };
-            METRIC_QUERIES[bucket].fetch_add(1, Ordering::Relaxed);
-            return rc;
-        }
+    if let Some(fsr) = ctx_ref.and_then(|c| c.fsr_ctx.as_ref())
+        && let Some(rc) = crate::fsr::query(fsr, desc)
+    {
+        let bucket = match ffx_desc_tag(desc) {
+            FFX_TAG_QUERY_PHASES => 0,
+            FFX_TAG_QUERY_JITTER => 1,
+            _ => 2,
+        };
+        METRIC_QUERIES[bucket].fetch_add(1, Ordering::Relaxed);
+        return rc;
     }
 
     let cdesc = desc.cast_const();
@@ -1721,12 +1730,11 @@ fn resolve_input_alias(cmd_list: &crate::host::HostList, guest_res: This) {
     let aliased = crate::resource::alias_of(guest_res)
         .is_some_and(|src| crate::texture::alias(cmd_list, guest_res, src));
     #[cfg(feature = "diagnostics")]
-    if !aliased {
-        if let Some(tex) = crate::resource::host_resource(guest_res) {
-            if crate::texture::title_written(tex) {
-                crate::texture::used(guest_res);
-            }
-        }
+    if !aliased
+        && let Some(tex) = crate::resource::host_resource(guest_res)
+        && crate::texture::title_written(tex)
+    {
+        crate::texture::used(guest_res);
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = aliased;
@@ -2108,16 +2116,16 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             tbl.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render_dims[0]);
             tbl.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render_dims[1]);
 
-            if feat.is_rr {
-                if let Some(guides) = rr_guides.as_ref() {
-                    let hit_dist = guides.specular_hit_distance.unwrap_or(std::ptr::null_mut());
-                    tbl.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.diffuse);
-                    tbl.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular);
-                    tbl.set_resource(c"GBuffer.Normals", guides.normals);
-                    tbl.set_resource(c"DLSSD.SpecularHitDistance", hit_dist);
-                    tbl.set_pointer(c"WorldToViewMatrix", guides.world_to_view.as_ptr().cast());
-                    tbl.set_pointer(c"ViewToClipMatrix", guides.view_to_clip.as_ptr().cast());
-                }
+            if feat.is_rr
+                && let Some(guides) = rr_guides.as_ref()
+            {
+                let hit_dist = guides.specular_hit_distance.unwrap_or(std::ptr::null_mut());
+                tbl.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.diffuse);
+                tbl.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular);
+                tbl.set_resource(c"GBuffer.Normals", guides.normals);
+                tbl.set_resource(c"DLSSD.SpecularHitDistance", hit_dist);
+                tbl.set_pointer(c"WorldToViewMatrix", guides.world_to_view.as_ptr().cast());
+                tbl.set_pointer(c"ViewToClipMatrix", guides.view_to_clip.as_ptr().cast());
             }
 
             // Preserve `layer: upscaler (...)` wording parsed by `bench_parse.py`.
@@ -2195,15 +2203,15 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             }
             METRIC_FAILED.fetch_add(1, Ordering::Relaxed);
         } else {
-            if ctx.xess_ctx.is_some() {
-                if let Some(out_tex) = crate::resource::host_resource(out_guest) {
-                    let bar = crate::barriers::uav_texture_barrier(
-                        out_tex,
-                        [0; 6],
-                        cmd_list.is_compute_type(),
-                    );
-                    crate::barriers::record_textures(cmd_list.d3d_list(), &[bar]);
-                }
+            if ctx.xess_ctx.is_some()
+                && let Some(out_tex) = crate::resource::host_resource(out_guest)
+            {
+                let bar = crate::barriers::uav_texture_barrier(
+                    out_tex,
+                    [0; 6],
+                    cmd_list.is_compute_type(),
+                );
+                crate::barriers::record_textures(cmd_list.d3d_list(), &[bar]);
             }
             record_ngx_failure("evaluate_feature", eval_rc);
         }
@@ -2219,10 +2227,10 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             );
         }
     }
-    if final_rc != FFX_OK_RC {
-        if let Some(xess_sr) = ctx.xess_ctx.as_ref() {
-            return xess_sr.recover(ctx, desc, guest_list, render_dims, output_dims);
-        }
+    if final_rc != FFX_OK_RC
+        && let Some(xess_sr) = ctx.xess_ctx.as_ref()
+    {
+        return xess_sr.recover(ctx, desc, guest_list, render_dims, output_dims);
     }
     final_rc
 }
@@ -2386,9 +2394,33 @@ mod preset_parse_tests {
 #[cfg(test)]
 mod dlss_unit_tests {
     use super::{
-        MODEL_AUTO, MODEL_CNN, MODEL_TRANSFORMER, NGX_PRESET_E, NGX_PRESET_M, effective_preset_for,
-        jitter_phases, resolve_render_size,
+        DEFAULT_SCALE, DEFAULT_SCALE_F64, MODEL_AUTO, MODEL_CNN, MODEL_TRANSFORMER, NGX_PRESET_E,
+        NGX_PRESET_M, effective_preset_for, jitter_phases, resolve_render_size,
     };
+
+    #[test]
+    fn default_scale_matches_console_quality_for_series_s_and_series_x() {
+        assert_eq!(DEFAULT_SCALE, 2.0f32 / 3.0f32);
+        assert_eq!(DEFAULT_SCALE_F64, 2.0f64 / 3.0f64);
+        // Series S (1920x1080 output -> 1280x720 internal)
+        assert_eq!(
+            resolve_render_size(None, f64::from(DEFAULT_SCALE), 1920, 1080),
+            (1280, 720)
+        );
+        assert_eq!(
+            resolve_render_size(None, DEFAULT_SCALE_F64, 1920, 1080),
+            (1280, 720)
+        );
+        // Series X (3840x2160 output -> 2560x1440 internal)
+        assert_eq!(
+            resolve_render_size(None, f64::from(DEFAULT_SCALE), 3840, 2160),
+            (2560, 1440)
+        );
+        assert_eq!(
+            resolve_render_size(None, DEFAULT_SCALE_F64, 3840, 2160),
+            (2560, 1440)
+        );
+    }
 
     #[test]
     fn only_xess_rounds_fractional_jitter_periods_up() {
@@ -2439,13 +2471,13 @@ mod dlss_unit_tests {
     #[test]
     fn ngx_search_paths_auto_probe_dlss_subdir_before_exe_dir() {
         use std::path::Path;
-        let exe_dir = Path::new(r"D:\MockApps\PegasusVI\bin");
+        let exe_dir = Path::new(r"C:\Games\PegasusVI\bin");
         let auto = super::build_ngx_search_paths(None, Some(exe_dir));
         assert_eq!(
             auto,
             vec![
-                r"D:\MockApps\PegasusVI\bin\dlss".to_owned(),
-                r"D:\MockApps\PegasusVI\bin".to_owned(),
+                r"C:\Games\PegasusVI\bin\dlss".to_owned(),
+                r"C:\Games\PegasusVI\bin".to_owned(),
             ]
         );
         let explicit = super::build_ngx_search_paths(Some(r"D:\CustomDLSS"), Some(exe_dir));
@@ -2453,11 +2485,10 @@ mod dlss_unit_tests {
             explicit,
             vec![
                 r"D:\CustomDLSS".to_owned(),
-                r"D:\MockApps\PegasusVI\bin".to_owned(),
+                r"C:\Games\PegasusVI\bin".to_owned(),
             ]
         );
-        let dedup =
-            super::build_ngx_search_paths(Some(r"d:\mockapps\pegasusvi\bin"), Some(exe_dir));
+        let dedup = super::build_ngx_search_paths(Some(r"c:\games\pegasusvi\bin"), Some(exe_dir));
         assert_eq!(dedup.len(), 1);
     }
 }

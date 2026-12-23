@@ -340,14 +340,16 @@ fn entry_kinds_follow_the_layout_class() {
 
 #[test]
 fn owed_entries_are_counted_and_set_as_bits_by_slot() {
-    let mut b = TableList::default();
-    b.words = vec![0; 130];
-    b.entries = vec![
-        laid(0, 0) | mark::OWED,
-        laid(5, 1),
-        laid(64, 2) | mark::OWED,
-        laid(129, 0) | mark::OWED,
-    ];
+    let mut b = TableList {
+        words: vec![0; 130],
+        entries: vec![
+            laid(0, 0) | mark::OWED,
+            laid(5, 1),
+            laid(64, 2) | mark::OWED,
+            laid(129, 0) | mark::OWED,
+        ],
+        ..Default::default()
+    };
     b.owe();
     assert_eq!(b.owed, 3);
     assert_eq!(b.owing, vec![1, 1, 2]);
@@ -363,33 +365,35 @@ fn owed_entries_are_counted_and_set_as_bits_by_slot() {
 
 #[test]
 fn a_reused_list_forgets_its_words_but_not_where_it_stood() {
-    let mut b = TableList::default();
-    b.made = true;
-    b.prior = true;
-    b.layout = 0x55;
-    b.layout_hdr = 9;
-    b.home = Home {
-        part: 2,
-        list: 3,
-        live: 4,
-        heap: 5,
-        writes: 6,
+    let mut b = TableList {
+        made: true,
+        prior: true,
+        layout: 0x55,
+        layout_hdr: 9,
+        home: Home {
+            part: 2,
+            list: 3,
+            live: 4,
+            heap: 5,
+            writes: 6,
+        },
+        count: 7,
+        chunk: 8,
+        offset: 9,
+        epochs: Epochs {
+            moved: 1,
+            buffers: 2,
+            textures: 3,
+            objects: 4,
+        },
+        owed: 2,
+        entries: vec![1; 16],
+        words: Vec::with_capacity(2048),
+        at: vec![1; 4],
+        records: vec![[0; 8]; 2],
+        ..Default::default()
     };
-    b.count = 7;
-    b.chunk = 8;
-    b.offset = 9;
-    b.epochs = Epochs {
-        moved: 1,
-        buffers: 2,
-        textures: 3,
-        objects: 4,
-    };
-    b.owed = 2;
-    b.entries = vec![1; 16];
-    b.words = Vec::with_capacity(2048);
     b.words.push(1);
-    b.at = vec![1; 4];
-    b.records = vec![[0; 8]; 2];
     b.drop_words();
     assert!(!b.made && !b.prior);
     assert_eq!((b.layout_hdr, b.owed), (0, 0));
@@ -423,9 +427,11 @@ fn a_reused_list_forgets_its_words_but_not_where_it_stood() {
 
 #[test]
 fn a_forgotten_root_table_has_no_address_and_no_list() {
-    let mut s = RootTable::default();
-    s.table = 0x40;
-    s.described = TableSource::Global(3);
+    let mut s = RootTable {
+        table: 0x40,
+        described: TableSource::Global(3),
+        ..Default::default()
+    };
     s.list.made = true;
     s.list.words.push(1);
     s.forget();

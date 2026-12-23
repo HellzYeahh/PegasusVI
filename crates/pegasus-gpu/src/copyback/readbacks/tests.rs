@@ -605,7 +605,7 @@ fn racing_landings_and_uploads_never_look_like_a_cpu_write() {
             cell.store(value, Relaxed);
         }
         rb.left.landing_ends(Some(digest));
-        if round % 16 == 0 {
+        if round.is_multiple_of(16) {
             rb.left.uploaded(digest);
         }
     }

@@ -383,9 +383,7 @@ fn unpack_real_spectrum(src: &HalfSpectrum, dst: &mut HalfSpectrum, tbl: &RealFf
 /// a 1024-point complex spectrum `U[k]` whose unnormalized 1024-point inverse
 /// DFT produces `y_unnorm[2n]` in `re[n]` and `y_unnorm[2n + 1]` in `im[n]`.
 fn pack_conjugate_spectrum(buf: &mut HalfSpectrum, tbl: &RealFftTables) {
-    let dc = buf.re[0];
-    buf.re[0] = dc;
-    buf.im[0] = dc;
+    buf.im[0] = buf.re[0];
 
     buf.re[COMPLEX_HALF] *= 2.0;
     buf.im[COMPLEX_HALF] *= -2.0;
@@ -430,7 +428,7 @@ pub(super) fn forward_real_zero_padded(
 /// `spectrum` (bins `0..1024`, Nyquist implicitly zero). Upon return:
 /// - `spectrum.re[j]` holds time sample `2 * j` (`0..1024`),
 /// - `spectrum.im[j]` holds time sample `2 * j + 1` (`0..1024`),
-/// and in particular indices `512..1024` carry the second half (`1024..2048`).
+///   and in particular indices `512..1024` carry the second half (`1024..2048`).
 pub(super) fn inverse_real_inplace(spectrum: &mut HalfSpectrum, tbl: &RealFftTables) {
     pack_conjugate_spectrum(spectrum, tbl);
     complex_fft_1024::<true>(spectrum, tbl);

@@ -377,7 +377,7 @@ pub(crate) fn report(frame_count: f64) {
     }
 
     let mut reservations: Vec<(usize, ReservationRow)> = reservations.into_iter().collect();
-    reservations.sort_by(|(_, a), (_, b)| b.units.cmp(&a.units));
+    reservations.sort_by_key(|(_, b)| std::cmp::Reverse(b.units));
     for (base, row) in &reservations {
         let (first, classes) = reservation_lines(&region(*base), row, frames);
         tracing::debug!("{first}");
@@ -429,7 +429,7 @@ pub(crate) fn report(frame_count: f64) {
         let holder = copy.creation.flatten();
         let group = by_kind
             .entry((copy.base, holder.map(|h| h.creation_kind())))
-            .or_insert_with(Group::default);
+            .or_default();
         group.add(
             copy,
             holder.map(|h| (h.base, h.bytes)),

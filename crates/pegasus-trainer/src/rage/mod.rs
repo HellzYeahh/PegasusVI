@@ -21,11 +21,11 @@ pub fn attach_and_hook() {
             base = b;
             break;
         }
-        if attempt >= 10 {
-            if let Some(b) = pe_scan::locate_title_base_fallback() {
-                base = b;
-                break;
-            }
+        if attempt >= 10
+            && let Some(b) = pe_scan::locate_title_base_fallback()
+        {
+            base = b;
+            break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }

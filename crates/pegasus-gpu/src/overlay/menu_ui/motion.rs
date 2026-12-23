@@ -18,7 +18,7 @@ struct Motion {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Frame {
+pub(in super::super) struct Frame {
     pub slide: i32,
     pub page: f32,
     pub popup: f32,
@@ -110,27 +110,57 @@ impl Motion {
     }
 }
 
-static LIVE: Mutex<Option<Motion>> = Mutex::new(None);
+pub(in super::super) struct LiveMotion(Mutex<Option<Motion>>);
+
+impl LiveMotion {
+    pub(in super::super) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    pub(in super::super) fn sample_if(
+        &self,
+        view: &MenuView,
+        is_current: impl FnOnce() -> bool,
+    ) -> Option<(Frame, bool)> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_current() {
+            return None;
+        }
+        let motion = guard.get_or_insert_with(Motion::default);
+        let frame = motion.sample(view, Instant::now());
+        let active = motion.active();
+        Some((frame, active))
+    }
+
+    pub(in super::super) fn active(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(Motion::active)
+    }
+
+    pub(in super::super) fn reset(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub(in super::super) static LIVE: LiveMotion = LiveMotion::new();
 
 pub(in super::super) fn raster_menu_live(view: &MenuView, scale: f32) -> Bitmap {
-    let frame = LIVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Motion::default)
-        .sample(view, Instant::now());
+    let (frame, _) = LIVE
+        .sample_if(view, || true)
+        .expect("unconditional sample always returns a frame");
     paint::render(view, scale, frame)
 }
 
 /// Keep requesting frames until the settled endpoint has actually been drawn.
 pub(in super::super) fn animation_active() -> bool {
-    LIVE.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(Motion::active)
+    LIVE.active()
 }
 
 pub(in super::super) fn reset_animation() {
-    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LIVE.reset();
 }
 
 #[cfg(test)]

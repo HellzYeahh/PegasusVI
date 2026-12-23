@@ -188,6 +188,7 @@ pub struct TrainerUi {
     motion: motion::Motion,
     view: Option<MenuViewModel>,
     geometry: Option<MenuGeometry>,
+    scratch_surface: draw::Surface,
     // Filters & selections
     search_active: bool,
     search_queries: [String; 6],
@@ -255,6 +256,7 @@ impl TrainerUi {
             motion: motion::Motion::default(),
             view: None,
             geometry: None,
+            scratch_surface: draw::Surface::new(0, 0, [0, 0, 0]),
             search_active: false,
             search_queries: Default::default(),
             tp_cat_idx: 0,
@@ -368,11 +370,11 @@ impl TrainerUi {
             let entries = self.build_entries(&features::toggles_snapshot(), &current);
             refresh |= self.update_view(&entries, &current, now);
         }
-        if let Some((surf, x, y)) = self.paint(now, refresh) {
+        if let Some((x, y)) = self.paint_scratch(now, refresh) {
             host_bridge::submit_overlay_rgb(
-                &surf.rgb,
-                surf.width,
-                surf.height,
+                &self.scratch_surface.rgb,
+                self.scratch_surface.width,
+                self.scratch_surface.height,
                 render::MENU_MODE,
                 x,
                 y,
@@ -384,6 +386,7 @@ impl TrainerUi {
         self.open = false;
         self.view = None;
         self.geometry = None;
+        self.scratch_surface = draw::Surface::new(0, 0, [0, 0, 0]);
         self.hover = HitTarget::None;
         self.motion = motion::Motion::default();
         self.search_active = false;
@@ -442,18 +445,24 @@ impl TrainerUi {
         true
     }
 
-    fn paint(&mut self, now: Instant, refresh: bool) -> Option<(draw::Surface, i32, i32)> {
+    fn paint_scratch(&mut self, now: Instant, refresh: bool) -> Option<(i32, i32)> {
         if !self.open || (!refresh && !self.motion.active()) {
             return None;
         }
-        let vm = self.view.as_ref()?;
         let layout = self.layout();
         let frame = self.motion.sample(now, self.tab);
+        let vm = self.view.as_ref()?;
         let geo = render::compute_geometry(vm, layout, frame);
-        let surf = render::render_menu(vm, &geo, frame);
+        render::render_menu_into(vm, &geo, frame, &mut self.scratch_surface);
         let (x, y) = layout.origin(self.last_output_size, self.prefs.position);
         self.geometry = Some(geo);
-        Some((surf, x, y))
+        Some((x, y))
+    }
+
+    #[cfg(test)]
+    fn paint(&mut self, now: Instant, refresh: bool) -> Option<(draw::Surface, i32, i32)> {
+        let (x, y) = self.paint_scratch(now, refresh)?;
+        Some((self.scratch_surface.clone(), x, y))
     }
 
     fn pointer(
@@ -522,7 +531,7 @@ impl TrainerUi {
     }
 
     fn search_enabled_for_tab(tab: usize) -> bool {
-        matches!(tab, 1 | 2 | 3 | 4)
+        matches!(tab, 1..=4)
     }
 
     fn handle_navigation(
@@ -564,13 +573,13 @@ impl TrainerUi {
                     0xBD => Some('-'),
                     _ => None,
                 };
-                if let Some(c) = ch {
-                    if self.search_queries[self.tab].len() < 32 {
-                        self.search_queries[self.tab].push(c);
-                        self.cursor[self.tab] = 0;
-                        self.scroll[self.tab] = 0;
-                        self.dirty = true;
-                    }
+                if let Some(c) = ch
+                    && self.search_queries[self.tab].len() < 32
+                {
+                    self.search_queries[self.tab].push(c);
+                    self.cursor[self.tab] = 0;
+                    self.scroll[self.tab] = 0;
+                    self.dirty = true;
                 }
             }
             // Still allow clicking outside search box with mouse

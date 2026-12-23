@@ -644,11 +644,12 @@ pub(crate) fn ready(
         dir.premap_with_next_window(va);
     }
     for (idx, &lo_word) in root_constants.iter().enumerate() {
-        if let Some(&hi_word) = root_constants.get(idx + 1) {
-            if (1..=0xFF).contains(&hi_word) && lo_word >= 0x1_0000 {
-                let addr64 = u64::from(lo_word) | (u64::from(hi_word) << 32);
-                dir.premap_with_next_window(addr64);
-            }
+        if let Some(&hi_word) = root_constants.get(idx + 1)
+            && (1..=0xFF).contains(&hi_word)
+            && lo_word >= 0x1_0000
+        {
+            let addr64 = u64::from(lo_word) | (u64::from(hi_word) << 32);
+            dir.premap_with_next_window(addr64);
         }
         if lo_word >= 0x0100_0000 {
             dir.premap_with_next_window(u64::from(lo_word) << 8);
@@ -656,17 +657,14 @@ pub(crate) fn ready(
     }
 
     let run_key = std::ptr::from_ref(heap) as usize;
-    if !dir.heap_runs.contains_key(&run_key) {
+    if let std::collections::hash_map::Entry::Vacant(slot) = dir.heap_runs.entry(run_key) {
         let base_slot = heap.dynamic(MAX_SLOTS + 1)?;
         heap.null_raw_uav_at(base_slot);
-        dir.heap_runs.insert(
-            run_key,
-            HeapDescriptorRun {
-                base_slot,
-                bound_epochs: Vec::new(),
-                synced_generation: 0,
-            },
-        );
+        slot.insert(HeapDescriptorRun {
+            base_slot,
+            bound_epochs: Vec::new(),
+            synced_generation: 0,
+        });
     }
 
     let cur_gen = dir.generation;

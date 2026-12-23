@@ -1100,7 +1100,7 @@ const fn pack_gather_desc(
 /// Computes a 32-bit-indexable `(srv_gpu_va, rel_byte_offset)` window into a buffer at `base`.
 #[inline]
 pub(crate) fn window_gpu_va(base: u64, offset: u64, span: u64) -> Option<(u64, u32)> {
-    if base % 4 != 0 || offset % 4 != 0 {
+    if !base.is_multiple_of(4) || !offset.is_multiple_of(4) {
         return None;
     }
     let fits_u32 = offset
@@ -1761,7 +1761,7 @@ impl GatherBatchPool {
                 && b.src_srv_va == input.src_srv_va
                 && b.src_base_byte_offset == input.src_base_byte_offset
                 && input.dst_base_dwords >= b.dst_base_dwords
-                && (input.dst_base_dwords - b.dst_base_dwords) % input.stride_dwords == 0
+                && (input.dst_base_dwords - b.dst_base_dwords).is_multiple_of(input.stride_dwords)
         }) {
             let rec_bias = (input.dst_base_dwords - batch.dst_base_dwords) / input.stride_dwords;
             self.entries.push(pack_gather_desc(
@@ -3401,10 +3401,12 @@ mod tests {
         const STRIDE_DW: u32 = 32;
         const PREFIX_DW: u32 = 24; // 96 B per draw
 
-        assert!(
-            TOTAL_DRAWS < MEGA_MAX_PENDING_DRAWS,
-            "2,500 draws must fit inside one MegaDrawCollector capacity window"
-        );
+        const {
+            assert!(
+                TOTAL_DRAWS < MEGA_MAX_PENDING_DRAWS,
+                "2,500 draws must fit inside one MegaDrawCollector capacity window"
+            );
+        }
 
         let mut sched: MegaBatchScheduler<(usize, u32), (), u32> = MegaBatchScheduler::default();
         for draw_id in 0..TOTAL_DRAWS as u32 {

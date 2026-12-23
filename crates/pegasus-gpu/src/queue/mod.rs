@@ -144,7 +144,7 @@ impl Drop for Queue {
 /// A pass over the lines after a call of the title's on a queue that may
 /// have met a wait or added something to a line.
 fn after_queue_call() {
-    line::release_held(false, PassReleaser::QueueCall);
+    line::release_held(PassReleaser::QueueCall);
 }
 
 /// The queue behind a title pointer.

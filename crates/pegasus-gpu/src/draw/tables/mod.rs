@@ -321,25 +321,187 @@ pub(super) struct TableList {
     pub(super) found: Vec<u64>,
 }
 
-/// The most bytes of room each vector of a [`TableList`] keeps over a reset.
+/// The most bytes of room each plain vector of a [`TableList`] keeps over a reset
+/// (4 KiB = up to 1,024 `u32` words/entries).
 const KEEP_ROOM: usize = 4096;
+/// Retention cap for 32-byte `records: Vec<[u32; 8]>` matching the same 1,024-entry table width
+/// as `words`, eliminating per-list heap thrashing in `TableList::drop_words` and `rebuild`.
+const KEEP_RECORDS_ROOM: usize = 32768;
 /// The most spare lists a state keeps for its persistent tables.
 pub(super) const SPARE_LISTS: usize = 8;
 
-/// Empties `v`, letting its room go when it is above [`KEEP_ROOM`].
-fn shrink_empty<T>(v: &mut Vec<T>) {
+/// Maximum tables per stage eligible for [`StageTablesCache`].
+const MAX_CACHED_STAGE_TABLES: usize = 8;
+/// Maximum persistent (`TableSource::Global`) tables tracked per cached stage entry.
+const MAX_CACHED_STAGE_GLOBALS: usize = 4;
+/// Inline 4-slot stage-table cache depth (covers VS+PS / multi-material alternation with zero alloc).
+const STAGE_CACHE_SLOTS: usize = 4;
+
+/// Stack-POD cached output of [`State::lay_out_stage`] for a stage whose tables all stood
+/// clean in-place in one scratch chunk with `owed == 0` (`PEGASUS_BIND_OPT=1`).
+#[derive(Clone, Copy, Default)]
+pub(super) struct StageTablesEntry {
+    pub(super) plan_ptr: usize,
+    pub(super) pipeline: usize,
+    pub(super) root_table_gen: u64,
+    pub(super) layout_gen: u64,
+    pub(super) cuts: u64,
+    pub(super) list_id: u64,
+    pub(super) live_serial: u64,
+    pub(super) heap_id: usize,
+    pub(super) epochs: Epochs,
+    pub(super) gpu_handle: u64,
+    pub(super) table_count: u8,
+    pub(super) dword_len: u8,
+    pub(super) dwords: [(u8, u32); MAX_CACHED_STAGE_TABLES],
+    pub(super) global_len: u8,
+    pub(super) globals: [(u32, u64); MAX_CACHED_STAGE_GLOBALS],
+}
+
+impl StageTablesEntry {
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn matches(
+        &self,
+        plan_ptr: usize,
+        pipeline: usize,
+        root_table_gen: u64,
+        layout_gen: u64,
+        cuts: u64,
+        list_id: u64,
+        live_serial: u64,
+        heap_id: usize,
+        epochs: &Epochs,
+        mut global_writes: impl FnMut(u32) -> u64,
+    ) -> bool {
+        if self.plan_ptr != plan_ptr
+            || self.plan_ptr == 0
+            || self.pipeline != pipeline
+            || self.root_table_gen != root_table_gen
+            || self.layout_gen != layout_gen
+            || self.cuts != cuts
+            || self.list_id != list_id
+            || self.live_serial != live_serial
+            || self.heap_id != heap_id
+            || self.epochs != *epochs
+        {
+            return false;
+        }
+        for &(global_idx, expected_writes) in &self.globals[..usize::from(self.global_len)] {
+            if global_writes(global_idx) != expected_writes {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// 4-slot inline cache of clean standing stage table layouts (zero heap allocations).
+#[derive(Default)]
+pub(super) struct StageTablesCache {
+    entries: [StageTablesEntry; STAGE_CACHE_SLOTS],
+    next_evict: u8,
+}
+
+impl StageTablesCache {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        for entry in &mut self.entries {
+            entry.plan_ptr = 0;
+        }
+        self.next_evict = 0;
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lookup(
+        &self,
+        plan_ptr: usize,
+        pipeline: usize,
+        root_table_gen: u64,
+        layout_gen: u64,
+        cuts: u64,
+        list_id: u64,
+        live_serial: u64,
+        heap_id: usize,
+        epochs: &Epochs,
+        mut global_writes: impl FnMut(u32) -> u64,
+    ) -> Option<(u64, &[(u8, u32)], u64)> {
+        for entry in &self.entries {
+            if entry.matches(
+                plan_ptr,
+                pipeline,
+                root_table_gen,
+                layout_gen,
+                cuts,
+                list_id,
+                live_serial,
+                heap_id,
+                epochs,
+                &mut global_writes,
+            ) {
+                return Some((
+                    entry.gpu_handle,
+                    &entry.dwords[..usize::from(entry.dword_len)],
+                    u64::from(entry.table_count),
+                ));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, fresh: StageTablesEntry) {
+        for entry in &mut self.entries {
+            if (entry.plan_ptr == fresh.plan_ptr && entry.pipeline == fresh.pipeline)
+                || entry.plan_ptr == 0
+            {
+                *entry = fresh;
+                return;
+            }
+        }
+        let slot = usize::from(self.next_evict) % STAGE_CACHE_SLOTS;
+        self.next_evict = self.next_evict.wrapping_add(1);
+        self.entries[slot] = fresh;
+    }
+}
+
+/// Empties `v`, letting its room go when it is above `keep_bytes`.
+#[inline]
+fn shrink_empty_cap<T>(v: &mut Vec<T>, keep_bytes: usize) {
     let room = v.capacity().saturating_mul(std::mem::size_of::<T>());
-    if room <= KEEP_ROOM {
+    if room <= keep_bytes {
         v.clear();
     } else {
         drop(std::mem::take(v));
     }
 }
 
+/// Empties `v`, letting its room go when it is above [`KEEP_ROOM`].
+#[inline]
+fn shrink_empty<T>(v: &mut Vec<T>) {
+    shrink_empty_cap(v, KEEP_ROOM);
+}
+
 impl TableList {
     /// Drops the words and marks, keeping where the list stood (a rebuild
     /// does not look at it once `made` and `prior` are off).
     pub(super) fn drop_words(&mut self) {
+        if !self.made
+            && !self.prior
+            && self.entries.capacity() == 0
+            && self.words.capacity() == 0
+            && self.records.capacity() == 0
+            && self.owing.is_empty()
+            && self.at.is_empty()
+            && self.bytes.is_empty()
+            && self.before_bytes.is_empty()
+            && self.found.is_empty()
+        {
+            self.layout_hdr = 0;
+            self.owed = 0;
+            return;
+        }
         let TableList {
             made,
             prior,
@@ -361,7 +523,7 @@ impl TableList {
         shrink_empty(at);
         shrink_empty(words);
         shrink_empty(bytes);
-        shrink_empty(records);
+        shrink_empty_cap(records, KEEP_RECORDS_ROOM);
         shrink_empty(before_bytes);
         shrink_empty(found);
     }
@@ -500,6 +662,7 @@ pub(super) struct Tables {
     /// The lists of persistent tables, by the table's index (`crate::tablefill`).
     pub(super) persistent: crate::host::FastMap<u32, Box<TableList>>,
     /// Emptied lists for `persistent`, at most [`SPARE_LISTS`].
+    #[allow(clippy::vec_box)]
     pub(super) spare: Vec<Box<TableList>>,
     /// What sits in a list's place while [`State::fit_list`] works on it.
     pub(super) lent: Option<Box<TableList>>,
@@ -514,9 +677,32 @@ pub(super) struct Tables {
     pub(super) staged_in: (usize, bool),
     /// The staged slots the host list has seen ([`SlotMarks`]).
     pub(super) seen: SlotMarks,
+    /// Per-bind-point generation bumped on any `Root::Table` bind/overwrite or heap change.
+    pub(super) root_table_gen: [u64; 2],
+    /// Monotonic generation bumped whenever any `TableList` is rebuilt, lapsed, relocated, or cleared.
+    pub(super) layout_gen: u64,
+    /// Per-bind-point 4-slot inline cache of clean standing stage layouts (`PEGASUS_BIND_OPT=1`).
+    pub(super) stage_cache: [StageTablesCache; 2],
 }
 
 impl Tables {
+    #[inline(always)]
+    pub(super) fn note_root_table_change(&mut self, compute: bool) {
+        let slot = &mut self.root_table_gen[usize::from(compute)];
+        *slot = slot.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    pub(super) fn note_all_tables_changed(&mut self) {
+        self.root_table_gen[0] = self.root_table_gen[0].wrapping_add(1);
+        self.root_table_gen[1] = self.root_table_gen[1].wrapping_add(1);
+    }
+
+    #[inline(always)]
+    pub(super) fn note_layout_change(&mut self) {
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+    }
+
     /// The list's submission ran: every list is tl again at its next
     /// bind (the tables stay described), and the slots taken go back.
     pub(super) fn give_back(&mut self) {
@@ -528,6 +714,9 @@ impl Tables {
         unused_slots.clear();
         self.chunk_views.clear();
         self.last_chunk_view.clear();
+        self.stage_cache[0].clear();
+        self.stage_cache[1].clear();
+        self.note_layout_change();
     }
 
     /// The list was reset: nothing is described or seen any more.
@@ -545,6 +734,10 @@ impl Tables {
         self.spare_slots.1.clear_keeping_room();
         self.chunk_views.clear_keeping_room();
         self.last_chunk_view.clear();
+        self.stage_cache[0].clear();
+        self.stage_cache[1].clear();
+        self.note_all_tables_changed();
+        self.note_layout_change();
     }
 
     /// Empties the persistent tables' lists into the spares.
@@ -636,9 +829,8 @@ impl State {
             }
             once!("descriptor tables: a list ran again after they were given back");
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
         self.alive.clear();
         self.root_uav_slots.clear();
         self.promoted_tables.clear();
@@ -749,6 +941,36 @@ impl State {
             ds::span(ds::TABLES, ds::TABLES_T),
             ds::span(ds::LIST_BINDS, ds::LIST_T),
         );
+        let bind = self.begin_bind(list)?;
+        let use_stage_cache = !cfg!(feature = "diagnostics")
+            && crate::draw::bind_opt_enabled()
+            && bind.fast
+            && xl.host.half_views.is_empty()
+            && !plan.table_plans.is_empty()
+            && plan.table_plans.len() <= MAX_CACHED_STAGE_TABLES;
+        let side = usize::from(compute);
+        let plan_ptr = std::ptr::from_ref(plan) as usize;
+        let pipeline_id = self.pipeline;
+        if use_stage_cache
+            && let Some((gpu_ptr, cached_dwords, table_count)) = self.tables.stage_cache[side]
+                .lookup(
+                    plan_ptr,
+                    pipeline_id,
+                    self.tables.root_table_gen[side],
+                    self.tables.layout_gen,
+                    self.cuts,
+                    bind.list_id,
+                    bind.live_serial,
+                    bind.heap_id,
+                    &bind.now,
+                    crate::tablefill::writes,
+                )
+        {
+            dwords.extend_from_slice(cached_dwords);
+            tally(Tally::StandingClean, table_count);
+            tally(Tally::StandingUnread, table_count);
+            return Some(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_ptr });
+        }
         // The bind's vectors live in the state's scratch between binds.
         let mut stage_words = std::mem::take(&mut self.scratch.own_words);
         let mut placed = std::mem::take(&mut self.scratch.placed);
@@ -758,9 +980,11 @@ impl State {
         placed.clear();
         let chunk_view = self.lay_out_stage(
             list,
+            &bind,
             xl,
             plan,
             compute,
+            use_stage_cache,
             dwords,
             (&mut stage_words, &mut placed, &mut picked, &mut viewed),
         );
@@ -788,12 +1012,15 @@ impl State {
     ///
     /// All lists are read through one raw view of one scratch chunk; lists
     /// lying elsewhere are copied into it.
+    #[allow(clippy::too_many_arguments)]
     fn lay_out_stage(
         &mut self,
         list: &HostList,
+        bind: &Bind<'_>,
         xl: &crate::pipeline::Translated,
         plan: &BindPlan,
         compute: bool,
+        allow_stage_cache: bool,
         dwords: &mut Vec<(u8, u32)>,
         (stage_words, placed, picked, viewed): (
             &mut Vec<u32>,
@@ -802,23 +1029,42 @@ impl State {
             &mut Vec<(u32, ResourceType)>,
         ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
-        let bind = self.begin_bind(list)?;
         if !xl.host.half_views.is_empty() {
             halves::add(halves::N::Binds, 1);
         }
+        let mut cacheable = allow_stage_cache;
+        let mut globals = [(0u32, 0u64); MAX_CACHED_STAGE_GLOBALS];
+        let mut global_len = 0usize;
         for tp in &plan.table_plans {
-            self.place_table(
+            let table_cache = self.place_table(
                 list,
-                &bind,
+                bind,
                 xl,
                 tp,
                 compute,
                 (stage_words, placed, picked, viewed),
             )?;
+            if cacheable {
+                match table_cache {
+                    TableCacheInfo::Clean(None) => {}
+                    TableCacheInfo::Clean(Some((idx, writes))) => {
+                        if !globals[..global_len].iter().any(|&(g, _)| g == idx) {
+                            if global_len < MAX_CACHED_STAGE_GLOBALS {
+                                globals[global_len] = (idx, writes);
+                                global_len += 1;
+                            } else {
+                                cacheable = false;
+                            }
+                        }
+                    }
+                    TableCacheInfo::Uncacheable => cacheable = false,
+                }
+            }
         }
         // With no view table read here, the stage still reads its view.
         let no_tables = placed.is_empty();
         if no_tables {
+            cacheable = false;
             stage_words.push(bind.host.null_slot());
             placed.push(Placed {
                 slot: 0,
@@ -829,6 +1075,7 @@ impl State {
             });
         }
         if !stage_words.is_empty() {
+            cacheable = false;
             let (chunk, offset) = self.put(list, bind.heap_id, bind.host, stage_words)?;
             for p in placed.iter_mut() {
                 if let From::Stage(start) = p.from {
@@ -837,7 +1084,7 @@ impl State {
                 }
             }
         }
-        let (chunk, one) = self.one_chunk(list, &bind, compute, stage_words, placed)?;
+        let (chunk, one) = self.one_chunk(list, bind, compute, stage_words, placed)?;
         #[cfg(feature = "diagnostics")]
         if crate::shows::stale_any() {
             // The slots the lists name that show a destroyed object.
@@ -868,10 +1115,37 @@ impl State {
             );
             return None;
         };
+        let handle = bind.host.gpu_handle(view);
         if !no_tables {
+            let start_dwords = dwords.len();
             dwords.extend(placed.iter().map(|p| (p.slot, (8 * p.offset) as u32)));
+            if cacheable && one && placed.len() <= MAX_CACHED_STAGE_TABLES {
+                let mut cached_dwords = [(0u8, 0u32); MAX_CACHED_STAGE_TABLES];
+                let added = &dwords[start_dwords..];
+                if added.len() <= MAX_CACHED_STAGE_TABLES {
+                    cached_dwords[..added.len()].copy_from_slice(added);
+                    let side = usize::from(compute);
+                    self.tables.stage_cache[side].insert(StageTablesEntry {
+                        plan_ptr: std::ptr::from_ref(plan) as usize,
+                        pipeline: self.pipeline,
+                        root_table_gen: self.tables.root_table_gen[side],
+                        layout_gen: self.tables.layout_gen,
+                        cuts: self.cuts,
+                        list_id: bind.list_id,
+                        live_serial: bind.live_serial,
+                        heap_id: bind.heap_id,
+                        epochs: bind.now,
+                        gpu_handle: handle.ptr,
+                        table_count: placed.len() as u8,
+                        dword_len: added.len() as u8,
+                        dwords: cached_dwords,
+                        global_len: global_len as u8,
+                        globals,
+                    });
+                }
+            }
         }
-        Some(bind.host.gpu_handle(view))
+        Some(handle)
     }
 
     /// What every table of a bind shares: the view heap, the live serial
@@ -924,12 +1198,12 @@ impl State {
             &mut Vec<u32>,
             &mut Vec<(u32, ResourceType)>,
         ),
-    ) -> Option<()> {
+    ) -> Option<TableCacheInfo> {
         #[cfg(not(feature = "diagnostics"))]
         let _ = xl;
         let slot = tp.table_slot;
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-            return Some(());
+            return Some(TableCacheInfo::Uncacheable);
         };
         // Not in the view heap: a sampler table, mirrored entry by entry.
         let Some(first) = bind.heap.index(table) else {
@@ -938,7 +1212,7 @@ impl State {
                     self.table_entry(list, res, compute);
                 }
             }
-            return Some(());
+            return Some(TableCacheInfo::Uncacheable);
         };
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_TABLES, 1);
@@ -977,9 +1251,9 @@ impl State {
             heap: bind.heap_id,
             writes: write_count,
         };
-        let tables = &self.tables;
         let untouched = bind.fast
-            && tables
+            && self
+                .tables
                 .find(compute, list_owner)
                 .is_some_and(|l| l.stands_clean(&home, &bind.now));
         if untouched {
@@ -1000,6 +1274,7 @@ impl State {
                 self.tables.list_mut(compute, list_owner),
                 taken,
             ));
+            self.tables.note_layout_change();
             fitted?;
         }
         let reach = (tp.entry_kinds.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -1011,16 +1286,20 @@ impl State {
         };
         let tl = self.tables.list(compute, list_owner);
         let len = tl.words.len();
+        let tl_clean_for_cache =
+            tl.owed == 0 && tl.made && tp.root_picked.is_empty() && tp.half_entry_dwords.is_empty();
         // Byte-place entries the stage reads whose word its program takes as
         // a plain slot, each with its layout class.
         viewed.clear();
-        for &k in &tl.bytes {
-            let as_slot = tp.all_slot_only || bit(&tp.slot_only_mask, k);
-            if as_slot
-                && reads.has(k)
-                && let Some(class) = tl.class_at(k)
-            {
-                viewed.push((k, class));
+        if !tl.bytes.is_empty() && (tp.all_slot_only || !tp.slot_only_mask.is_empty()) {
+            for &k in &tl.bytes {
+                let as_slot = tp.all_slot_only || bit(&tp.slot_only_mask, k);
+                if as_slot
+                    && reads.has(k)
+                    && let Some(class) = tl.class_at(k)
+                {
+                    viewed.push((k, class));
+                }
             }
         }
         let read_in_place = unsigned_twins.is_empty() && viewed.is_empty() && len >= reach as usize;
@@ -1054,7 +1333,16 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.check_constant_reads(xl, tp, compute, table, stage_words, placed);
-        Some(())
+        let info = if read_in_place && tl_clean_for_cache {
+            let global = match described {
+                TableSource::Global(i) => Some((i, write_count)),
+                _ => None,
+            };
+            TableCacheInfo::Clean(global)
+        } else {
+            TableCacheInfo::Uncacheable
+        };
+        Some(info)
     }
 
     /// The entries a table's stage reads besides those it names: picked by
@@ -1241,6 +1529,7 @@ impl State {
                 if let From::List(owner) = p.from {
                     let moved = self.tables.list_mut(compute, owner);
                     (moved.chunk, moved.offset) = (p.chunk_id, p.offset);
+                    self.tables.note_layout_change();
                     tally(Tally::CopiedAhead, 1);
                 }
                 filled += p.len;
@@ -1251,7 +1540,191 @@ impl State {
     }
 }
 
+/// Cacheability summary returned by [`State::place_table`].
+enum TableCacheInfo {
+    /// Clean standing in-place view-heap table (`Some((global_idx, writes))` if persistent).
+    Clean(Option<(u32, u64)>),
+    Uncacheable,
+}
+
 #[cfg(test)]
 pub(super) fn walked(e: u32, found: &Walk, recorded: bool) -> u32 {
     mark::stamp(e, found.kind, found.owed, found.keeps, recorded)
+}
+
+#[cfg(test)]
+mod stage_cache_tests {
+    use super::*;
+
+    fn sample_entry(plan_ptr: usize, gpu_handle: u64, globals: &[(u32, u64)]) -> StageTablesEntry {
+        let mut entry = StageTablesEntry {
+            plan_ptr,
+            pipeline: 0x5000,
+            root_table_gen: 7,
+            layout_gen: 3,
+            cuts: 1,
+            list_id: 99,
+            live_serial: 4,
+            heap_id: 0x1000,
+            epochs: Epochs {
+                moved: 10,
+                buffers: 20,
+                textures: 30,
+                objects: 40,
+            },
+            gpu_handle,
+            table_count: 2,
+            dword_len: 2,
+            ..Default::default()
+        };
+        entry.dwords[0] = (1, 0x80);
+        entry.dwords[1] = (2, 0x140);
+        entry.global_len = globals.len() as u8;
+        for (i, &g) in globals.iter().enumerate() {
+            entry.globals[i] = g;
+        }
+        entry
+    }
+
+    #[test]
+    fn stage_cache_hits_and_invalidates_on_every_mutation_dimension() {
+        let mut cache = StageTablesCache::default();
+        let entry = sample_entry(0xABCD, 0xDEAD_BEEF, &[(5, 11)]);
+        cache.insert(entry);
+
+        let ep = entry.epochs;
+        // Exact match hits with identical GPU handle and dwords.
+        let hit = cache.lookup(0xABCD, 0x5000, 7, 3, 1, 99, 4, 0x1000, &ep, |idx| {
+            assert_eq!(idx, 5);
+            11
+        });
+        assert_eq!(hit, Some((0xDEAD_BEEF, &[(1, 0x80), (2, 0x140)][..], 2)));
+
+        // Every single invalidation dimension MUST miss.
+        assert!(
+            cache
+                .lookup(0xABCE, 0x5000, 7, 3, 1, 99, 4, 0x1000, &ep, |_| 11)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(0xABCD, 0x5001, 7, 3, 1, 99, 4, 0x1000, &ep, |_| 11)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(0xABCD, 0x5000, 8, 3, 1, 99, 4, 0x1000, &ep, |_| 11)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(0xABCD, 0x5000, 7, 4, 1, 99, 4, 0x1000, &ep, |_| 11)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(0xABCD, 0x5000, 7, 3, 2, 99, 4, 0x1000, &ep, |_| 11)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(0xABCD, 0x5000, 7, 3, 1, 100, 4, 0x1000, &ep, |_| 11)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(0xABCD, 0x5000, 7, 3, 1, 99, 5, 0x1000, &ep, |_| 11)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(0xABCD, 0x5000, 7, 3, 1, 99, 4, 0x2000, &ep, |_| 11)
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(0xABCD, 0x5000, 7, 3, 1, 99, 4, 0x1000, &ep, |_| 12)
+                .is_none()
+        );
+
+        for bad_ep in [
+            Epochs { moved: 11, ..ep },
+            Epochs { buffers: 21, ..ep },
+            Epochs { textures: 31, ..ep },
+            Epochs { objects: 41, ..ep },
+        ] {
+            assert!(
+                cache
+                    .lookup(0xABCD, 0x5000, 7, 3, 1, 99, 4, 0x1000, &bad_ep, |_| 11)
+                    .is_none()
+            );
+        }
+
+        // Clearing invalidates all slots.
+        cache.clear();
+        assert!(
+            cache
+                .lookup(0xABCD, 0x5000, 7, 3, 1, 99, 4, 0x1000, &ep, |_| 11)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stage_cache_updates_same_plan_in_place_and_evicts_round_robin() {
+        let mut cache = StageTablesCache::default();
+        for p in 1..=STAGE_CACHE_SLOTS {
+            cache.insert(sample_entry(p * 16, (p * 100) as u64, &[]));
+        }
+        // Re-inserting plan 16 updates in place without evicting others.
+        cache.insert(sample_entry(16, 9999, &[]));
+        let ep = sample_entry(16, 0, &[]).epochs;
+        assert_eq!(
+            cache
+                .lookup(16, 0x5000, 7, 3, 1, 99, 4, 0x1000, &ep, |_| 0)
+                .map(|h| h.0),
+            Some(9999)
+        );
+        for p in 2..=STAGE_CACHE_SLOTS {
+            assert_eq!(
+                cache
+                    .lookup(p * 16, 0x5000, 7, 3, 1, 99, 4, 0x1000, &ep, |_| 0)
+                    .map(|h| h.0),
+                Some((p * 100) as u64)
+            );
+        }
+        // 5th distinct plan evicts slot 0 cleanly.
+        cache.insert(sample_entry(0x500, 5555, &[]));
+        assert!(
+            cache
+                .lookup(16, 0x5000, 7, 3, 1, 99, 4, 0x1000, &ep, |_| 0)
+                .is_none()
+        );
+        assert_eq!(
+            cache
+                .lookup(0x500, 0x5000, 7, 3, 1, 99, 4, 0x1000, &ep, |_| 0)
+                .map(|h| h.0),
+            Some(5555)
+        );
+    }
+
+    #[test]
+    fn drop_words_retains_1024_entry_records_while_enforcing_4kib_word_cap() {
+        let mut tl = TableList {
+            made: true,
+            words: Vec::with_capacity(2048),
+            records: Vec::with_capacity(512),
+            ..Default::default()
+        };
+        tl.words.push(1);
+        tl.records.push([7; 8]);
+        tl.drop_words();
+        assert_eq!(tl.words.capacity(), 0);
+        assert!(tl.records.capacity() >= 512);
+
+        // Oversized > 32 KiB `records` (> 1024 entries) is released.
+        tl.records = Vec::with_capacity(2048);
+        tl.records.push([9; 8]);
+        tl.drop_words();
+        assert_eq!(tl.records.capacity(), 0);
+    }
 }

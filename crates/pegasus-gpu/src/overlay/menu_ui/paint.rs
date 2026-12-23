@@ -70,32 +70,31 @@ impl Canvas {
         ((r.x * 2 + r.w) as f32 * 0.5, (r.y * 2 + r.h) as f32 * 0.5)
     }
     fn text(&mut self, r: Rect, role: FontRole, size: i32, text: &str, color: Ink, center: bool) {
+        if text.is_empty() {
+            return;
+        }
         let r = physical(r, self.s);
         let mut size = px(size, self.s).max(9) as u32;
         let min = (size * 4 / 5).max(9);
-        while size > min && font::measure_text(role, size, text).0 > r.w as u32 {
+        let mut run = font::rasterize_text(role, size, text);
+        while size > min && run.width > r.w as u32 {
             size -= 1;
+            run = font::rasterize_text(role, size, text);
         }
-        let (w, h) = font::measure_text(role, size, text);
+        let (orig_w, orig_h) = (run.width, run.height);
         let x = r.x
             + if center {
-                ((r.w - w as i32) / 2).max(0)
+                ((r.w - orig_w as i32) / 2).max(0)
             } else {
                 0
             };
+        let y = r.y + (r.h - orig_h as i32) / 2;
+        if r.w > 0 && run.width > r.w as u32 {
+            let truncated = font::ellipsize(role, size, text, r.w as u32);
+            run = font::rasterize_text(role, size, &truncated);
+        }
         let p = &mut self.pic;
-        font::draw_text(
-            &mut p.texels,
-            p.width,
-            p.height,
-            x,
-            r.y + (r.h - h as i32) / 2,
-            r.w as u32,
-            role,
-            size,
-            text,
-            color,
-        );
+        font::blit_alpha(&mut p.texels, p.width, p.height, x, y, &run, color);
     }
 
     // Keep the preferred type size wherever possible. Two lines handle long
@@ -104,37 +103,50 @@ impl Canvas {
         let r = physical(r, self.s);
         let mut size = px(size, self.s).max(10) as u32;
         let min = (size * 3 / 4).max(9);
+        let mut single_run = font::rasterize_text(role, size, text);
+        if single_run.width <= r.w as u32 {
+            if text.is_empty() {
+                return;
+            }
+            let x = if center {
+                r.x + (r.w - single_run.width as i32) / 2
+            } else {
+                r.x
+            };
+            let y = r.y + (r.h - single_run.height as i32) / 2;
+            let p = &mut self.pic;
+            font::blit_alpha(&mut p.texels, p.width, p.height, x, y, &single_run, color);
+            return;
+        }
         let (lines, h) = loop {
-            let (width, height) = font::measure_text(role, size, text);
-            if width <= r.w as u32 {
-                break (vec![text.to_owned()], height as i32);
+            if single_run.width <= r.w as u32 {
+                break (vec![text.to_owned()], single_run.height as i32);
             }
             let lines = font::wrap_text(role, size, text, r.w as u32);
-            if (lines.len() <= 2 && height * 2 <= r.h as u32) || size <= min {
-                break (lines, height as i32);
+            if (lines.len() <= 2 && single_run.height * 2 <= r.h as u32) || size <= min {
+                break (lines, single_run.height as i32);
             }
             size -= 1;
+            single_run = font::rasterize_text(role, size, text);
         };
         let mut y = r.y + (r.h - h * lines.len().min(2) as i32) / 2;
         let p = &mut self.pic;
         for line in lines.iter().take(2) {
+            if line.is_empty() {
+                y += h;
+                continue;
+            }
+            let mut run = font::rasterize_text(role, size, line);
             let x = if center {
-                r.x + (r.w - font::measure_text(role, size, line).0 as i32) / 2
+                r.x + (r.w - run.width as i32) / 2
             } else {
                 r.x
             };
-            font::draw_text(
-                &mut p.texels,
-                p.width,
-                p.height,
-                x,
-                y,
-                r.w as u32,
-                role,
-                size,
-                line,
-                color,
-            );
+            if r.w > 0 && run.width > r.w as u32 {
+                let truncated = font::ellipsize(role, size, line, r.w as u32);
+                run = font::rasterize_text(role, size, &truncated);
+            }
+            font::blit_alpha(&mut p.texels, p.width, p.height, x, y, &run, color);
             y += h;
         }
     }
@@ -476,6 +488,7 @@ impl FooterFit {
 
 struct Paragraph {
     lines: Vec<String>,
+    runs: Vec<font::RasterRun>,
     role: FontRole,
     size: u32,
     ink: Ink,
@@ -516,13 +529,18 @@ impl Paragraph {
     }
 
     fn from_lines(lines: Vec<String>, role: FontRole, size: u32, ink: Ink) -> Self {
-        let advance = lines
+        let runs: Vec<font::RasterRun> = lines
             .iter()
-            .map(|line| font::measure_text(role, size, line).1 as i32 + 1)
+            .map(|line| font::rasterize_text(role, size, line))
+            .collect();
+        let advance = runs
+            .iter()
+            .map(|run| run.height as i32 + 1)
             .max()
             .unwrap_or(0);
         Self {
             lines,
+            runs,
             role,
             size,
             ink,
@@ -533,22 +551,36 @@ impl Paragraph {
         self.advance * self.lines.len() as i32
     }
     fn paint(&self, pic: &mut Bitmap, area: Rect, mut y: i32) {
-        for line in &self.lines {
+        let max_w = area.w as u32;
+        for (line, cached_run) in self.lines.iter().zip(&self.runs) {
             if y + self.advance > area.bottom() {
                 break;
             }
-            font::draw_text(
-                &mut pic.texels,
-                pic.width,
-                pic.height,
-                area.x,
-                y,
-                area.w as u32,
-                self.role,
-                self.size,
-                line,
-                self.ink,
-            );
+            if !line.is_empty() {
+                if max_w > 0 && cached_run.width > max_w {
+                    let truncated = font::ellipsize(self.role, self.size, line, max_w);
+                    let run = font::rasterize_text(self.role, self.size, &truncated);
+                    font::blit_alpha(
+                        &mut pic.texels,
+                        pic.width,
+                        pic.height,
+                        area.x,
+                        y,
+                        &run,
+                        self.ink,
+                    );
+                } else {
+                    font::blit_alpha(
+                        &mut pic.texels,
+                        pic.width,
+                        pic.height,
+                        area.x,
+                        y,
+                        cached_run,
+                        self.ink,
+                    );
+                }
+            }
             y += self.advance;
         }
     }
@@ -716,13 +748,31 @@ pub(crate) fn raster_menu(view: &MenuView, scale: f32) -> Bitmap {
 }
 
 pub(super) fn render(view: &MenuView, scale: f32, frame: Frame) -> Bitmap {
+    let mut texels = Vec::new();
+    let (width, height) = render_into(view, scale, frame, &mut texels);
+    Bitmap {
+        width,
+        height,
+        texels,
+    }
+}
+
+pub(in super::super) fn render_into(
+    view: &MenuView,
+    scale: f32,
+    frame: Frame,
+    texels: &mut Vec<[u8; 3]>,
+) -> (u32, u32) {
     let s = scale.clamp(0.1, 4.);
     let width = px(LOGICAL_W, s) as u32;
     let height = px(LOGICAL_H, s) as u32;
+    let count = (width * height) as usize;
+    texels.clear();
+    texels.resize(count, CARD_BG);
     let pic = Bitmap {
         width,
         height,
-        texels: vec![CARD_BG; (width * height) as usize],
+        texels: std::mem::take(texels),
     };
     let mut canvas = Canvas { pic, s };
     let l = compute_layout(view);
@@ -748,7 +798,8 @@ pub(super) fn render(view: &MenuView, scale: f32, frame: Frame) -> Bitmap {
         canvas.popup(dd, &l, frame);
     }
     canvas.fill(Rect::new(LOGICAL_W - 1, 0, 1, LOGICAL_H), 0., BORDER_SUBTLE);
-    canvas.pic
+    *texels = canvas.pic.texels;
+    (width, height)
 }
 
 #[cfg(test)]
@@ -785,5 +836,25 @@ mod tests {
         crest::draw(&LAUNCHER_ICON[..100], 0, 0, 48, |_, _, _, _| {
             panic!("truncated directory")
         });
+    }
+
+    #[test]
+    fn cached_crest_matches_uncached_resample_bit_exact_for_exact_and_fractional_sizes() {
+        for size in [32, 40, 42, 48, 53, 60, 64, 71, 96, 107] {
+            let mut expected = Vec::new();
+            crest::draw_uncached(LAUNCHER_ICON, 17, 18, size, |x, y, rgb, alpha| {
+                expected.push((x, y, rgb, alpha.to_bits()));
+            });
+            assert!(!expected.is_empty(), "empty crest at {size}px");
+
+            // Cold draw populates cache; warm draw reads cached pre-resampled texels.
+            for pass in 0..2 {
+                let mut got = Vec::new();
+                crest::draw(LAUNCHER_ICON, 17, 18, size, |x, y, rgb, alpha| {
+                    got.push((x, y, rgb, alpha.to_bits()));
+                });
+                assert_eq!(got, expected, "crest mismatch at {size}px pass={pass}");
+            }
+        }
     }
 }

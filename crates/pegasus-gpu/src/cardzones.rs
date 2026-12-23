@@ -105,24 +105,30 @@ impl TimestampRing {
         let host_ctx = crate::host::host()?;
         let dev = &host_ctx.device;
 
-        let mut qh_desc = d3d::D3D12_QUERY_HEAP_DESC::default();
-        qh_desc.Type = d3d::D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-        qh_desc.Count = capacity;
-
-        let mut rb_heap = d3d::D3D12_HEAP_PROPERTIES::default();
-        rb_heap.Type = d3d::D3D12_HEAP_TYPE_READBACK;
-
-        let mut rb_res_desc = d3d::D3D12_RESOURCE_DESC::default();
-        rb_res_desc.Dimension = d3d::D3D12_RESOURCE_DIMENSION_BUFFER;
-        rb_res_desc.Width = u64::from(capacity).saturating_mul(16);
-        rb_res_desc.Layout = d3d::D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        rb_res_desc.SampleDesc = DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
+        let qh_desc = d3d::D3D12_QUERY_HEAP_DESC {
+            Type: d3d::D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            Count: capacity,
+            ..Default::default()
         };
-        rb_res_desc.MipLevels = 1;
-        rb_res_desc.DepthOrArraySize = 1;
-        rb_res_desc.Height = 1;
+
+        let rb_heap = d3d::D3D12_HEAP_PROPERTIES {
+            Type: d3d::D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+
+        let rb_res_desc = d3d::D3D12_RESOURCE_DESC {
+            Dimension: d3d::D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(capacity).saturating_mul(16),
+            Layout: d3d::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            MipLevels: 1,
+            DepthOrArraySize: 1,
+            Height: 1,
+            ..Default::default()
+        };
 
         let mut qh_out: Option<d3d::ID3D12QueryHeap> = None;
         let mut rb_out: Option<d3d::ID3D12Resource> = None;
@@ -345,7 +351,7 @@ fn emit_mark(
             let needs_alloc = inner
                 .ring
                 .as_ref()
-                .map_or(true, |r| r.capacity < required_slots);
+                .is_none_or(|r| r.capacity < required_slots);
             if needs_alloc {
                 inner.ring = TimestampRing::allocate(required_slots);
             }
@@ -876,10 +882,11 @@ fn ingest_landed(queue: usize, zones: &ListZones, stamp: SubmitStamp) {
         record_card_times_samples(queue, &inner, timestamps, stamp);
     }
 
-    if pegasus_tracy::ON && pegasus_tracy::connected() {
-        if let Some(row) = tracy_gpu_row(queue) {
-            emit_tracy_spans(row, &inner.spans, timestamps);
-        }
+    if pegasus_tracy::ON
+        && pegasus_tracy::connected()
+        && let Some(row) = tracy_gpu_row(queue)
+    {
+        emit_tracy_spans(row, &inner.spans, timestamps);
     }
 }
 

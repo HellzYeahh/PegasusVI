@@ -188,7 +188,7 @@ pub(crate) fn command_took(note: &str, millis: f64) {
     let key = normalize_command_key(note);
     let mut state = telemetry_lock().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tags) = parse_mem_tags(note) {
-        let has_tag = |needle: &str| tags.iter().any(|&t| t == needle);
+        let has_tag = |needle: &str| tags.contains(&needle);
         let mut bump = |idx: usize| {
             state.location_totals[idx].0 += 1;
             state.location_totals[idx].1 += micros;
@@ -214,12 +214,11 @@ pub(crate) fn command_took(note: &str, millis: f64) {
 fn normalize_command_key(note: &str) -> String {
     let head = note.split(" | ").next().unwrap_or(note);
     let verb = head.split(' ').next().unwrap_or("");
-    if let Some(open) = head.find('[') {
-        if let Some(close) = head.find(']') {
-            if open < close {
-                return format!("{verb} {}", &head[open..=close]);
-            }
-        }
+    if let Some(open) = head.find('[')
+        && let Some(close) = head.find(']')
+        && open < close
+    {
+        return format!("{verb} {}", &head[open..=close]);
     }
     let mut iter = head.split(' ');
     match (iter.next(), iter.next()) {
@@ -658,8 +657,10 @@ struct ProcessMemInfo {
 }
 
 fn sample_process_memory() -> ProcessMemInfo {
-    let mut pmc = PROCESS_MEMORY_COUNTERS::default();
-    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut pmc = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
     // SAFETY: Plain Win32 POD struct filled by `GlobalMemoryStatusEx`.
     let mut msx: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     msx.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -668,11 +669,16 @@ fn sample_process_memory() -> ProcessMemInfo {
         K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb);
         GlobalMemoryStatusEx(&mut msx);
     }
-    let (_, avail_phys) = pegasus_core::sim::clamp_physical_ram(msx.ullTotalPhys, msx.ullAvailPhys);
-    let avail_commit = pegasus_core::sim::clamp_avail_pagefile(
+    let (_, avail_phys) = pegasus_core::sim::clamp_physical_ram_for_process(
+        msx.ullTotalPhys,
+        msx.ullAvailPhys,
+        crate::host::resident_private_bytes(),
+    );
+    let avail_commit = pegasus_core::sim::clamp_avail_pagefile_for_process(
         msx.ullAvailPageFile,
         msx.ullTotalPageFile,
         msx.ullTotalPhys,
+        crate::host::commit_bytes(),
     );
     ProcessMemInfo {
         working_set: pmc.WorkingSetSize as u64,

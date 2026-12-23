@@ -38,18 +38,26 @@ type CopyRef<'a> = (&'a Arc<Shadow>, u64, u64);
 pub(crate) type CopyAnswer<'a> = (CopyRef<'a>, u64, (u64, u64));
 
 /// A kept view: the one staged view every thread names for a record.
+///
+/// Hot read-only identity fields (`key`, `staged`, `is_texture`, `met`, `used`) sit
+/// together in the first cache line ahead of the 124-byte `view: View`, turning every
+/// `answering`/`fits` lookup from 2 cache-line misses into 1.
 pub(super) struct Kept {
-    pub(super) staged: StagingSlot,
-    pub(super) view: View,
     /// The record key it was made for.
     pub(super) key: u64,
+    pub(super) staged: StagingSlot,
+    /// Precomputed `host::is_texture_view(&self.view)` so `staged_word` avoids re-decoding `View`.
+    pub(super) is_texture: bool,
+    /// Kept by address only: a change since its making met `range`, so it
+    /// no longer answers.
+    pub(super) met: AtomicBool,
+    /// Kept by address only: frame of the last use plus one.
+    pub(super) used: AtomicU64,
     /// Addresses whose changes make it again ([`view_range`]).
     pub(super) range: Option<(u64, u64)>,
     /// Change count when its making began.
     pub(super) stamp: u64,
-    /// Kept by address only: a change since its making met `range`, so it
-    /// no longer answers.
-    pub(super) met: AtomicBool,
+    pub(super) view: View,
     /// Buffer views: the host copy, resolved after `stamp`. It never holds
     /// the copy longer than `staged` holds the copy's buffer.
     pub(super) resolved: Option<HostCopy>,
@@ -58,8 +66,6 @@ pub(super) struct Kept {
     /// host view was made. Kept only when it holds no host resource beyond
     /// the one `staged` holds; a view whose host side has a twin keeps none.
     pub(super) texture: Option<super::super::host::TextureInUse>,
-    /// Kept by address only: frame of the last use plus one.
-    pub(super) used: AtomicU64,
 }
 
 /// Shards of the kept-by-address maps, picked by a hash of the record key.
@@ -92,8 +98,20 @@ pub(crate) struct QuickSlot {
 /// owns, or when the entry its key leads to answers for it: one load each.
 /// A list that named the slot before names it again; a first use asks
 /// [`take`].
+#[inline(always)]
 pub(crate) fn quick(rec: &SlotRecord) -> Option<QuickSlot> {
     let kind = rec.generation_word >> KIND_SHIFT;
+    if kind == 0 {
+        let entry_key = TABLE.made(rec.view_index)?.key.load(Acquire);
+        if !answers(entry_key, rec.generation_word) {
+            return None;
+        }
+        return Some(QuickSlot {
+            texture: key_texture(entry_key),
+            heap_index: key_index(entry_key),
+            from_record: false,
+        });
+    }
     if kind == PLACED
         && let Some(own_slot) = carried(rec)
     {
@@ -103,26 +121,19 @@ pub(crate) fn quick(rec: &SlotRecord) -> Option<QuickSlot> {
             from_record: true,
         });
     }
-    // Which entry answers, and for which generation.
-    let (entry_key, wanted) = if kind == 0 {
-        (
-            TABLE.made(rec.view_index)?.key.load(Acquire),
-            rec.generation_word,
-        )
-    } else if kind == PLACED || kind == MIP {
+    if kind == PLACED || kind == MIP {
         let (number, entry_gen) = carried_entry(rec)?;
-        (PLACED_TABLE.made(number)?.key.load(Acquire), entry_gen)
-    } else {
-        return None;
-    };
-    if !answers(entry_key, wanted) {
-        return None;
+        let entry_key = PLACED_TABLE.made(number)?.key.load(Acquire);
+        if !answers(entry_key, entry_gen) {
+            return None;
+        }
+        return Some(QuickSlot {
+            texture: key_texture(entry_key),
+            heap_index: key_index(entry_key),
+            from_record: false,
+        });
     }
-    Some(QuickSlot {
-        texture: key_texture(entry_key),
-        heap_index: key_index(entry_key),
-        from_record: false,
-    })
+    None
 }
 
 /// Which lookup produced a staged slot.
@@ -153,6 +164,7 @@ enum Target {
 }
 
 /// Borrows the view a live list took.
+#[inline(always)]
 fn live_ref<'a, T>(seen: *const T) -> &'a T {
     // SAFETY: anything a live list found is given back only after the list
     // stops being live (`super::lists`), and a `TakenSlot` is used only within
@@ -184,6 +196,7 @@ impl TakenSlot {
     }
 
     /// Heap index of the slot, which the list names.
+    #[inline(always)]
     pub(crate) fn heap_index(&self) -> u32 {
         match self.target {
             Target::Shared(shared) => live_ref(shared).staged.index,
@@ -191,10 +204,20 @@ impl TakenSlot {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn shown_view(&self) -> &View {
         match self.target {
             Target::Shared(shared) => &live_ref(shared).view,
             Target::OfFrame(of_frame) => &live_ref(of_frame).view,
+        }
+    }
+
+    /// Precomputed texture-view classification (`Framed` is always a buffer view).
+    #[inline(always)]
+    pub(crate) fn is_texture(&self) -> bool {
+        match self.target {
+            Target::Shared(shared) => live_ref(shared).is_texture,
+            Target::OfFrame(_) => false,
         }
     }
 
@@ -324,16 +347,23 @@ fn take_carried(own_slot: &Carried) -> Option<TakenSlot> {
     ours.then(|| TakenSlot::of_framed(published, FoundBy::RecordWords, false))
 }
 
+/// Whether kept view `candidate` matches an already-verified answering `key` for `gen_word`
+/// (and `words` for placed entries).
+#[inline(always)]
+fn fits_answered(candidate: &Kept, key: u64, gen_word: u32, words: Option<u64>) -> bool {
+    let made_for = match words {
+        Some(words) => candidate.key == words,
+        None => (candidate.key >> 32) as u32 == gen_word,
+    };
+    candidate.staged.index == key_index(key) && made_for
+}
+
 /// Whether kept view `candidate` is the one entry key `key` answers with for
 /// `gen_word`; for placed entries `words` is the record key the view must
 /// have been made for.
 #[inline(always)]
 fn fits(candidate: &Kept, key: u64, gen_word: u32, words: Option<u64>) -> bool {
-    let made_for = match words {
-        Some(words) => candidate.key == words,
-        None => (candidate.key >> 32) as u32 == gen_word,
-    };
-    answers(key, gen_word) && candidate.staged.index == key_index(key) && made_for
+    answers(key, gen_word) && fits_answered(candidate, key, gen_word, words)
 }
 
 /// The kept view `entry_ref` answers with, read without the lock through its
@@ -346,7 +376,8 @@ fn answering(entry_ref: &Entry, gen_word: u32, words: Option<u64>) -> Option<*co
         return None;
     }
     let published = entry_ref.view.load(Acquire).cast_const();
-    (!published.is_null() && fits(live_ref(published), key, gen_word, words)).then_some(published)
+    (!published.is_null() && fits_answered(live_ref(published), key, gen_word, words))
+        .then_some(published)
 }
 
 type Held<'a> = MutexGuard<'a, Option<Arc<Kept>>>;
@@ -354,6 +385,7 @@ type Held<'a> = MutexGuard<'a, Option<Arc<Kept>>>;
 /// Looks for `entry_ref`'s view: first without the lock, then under it. When
 /// nothing answers, returns the entry's lock still held, so the caller makes
 /// the view exactly once.
+#[inline]
 fn look_up(
     entry_ref: &Entry,
     gen_word: u32,
@@ -416,7 +448,7 @@ fn publish(
     now: u64,
     still_valid: impl FnOnce() -> bool,
 ) -> ListEntry {
-    let texture = super::super::host::is_texture_view(&kept.view);
+    let texture = kept.is_texture;
     let key = pack_key(gen_word, texture, kept.staged.index);
     let replaced = {
         let mut index = lock(book.index());
@@ -466,6 +498,7 @@ fn publish(
 /// The view to make for record (`entry_no`, `gen_word`), or what the list
 /// entry is instead: nothing when `make` is off, nothing (counted) when the
 /// record names no view any more.
+#[allow(clippy::result_large_err)]
 fn view_to_make(make: bool, entry_no: u32, gen_word: u32) -> Result<View, ListEntry> {
     if !make {
         return Err(ListEntry::NullSlot);
@@ -717,6 +750,7 @@ pub(super) fn count_staged_find() {
 /// and its raw-view shift. The title's own null views become the host null
 /// view of their kind. A refusal gives the slot back to the thread and says
 /// what the list entry is instead.
+#[allow(clippy::result_large_err)]
 fn write_host_view(
     region: &Region,
     slot: u32,
@@ -750,6 +784,7 @@ fn write_host_view(
 
 /// Makes `to_make`'s host view in a fresh staging slot as a kept view for
 /// record key `key`, or says what the list entry should be instead.
+#[allow(clippy::result_large_err)]
 fn make_kept(to_make: View, key: u64) -> Result<Arc<Kept>, ListEntry> {
     let region = region();
     let free = region.and_then(|region| with_thread(|own| own.take_slot(region)));
@@ -799,16 +834,18 @@ fn make_kept(to_make: View, key: u64) -> Result<Arc<Kept>, ListEntry> {
         #[cfg(feature = "diagnostics")]
         null_note: crate::nullviews::last_note(),
     };
+    let is_texture = super::super::host::is_texture_view(&made);
     let kept = Kept {
-        staged: staging,
-        view: made,
         key,
+        staged: staging,
+        is_texture,
+        met: AtomicBool::default(),
+        used: AtomicU64::default(),
         range: remade_by,
         stamp: made_at,
-        met: AtomicBool::default(),
+        view: made,
         resolved: copy_found,
         texture,
-        used: AtomicU64::default(),
     };
     Ok(Arc::new(kept))
 }
@@ -837,8 +874,18 @@ fn texture_to_keep(
 ///   thread in its set, and its slot carried;
 /// - anything else, or a view that could not be made: zeros.
 pub(crate) fn carry(asked: &View, entry_no: u32, gen_word: u32) -> [u32; 5] {
+    carry_impl(std::borrow::Cow::Borrowed(asked), entry_no, gen_word)
+}
+
+/// Owned variant of [`carry`] used by `write_placed_record` so per-frame placed buffer
+/// views move directly into `Framed` without cloning the 124-byte `View` or an `Arc<Framed>`.
+pub(crate) fn carry_owned(asked: View, entry_no: u32, gen_word: u32) -> [u32; 5] {
+    carry_impl(std::borrow::Cow::Owned(asked), entry_no, gen_word)
+}
+
+fn carry_impl(asked: std::borrow::Cow<'_, View>, entry_no: u32, gen_word: u32) -> [u32; 5] {
     const NOTHING: [u32; 5] = [0; 5];
-    let View::Placed(unordered, shape_words, desc) = asked else {
+    let View::Placed(unordered, shape_words, desc) = asked.as_ref() else {
         return NOTHING;
     };
     let blank = SlotRecord {
@@ -853,7 +900,7 @@ pub(crate) fn carry(asked: &View, entry_no: u32, gen_word: u32) -> [u32; 5] {
     let kind = gen_word >> KIND_SHIFT;
     if shape_words[0] != BUFFER {
         let shader_view = !*unordered && (kind == PLACED || kind == MIP);
-        return match view_range(asked) {
+        return match view_range(asked.as_ref()) {
             Some((place, _)) if shader_view => by_entry(place),
             _ => NOTHING,
         };
@@ -861,7 +908,7 @@ pub(crate) fn carry(asked: &View, entry_no: u32, gen_word: u32) -> [u32; 5] {
     if kind != PLACED {
         return NOTHING;
     }
-    let Some(bytes) = view_range(asked) else {
+    let Some(bytes) = view_range(asked.as_ref()) else {
         return NOTHING;
     };
     let (first, _) = bytes;
@@ -895,7 +942,7 @@ pub(crate) fn carry(asked: &View, entry_no: u32, gen_word: u32) -> [u32; 5] {
 fn carry_in_set(
     own: &mut Thread,
     region: &Region,
-    asked: &View,
+    asked: std::borrow::Cow<'_, View>,
     bytes: (u64, u64),
     blank: &SlotRecord,
 ) -> Option<[u32; 5]> {
@@ -903,13 +950,13 @@ fn carry_in_set(
     if !inside(&own.graphics, bytes.0, bytes.1) {
         return None;
     }
-    let (framed, place) = own.make(region, asked.clone(), bytes).ok()?;
+    let (index, slot, place) = own.make_carried(region, asked.into_owned(), bytes).ok()?;
     tally(Tally::CarriedMade);
     #[cfg(feature = "diagnostics")]
     tally(Tally::CarriedInTransient as usize + memory_class(&own.graphics, bytes));
     let in_set = Carried {
-        index: framed.index,
-        slot: framed.slot,
+        index,
+        slot,
         serial: own.set.serial,
         set_place: place,
     };

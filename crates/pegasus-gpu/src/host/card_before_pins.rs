@@ -164,7 +164,7 @@ fn the_send_up_hashes_a_new_copy_whole_and_otherwise_each_changed_range() {
         skew: 0x8000,
     };
     assert_eq!(
-        hash_runs(&copy, &changed, &[copy.clone()]),
+        hash_runs(&copy, &changed, std::slice::from_ref(&copy)),
         vec![at(0, 0x30000, 0, 4)]
     );
     assert_eq!(
@@ -177,7 +177,7 @@ fn the_send_up_hashes_a_new_copy_whole_and_otherwise_each_changed_range() {
     );
     assert_eq!(hash_runs(&copy, &[], &[]), Vec::new());
     assert_eq!(
-        hash_runs(&copy, &[], &[copy.clone()]),
+        hash_runs(&copy, &[], std::slice::from_ref(&copy)),
         vec![at(0, 0x30000, 0, 4)]
     );
 }
@@ -201,9 +201,9 @@ fn declared_ranges_are_sorted_and_joined_where_they_overlap_or_meet() {
     let ranges = vec![(30, 40), (0, 10), (10, 20), (35, 50), (60, 60), (5, 8)];
     assert_eq!(join_declared(&ranges), vec![(0, 20), (30, 50), (60, 60)]);
     assert_eq!(join_declared(&Vec::new()), Vec::new());
-    assert_eq!(join_declared(&vec![(7, 9)]), vec![(7, 9)]);
+    assert_eq!(join_declared(&[(7, 9)]), vec![(7, 9)]);
     assert_eq!(
-        join_declared(&vec![(9, 12), (1, 3), (3, 3), (4, 6)]),
+        join_declared(&[(9, 12), (1, 3), (3, 3), (4, 6)]),
         vec![(1, 3), (4, 6), (9, 12)]
     );
 }

@@ -1241,3 +1241,29 @@ fn pin_reservations_described() {
     assert_eq!(wc_heap_parts(W - 0x10, W + 0x10), vec![(W, W + 0x10)]);
     assert!(wc_heap_parts(W + 0x10, W).is_empty());
 }
+
+#[test]
+fn taken_ranges_meeting_returns_sorted_overlapping_subranges() {
+    const BASE: usize = 0x6900_0000_0000;
+    assert!(take(BASE + 0x2000, 0x1000));
+    assert!(take(BASE + 0x5000, 0x2000));
+    assert!(taken_ranges_meeting(BASE, 0x2000).is_empty());
+    assert!(taken_ranges_meeting(BASE + 0x3000, 0x2000).is_empty());
+    assert_eq!(
+        taken_ranges_meeting(BASE + 0x1000, 0x7000),
+        vec![
+            (BASE + 0x2000, BASE + 0x3000),
+            (BASE + 0x5000, BASE + 0x7000),
+        ]
+    );
+    assert_eq!(
+        taken_ranges_meeting(BASE + 0x2800, 0x3000),
+        vec![
+            (BASE + 0x2000, BASE + 0x3000),
+            (BASE + 0x5000, BASE + 0x7000),
+        ]
+    );
+    assert!(untake(BASE + 0x2000));
+    assert!(untake(BASE + 0x5000));
+    assert!(taken_ranges_meeting(BASE + 0x1000, 0x7000).is_empty());
+}

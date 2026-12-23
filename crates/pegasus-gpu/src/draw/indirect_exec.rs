@@ -752,9 +752,14 @@ impl State {
             && feed_kind != u8::MAX
             && self.pending_indirect.is_none()
             && self.mega_collector.is_empty()
+            && let Some(prev) = self.last_fast_indirect
+            && prev.state_epoch == self.state_epoch
+            && prev.pipeline == self.pipeline
+            && prev.dispatch == dispatch
+            && prev.feed_kind == feed_kind
+            && prev.cuts == self.cuts
             && !list.plane_pass_state_left()
             && !crate::diag_snapshot::is_recording()
-            && let Some(prev) = self.last_fast_indirect
             && prev
                 == FastIndirectBindStamp::capture(self, list, self.pipeline, dispatch, feed_kind)
         {

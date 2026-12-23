@@ -129,7 +129,7 @@ fn moved(at: usize) {
         let mut reported = REPORTED
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let known = reported.iter().any(|c| *c == chain);
+        let known = reported.contains(&chain);
         if !known {
             reported.push(chain);
         }

@@ -119,6 +119,9 @@ pub(crate) fn packed_indices(stream: u64) -> u64 {
         return remaining;
     }
     let base = crate::pieces::readable(stream, 12, crate::pieces::PieceReader::PackedIndices);
+    if crate::rt::phase78_opt_enabled() {
+        return packed_indices_fast(base);
+    }
     let (Some(first), Some(triangles)) = (title_u32(base), title_u32(base + 4)) else {
         return 0;
     };
@@ -127,6 +130,54 @@ pub(crate) fn packed_indices(stream: u64) -> u64 {
     let mut table = vec![0u8; (blocks.min(PACKED_RECORDS_READ) * PACKED_RECORD) as usize];
     let have_table = !table.is_empty() && fetch(base + PACKED_HEADER, &mut table);
     packed_extent(blocks, triangles, have_table.then_some(table.as_slice()))
+}
+
+/// Stack-backed / TLS-reused fast path for [`packed_indices`] (`PEGASUS_PHASE78_OPT=1`):
+/// collapses the two 4-byte header reads into one 8-byte read and eliminates per-geometry
+/// heap allocation for all streams up to 256 block records (4 KiB stack fast path) while
+/// reusing a thread-local buffer for larger streams.
+fn packed_indices_fast(base: u64) -> u64 {
+    const STACK_TABLE_BYTES: usize = 4096;
+    let mut header_bytes = [0u8; 8];
+    if !fetch(base, &mut header_bytes) {
+        return 0;
+    }
+    let first = u32::from_le_bytes([
+        header_bytes[0],
+        header_bytes[1],
+        header_bytes[2],
+        header_bytes[3],
+    ]);
+    let triangles = u32::from_le_bytes([
+        header_bytes[4],
+        header_bytes[5],
+        header_bytes[6],
+        header_bytes[7],
+    ]);
+    let blocks = u64::from(first & 0x1FFFF);
+    let table_bytes = (blocks.min(PACKED_RECORDS_READ) * PACKED_RECORD) as usize;
+    if table_bytes == 0 {
+        return packed_extent(blocks, triangles, None);
+    }
+    if table_bytes <= STACK_TABLE_BYTES {
+        let mut stack_buf = [0u8; STACK_TABLE_BYTES];
+        let slice = &mut stack_buf[..table_bytes];
+        let have_table = fetch(base + PACKED_HEADER, slice);
+        return packed_extent(blocks, triangles, have_table.then_some(&*slice));
+    }
+    thread_local! {
+        static PACKED_TABLE_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    PACKED_TABLE_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < table_bytes {
+            buf.resize(table_bytes, 0);
+        }
+        let slice = &mut buf[..table_bytes];
+        let have_table = fetch(base + PACKED_HEADER, slice);
+        packed_extent(blocks, triangles, have_table.then_some(&*slice))
+    })
 }
 
 /// The stream length from its header counts and, if it was readable, its block-record table.
@@ -574,6 +625,39 @@ mod tests {
     fn unreadable_addresses_are_rejected_before_any_read() {
         assert_eq!(title_u64(0), None);
         assert_eq!(title_u32(LOWEST_TITLE_ADDRESS - 4), None);
+        assert_eq!(packed_indices_fast(0), 0);
+        assert_eq!(packed_indices_fast(LOWEST_TITLE_ADDRESS - 4), 0);
+    }
+
+    #[test]
+    fn packed_indices_fast_matches_packed_extent_for_small_and_large_block_tables() {
+        for blocks in [0u32, 3, 256, 300] {
+            let triangles = 42u32;
+            let mut stream = Vec::with_capacity(12 + (blocks as usize) * 16 + 16);
+            stream.extend_from_slice(&blocks.to_le_bytes());
+            stream.extend_from_slice(&triangles.to_le_bytes());
+            stream.extend_from_slice(&0u32.to_le_bytes());
+            let mut table = Vec::with_capacity((blocks as usize) * 16);
+            for b in 0..blocks {
+                let rec = if b + 1 == blocks {
+                    record(0x4000, 0x0500)
+                } else {
+                    record(0, b)
+                };
+                table.extend_from_slice(&rec);
+            }
+            stream.extend_from_slice(&table);
+            let expected = if blocks == 0 {
+                packed_extent(0, triangles, None)
+            } else {
+                packed_extent(u64::from(blocks), triangles, Some(&table))
+            };
+            assert_eq!(
+                packed_indices_fast(stream.as_ptr() as u64),
+                expected,
+                "fast path mismatch for blocks={blocks}"
+            );
+        }
     }
 
     #[cfg(feature = "diagnostics")]

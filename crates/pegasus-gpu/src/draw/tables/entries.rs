@@ -111,6 +111,7 @@ impl Ask<'_> {
 }
 
 /// A staged slot's word, owed unless the host list has it ready.
+#[inline(always)]
 fn shared(word: u32, ready: Option<Keeps>) -> Walk {
     Walk {
         slot_word: word,
@@ -230,6 +231,7 @@ impl State {
     /// The quick path of [`State::entry_word`]: the record's staged slot,
     /// found with one load, was named by this state's lists already and is
     /// ready for the use (or the stage does not read it now).
+    #[inline]
     fn seen_before(
         &mut self,
         list: &HostList,
@@ -289,23 +291,18 @@ impl State {
                 }
             }
         }
-        let of_texture = crate::descriptor::host::is_texture_view(taken.shown_view());
-        let ready_already =
-            num.is_some_and(|num| seen.ready(list, num, ask.class, of_texture).is_some());
-        if !ready_already {
-            let made = if ask.read {
-                readable(list, ask.class, taken.shown_view(), Some(taken))
-            } else {
-                None
-            };
+        let of_texture = taken.is_texture();
+        let mut ready = num.and_then(|num| seen.ready(list, num, ask.class, of_texture));
+        if ready.is_none() && ask.read {
+            let made = readable(list, ask.class, taken.shown_view(), Some(taken));
             if let Some(made) = made
                 && let Some(num) = num
                 && made_note == 0
             {
                 seen.made_ready(list, num, made);
+                ready = seen.ready(list, num, ask.class, of_texture);
             }
         }
-        let ready = num.and_then(|num| seen.ready(list, num, ask.class, of_texture));
         filled(Filled::Staged);
         other_record(ask.class);
         shared(word, ready)

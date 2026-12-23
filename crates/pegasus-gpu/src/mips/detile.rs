@@ -283,7 +283,7 @@ pub(super) fn detile_read(to: Target<'_>, read: Read<'_>, wants: Wants) -> Detil
             }
         }
     }
-    if wanted.first().is_none() {
+    if wanted.is_empty() {
         return Detiled::nothing(true);
     }
     let mut out = Detiled::nothing(misplaced);
@@ -308,7 +308,7 @@ pub(super) fn detile_read(to: Target<'_>, read: Read<'_>, wants: Wants) -> Detil
             row_len,
         });
     }
-    if slots.first().is_none() {
+    if slots.is_empty() {
         return out;
     }
     let Some((buffer, offset, mapped)) = texevents::upload_memory(size) else {

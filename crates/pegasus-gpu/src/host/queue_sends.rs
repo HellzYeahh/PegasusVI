@@ -201,20 +201,67 @@ impl Host {
                                 crate::pegasus_coalesce::note_early_kick();
                             }
                             ramp_pending = false;
-                            for chunk in crate::pegasus_coalesce::exec_chunks_ramp(
+                            let mut chunks = crate::pegasus_coalesce::exec_chunks_ramp(
                                 range,
                                 chunk_limit,
                                 use_ramp,
-                            ) {
+                            );
+                            if let Some(first_chunk) = chunks.next() {
                                 crate::pegasus_coalesce::DeferredClose::finish_before(
                                     &mut deferred_closes,
                                     &mut close_cursor,
-                                    chunk.end,
+                                    first_chunk.end,
                                 );
-                                if let Some(slot) = &packet.sent_slot {
-                                    slot.record(self, on);
+                                let mut cur_chunk = first_chunk;
+                                loop {
+                                    let next_chunk = chunks.next();
+                                    let next_end = next_chunk.as_ref().map(|next| {
+                                        crate::pegasus_coalesce::DeferredClose::slice_end_before(
+                                            &deferred_closes,
+                                            close_cursor,
+                                            next.end,
+                                        )
+                                    });
+                                    let prefetched_end = {
+                                        let in_flight = next_end.and_then(|end| {
+                                            if end > close_cursor {
+                                                let active_allocs = packet
+                                                    .list_allocators
+                                                    .get(cur_chunk.clone())
+                                                    .unwrap_or(&[0]);
+                                                crate::pegasus_coalesce::DeferredClose::try_start_prefetch(
+                                                    &mut deferred_closes[close_cursor..end],
+                                                    active_allocs,
+                                                )
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                        if let Some(slot) = &packet.sent_slot {
+                                            slot.record(self, on);
+                                        }
+                                        self.put_on_queue(on, &packet.lists[cur_chunk]);
+                                        if let Some(guard) = in_flight {
+                                            guard.join();
+                                            next_end
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(end) = prefetched_end {
+                                        close_cursor = end;
+                                    } else if let Some(next) = &next_chunk {
+                                        crate::pegasus_coalesce::DeferredClose::finish_before(
+                                            &mut deferred_closes,
+                                            &mut close_cursor,
+                                            next.end,
+                                        );
+                                    }
+                                    let Some(next) = next_chunk else {
+                                        break;
+                                    };
+                                    cur_chunk = next;
                                 }
-                                self.put_on_queue(on, &packet.lists[chunk]);
                             }
                         }
                     }
@@ -278,6 +325,103 @@ impl Host {
         }
         self.card_sent(MAIN);
         Ok(())
+    }
+
+    /// Inserts a GPU wait on `queues[MAIN]` for `fence >= value` after draining pending async
+    /// packets so FG surface ring slots are never overwritten while `present_queue` still reads them.
+    pub(crate) fn wait_main_on_fence(&self, fence: &ID3D12Fence, value: u64) -> HResult<()> {
+        if value == 0 {
+            return Ok(());
+        }
+        // SAFETY: live fence queried locklessly before draining.
+        if unsafe { fence.GetCompletedValue() } >= value {
+            return Ok(());
+        }
+        crate::pegasus_submit::drain();
+        // SAFETY: live graphics queue and caller's fence.
+        unsafe { self.queues[MAIN].Wait(fence, value) }
+    }
+
+    /// Executes a closed FG blit/overlay command list on the dedicated high-priority
+    /// `present_queue`, optionally waiting on `wait_fence` first and signalling `signal_fence`.
+    /// Never drains `pegasus-submit` and never queues behind Frame `N+1` rendering on `MAIN`.
+    pub(crate) fn run_present_list(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        wait_fence: Option<(&ID3D12Fence, u64)>,
+        signal_fence: &ID3D12Fence,
+        signal_value: u64,
+    ) -> HResult<()> {
+        let present = &self.present_queue;
+        // SAFETY: closed command list, dedicated direct present queue, live fences.
+        unsafe {
+            if let Some((wf, wv)) = wait_fence
+                && wv > 0
+                && wf.GetCompletedValue() < wv
+            {
+                present.Wait(wf, wv)?;
+            }
+            present.ExecuteCommandLists(&[Some(list.cast()?)]);
+            present.Signal(signal_fence, signal_value)?;
+        }
+        Ok(())
+    }
+
+    /// Submits a closed non-FG presentation copy list on `Host::present_queue`, ordered strictly
+    /// after `queues[MAIN]`'s title rendering and before Frame `N+1` on `queues[MAIN]`.
+    /// Returns the `fences[MAIN]` value guaranteed to retire strictly after `list` completes on
+    /// `present_queue`.
+    pub(super) fn send_list_on_present(
+        &self,
+        values: &mut [u64; 2],
+        list: &ID3D12GraphicsCommandList,
+    ) -> HResult<u64> {
+        crate::pegasus_submit::drain();
+        let pre_main = self.signal(values, MAIN)?;
+        cardzones::sending(self, MAIN);
+        let pfv = self
+            .present_sync_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        // SAFETY: closed list, dedicated direct present queue, live fences.
+        unsafe {
+            self.present_queue.Wait(&self.fences[MAIN], pre_main)?;
+            self.present_queue
+                .ExecuteCommandLists(&[Some(list.cast()?)]);
+            self.present_queue.Signal(&self.present_sync_fence, pfv)?;
+            self.queues[MAIN].Wait(&self.present_sync_fence, pfv)?;
+        }
+        q::sent(MAIN, false);
+        self.signal(values, MAIN)
+    }
+
+    /// Signals `present_sync_fence` on `present_queue` and returns the monotonic fence value.
+    pub(super) fn signal_present_sync(&self) -> u64 {
+        let next = self
+            .present_sync_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        // SAFETY: live dedicated present queue and fence.
+        if unsafe { self.present_queue.Signal(&self.present_sync_fence, next) }.is_ok() {
+            next
+        } else {
+            0
+        }
+    }
+
+    /// Drains all pending work on `present_queue` (used before swap-chain resize or teardown).
+    pub(super) fn drain_present_queue(&self) {
+        let target = self.signal_present_sync();
+        if target == 0 {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2_000);
+        // SAFETY: live fence queried within bounded deadline.
+        while unsafe { self.present_sync_fence.GetCompletedValue() } < target
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
     }
 
     /// Returns the graphics queue GPU timestamp clock frequency in ticks/second (`0` if unavailable).

@@ -172,7 +172,7 @@ impl Callers {
                 seen.push((n, place.to_string()));
             }
         }
-        seen.sort_by(|a, b| b.0.cmp(&a.0));
+        seen.sort_by_key(|a| std::cmp::Reverse(a.0));
         let total = seen.iter().map(|s| s.0).sum::<u64>() as f64 / n_frames;
         seen.truncate(8);
         let top: Vec<String> = seen

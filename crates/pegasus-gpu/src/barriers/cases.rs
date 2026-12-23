@@ -400,8 +400,10 @@ fn coalesce_dedups_merges_same_sync_and_subsumes_full() {
         [access::COPY_DEST, access::SHADER_RESOURCE],
     );
 
-    let mut call = Translation::default();
-    call.globals = vec![uav_to_srv, uav_to_srv, uav_to_uav, copy_to_srv];
+    let mut call = Translation {
+        globals: vec![uav_to_srv, uav_to_srv, uav_to_uav, copy_to_srv],
+        ..Default::default()
+    };
     call.coalesce();
     assert_eq!(call.globals.len(), 2);
     assert_eq!(
@@ -416,8 +418,10 @@ fn coalesce_dedups_merges_same_sync_and_subsumes_full() {
     );
     assert_eq!(call.globals[1], copy_to_srv);
 
-    let mut full_call = Translation::default();
-    full_call.globals = vec![uav_to_srv, FULL, copy_to_srv];
+    let mut full_call = Translation {
+        globals: vec![uav_to_srv, FULL, copy_to_srv],
+        ..Default::default()
+    };
     full_call.coalesce();
     assert_eq!(full_call.globals, vec![FULL]);
 }
@@ -474,13 +478,15 @@ fn scoped_buffer_barriers_widen_indirect_and_dedup_same_resource() {
         access::SHADER_RESOURCE,
     );
 
-    let mut call = Translation::default();
-    call.buffers = vec![
-        super::BufferBarrier::from_desc(&res_a, indirect_desc),
-        super::BufferBarrier::from_desc(&res_b, srv_desc),
-        super::BufferBarrier::from_desc(&res_a, srv_desc),
-    ];
-    call.buffer_hosts = vec![res_a.clone(), res_b.clone(), res_a.clone()];
+    let mut call = Translation {
+        buffers: vec![
+            super::BufferBarrier::from_desc(&res_a, indirect_desc),
+            super::BufferBarrier::from_desc(&res_b, srv_desc),
+            super::BufferBarrier::from_desc(&res_a, srv_desc),
+        ],
+        buffer_hosts: vec![res_a.clone(), res_b.clone(), res_a.clone()],
+        ..Default::default()
+    };
 
     call.widen();
     assert!(call.orders_indirect);

@@ -432,10 +432,10 @@ pub(super) extern "system" fn hook_release_levels(texinfo_raw: u64, entry_raw: u
         let rounded = rt.round_alloc_size(raw_bytes);
         let to_release = release_whole_handle(entry.mem_handle(), rounded)
             .or_else(|| (!is_small_range(rounded)).then_some(rounded));
-        if let Some(bytes) = to_release {
-            if bytes != 0 {
-                rt.release_pool_bytes(u64::from(bytes));
-            }
+        if let Some(bytes) = to_release
+            && bytes != 0
+        {
+            rt.release_pool_bytes(u64::from(bytes));
         }
     } else if reload_cap >= wanted {
         slot.set_requested_levels(wanted);
@@ -589,10 +589,10 @@ pub(super) extern "system" fn hook_slot_free_memory(texinfo_raw: u64, slot_tex_p
             let to_release = release_whole_handle(read_tex_memory(owner_tex), rounded)
                 .or_else(|| (!is_small_range(rounded)).then_some(rounded));
             write_tex_memory(owner_tex, 0);
-            if let Some(bytes) = to_release {
-                if bytes != 0 {
-                    rt.release_pool_bytes(u64::from(bytes));
-                }
+            if let Some(bytes) = to_release
+                && bytes != 0
+            {
+                rt.release_pool_bytes(u64::from(bytes));
             }
         }
     }

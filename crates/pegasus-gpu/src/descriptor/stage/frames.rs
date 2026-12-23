@@ -145,8 +145,12 @@ impl ThreadSet {
             let raw = kept_resource.as_raw();
             if parts
                 .shown_resources
-                .iter()
-                .all(|held| held.as_raw() != raw)
+                .last()
+                .is_none_or(|last| last.as_raw() != raw)
+                && parts
+                    .shown_resources
+                    .iter()
+                    .all(|held| held.as_raw() != raw)
             {
                 parts.shown_resources.push(kept_resource);
             }
@@ -154,6 +158,47 @@ impl ThreadSet {
         parts.views.push(Arc::clone(&shared));
         let place = parts.views.len() as u32 - 1;
         (shared, place)
+    }
+
+    /// Like [`Self::adopt`] when the caller only needs `(index, slot, place)` for carried
+    /// record words, moving `shared` directly into `parts.views` with zero `Arc::clone`/`drop`.
+    fn adopt_carried(
+        &self,
+        region: &Region,
+        framed: Framed,
+        kept_resource: Option<ID3D12Resource>,
+    ) -> (u32, u32, u32) {
+        let slot = framed.slot;
+        let index = framed.index;
+        let (low, high) = framed.range;
+        if low < SPAN_LOW.load(SeqCst) {
+            SPAN_LOW.fetch_min(low, SeqCst);
+        }
+        if high > SPAN_HIGH.load(SeqCst) {
+            SPAN_HIGH.fetch_max(high, SeqCst);
+        }
+        let shared = Arc::new(framed);
+        region.framed[slot as usize].store(Arc::as_ptr(&shared).cast_mut(), Release);
+        region.owner[slot as usize].store(self.serial, Release);
+        let mut parts = lock(&self.parts);
+        parts.slot_list.push(slot);
+        if let Some(kept_resource) = kept_resource {
+            let raw = kept_resource.as_raw();
+            if parts
+                .shown_resources
+                .last()
+                .is_none_or(|last| last.as_raw() != raw)
+                && parts
+                    .shown_resources
+                    .iter()
+                    .all(|held| held.as_raw() != raw)
+            {
+                parts.shown_resources.push(kept_resource);
+            }
+        }
+        parts.views.push(shared);
+        let place = parts.views.len() as u32 - 1;
+        (index, slot, place)
     }
 
     #[cfg(feature = "diagnostics")]
@@ -256,6 +301,7 @@ pub(super) fn with_thread<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
 }
 
 /// Whether `[start, end)` lies inside one of `runs`.
+#[inline(always)]
 pub(super) fn inside(runs: &[(u64, u64)], start: u64, end: u64) -> bool {
     runs.iter().any(|&(low, high)| low <= start && end <= high)
 }
@@ -291,6 +337,7 @@ impl Thread {
     /// Makes placed buffer view `view` of per-frame memory `range` into a
     /// slot of the current set. Returns the view and its place in the set,
     /// or what the list's entry should be instead.
+    #[allow(clippy::result_large_err)]
     pub(super) fn make(
         &mut self,
         region: &Region,
@@ -349,6 +396,66 @@ impl Thread {
             tally(Tally::MetWhileMade);
         }
         Ok((shared, place))
+    }
+
+    /// Makes placed buffer view `asked` into the current set for carried record words,
+    /// returning `(index, slot, place)` with zero extra `Arc::clone`/`Arc::drop`.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn make_carried(
+        &mut self,
+        region: &Region,
+        asked: View,
+        bytes: (u64, u64),
+    ) -> Result<(u32, u32, u32), ListEntry> {
+        let Some(slot) = self.take_slot(region) else {
+            tally(Tally::NoFreeSlot);
+            return Err(ListEntry::OwnSlot(asked));
+        };
+        let stamped = stamp();
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::nullviews::forget_note();
+            crate::nullviews::path(crate::nullviews::PATH_LIST);
+        }
+        let index = region.index_of(slot);
+        let Some((kept_resource, shift)) = super::super::host::make(&asked, region.handle(slot))
+        else {
+            self.spare.push(slot);
+            tally(Tally::RefusedShaderTexture as usize + refused_kind(&asked));
+            return Err(ListEntry::HostRefused(asked));
+        };
+        super::super::host::write_shift(region.shifts.as_deref(), index, shift);
+        #[cfg(feature = "diagnostics")]
+        {
+            if let Some(kept_resource) = &kept_resource {
+                crate::host::shown_after_let_go(kept_resource, index, "a staged view");
+            }
+            super::bind::count_staged_find();
+        }
+        let resolved_copy = resolve_within(&asked, bytes);
+        let fresh_view = Framed {
+            view: asked,
+            slot,
+            index,
+            range: bytes,
+            stamp: stamped,
+            resolved: resolved_copy,
+            #[cfg(feature = "diagnostics")]
+            null_note: crate::nullviews::last_note(),
+        };
+        let out = self.set.adopt_carried(region, fresh_view, kept_resource);
+        self.built_in_set += 1;
+        if met_while_made(stamped, bytes) {
+            let owner = &region.owner[slot as usize];
+            if owner
+                .compare_exchange(self.set.serial, 0, AcqRel, Relaxed)
+                .is_ok()
+            {
+                slot_moved();
+            }
+            tally(Tally::MetWhileMade);
+        }
+        Ok(out)
     }
 
     /// A free staging slot: from this thread's cache, else a batch of up to

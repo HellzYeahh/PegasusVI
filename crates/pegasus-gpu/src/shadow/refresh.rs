@@ -66,13 +66,23 @@ impl Shadow {
         let Some((from, to)) = self.clip(address, address + len) else {
             return 0;
         };
-        let declared = self.declared_over(from, to, true);
+        let mut excluded = self.declared_over(from, to, true);
+        // Never refresh title CPU bytes inside GPU-owned taken buffers (`wcheap`):
+        // a live frame reset can place a taken buffer inside an active loose window
+        // or root view span whose bytes now live strictly on the GPU.
+        if crate::regions::touches_taken(from, to - from) {
+            let taken = crate::regions::taken_ranges_meeting(from, to - from);
+            if !taken.is_empty() {
+                excluded.extend(taken);
+                excluded = joined(excluded);
+            }
+        }
         // Diagnostics: the bytes left to shader writes (`crate::askwhy`), and
         // the write-combined heap's bytes asked about (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         {
-            if !declared.is_empty() && crate::askwhy::on() {
-                let free: usize = outside(from, to, declared.clone())
+            if !excluded.is_empty() && crate::askwhy::on() {
+                let free: usize = outside(from, to, excluded.clone())
                     .iter()
                     .map(|r| r.1 - r.0)
                     .sum();
@@ -80,23 +90,23 @@ impl Shadow {
             }
             let in_wc_heap = crate::regions::meets_wc_heap(from, to - from);
             in_wc_heap.then(|| {
-                crate::wcheap::refresh(&self.finals, &outside(from, to, declared.clone()))
+                crate::wcheap::refresh(&self.finals, &outside(from, to, excluded.clone()))
             });
         }
         // Final ranges (`crate::finals`) are taken once per generation and
         // never asked about.
         if crate::finals::touches(from, to)
-            && let Some(taken) = self.refresh_with_finals(&outside(from, to, declared.clone()))
+            && let Some(taken) = self.refresh_with_finals(&outside(from, to, excluded.clone()))
         {
             return taken;
         }
-        if declared.is_empty() {
+        if excluded.is_empty() {
             return self.update_free(from, to);
         }
-        // Each gap between declared ranges on its own: in the world most
+        // Each gap between excluded ranges on its own: in the world most
         // submissions have some, and taking the gaps whole cost about a
         // second a frame.
-        let gaps = outside(from, to, declared);
+        let gaps = outside(from, to, excluded);
         #[cfg(feature = "diagnostics")]
         {
             tally(&GAPS[0], 1);
@@ -384,19 +394,37 @@ impl Shadow {
         }
     }
 
-    /// Copies title memory `[from, to)`, cut to the copy, into the copy and
-    /// notes it for the card side. Returns the bytes copied.
+    /// Copies title memory `[from, to)`, cut to the copy and excluding any
+    /// GPU-owned taken sub-ranges, into the copy and notes it for the card side.
+    /// Returns the bytes copied.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (copy_lo, copy_hi) = self.ends();
         let (lo, hi) = (from.max(copy_lo), to.min(copy_hi));
         if lo >= hi {
             return 0;
         }
-        #[cfg(feature = "diagnostics")]
-        crate::regions::read(lo, hi);
         let Some(base) = self.cpu_data_ptr() else {
             return 0;
         };
+        if crate::regions::touches_taken(lo, hi - lo) {
+            let taken = crate::regions::taken_ranges_meeting(lo, hi - lo);
+            if !taken.is_empty() {
+                let mut total = 0;
+                for (a, b) in outside(lo, hi, taken) {
+                    total += self.copy_span(copy_lo, base, a, b);
+                }
+                return total;
+            }
+        }
+        self.copy_span(copy_lo, base, lo, hi)
+    }
+
+    fn copy_span(&self, copy_lo: usize, base: *mut u8, lo: usize, hi: usize) -> usize {
+        if lo >= hi {
+            return 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(lo, hi);
         let (at, end) = (lo - copy_lo, hi - copy_lo);
         // SAFETY: `at` lies within the copy's mapping.
         let into = unsafe { base.add(at) };
@@ -423,10 +451,17 @@ impl Shadow {
     fn exact_takes(&self, asked: &[(usize, usize)]) -> Option<(usize, usize, usize)> {
         let cut = joined(asked.iter().filter_map(|&(a, b)| self.clip(a, b)).collect());
         let (&(lo, _), &(_, hi)) = (cut.first()?, cut.last()?);
-        let declared = self.declared_over(lo, hi, true);
+        let mut excluded = self.declared_over(lo, hi, true);
+        if crate::regions::touches_taken(lo, hi - lo) {
+            let taken = crate::regions::taken_ranges_meeting(lo, hi - lo);
+            if !taken.is_empty() {
+                excluded.extend(taken);
+                excluded = joined(excluded);
+            }
+        }
         let (mut taken, mut left_alone) = (0, 0);
         for &(a, b) in &cut {
-            let free = outside(a, b, declared.clone());
+            let free = outside(a, b, excluded.clone());
             left_alone += (b - a) - free.iter().map(|f| f.1 - f.0).sum::<usize>();
             taken += free
                 .into_iter()

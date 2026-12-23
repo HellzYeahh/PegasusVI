@@ -157,10 +157,54 @@ impl Host {
     /// writing one finishes first. Returns `(submission_number, main_fence_value)`.
     /// The caller keeps the list, unreset, until `submission_number` has finished,
     /// and can pace future presents against `main_fence_value` on `fences[MAIN]`.
+    /// Synchronously settles all pending flights, drains `MAIN`/`COMPUTE`, executes a closed
+    /// non-FG present/capture list on `Host::present_queue` (required by D3D12 whenever the
+    /// swap chain is associated with `present_queue`), waits for GPU completion, and lands
+    /// any `cardzones` timestamps (`F10` diagnostic snapshots).
+    pub(super) fn execute_present_sync(&self, list: &HostList) {
+        let mut held = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.settle(&mut held, super::WHY_SYNC);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2_000);
+        for q in [MAIN, COMPUTE] {
+            let target = held[q];
+            if target == 0 {
+                continue;
+            }
+            // SAFETY: live queue fence queried within bounded deadline.
+            while unsafe { self.fences[q].GetCompletedValue() } < target
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+        let exec_res: windows::core::Result<()> = (|| {
+            let cmd = list.list.cast()?;
+            // SAFETY: closed list executed exclusively on the swap chain's associated queue.
+            unsafe {
+                self.present_queue.ExecuteCommandLists(&[Some(cmd)]);
+            }
+            Ok(())
+        })();
+        if let Err(e) = exec_res {
+            end_on_gpu_failure(format_args!(
+                "synchronous present list could not be cast/submitted on present_queue ({e})"
+            ));
+        }
+        self.drain_present_queue();
+        if crate::diag_snapshot::is_recording() || list.card_zones.has_marks() {
+            let mut layers = crate::cardzones::layers_sent(1, MAIN);
+            crate::cardzones::layers_landed(&mut layers, 0, crate::cardzones::Sending::default());
+            crate::cardzones::landed(MAIN, list, crate::cardzones::Sending::default());
+            crate::cardzones::layers_landed(&mut layers, 1, crate::cardzones::Sending::default());
+        }
+        crate::cardzones::layers_unread();
+    }
+
     pub(super) fn execute_own(
         &self,
         list: &HostList,
         textures: impl IntoIterator<Item = usize>,
+        on_present_queue: bool,
     ) -> (u64, u64) {
         late_threads();
         let started = enter_submit_guard();
@@ -187,7 +231,13 @@ impl Host {
             }
             self.graphics_lists(&reads, 0);
         }
-        let fence = zones::host(|| self.send_lists(&mut held, MAIN, &[list.list.cast().ok()]));
+        let fence = zones::host(|| {
+            if on_present_queue {
+                self.send_list_on_present(&mut held, &list.list)
+            } else {
+                self.send_lists(&mut held, MAIN, &[list.list.cast().ok()])
+            }
+        });
         self.card_sent(MAIN);
         let fence = fence.unwrap_or_else(|e| {
             end_on_gpu_failure(format_args!(

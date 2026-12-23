@@ -812,9 +812,11 @@ mod sdl_unit_tests {
 
     #[test]
     fn hotplug_reuses_lowest_slot_tracks_changes_and_refreshes_rumble() {
-        let mut driver = FakeDriver::default();
-        driver.listed = vec![10, 20];
-        driver.fail_open = vec![99];
+        let driver = FakeDriver {
+            listed: vec![10, 20],
+            fail_open: vec![99],
+            ..Default::default()
+        };
         let bridge = BridgeState::new();
         let mut hub = ControllerHub::new(driver);
         let t0 = Instant::now();

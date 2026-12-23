@@ -74,6 +74,7 @@ impl Spread {
 /// What the written byte lay in at a fault, by the title's events.
 #[derive(Clone, Copy)]
 enum Lock {
+    #[allow(clippy::enum_variant_names)]
     OpenLock,
     FinalRange,
     OurWrite,
@@ -537,7 +538,7 @@ fn log_groups(chains: &[(FaultKey, Faults)]) {
     }
     let mut ranked: Vec<_> = by_what.into_iter().collect();
     // Most faults first; a stable sort, as before.
-    ranked.sort_by(|a, b| b.1.fault_count.cmp(&a.1.fault_count));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1.fault_count));
     tracing::debug!(
         "  writers by what they wrote: {} kinds of creation (alike but for start and size) and memory in none, \
          per reservation; each with its faults, creations, writer chains and what the bytes lay in at the fault",

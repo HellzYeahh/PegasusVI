@@ -396,7 +396,7 @@ enum Align {
 }
 
 /// Split only at UTF-8 boundaries, preferring a word break for wrapped text.
-fn split_line<'a>(face: FontFace, size: u32, s: &'a str, width: i32) -> (&'a str, &'a str) {
+fn split_line(face: FontFace, size: u32, s: &str, width: i32) -> (&str, &str) {
     let fits = |text: &str| font::measure(face, size, text).0 as i32 <= width;
     if fits(s) {
         return (s, "");
@@ -421,13 +421,13 @@ fn split_line<'a>(face: FontFace, size: u32, s: &'a str, width: i32) -> (&'a str
     (s[..end].trim_end(), s[end..].trim_start())
 }
 
-struct Painter {
-    canvas: Surface,
+struct Painter<'a> {
+    canvas: &'a mut Surface,
     layout: Layout,
     p: Palette,
 }
 
-impl Painter {
+impl Painter<'_> {
     fn text(
         &mut self,
         area: Rect,
@@ -965,17 +965,23 @@ impl Painter {
     }
 }
 
-pub(super) fn render_menu(vm: &MenuViewModel, geo: &MenuGeometry, frame: Frame) -> Surface {
+pub(super) fn render_menu_into(
+    vm: &MenuViewModel,
+    geo: &MenuGeometry,
+    frame: Frame,
+    canvas: &mut Surface,
+) {
     let l = geo.layout;
     let p = palette_for(vm.theme);
+    canvas.reset(l.width, l.height, p.card_bg);
     let mut paint = Painter {
-        canvas: Surface::new(l.width, l.height, p.card_bg),
+        canvas,
         layout: l,
         p,
     };
     // A minimized host can temporarily report an unusable output.
     if l.width < 264 || l.height < 345 {
-        return paint.canvas;
+        return;
     }
     paint.header(vm, geo, frame);
     for (slot, (row, &rects)) in vm.rows.iter().zip(&geo.rows).enumerate() {
@@ -991,5 +997,4 @@ pub(super) fn render_menu(vm: &MenuViewModel, geo: &MenuGeometry, frame: Frame) 
         p.border,
         1.0,
     );
-    paint.canvas
 }

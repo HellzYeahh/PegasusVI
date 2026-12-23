@@ -307,14 +307,13 @@ pub unsafe fn search(
                         });
                         per_range_hits[r_idx] += 1;
                     }
-                } else if inst.memory_base() != Register::None
-                    || inst.memory_index() != Register::None
+                } else if (inst.memory_base() != Register::None
+                    || inst.memory_index() != Register::None)
+                    && const_off.displacement_size() == 4
                 {
-                    if const_off.displacement_size() == 4 {
-                        let disp32 = inst.memory_displacement64() as u32;
-                        if let Some(r_idx) = find_containing_range(&sorted, disp32) {
-                            bad_base_rel.get_or_insert((inst_rva, r_idx));
-                        }
+                    let disp32 = inst.memory_displacement64() as u32;
+                    if let Some(r_idx) = find_containing_range(&sorted, disp32) {
+                        bad_base_rel.get_or_insert((inst_rva, r_idx));
                     }
                 }
             });

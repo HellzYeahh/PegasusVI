@@ -305,10 +305,10 @@ pub(super) fn buffer_view_ok(
     let code = format.0 as u32;
     let unit = if raw {
         // R32 typeless, counted in dwords, beginning on 16 bytes.
-        (format == DXGI_FORMAT_R32_TYPELESS && stride == 0 && first % 4 == 0).then_some(4)
+        (format == DXGI_FORMAT_R32_TYPELESS && stride == 0 && first.is_multiple_of(4)).then_some(4)
     } else if stride != 0 {
         // Structured: no format, a stride of whole dwords the host takes.
-        (format == DXGI_FORMAT_UNKNOWN && stride % 4 == 0 && stride <= 2048)
+        (format == DXGI_FORMAT_UNKNOWN && stride.is_multiple_of(4) && stride <= 2048)
             .then_some(u64::from(stride))
     } else {
         // Typed: a format of one texel per element that is not typeless.
@@ -429,9 +429,7 @@ pub(in super::super) fn fed_bytes(
     (raw || structured).then_some(()).ok_or(NotFed::Typed)?;
     let start = placed_at(words);
     let unit = fields.unit().unwrap_or(0);
-    let from = start
-        .checked_add(unit.saturating_mul(fields.first))
-        .unwrap_or(u64::MAX);
+    let from = start.saturating_add(unit.saturating_mul(fields.first));
     let length = unit * u64::from(fields.count);
     let Ok(bytes) = u32::try_from(length) else {
         return Err(NotFed::BeyondHeap);
@@ -737,7 +735,7 @@ fn srv_on(
     let mut grid: Option<(ID3D12Resource, u64)> = None;
     if window.is_none() {
         let mut begin = offset;
-        if element == 0 || offset % element != 0 {
+        if element == 0 || !offset.is_multiple_of(element) {
             let Some((buffer, start, bytes)) = (element != 0)
                 .then(|| copy.on_element(address, element))
                 .flatten()

@@ -182,6 +182,7 @@ pub struct TimecycleVarSpec {
     pub tier_values: [f32; 3],
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn scale_var(
     dial: TimecycleDial,
     id: u16,
@@ -450,6 +451,7 @@ pub const TIMECYCLE_VARS: &[TimecycleVarSpec] = &[
         Some(4.0),
         [1.0, 1.25, 1.5],
     ),
+    #[allow(clippy::approx_constant)]
     scale_var(
         TimecycleDial::GiProbeBounce,
         41,
@@ -979,6 +981,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::approx_constant)]
     fn gi_water_and_slod_tiers_match_verified_contracts() {
         let mut frame = vec![1.0_f32; TIMECYCLE_VAR_COUNT];
         frame[41] = 3.0; // multibounce clamps at 3.142
@@ -997,6 +1000,7 @@ mod tests {
         assert!((frame[119] - 2.0).abs() < 1e-6);
         assert!((frame[120] - 2.0).abs() < 1e-6);
         assert!((frame[121] - 1.5).abs() < 1e-6);
+
         assert!((frame[41] - 3.142).abs() < 1e-6);
         assert_eq!(frame[1307], 0.0);
         assert_eq!(frame[1252], 0.0); // untouched on High

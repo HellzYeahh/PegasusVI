@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandList, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
+use windows::core::Interface;
 
 use super::Prelude;
 use crate::shadow::{CardSpan, Shadow};
@@ -128,6 +129,18 @@ pub(super) struct CardPlan {
     /// The landed mark the fetch shader was given, which decides which of
     /// its tickets drew a slot.
     pub(super) landed_mark: u32,
+}
+
+impl CardPlan {
+    /// Returns the raw `ID3D12CommandAllocator` pointer backing `compare_list`, or `0` if none.
+    #[inline]
+    pub(super) fn compare_allocator(&self) -> usize {
+        self.lists
+            .iter()
+            .rev()
+            .find(|(is_check, _)| *is_check)
+            .map_or(0, |(_, (alloc, _))| alloc.as_raw() as usize)
+    }
 }
 
 /// A piece as the compare cuts copies: 64 KiB of title memory.

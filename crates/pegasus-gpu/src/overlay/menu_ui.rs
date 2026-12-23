@@ -5,8 +5,13 @@ use std::sync::Mutex;
 
 mod motion;
 mod paint;
-pub(super) use motion::{animation_active, raster_menu_live, reset_animation};
+#[cfg(test)]
+pub(super) use motion::LiveMotion;
+pub(super) use motion::{
+    Frame as MotionFrame, LIVE as LIVE_MOTION, animation_active, raster_menu_live, reset_animation,
+};
 pub(crate) use paint::raster_menu;
+pub(super) use paint::render_into as render_menu_frame_into;
 pub use paint::{FooterFit, footer_fit};
 
 use super::Bitmap;

@@ -238,8 +238,11 @@ impl TitleList {
 
 impl Drop for TitleList {
     fn drop(&mut self) {
-        if self.host.as_ref().is_some_and(HostList::has_pending_blas) {
-            crate::rt::discard_pending_blas(std::ptr::from_ref(self) as usize);
+        if let Some(hl) = self.host.as_ref() {
+            hl.coalesce.finish_or_cancel_early_replay(hl);
+            if hl.has_pending_blas() {
+                crate::rt::discard_pending_blas(std::ptr::from_ref(self) as usize);
+            }
         }
     }
 }
@@ -380,6 +383,7 @@ pub(crate) fn with_recording<T>(
     // SAFETY: the table says it is one of ours.
     let list = unsafe { TitleList::at(this) };
     let recording = list.host.as_ref()?;
+    recording.coalesce.finish_or_cancel_early_replay(recording);
     let mut draw = list.draw_state();
     draw.flush_pending_indirect(recording);
     recording.bump_indirect_fence_epoch();
@@ -393,7 +397,11 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a HostList> {
         return Vec::new();
     }
     // SAFETY: one of our lists, closed: nothing records into it.
-    unsafe { TitleList::at(this) }.recorded().collect()
+    let list = unsafe { TitleList::at(this) };
+    if let Some(hl) = list.host.as_ref() {
+        hl.coalesce.finish_or_cancel_early_replay(hl);
+    }
+    list.recorded().collect()
 }
 
 /// As [`host_lists_of`], as the addresses the host knows the lists by.
@@ -564,6 +572,9 @@ extern "system" fn close(this: This) -> HRESULT {
         draw.transfer_counts_to_host(host);
         host.close();
     });
+    if let Some(host) = host_list_raw(this) {
+        host.coalesce.maybe_schedule_early_replay(host);
+    }
     S_OK
 }
 
@@ -581,8 +592,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     pegasus_tracy::title_thread_name(RECORDING_THREAD);
     let _span = pegasus_tracy::zone!("list: reset");
-    if host_list_raw(this).is_some_and(HostList::has_pending_blas) {
-        crate::rt::discard_pending_blas(this as usize);
+    if let Some(hl) = host_list_raw(this) {
+        hl.coalesce.finish_or_cancel_early_replay(hl);
+        if hl.has_pending_blas() {
+            crate::rt::discard_pending_blas(this as usize);
+        }
     }
     // Submissions are waited for, so every one of this list's has run.
     // SAFETY: one of our lists, which the title neither records nor

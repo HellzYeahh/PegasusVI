@@ -63,6 +63,7 @@ impl ConsoleSampler {
         D3D12_FILTER(((reduction_bits << 7) | filter_bits) as i32)
     }
 
+    #[allow(clippy::wrong_self_convention)]
     fn to_d3d12(&self) -> D3D12_SAMPLER_DESC {
         let aniso_clamped = if self.uses_anisotropy() {
             self.max_aniso.clamp(1, 16)
@@ -75,18 +76,18 @@ impl ConsoleSampler {
         } else {
             self.lod_max
         };
-        let mut desc = D3D12_SAMPLER_DESC::default();
-        desc.Filter = self.encoded_filter();
-        desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE(self.address_uvw[0] as i32);
-        desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE(self.address_uvw[1] as i32);
-        desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE(self.address_uvw[2] as i32);
-        desc.MipLODBias = self.lod_bias;
-        desc.MaxAnisotropy = aniso_clamped;
-        desc.ComparisonFunc = D3D12_COMPARISON_FUNC(self.comparison.max(1) as i32);
-        desc.BorderColor = self.border_rgba;
-        desc.MinLOD = self.lod_min;
-        desc.MaxLOD = effective_max_lod;
-        desc
+        D3D12_SAMPLER_DESC {
+            Filter: self.encoded_filter(),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address_uvw[0] as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address_uvw[1] as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address_uvw[2] as i32),
+            MipLODBias: self.lod_bias,
+            MaxAnisotropy: aniso_clamped,
+            ComparisonFunc: D3D12_COMPARISON_FUNC(self.comparison.max(1) as i32),
+            BorderColor: self.border_rgba,
+            MinLOD: self.lod_min,
+            MaxLOD: effective_max_lod,
+        }
     }
 }
 
@@ -116,7 +117,7 @@ mod tests {
         words[17] = 1.0f32.to_bits();
 
         let d = console(&words);
-        assert_eq!(d.Filter.0, ((1 << 7) | 0x55) as i32);
+        assert_eq!(d.Filter.0, ((1 << 7) | 0x55));
         assert_eq!(d.MaxAnisotropy, 16);
         assert_eq!(d.MinLOD, 1.5);
         assert_eq!(d.MaxLOD, 1.5);

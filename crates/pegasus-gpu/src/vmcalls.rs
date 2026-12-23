@@ -242,12 +242,12 @@ mod telemetry {
         let now = Instant::now();
         THREAD_PHASE.with(|cell| {
             let prev = cell.get();
-            if prev.active != 0 {
-                if let Some(started) = prev.entered_at {
-                    let delta_us = now.saturating_duration_since(started).as_micros() as u64;
-                    TELEMETRY.phase_wall_us[usize::from(prev.active)]
-                        .fetch_add(delta_us, Ordering::Relaxed);
-                }
+            if prev.active != 0
+                && let Some(started) = prev.entered_at
+            {
+                let delta_us = now.saturating_duration_since(started).as_micros() as u64;
+                TELEMETRY.phase_wall_us[usize::from(prev.active)]
+                    .fetch_add(delta_us, Ordering::Relaxed);
             }
             cell.set(ThreadPhaseState {
                 active: next_phase,

@@ -117,19 +117,8 @@ fn corpus_xray_hot_shaders() {
     let mut val_fail = 0usize;
 
     println!(
-        "{:<16} {:<4} {:>5} {:>6} {:>7} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5}  {}",
-        "hash",
-        "stg",
-        "ms/f",
-        "gfx10",
-        "dxil",
-        "ratio",
-        "f16",
-        "pk16",
-        "lF16",
-        "rawL",
-        "sel",
-        "name"
+        "{:<16} {:<4} {:>5} {:>6} {:>7} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5}  name",
+        "hash", "stg", "ms/f", "gfx10", "dxil", "ratio", "f16", "pk16", "lF16", "rawL", "sel"
     );
 
     for &(hash, ms, name) in HOT_SHADERS {
@@ -706,5 +695,653 @@ fn corpus_wave64_amd_audit() {
     run_mode("AMD_WAVE64_2M", false, 64, 2_097_152);
     if std::env::var("PEGASUS_WAVE64_SKIP_W32").is_err() {
         run_mode("NV_WAVE32_1M", true, 32, 1_000_000);
+    }
+}
+
+/// Pass 24B Top-13 Tray 12 hot-shader forensic DXIL profiler & dual-mode validator.
+const P24B_TOP13: &[(&str, &str, &str)] = &[
+    ("5d31643ffcd84085", "CS", "#1 CS_Gather_Classified_27"),
+    ("e5008781a83e9e6d", "CS", "#2 CS_Gather_Classified_26"),
+    ("8bbcbda6008eaa37", "CS", "#6 CS_Gather_Classified_2"),
+    ("2561af9577c47289", "CS", "#3 ptfx_CS_lightAtlas_Sprite"),
+    ("3b8e20bfbc47af72", "PS", "#5 PS_VehicleLiveryOff"),
+    ("2af15279e972b948", "PS", "#30 PS_VehicleLiveryOff_NoDef"),
+    ("674e860f9713b8ce", "MS", "#7 MSR_VS_TransformSkinD"),
+    ("dbbc6ccc56963935", "MS", "#29 MS_VS_TransformSkinD"),
+    (
+        "13f18b271bfdaca6",
+        "CS",
+        "#8 CS_GatherRaymarchedLocalLights28",
+    ),
+    ("19acd330dacc8f32", "PS", "#9 PS_VehicleLiveryDetailOff"),
+    ("adc5c689b0552cc2", "MS", "#10 MS_VS_PropFoliageDeferred"),
+    ("89a622617919c92a", "MS", "#12 MSNC_VS_PropFoliageSkin"),
+    ("a53a7977fe762268", "CS", "#19 CS_IrradianceCache_Shade"),
+];
+
+#[test]
+#[ignore = "Pass 24B Top-13 Tray 12 forensic DXIL & liveness profiler"]
+fn p24b_xray_top13() {
+    use std::collections::{BTreeMap, HashSet};
+
+    set_host_nvidia(true);
+    set_host_max_wave(32);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(999_999);
+    crate::emit::set_view_title_limit(1_000_000 - (131_072 + 262_144 + 2));
+
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .expect("set PEGASUS_CORPUS_BIN to a created-shaders.bin corpus file");
+    let bytes = std::fs::read(&bin_path).expect("read created-shaders.bin");
+    assert!(bytes.starts_with(b"VICPSHD1"), "bad magic");
+
+    let want: HashSet<&str> = P24B_TOP13.iter().map(|&(h, _, _)| h).collect();
+    let mut containers: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut rest = &bytes[8..];
+    while let Some((hdr, after_hdr)) = rest.split_at_checked(4) {
+        let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        let Some((slice, tail)) = after_hdr.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        let hash = blake3::hash(slice).to_hex()[..16].to_owned();
+        if want.contains(hash.as_str()) {
+            containers.insert(hash, slice.to_vec());
+        }
+    }
+    println!(
+        "Loaded {}/{} P24B Top-13 shaders from {bin_path}",
+        containers.len(),
+        P24B_TOP13.len()
+    );
+
+    let mut val = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok());
+    let mut agg_umin: BTreeMap<String, usize> = BTreeMap::new();
+    let mut agg_wrap: BTreeMap<String, usize> = BTreeMap::new();
+    let mut agg_adj: BTreeMap<String, usize> = BTreeMap::new();
+    let mut agg_bc: BTreeMap<String, usize> = BTreeMap::new();
+    let mut agg_wave: BTreeMap<String, usize> = BTreeMap::new();
+
+    println!(
+        "{:<16} {:<3} {:>6} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4}  name",
+        "hash",
+        "stg",
+        "insts",
+        "raw",
+        "t252",
+        "t253",
+        "hcbv",
+        "hsrv",
+        "adj",
+        "cbuf",
+        "c_s2",
+        "hnd",
+        "ann",
+        "sel",
+        "bc",
+        "phi",
+        "umin",
+        "wave",
+        "pkLv",
+        "pkLp"
+    );
+
+    let mut sum_insts = 0usize;
+    let mut sum_raw = 0usize;
+    let mut sum_cbuf = 0usize;
+    let mut sum_hnd = 0usize;
+    let mut sum_sel = 0usize;
+    let mut sum_bc = 0usize;
+    let mut sum_umin = 0usize;
+    let mut sum_pk_all = 0usize;
+    let mut sum_pk_loop = 0usize;
+    let mut val_ok = 0usize;
+    let mut val_fail = 0usize;
+
+    for &(hash, stg, name) in P24B_TOP13 {
+        let Some(slice) = containers.get(hash) else {
+            println!("{hash:<16} {stg:<3} MISSING  {name}");
+            continue;
+        };
+        let (res, d) = shader::capturing_p24_diag(|| translate(slice));
+        let mut host = match res {
+            Ok(h) => h,
+            Err(e) => {
+                println!("{hash:<16} {stg:<3} ERR: {e}  {name}");
+                continue;
+            }
+        };
+        if let Some(v) = &mut val {
+            match v.validate(&mut host.dxil) {
+                Ok(()) => val_ok += 1,
+                Err(e) => {
+                    val_fail += 1;
+                    println!("  [VAL FAIL] {hash}: {e}");
+                }
+            }
+        }
+        sum_insts += d.total_insts;
+        sum_raw += d.raw_total;
+        sum_cbuf += d.cbuf_total;
+        sum_hnd += d.heap_handles;
+        sum_sel += d.selects_total;
+        sum_bc += d.bitcasts_total;
+        sum_umin += d.umin_total;
+        sum_pk_all += d.peak_live_all;
+        sum_pk_loop += d.peak_live_loop;
+
+        println!(
+            "{hash:<16} {stg:<3} {:>6} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4}  {name}",
+            d.total_insts,
+            d.raw_total,
+            d.raw_t252,
+            d.raw_t253,
+            d.raw_heap_inline,
+            d.raw_heap_other,
+            d.raw_adj_same_blk,
+            d.cbuf_total,
+            d.cbuf_space2,
+            d.heap_handles,
+            d.annotate_handles,
+            d.selects_total,
+            d.bitcasts_total,
+            d.phis_total,
+            d.umin_total,
+            d.wave_ops,
+            d.peak_live_all,
+            d.peak_live_loop,
+        );
+
+        let static_cbvs = host.constant_reads.iter().filter(|r| r.3 == 0).count();
+        let dyn_cbvs = host.constant_reads.iter().filter(|r| r.3 > 0).count();
+        println!(
+            "    promoted={} (static_cbv_tables={static_cbvs}, dyn_cbv_tables={dyn_cbvs}) | raw_masks(1,3,7,15)={:?} dup_raw={} dup_cbuf={} dup_hnd={} nonunif_hnd={}",
+            host.promoted.len(),
+            d.raw_masks,
+            d.raw_dup_same_key,
+            d.cbuf_dup_same_key,
+            d.heap_handles_dup,
+            d.heap_handles_nonunif,
+        );
+        println!(
+            "    sel(lm2={}, lm1={}, wrap={}, inheap={}, f32={}, i32={}, i1={}) | bc(rawExt={}, phiSel={}) | umin(buf={}, heap={}, title={}, oth={}) | pkMem={}",
+            d.select_legmul2,
+            d.select_legmul1,
+            d.select_shift_wrap,
+            d.select_in_heap,
+            d.select_other_f32,
+            d.select_other_i32,
+            d.select_i1,
+            d.bitcast_of_raw_extract,
+            d.bitcast_of_phi_sel,
+            d.umin_buf_limit,
+            d.umin_heap_limit,
+            d.umin_title_limit,
+            d.umin_other,
+            d.peak_live_mem,
+        );
+        let mut cats: Vec<_> = d.peak_live_cats.iter().collect();
+        cats.sort_by(|a, b| b.1.cmp(a.1));
+        let top_cats: Vec<String> = cats
+            .iter()
+            .take(8)
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect();
+        println!(
+            "    peak_live({}) top: {}",
+            d.peak_live_all,
+            top_cats.join(", ")
+        );
+
+        for (k, v) in d.umin_buf_feeders {
+            *agg_umin.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in d.wrap_iult_feeders {
+            *agg_wrap.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in d.adj_raw_kinds {
+            *agg_adj.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in d.bitcast_consumers {
+            *agg_bc.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in d.wave_op_kinds {
+            *agg_wave.entry(k).or_insert(0) += v;
+        }
+    }
+
+    println!(
+        "\nTOTALS(13): insts={sum_insts} raw={sum_raw} cbuf={sum_cbuf} hnd={sum_hnd} sel={sum_sel} bc={sum_bc} umin={sum_umin} sum_pkLv={sum_pk_all} sum_pkLp={sum_pk_loop} | dxil.dll PASS={val_ok} FAIL={val_fail}"
+    );
+    let dump_top = |title: &str, m: BTreeMap<String, usize>, limit: usize| {
+        let mut v: Vec<_> = m.into_iter().collect();
+        v.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        println!("\n=== {title} ===");
+        for (k, c) in v.into_iter().take(limit) {
+            println!("  {c:5}  {k}");
+        }
+    };
+    dump_top("UMin(0x7FFF_FFC0) Feeders", agg_umin, 15);
+    dump_top("Shifted Wrap IULT Feeders", agg_wrap, 15);
+    dump_top(
+        "Adjacent Same-Block RawBufferLoads by Handle Kind",
+        agg_adj,
+        10,
+    );
+    dump_top("Top Bitcast Chains (src -> consumer)", agg_bc, 20);
+    dump_top("Wave/Quad Ops", agg_wave, 15);
+    assert_eq!(val_fail, 0, "dxil.dll validation failed!");
+}
+
+const TRAY12_TOP60: &[&str] = &[
+    "5d31643ffcd84085",
+    "e5008781a83e9e6d",
+    "2561af9577c47289",
+    "25ebc92075b62822",
+    "3b8e20bfbc47af72",
+    "8bbcbda6008eaa37",
+    "674e860f9713b8ce",
+    "13f18b271bfdaca6",
+    "19acd330dacc8f32",
+    "adc5c689b0552cc2",
+    "64ea0f3428db6a24",
+    "89a622617919c92a",
+    "6539386abadf88c7",
+    "48e74d16cbfa45e3",
+    "0a2ea81ca59d6510",
+    "2edbd011d7110758",
+    "df4b2c7798c14c90",
+    "d9fcb8a4425fc59b",
+    "a53a7977fe762268",
+    "321d411b20a35ef9",
+    "4e1ca5001eccbd27",
+    "f5257487f2945fdb",
+    "da22b2adfd4f76d3",
+    "d4f7cbbbf181e452",
+    "903776ba469c8bac",
+    "47ec43235084505f",
+    "7affbd5bbaa830f3",
+    "1cd9bc634417a981",
+    "dbbc6ccc56963935",
+    "2af15279e972b948",
+    "fe660f2d6d57de76",
+    "b0e293b1b8fa5a77",
+    "2620618869072a85",
+    "9b330a4c15bc3e97",
+    "910b4be059bfb28f",
+    "bff8660bf8e29c26",
+    "29f7805ffefc2e63",
+    "8c8f0165ddd5199d",
+    "4cde906781d9b043",
+    "2dc364df5d3278b8",
+    "969c1cef8b783b39",
+    "940c2635dc1312f4",
+    "55679a0547649d0b",
+    "2fe078146e7045ff",
+    "5a51983c7d66607b",
+    "02384a60fda6f2d0",
+    "ffd9788ba9fec033",
+    "6d7fe7745ab9c6d8",
+    "31d703207b51549a",
+    "240cb516c1af0bc3",
+    "2bf91065944bcff4",
+    "5dc3b25986622949",
+    "71883e40620a567a",
+    "47608b6c13152cd1",
+    "4fb416369fc50b6e",
+    "9cfd9c092e1d5a97",
+    "5b6eed17c131f881",
+    "ba8d7e9186d13c60",
+    "3b471c122be79b3e",
+    "f0c91b4d2578f5bf",
+];
+
+#[test]
+#[ignore = "Pass 24B mandatory dual-mode Wave32 (1M) + Wave64 (2M) dxil.dll validation on Tray 12 Top-60 + BEFORE/AFTER table"]
+fn p24b_validate_tray12_dual_mode() {
+    use std::collections::HashSet;
+    let want: HashSet<&str> = TRAY12_TOP60.iter().copied().collect();
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .expect("set PEGASUS_CORPUS_BIN to a created-shaders.bin corpus file");
+    let bytes = std::fs::read(&bin_path).expect("read corpus");
+    let mut map = HashMap::new();
+    let mut rest = &bytes[8..];
+    while let Some((hdr, after)) = rest.split_at_checked(4) {
+        let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        let Some((slice, tail)) = after.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        let h = blake3::hash(slice).to_hex()[..16].to_owned();
+        if want.contains(h.as_str()) {
+            map.insert(h, slice.to_vec());
+        }
+    }
+    println!(
+        "Loaded {}/{} Tray-12 Top-60 shaders",
+        map.len(),
+        TRAY12_TOP60.len()
+    );
+    assert!(
+        map.len() >= 55,
+        "expected almost all Tray-12 Top-60 in corpus"
+    );
+
+    let val_path = Validator::default_path().expect("dxil.dll must exist");
+    let mut validator = Validator::load(Some(&val_path)).expect("load dxil.dll");
+
+    // 1. Wave32 (1M NVIDIA RTX 5090): BEFORE (0x00) vs AFTER (0x7F) table on Top-13 + validate all 60!
+    set_host_nvidia(true);
+    set_host_max_wave(32);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(999_999);
+    crate::emit::set_view_title_limit(1_000_000 - (131_072 + 262_144 + 2));
+
+    println!("\n=== Wave32 (1M) Top-13 BEFORE (P24=0x00) vs AFTER (P24=0x7F) ===");
+    println!(
+        "{:<16} {:<3} | {:>6}->{:<6} {:>4}->{:<4} {:>4}->{:<4} {:>4}->{:<4} {:>5}->{:<5} {:>5}->{:<5} {:>4}->{:<4} {:>4}->{:<4} {:>4}->{:<4} {:>4}->{:<4} | name",
+        "hash",
+        "stg",
+        "instB",
+        "instA",
+        "rawB",
+        "rawA",
+        "cbB",
+        "cbA",
+        "hndB",
+        "hndA",
+        "selB",
+        "selA",
+        "bcB",
+        "bcA",
+        "umB",
+        "umA",
+        "wvB",
+        "wvA",
+        "pkB",
+        "pkA",
+        "lpB",
+        "lpA"
+    );
+    let mut tot_b = [0usize; 10];
+    let mut tot_a = [0usize; 10];
+    for &(hash, stg, name) in P24B_TOP13 {
+        let slice = &map[hash];
+        let (_, b) = super::with_p24_opt(0, || shader::capturing_p24_diag(|| translate(slice)));
+        let (res_a, a) = super::with_p24_opt(super::P24_ALL, || {
+            shader::capturing_p24_diag(|| translate(slice))
+        });
+        let mut host = res_a.expect("translate");
+        validator.validate(&mut host.dxil).unwrap_or_else(|e| {
+            panic!("Wave32 dxil.dll FAIL on Top-13 {hash} ({name}): {e:?}");
+        });
+        let bv = [
+            b.total_insts,
+            b.raw_total,
+            b.cbuf_total,
+            b.heap_handles,
+            b.selects_total,
+            b.bitcasts_total,
+            b.umin_total,
+            b.wave_ops,
+            b.peak_live_all,
+            b.peak_live_loop,
+        ];
+        let av = [
+            a.total_insts,
+            a.raw_total,
+            a.cbuf_total,
+            a.heap_handles,
+            a.selects_total,
+            a.bitcasts_total,
+            a.umin_total,
+            a.wave_ops,
+            a.peak_live_all,
+            a.peak_live_loop,
+        ];
+        for i in 0..10 {
+            tot_b[i] += bv[i];
+            tot_a[i] += av[i];
+        }
+        println!(
+            "{hash:<16} {stg:<3} | {:>6}->{:<6} {:>4}->{:<4} {:>4}->{:<4} {:>4}->{:<4} {:>5}->{:<5} {:>5}->{:<5} {:>4}->{:<4} {:>4}->{:<4} {:>4}->{:<4} {:>4}->{:<4} | {name}",
+            bv[0],
+            av[0],
+            bv[1],
+            av[1],
+            bv[2],
+            av[2],
+            bv[3],
+            av[3],
+            bv[4],
+            av[4],
+            bv[5],
+            av[5],
+            bv[6],
+            av[6],
+            bv[7],
+            av[7],
+            bv[8],
+            av[8],
+            bv[9],
+            av[9],
+        );
+    }
+    println!(
+        "{:<16} {:<3} | {:>6}->{:<6} {:>4}->{:<4} {:>4}->{:<4} {:>4}->{:<4} {:>5}->{:<5} {:>5}->{:<5} {:>4}->{:<4} {:>4}->{:<4} {:>4}->{:<4} {:>4}->{:<4} | TOTAL(13)",
+        "TOTALS",
+        "---",
+        tot_b[0],
+        tot_a[0],
+        tot_b[1],
+        tot_a[1],
+        tot_b[2],
+        tot_a[2],
+        tot_b[3],
+        tot_a[3],
+        tot_b[4],
+        tot_a[4],
+        tot_b[5],
+        tot_a[5],
+        tot_b[6],
+        tot_a[6],
+        tot_b[7],
+        tot_a[7],
+        tot_b[8],
+        tot_a[8],
+        tot_b[9],
+        tot_a[9],
+    );
+
+    let mut w32_pass = 0usize;
+    let mut w32_fail = 0usize;
+    let mut w32_skip = 0usize;
+    super::with_p24_opt(super::P24_ALL, || {
+        for &hash in TRAY12_TOP60 {
+            let Some(slice) = map.get(hash) else {
+                continue;
+            };
+            match translate(slice) {
+                Ok(mut host) => match validator.validate(&mut host.dxil) {
+                    Ok(_) => w32_pass += 1,
+                    Err(e) => {
+                        w32_fail += 1;
+                        eprintln!("Wave32(1M) FAIL {hash}: {e:?}");
+                    }
+                },
+                Err(e) => {
+                    w32_skip += 1;
+                    eprintln!("Wave32(1M) translate err {hash}: {e:?}");
+                }
+            }
+        }
+    });
+    println!(
+        "Wave32 (1M NVIDIA) Tray-12 Top-60: PASS={w32_pass} FAIL={w32_fail} translate_err={w32_skip}"
+    );
+
+    // 2. Wave64 (2M `heap-2097152` AMD RDNA 2/3/4 / RADV): validate all 60!
+    set_host_nvidia(false);
+    set_host_max_wave(64);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(2_097_151);
+    crate::emit::set_view_title_limit(2_097_152 - (131_072 + 262_144 + 2));
+
+    let mut w64_pass = 0usize;
+    let mut w64_fail = 0usize;
+    let mut w64_skip = 0usize;
+    super::with_p24_opt(super::P24_ALL, || {
+        for &hash in TRAY12_TOP60 {
+            let Some(slice) = map.get(hash) else {
+                continue;
+            };
+            match translate(slice) {
+                Ok(mut host) => match validator.validate(&mut host.dxil) {
+                    Ok(_) => w64_pass += 1,
+                    Err(e) => {
+                        w64_fail += 1;
+                        eprintln!("Wave64(2M) FAIL {hash}: {e:?}");
+                    }
+                },
+                Err(e) => {
+                    w64_skip += 1;
+                    eprintln!("Wave64(2M) translate err {hash}: {e:?}");
+                }
+            }
+        }
+    });
+    println!(
+        "Wave64 (2M AMD/RADV) Tray-12 Top-60: PASS={w64_pass} FAIL={w64_fail} translate_err={w64_skip}"
+    );
+
+    // 3. Wave32 (2M `heap-2097152` AMD RDNA 2/3/4 Wave32): validate all 60!
+    set_host_nvidia(false);
+    set_host_max_wave(32);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(2_097_151);
+    crate::emit::set_view_title_limit(2_097_152 - (131_072 + 262_144 + 2));
+
+    let mut amd_w32_pass = 0usize;
+    let mut amd_w32_fail = 0usize;
+    let mut amd_w32_skip = 0usize;
+    super::with_p24_opt(super::P24_ALL, || {
+        for &hash in TRAY12_TOP60 {
+            let Some(slice) = map.get(hash) else {
+                continue;
+            };
+            match translate(slice) {
+                Ok(mut host) => match validator.validate(&mut host.dxil) {
+                    Ok(_) => amd_w32_pass += 1,
+                    Err(e) => {
+                        amd_w32_fail += 1;
+                        eprintln!("AMD Wave32(2M) FAIL {hash}: {e:?}");
+                    }
+                },
+                Err(e) => {
+                    amd_w32_skip += 1;
+                    eprintln!("AMD Wave32(2M) translate err {hash}: {e:?}");
+                }
+            }
+        }
+    });
+    println!(
+        "Wave32 (2M AMD) Tray-12 Top-60: PASS={amd_w32_pass} FAIL={amd_w32_fail} translate_err={amd_w32_skip}"
+    );
+
+    assert_eq!(w32_fail, 0, "Wave32 (1M) dxil.dll validation failures!");
+    assert_eq!(w64_fail, 0, "Wave64 (2M) dxil.dll validation failures!");
+    assert_eq!(
+        amd_w32_fail, 0,
+        "AMD Wave32 (2M) dxil.dll validation failures!"
+    );
+    assert_eq!(w32_skip, 0, "Wave32 (1M) translate errors!");
+    assert_eq!(w64_skip, 0, "Wave64 (2M) translate errors!");
+    assert_eq!(amd_w32_skip, 0, "AMD Wave32 (2M) translate errors!");
+}
+
+#[test]
+#[ignore = "Pass 24B per-bit ablation table on Top-13 hot shaders"]
+fn p24b_ablation_top13() {
+    use std::collections::HashSet;
+    set_host_nvidia(true);
+    set_host_max_wave(32);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(999_999);
+    crate::emit::set_view_title_limit(1_000_000 - (131_072 + 262_144 + 2));
+
+    let want: HashSet<&str> = P24B_TOP13.iter().map(|&(h, _, _)| h).collect();
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .expect("set PEGASUS_CORPUS_BIN to a created-shaders.bin corpus file");
+    let bytes = std::fs::read(&bin_path).expect("read");
+    let mut map = HashMap::new();
+    let mut rest = &bytes[8..];
+    while let Some((hdr, after)) = rest.split_at_checked(4) {
+        let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        let Some((slice, tail)) = after.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        let h = blake3::hash(slice).to_hex()[..16].to_owned();
+        if want.contains(h.as_str()) {
+            map.insert(h, slice.to_vec());
+        }
+    }
+
+    let configs: &[(&str, u32)] = &[
+        ("0x00 BASELINE", 0x00),
+        ("0x01 T252_BOUNDS", super::P24_T252_BOUNDS),
+        ("0x02 RAW_COALESCE", super::P24_RAW_COALESCE),
+        (
+            "0x03 T252+COALESCE",
+            super::P24_T252_BOUNDS | super::P24_RAW_COALESCE,
+        ),
+        ("0x04 BOOL_SELECT", super::P24_BOOL_SELECT),
+        ("0x08 BITCAST_DIET", super::P24_BITCAST_DIET),
+        ("0x10 CBUF_HOIST", super::P24_CBUF_HOIST),
+        ("0x20 VGPR_DIET_V2", super::P24_VGPR_DIET_V2),
+        ("0x40 CS_CBVS_8", super::P24_CS_CBVS_8),
+        ("0x6F ALL-NO-CBUF", super::P24_ALL & !super::P24_CBUF_HOIST),
+        ("0x7F ALL", super::P24_ALL),
+    ];
+
+    println!(
+        "{:<18} {:>7} {:>5} {:>5} {:>5} {:>6} {:>6} {:>5} {:>5} {:>6} {:>6} | #1pk #2pk #3pk #5pk #8pk #9pk #12p #19p",
+        "config", "insts", "raw", "cbuf", "hnd", "sel", "bc", "umin", "wave", "pkLv", "pkLp"
+    );
+    for &(label, mask) in configs {
+        let (
+            mut insts,
+            mut raw,
+            mut cbuf,
+            mut hnd,
+            mut sel,
+            mut bc,
+            mut umin,
+            mut wave,
+            mut pk_all,
+            mut pk_lp,
+        ) = (0usize, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        let mut pks = [0usize; 13];
+        super::with_p24_opt(mask, || {
+            for (idx, &(hash, _, _)) in P24B_TOP13.iter().enumerate() {
+                let slice = &map[hash];
+                let (_, d) = shader::capturing_p24_diag(|| translate(slice));
+                insts += d.total_insts;
+                raw += d.raw_total;
+                cbuf += d.cbuf_total;
+                hnd += d.heap_handles;
+                sel += d.selects_total;
+                bc += d.bitcasts_total;
+                umin += d.umin_total;
+                wave += d.wave_ops;
+                pk_all += d.peak_live_all;
+                pk_lp += d.peak_live_loop;
+                pks[idx] = d.peak_live_all;
+            }
+        });
+        println!(
+            "{label:<18} {insts:>7} {raw:>5} {cbuf:>5} {hnd:>5} {sel:>6} {bc:>6} {umin:>5} {wave:>5} {pk_all:>6} {pk_lp:>6} | {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4}",
+            pks[0], pks[1], pks[3], pks[4], pks[8], pks[9], pks[11], pks[12]
+        );
     }
 }

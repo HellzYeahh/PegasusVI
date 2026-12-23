@@ -448,16 +448,15 @@ impl<'a> DrawCtx<'a> {
             if let Ok(coll) =
                 self.rt
                     .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                && let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, &coll)
             {
-                if let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: r,
-                        radiusX: radius,
-                        radiusY: radius,
-                    };
-                    self.rt.FillRoundedRectangle(&rr, &grad);
-                    return;
-                }
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: r,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.rt.FillRoundedRectangle(&rr, &grad);
+                return;
             }
         }
         self.fill_rounded(r, radius, c0);
@@ -745,19 +744,19 @@ impl<'a> DrawCtx<'a> {
             Tab::Health => {
                 // Shield / pulse frame
                 unsafe {
-                    if let Ok(geo) = self.factory.CreatePathGeometry() {
-                        if let Ok(sink) = geo.Open() {
-                            sink.BeginFigure(pt(cx, cy - 7.5), D2D1_FIGURE_BEGIN_HOLLOW);
-                            sink.AddLine(pt(cx + 6.5, cy - 4.5));
-                            sink.AddLine(pt(cx + 5.5, cy + 2.5));
-                            sink.AddLine(pt(cx, cy + 7.5));
-                            sink.AddLine(pt(cx - 5.5, cy + 2.5));
-                            sink.AddLine(pt(cx - 6.5, cy - 4.5));
-                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                            if sink.Close().is_ok() {
-                                self.set_color(color);
-                                self.rt.DrawGeometry(&geo, self.brush, 1.5, None);
-                            }
+                    if let Ok(geo) = self.factory.CreatePathGeometry()
+                        && let Ok(sink) = geo.Open()
+                    {
+                        sink.BeginFigure(pt(cx, cy - 7.5), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(cx + 6.5, cy - 4.5));
+                        sink.AddLine(pt(cx + 5.5, cy + 2.5));
+                        sink.AddLine(pt(cx, cy + 7.5));
+                        sink.AddLine(pt(cx - 5.5, cy + 2.5));
+                        sink.AddLine(pt(cx - 6.5, cy - 4.5));
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if sink.Close().is_ok() {
+                            self.set_color(color);
+                            self.rt.DrawGeometry(&geo, self.brush, 1.5, None);
                         }
                     }
                 }
@@ -767,17 +766,17 @@ impl<'a> DrawCtx<'a> {
             Tab::Shaders => {
                 // Stacked geometric diamond layers
                 let draw_diamond = |dy: f32| unsafe {
-                    if let Ok(geo) = self.factory.CreatePathGeometry() {
-                        if let Ok(sink) = geo.Open() {
-                            sink.BeginFigure(pt(cx, cy + dy - 4.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                            sink.AddLine(pt(cx + 7.0, cy + dy));
-                            sink.AddLine(pt(cx, cy + dy + 4.0));
-                            sink.AddLine(pt(cx - 7.0, cy + dy));
-                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                            if sink.Close().is_ok() {
-                                self.set_color(color);
-                                self.rt.DrawGeometry(&geo, self.brush, 1.4, None);
-                            }
+                    if let Ok(geo) = self.factory.CreatePathGeometry()
+                        && let Ok(sink) = geo.Open()
+                    {
+                        sink.BeginFigure(pt(cx, cy + dy - 4.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(cx + 7.0, cy + dy));
+                        sink.AddLine(pt(cx, cy + dy + 4.0));
+                        sink.AddLine(pt(cx - 7.0, cy + dy));
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if sink.Close().is_ok() {
+                            self.set_color(color);
+                            self.rt.DrawGeometry(&geo, self.brush, 1.4, None);
                         }
                     }
                 };
@@ -805,17 +804,17 @@ impl<'a> DrawCtx<'a> {
                 self.line(cx - 3.5, cy - 0.8, cx, cy + 2.8, color, 1.6);
                 self.line(cx + 3.5, cy - 0.8, cx, cy + 2.8, color, 1.6);
                 unsafe {
-                    if let Ok(geo) = self.factory.CreatePathGeometry() {
-                        if let Ok(sink) = geo.Open() {
-                            sink.BeginFigure(pt(cx - 6.5, cy + 3.0), D2D1_FIGURE_BEGIN_HOLLOW);
-                            sink.AddLine(pt(cx - 6.5, cy + 6.5));
-                            sink.AddLine(pt(cx + 6.5, cy + 6.5));
-                            sink.AddLine(pt(cx + 6.5, cy + 3.0));
-                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                            if sink.Close().is_ok() {
-                                self.set_color(color);
-                                self.rt.DrawGeometry(&geo, self.brush, 1.5, None);
-                            }
+                    if let Ok(geo) = self.factory.CreatePathGeometry()
+                        && let Ok(sink) = geo.Open()
+                    {
+                        sink.BeginFigure(pt(cx - 6.5, cy + 3.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(cx - 6.5, cy + 6.5));
+                        sink.AddLine(pt(cx + 6.5, cy + 6.5));
+                        sink.AddLine(pt(cx + 6.5, cy + 3.0));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_ok() {
+                            self.set_color(color);
+                            self.rt.DrawGeometry(&geo, self.brush, 1.5, None);
                         }
                     }
                 }

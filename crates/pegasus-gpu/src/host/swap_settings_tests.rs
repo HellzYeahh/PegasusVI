@@ -83,10 +83,31 @@ fn chain_and_present_flags_follow_tearing_and_waitable() {
 }
 
 #[test]
-fn three_buffers_and_bounded_latency() {
+fn swap_chain_buffers_and_latency_scale_across_vram_and_fg() {
     assert_eq!(BUFFERS, 3);
     assert_eq!(MAX_SWAPCHAIN_LATENCY, 2);
-    assert!(MAX_SWAPCHAIN_LATENCY < BUFFERS);
+    assert_eq!(PRESENT_BUFFERS_LOW_VRAM, 4);
+    assert_eq!(PRESENT_BUFFERS_STANDARD, 5);
+    // Dedicated present-queue FG active: 5 buffers standard, 4 buffers low-VRAM.
+    assert_eq!(swap_chain_buffer_count(false, true), 5);
+    assert_eq!(swap_chain_buffer_count(true, true), 4);
+    // Native (FG OFF) or XeSS proxy on MAIN queue: 3 buffers.
+    assert_eq!(swap_chain_buffer_count(false, false), 3);
+    assert_eq!(swap_chain_buffer_count(true, false), 3);
+    // Dedicated VRAM classifier drops 5 -> 4 cleanly at <= 10 GiB even before first cardmem poll.
+    assert!(!swap_chain_is_low_vram(0, false));
+    assert!(swap_chain_is_low_vram(0, true));
+    assert!(swap_chain_is_low_vram(8 << 30, false));
+    assert!(swap_chain_is_low_vram(10 << 30, false));
+    assert!(!swap_chain_is_low_vram((10 << 30) + 1, false));
+    assert!(!swap_chain_is_low_vram(12 << 30, false));
+    assert!(!swap_chain_is_low_vram(32 << 30, false));
+    assert!(swap_chain_is_low_vram(32 << 30, true));
+    for (buffers, expected_lat) in [(3, 2), (4, 3), (5, 4), (6, 5)] {
+        let lat = swap_chain_max_latency(buffers);
+        assert_eq!(lat, expected_lat);
+        assert!(lat < buffers);
+    }
 }
 
 #[test]

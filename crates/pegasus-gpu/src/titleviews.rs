@@ -78,7 +78,7 @@ impl ViewMap {
     /// `mapping` at `start`. Views whose address or offset is not on a block
     /// are not indexed, and a part block at the end is not either.
     fn reindex(&mut self, start: usize, mapping: Mapping, record: bool) {
-        if start % BLOCK != 0 || mapping.offset % BLOCK as u64 != 0 {
+        if !start.is_multiple_of(BLOCK) || !mapping.offset.is_multiple_of(BLOCK as u64) {
             return;
         }
         for k in 0..mapping.bytes / BLOCK {

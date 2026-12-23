@@ -34,8 +34,8 @@ use super::lower::{Parts, ReaderIndex};
 
 /// D3D12 register space reserved for Compiler 3.0 direct promoted bindings.
 pub const PROMOTED_SPACE: u32 = 2;
-/// Maximum Tier-1 direct Root CBVs (`b0..b3, space2`) promoted per compute stage.
-pub const MAX_PROMOTED_CBVS: usize = 4;
+/// Maximum Tier-1 direct Root CBVs (`b0..b7, space2`) promoted per compute stage.
+pub const MAX_PROMOTED_CBVS: usize = 8;
 /// Maximum graphics Direct Iron Root `ByteAddressBuffer` SRVs (`t0..tN, space2`) promoted per stage.
 pub const MAX_PROMOTED_GFX_RAW_CBVS: usize = 4;
 /// Upper bound of Tier-1 root promoted constant views (`Cbv` or `RawCbvSrv`) on a single stage.
@@ -665,7 +665,11 @@ pub(super) fn analyze_promotions(
         b.1.uses.cmp(&a.1.uses).then_with(|| a.0.cmp(&b.0))
     };
     let cbv_cap = if is_compute {
-        MAX_PROMOTED_CBVS
+        if super::p24_opt() & super::P24_CS_CBVS_8 != 0 {
+            MAX_PROMOTED_CBVS
+        } else {
+            4
+        }
     } else {
         MAX_PROMOTED_GFX_RAW_CBVS
     };
@@ -813,5 +817,10 @@ mod tests {
         assert_eq!(root_signature_dwords(56, &[(2, 4), (1, 5)]), 64);
         // Pure baseline: 0 extra DW.
         assert_eq!(root_signature_dwords(48, &[(0, 0), (0, 0)]), 48);
+        // Compute with 8 promoted Tier-1 CBVs (Pass 24B): 48 + 16 = 64 DW.
+        assert_eq!(MAX_PROMOTED_CBVS, 8);
+        assert_eq!(MAX_PROMOTED_GFX_RAW_CBVS, 4);
+        assert_eq!(MAX_PROMOTED_ROOT_VIEWS, 8);
+        assert_eq!(root_signature_dwords(48, &[(8, 0)]), 64);
     }
 }

@@ -116,7 +116,7 @@ jobs:
             }
           }
           $dxilCount = @(Get-ChildItem -LiteralPath (Join-Path $verifyDir "bin\shader-replace") -Filter "*.dxil" -Recurse).Count
-          if ($dxilCount -lt 40) { throw "Expected >= 40 .dxil shaders in extracted core archive, found $dxilCount" }
+          if ($dxilCount -lt 48) { throw "Expected >= 48 .dxil shaders in extracted core archive, found $dxilCount" }
           & (Join-Path $verifyDir "bin\pegasus.exe") --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "pegasus.exe --help failed with exit code $LASTEXITCODE" }
           & (Join-Path $verifyDir "pegasus-launcher.exe") --version

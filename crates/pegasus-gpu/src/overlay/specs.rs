@@ -138,7 +138,7 @@ fn short_gpu(name: &str) -> String {
     drawable(&s)
 }
 
-#[cfg(all(target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 fn cpuid_brand() -> Option<String> {
     use std::arch::x86_64::__cpuid;
     let max_ext = __cpuid(0x8000_0000).eax;

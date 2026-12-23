@@ -111,8 +111,15 @@ fn max_frames_in_flight() -> usize {
 
 /// The swap chain and what presenting into it needs.
 pub(super) struct Presenter {
-    // Field order matters. Release the last proxy reference before destroying
-    // XeSS-FG, which in turn must be destroyed before XeLL and the DLLs.
+    // Field order matters: drop present command lists (and their dedicated command
+    // allocators holding back-buffer COM references) BEFORE `swap_chain`, and release
+    // `swap_chain` (the last proxy reference) BEFORE destroying XeSS-FG, which in turn
+    // must be destroyed before XeLL and the DLLs.
+    /// The list of a present that is waited for.
+    copy: HostList,
+    /// With presents sent ahead ([`sending_ahead`]): one list per present in the air, each with the
+    /// submission it last went out as. A list is used again once that one has finished.
+    ahead: Vec<(HostList, u64)>,
     swap_chain: IDXGISwapChain3,
     xess: Option<xess::Session>,
     /// Waitable frame-latency handle returned by `GetFrameLatencyWaitableObject`, when the swap
@@ -121,18 +128,14 @@ pub(super) struct Presenter {
     /// Dedicated auto-reset Win32 event used for pacing against `Host::fences[MAIN]`.
     present_fence_event: Option<HANDLE>,
     /// In-flight `MAIN` GPU fences for non-FG presents.
+    /// `true` when this swap chain was created on `Host::present_queue` (for DLSS-FG / FSR-FG);
+    /// `false` when created directly on `queues[MAIN]` (native FG-OFF or XeSS proxy).
+    dedicated_present_queue: bool,
     present_fences: PresentFencePacer,
-    /// In-flight native `MAIN` GPU fences for FG presents (prevents CPU bursts into `dlssfg`).
-    fg_render_fences: PresentFencePacer,
     /// The buffers' size and format.
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-    /// The list of a present that is waited for.
-    copy: HostList,
-    /// With presents sent ahead ([`sending_ahead`]): one list per present in the air, each with the
-    /// submission it last went out as. A list is used again once that one has finished.
-    ahead: Vec<(HostList, u64)>,
     window: HWND,
     meter: Meter,
 }
@@ -345,6 +348,31 @@ fn hitch_line(entered: Instant, times: &PresentTimes, frame: u64, in_air: u64, r
     );
 }
 
+/// Logs a hitch line on the Frame Generation path when `PEGASUS_HITCH_LOG=1` and the native
+/// interval between presents is 36 ms or longer.
+fn fg_hitch_line(entered: Instant, pace_us: u64, fg_us: u64, frame: u64) {
+    static PREVIOUS_END: Mutex<Option<Instant>> = Mutex::new(None);
+    let ended = Instant::now();
+    let previous = PREVIOUS_END
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .replace(ended);
+    let since_previous = previous.map_or(0, |at| ended.duration_since(at).as_micros() as u64);
+    if since_previous < 36_000 {
+        return;
+    }
+    let in_present = entered.elapsed().as_micros() as u64;
+    let ms = |micros: u64| micros as f64 / 1000.0;
+    tracing::info!(
+        frame,
+        interval_ms = format_args!("{:.2}", ms(since_previous)),
+        present_ms = format_args!("{:.2}", ms(in_present)),
+        pace_ms = format_args!("{:.2}", ms(pace_us)),
+        dlssfg_ms = format_args!("{:.2}", ms(fg_us)),
+        "hitch: FG native frame interval of 36 ms or more"
+    );
+}
+
 impl Host {
     /// Waits until `self.fences[MAIN]` reaches `target` so the CPU cannot race multiple frames
     /// ahead of the GPU into the flip queue. Fast-paths locklessly when the fence already passed.
@@ -485,6 +513,11 @@ impl Host {
             }
         }
         plan.choose_chain(previous, new_latency);
+        let want_dedicated_present =
+            plan.key.is_none() && plan.target.0 != dlssfg::FgProvider::Xess && plan.target.1 > 0;
+        let queue_mode_changed = held
+            .as_ref()
+            .is_some_and(|p| p.dedicated_present_queue != want_dedicated_present);
         let mut reuse = None;
         let oversize_recreate = held.as_ref().is_some_and(|p| {
             let dims_changed = (p.width, p.height) != (width, height);
@@ -495,12 +528,15 @@ impl Host {
                 && unsafe { larger_than_monitor(p.window, width, height) };
             needs_recreate_for_oversize(dims_changed, tearing_active, now_too_big)
         });
-        if (previous != plan.key || (oversize_recreate && !xess::retirement_blocked()))
+        if (previous != plan.key
+            || queue_mode_changed
+            || (oversize_recreate && !xess::retirement_blocked()))
             && held.is_some()
         {
             // Never hand the existing chain to an SDK that consumes the
-            // application's reference. Also recreate when a tearing-enabled chain
-            // grows larger than its monitor so ALLOW_TEARING is cleanly dropped.
+            // application's reference. Also recreate when toggling DLSS/FSR FG
+            // (switching swap-chain ownership between `MAIN` and `present_queue`)
+            // or when a tearing-enabled chain grows larger than its monitor.
             if oversize_recreate {
                 tracing::info!(
                     width,
@@ -508,12 +544,25 @@ impl Host {
                     frame,
                     "swap chain: recreating without tearing after growing beyond monitor size"
                 );
+            } else if queue_mode_changed {
+                tracing::info!(
+                    dedicated_present_queue = want_dedicated_present,
+                    frame,
+                    "swap chain: switching presentation queue for live Frame Generation toggle"
+                );
             }
             reuse = held.as_ref().map(|p| p.window);
             self.retire_presenter(&mut held)?;
         }
         if held.is_none() {
-            match self.presenter(width, height, format, reuse, plan.key) {
+            match self.presenter(
+                width,
+                height,
+                format,
+                reuse,
+                plan.key,
+                want_dedicated_present,
+            ) {
                 Ok(made) => {
                     PRESENT_SIZE[0].store(width, Ordering::Relaxed);
                     PRESENT_SIZE[1].store(height, Ordering::Relaxed);
@@ -526,10 +575,10 @@ impl Host {
             }
         }
         let presenter = held.as_mut()?;
-        if (presenter.width, presenter.height, presenter.format) != (width, height, format) {
-            if !self.resize_swap_chain(presenter, width, height, format, frame) {
-                return None;
-            }
+        if (presenter.width, presenter.height, presenter.format) != (width, height, format)
+            && !self.resize_swap_chain(presenter, width, height, format, frame)
+        {
+            return None;
         }
         // Compute copy eligibility AFTER swap-chain creation/resize so `world_copy_ok()` observes
         // the live `hdr::hdr_active()` state on frame 1 and format transitions.
@@ -554,24 +603,28 @@ impl Host {
             PRESENT_BREAKDOWN_US[0].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let max_in_flight = max_frames_in_flight();
-        let native_render_fence = self.signalled[crate::queues::MAIN].load(Ordering::Acquire);
         let send_ahead = !read_now && sending_ahead();
-        if active_world.is_some()
+        let hitch_lines = hitch_lines_on();
+        let fg_entered = hitch_lines.then(Instant::now);
+        let fg_pace_us = if active_world.is_some()
             && presenter.xess.is_none()
             && dlssfg::extra_frames() > 0
             && send_ahead
         {
-            // Pace native frame arrival into FG against the previous native frame's GPU completion
-            // so CPU bursts never flush/drop generated frames or skew FG's interval smoothing.
-            // SAFETY: `fences[MAIN]` is live for the lifetime of `Host`.
-            let completed = unsafe { self.fences[crate::queues::MAIN].GetCompletedValue() };
-            if let Some(wait_fence) = presenter
-                .fg_render_fences
-                .fence_to_wait(max_in_flight, completed)
-            {
-                self.wait_for_main_fence(wait_fence, presenter.present_fence_event);
+            // Pace native frame arrival into FG against the previous frame's complete GPU
+            // `Render + DLSS-G` eval fence (`sess.eval_fence`), decoupling native frame
+            // cadence completely from DWM/DXGI `Present()` latency on `present_queue`.
+            let pace_t0 = track_breakdown.then(Instant::now);
+            let waited_us =
+                crate::dlssfg::wait_for_frame_pacing(max_in_flight, presenter.present_fence_event);
+            if let Some(t0) = pace_t0 {
+                PRESENT_BREAKDOWN_US[1]
+                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-        }
+            waited_us
+        } else {
+            0
+        };
         let nr_world = if let Some((world, world_size, _)) = active_world {
             // Always consume the one-plane HUD-less snapshot once per Present so stale copies never
             // leak across frames; both DLSSNR and DLSS-G/FSR-FG share this frame's snapshot cleanly.
@@ -586,6 +639,7 @@ impl Host {
                 format,
                 frame,
             );
+            let fg_t0 = hitch_lines.then(Instant::now);
             let generated = crate::dlssfg::present(
                 self,
                 &presenter.swap_chain,
@@ -601,12 +655,11 @@ impl Host {
             );
             if generated {
                 presenter.present_fences.clear();
-                // SAFETY: `fences[MAIN]` is live for the lifetime of `Host`.
-                let completed = unsafe { self.fences[crate::queues::MAIN].GetCompletedValue() };
-                presenter
-                    .fg_render_fences
-                    .record_submitted(native_render_fence, completed);
                 presenter.meter.frame(presenter.window);
+                if let Some(entered) = fg_entered {
+                    let fg_us = fg_t0.map_or(0, |t| t.elapsed().as_micros() as u64);
+                    fg_hitch_line(entered, fg_pace_us, fg_us, frame);
+                }
                 return Some(false);
             }
             nr_world
@@ -616,9 +669,7 @@ impl Host {
         if nr_guides.is_some() {
             crate::dlssfg::discard_ready_inputs();
         }
-        presenter.fg_render_fences.clear();
 
-        let hitch_lines = hitch_lines_on();
         let entered = hitch_lines.then(Instant::now);
         let mut times = PresentTimes::default();
         let timed = |on: bool| on.then(Instant::now);
@@ -675,8 +726,7 @@ impl Host {
                 let (air, free) = ahead_free(last_sent, finished);
                 in_air = air;
                 free.or_else(|| {
-                    let fresh = self.new_list().ok()?;
-                    fresh.close();
+                    let fresh = self.counted_list(false, false).ok()?;
                     presenter.ahead.push((fresh, 0));
                     Some(presenter.ahead.len() - 1)
                 })
@@ -905,6 +955,7 @@ impl Host {
             copy.close();
 
             let submit_started = timed(hitch_lines || track_breakdown);
+            let on_present_queue = presenter.dedicated_present_queue;
             let (sent_as, present_fence) = match ahead_index {
                 Some(index) => {
                     let read_textures = active_world
@@ -915,12 +966,17 @@ impl Host {
                             laid.iter()
                                 .map(|&(texture, ..)| std::ptr::from_ref(texture) as usize),
                         );
-                    let (submission, fence) = self.execute_own(copy, read_textures);
+                    let (submission, fence) =
+                        self.execute_own(copy, read_textures, on_present_queue);
                     presenter.ahead[index].1 = submission;
                     (submission, fence)
                 }
                 None => {
-                    self.execute(std::slice::from_ref(&copy));
+                    if on_present_queue {
+                        self.execute_present_sync(copy);
+                    } else {
+                        self.execute(std::slice::from_ref(&copy));
+                    }
                     presenter.present_fences.clear();
                     (0, 0)
                 }
@@ -1072,7 +1128,11 @@ impl Host {
             crate::queues::MAIN,
         );
         let deadline = Instant::now() + Duration::from_millis(u64::from(PRESENT_FENCE_WAIT_MS));
-        for queue in self.queues.iter().chain(std::iter::once(&self.copy_queue)) {
+        for queue in self
+            .queues
+            .iter()
+            .chain([&self.present_queue, &self.copy_queue])
+        {
             use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
             // SAFETY: private, monotonic one-shot fence on a live host queue.
             unsafe {
@@ -1098,7 +1158,7 @@ impl Host {
 
     fn retire_presenter(&self, held: &mut Option<Presenter>) -> Option<()> {
         settle_now(WHY_SYNC);
-        dlssfg::release_before_resize();
+        dlssfg::release_for_swap_chain_recreate();
         crate::dlssnr::release_before_resize();
         let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(reason) = self.xess_idle() {
@@ -1114,7 +1174,20 @@ impl Host {
         } else {
             false
         };
-        *held = None;
+        if let Some(old) = held.take() {
+            // Release every present command list's dedicated allocator lease and flush
+            // thread-local allocators + background reaper BEFORE `old.swap_chain` drops,
+            // guaranteeing zero back-buffer COM references survive into `CreateSwapChainForHwnd`.
+            old.copy.give_back();
+            for (list, _) in &old.ahead {
+                list.give_back();
+            }
+            crate::allocators::flush_current_thread();
+            super::retirement::flush_reaper();
+            drop(old);
+            crate::allocators::flush_current_thread();
+            super::retirement::flush_reaper();
+        }
         if proxy {
             xess::release();
             if xess::retirement_blocked() {
@@ -1167,13 +1240,22 @@ impl Host {
             self.retire_presenter(held)?;
         } else {
             settle_now(WHY_SYNC);
-            dlssfg::release_before_resize();
+            dlssfg::release_for_swap_chain_recreate();
             crate::dlssnr::release_before_resize();
+            self.drain_present_queue();
+            if let Some(dead) = held.take() {
+                dead.copy.give_back();
+                for (list, _) in &dead.ahead {
+                    list.give_back();
+                }
+                crate::allocators::flush_current_thread();
+                super::retirement::flush_reaper();
+                drop(dead);
+            }
         }
         // Until a swap chain is made for another window, the helpers that look for the shown
         // window find none.
         SHOWN_IN.store(NO_WINDOW, Ordering::Release);
-        *held = None;
         Some(())
     }
 
@@ -1196,13 +1278,21 @@ impl Host {
                 xess::fail(reason);
                 return false;
             }
+        } else if presenter.dedicated_present_queue {
+            self.drain_present_queue();
         }
         presenter.present_fences.clear();
-        presenter.fg_render_fences.clear();
+        presenter.copy.give_back();
+        for (list, _) in &presenter.ahead {
+            list.give_back();
+        }
+        crate::allocators::flush_current_thread();
+        super::retirement::flush_reaper();
         let chain = &presenter.swap_chain;
         let flags = swap_chain_flags();
+        let buffers = ACTIVE_BUFFERS.load(Ordering::Relaxed).max(BUFFERS);
         // SAFETY: no back buffer is held; every submission has been waited for.
-        let remade = unsafe { chain.ResizeBuffers(BUFFERS, width, height, format, flags) };
+        let remade = unsafe { chain.ResizeBuffers(buffers, width, height, format, flags) };
         if let Err(error) = remade {
             if presenter.xess.is_some() {
                 xess::fail(format!("XeSS-FG resize: {error}"));
@@ -1241,6 +1331,7 @@ impl Host {
         format: DXGI_FORMAT,
         reuse: Option<HWND>,
         key: Option<xess::Key>,
+        want_dedicated_present: bool,
     ) -> windows::core::Result<Presenter> {
         let shown_in = match reuse.or_else(title_window) {
             Some(title_made) => title_made,
@@ -1274,11 +1365,12 @@ impl Host {
                 .ok()
                 .is_some_and(|text| switch_on(&text));
             let graphics_queue = &self.queues[crate::queues::MAIN];
-            let make_desc = |flags: DXGI_SWAP_CHAIN_FLAG| DXGI_SWAP_CHAIN_DESC1 {
+            let present_queue = &self.present_queue;
+            let make_desc = |buf_count: u32, flags: DXGI_SWAP_CHAIN_FLAG| DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
-                BufferCount: BUFFERS,
+                BufferCount: buf_count,
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 SampleDesc: DXGI_SAMPLE_DESC {
@@ -1289,8 +1381,9 @@ impl Host {
                 ..Default::default()
             };
             // Finish fallible host setup before publishing a proxy.
-            let copy = self.new_list()?;
-            copy.close();
+            // Use a bare closed list so every recording opens on an unpinned dedicated
+            // allocator (`HostList::for_title == false`), never sharing with title lists.
+            let copy = self.counted_list(false, false)?;
             let proxy = key.and_then(|key| {
                 let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
                 self.xess_idle()
@@ -1299,7 +1392,7 @@ impl Host {
                             self,
                             key,
                             shown_in,
-                            &make_desc(swap_chain_flags_for(tearing, false)),
+                            &make_desc(BUFFERS, swap_chain_flags_for(tearing, false)),
                             graphics_queue,
                             &factory,
                         )
@@ -1315,13 +1408,23 @@ impl Host {
                 ));
             }
             let mut xess = None;
+            let dedicated_present_queue = proxy.is_none() && want_dedicated_present;
+            let target_queue = if dedicated_present_queue {
+                present_queue
+            } else {
+                graphics_queue
+            };
+            let low_vram_chain =
+                swap_chain_is_low_vram(self.card_memory_bytes(), crate::low_vram::is_active());
+            let buffers = swap_chain_buffer_count(low_vram_chain, dedicated_present_queue);
+            let max_latency = swap_chain_max_latency(buffers);
             let (swap_chain, waitable_created) = if let Some((chain, session)) = proxy {
                 xess = Some(session);
                 (chain, false)
             } else if !waitable_refused {
-                let waitable_desc = make_desc(swap_chain_flags_for(tearing, true));
+                let waitable_desc = make_desc(buffers, swap_chain_flags_for(tearing, true));
                 match factory.CreateSwapChainForHwnd(
-                    graphics_queue,
+                    target_queue,
                     shown_in,
                     &waitable_desc,
                     None,
@@ -1333,10 +1436,10 @@ impl Host {
                             error = %err,
                             "swap chain: waitable latency flag rejected; falling back without it"
                         );
-                        let plain_desc = make_desc(swap_chain_flags_for(tearing, false));
+                        let plain_desc = make_desc(buffers, swap_chain_flags_for(tearing, false));
                         let chain = factory
                             .CreateSwapChainForHwnd(
-                                graphics_queue,
+                                target_queue,
                                 shown_in,
                                 &plain_desc,
                                 None,
@@ -1347,19 +1450,20 @@ impl Host {
                     }
                 }
             } else {
-                let plain_desc = make_desc(swap_chain_flags_for(tearing, false));
+                let plain_desc = make_desc(buffers, swap_chain_flags_for(tearing, false));
                 let chain = factory
-                    .CreateSwapChainForHwnd(graphics_queue, shown_in, &plain_desc, None, None)?
+                    .CreateSwapChainForHwnd(target_queue, shown_in, &plain_desc, None, None)?
                     .cast::<IDXGISwapChain3>()?;
                 (chain, false)
             };
-            // Store the exact flag actually accepted at creation so every ResizeBuffers matches it.
+            // Store exact buffer count and waitable flag so every ResizeBuffers matches them.
+            ACTIVE_BUFFERS.store(buffers, Ordering::Relaxed);
             WAITABLE_SWAPCHAIN.store(waitable_created, Ordering::Relaxed);
             let latency_waitable = if waitable_created {
-                if let Err(err) = swap_chain.SetMaximumFrameLatency(MAX_SWAPCHAIN_LATENCY) {
+                if let Err(err) = swap_chain.SetMaximumFrameLatency(max_latency) {
                     tracing::warn!(
                         error = %err,
-                        latency = MAX_SWAPCHAIN_LATENCY,
+                        latency = max_latency,
                         "swap chain: SetMaximumFrameLatency failed"
                     );
                 }
@@ -1392,14 +1496,11 @@ impl Host {
                 width,
                 height,
                 format = format.0,
-                buffers = BUFFERS,
+                buffers,
                 tearing,
                 waitable = latency_waitable.is_some(),
-                max_latency = if waitable_created {
-                    MAX_SWAPCHAIN_LATENCY
-                } else {
-                    0
-                },
+                max_latency = if waitable_created { max_latency } else { 0 },
+                dedicated_present_queue,
                 "swap chain: made for a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -1408,8 +1509,8 @@ impl Host {
                 xess,
                 latency_waitable,
                 present_fence_event,
+                dedicated_present_queue,
                 present_fences: PresentFencePacer::default(),
-                fg_render_fences: PresentFencePacer::default(),
                 width,
                 height,
                 format,
@@ -1667,5 +1768,153 @@ mod presenting_unit_tests {
         // No presentable planes at all.
         assert_eq!(select_present_format(None, None, false), None);
         assert_eq!(select_present_format(None, None, true), None);
+    }
+
+    #[test]
+    fn swap_chain_recreates_across_live_queue_switch_without_invalid_call() {
+        use windows::Win32::Foundation::{HINSTANCE, HWND};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12CreateDevice,
+            ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
+            ID3D12GraphicsCommandList, ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1,
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISwapChain3,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::{Interface, w};
+
+        // SAFETY: self-contained hidden Win32 window and D3D12/DXGI objects cleaned up before exit.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                // Skip gracefully on headless CI hosts without a D3D12 adapter.
+                return;
+            }
+            let device = device.expect("D3D12 device");
+            let factory: IDXGIFactory2 =
+                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI factory");
+            let qdesc = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            };
+            let main_queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&qdesc).expect("main queue");
+            let present_queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&qdesc).expect("present queue");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("list");
+            list.Close().expect("close");
+
+            let hwnd: HWND = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("pegasus-fg-toggle-test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                Some(HINSTANCE::default()),
+                None,
+            )
+            .expect("hidden test hwnd");
+
+            let mut fence_val = 0u64;
+            let drain = |q: &ID3D12CommandQueue, fv: &mut u64| {
+                *fv += 1;
+                q.Signal(&fence, *fv).expect("signal");
+                while fence.GetCompletedValue() < *fv {
+                    std::thread::yield_now();
+                }
+            };
+
+            // Toggle MAIN (FG OFF, 3 buffers) <-> present_queue (FG ON, 5 buffers) 6 times on
+            // the same HWND with waitable latency handle + back-buffer command recording.
+            for iter in 0..6u32 {
+                let use_present_queue = iter % 2 == 1;
+                let target_queue = if use_present_queue {
+                    &present_queue
+                } else {
+                    &main_queue
+                };
+                let buffers = if use_present_queue { 5 } else { 3 };
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: 320,
+                    Height: 240,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    BufferCount: buffers,
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+                    ..Default::default()
+                };
+                let chain: IDXGISwapChain3 = factory
+                    .CreateSwapChainForHwnd(target_queue, hwnd, &desc, None, None)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "iter {iter} (dedicated_present_queue={use_present_queue}): \
+                             CreateSwapChainForHwnd failed: {err}"
+                        )
+                    })
+                    .cast()
+                    .expect("IDXGISwapChain3");
+                chain
+                    .SetMaximumFrameLatency(buffers - 1)
+                    .expect("SetMaximumFrameLatency");
+                let waitable = chain.GetFrameLatencyWaitableObject();
+                assert!(!waitable.is_invalid() && !waitable.0.is_null());
+
+                let idx = chain.GetCurrentBackBufferIndex();
+                let back: ID3D12Resource = chain.GetBuffer(idx).expect("GetBuffer");
+                alloc.Reset().expect("alloc reset");
+                list.Reset(&alloc, None).expect("list reset");
+                list.ResourceBarrier(&[
+                    transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    ),
+                    transition(
+                        &back,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    ),
+                ]);
+                list.Close().expect("list close");
+                target_queue.ExecuteCommandLists(&[Some(list.cast().expect("cmdlist"))]);
+                chain.Present(0, DXGI_PRESENT(0)).ok().expect("Present");
+                drain(target_queue, &mut fence_val);
+
+                // Mirror `retire_presenter`: drop back buffer, reset allocator (releasing the
+                // allocator's internal back-buffer ref), close waitable handle, drop swap chain.
+                drop(back);
+                alloc.Reset().expect("allocator reset before drop");
+                let _ = CloseHandle(waitable);
+                drop(chain);
+            }
+
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

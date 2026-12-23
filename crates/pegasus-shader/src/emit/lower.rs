@@ -1022,6 +1022,9 @@ struct Lower<'a> {
     lds_left: LdsDeferred,
     /// Telemetry counters for split-wave LDS meetings: `[emitted, elided]`.
     lds_counts: MeetingCounters,
+    /// Deferred failure requesting CFG convergence for a single-wave shader with both
+    /// LDS reads and writes inside a divergent region.
+    intra_wave_lds_divergent: bool,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1262,14 +1265,12 @@ struct GuardedSpan {
     defined: Vec<(Value, V)>,
 }
 
-/// Iterations after which a loop is left (per entry into it), unless
-/// [`super::loop_limit`] says otherwise. The console runs a loop as long as
-/// its data says; data the host has not mirrored yet (a null view reads
-/// zeros) can make that four billion iterations, which hangs the host GPU
-/// until the driver resets it. A lane that reaches the limit leaves the
-/// program as killed (a pixel discards).
-// shortcut: a genuine loop of more iterations than this is cut short too.
-pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+/// Default per-loop iteration cap: `0` (uncapped).
+///
+/// Translated loops execute faithfully without artificial iteration limits or
+/// lane-killing abort blocks unless an explicit positive cap is requested via
+/// `PEGASUS_SHADER_LOOP_LIMIT` (`super::loop_limit() > 0`).
+pub(super) const LOOP_LIMIT: u32 = 0;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -1296,6 +1297,9 @@ pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+/// Convergence error when a single-wave compute shader has both LDS reads and writes
+/// inside a divergent region so enclosing branches must be widened or early-out-stripped.
+pub(super) const INTRA_WAVE_LDS_DIVERGENT: Why = "intra-wave LDS access where not every lane runs";
 
 /// Returns a per-block mask indicating which IR blocks execute with all active
 /// wave lanes converged (outside every per-lane branch region).
@@ -1718,6 +1722,7 @@ impl Drop for CellBoolGuard {
 
 thread_local! {
     static SPLIT_JOINS: Cell<bool> = const { Cell::new(false) };
+    static ALLOW_DIVERGENT_INTRA_WAVE_LDS: Cell<bool> = const { Cell::new(false) };
     static LIVE_QUADS: Cell<[u32; 2]> = const { Cell::new([0, 0]) };
 }
 
@@ -1725,6 +1730,13 @@ thread_local! {
 /// requesting branch widening.
 pub(super) fn with_split_joins<T>(body: impl FnOnce() -> T) -> T {
     let _guard = CellBoolGuard::enter(&SPLIT_JOINS, true);
+    body()
+}
+
+/// Executes `body` allowing converged-only LDS barrier fallback when a single-wave
+/// shader's divergent LDS region cannot be widened or early-out-stripped.
+pub(super) fn with_divergent_intra_wave_lds<T>(body: impl FnOnce() -> T) -> T {
+    let _guard = CellBoolGuard::enter(&ALLOW_DIVERGENT_INTRA_WAVE_LDS, true);
     body()
 }
 
@@ -2576,7 +2588,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// `SyncThreadGroup` (1) | `TGSMFence` (8).
 const MEETING_MODE: u32 = 9;
 
-/// Per-block synthetic barrier requirements for split-wave LDS ordering.
+/// Per-block synthetic barrier requirements for split-wave and intra-wave LDS ordering.
 #[derive(Clone, Copy, Default)]
 struct LdsMeeting {
     /// Emit a barrier at block entry (entered from a divergent LDS region).
@@ -2585,14 +2597,18 @@ struct LdsMeeting {
     on_exit: bool,
     /// At least one target divergent LDS region performs LDS writes.
     target_writes: bool,
+    /// At least one target divergent LDS region performs LDS reads.
+    target_reads: bool,
 }
 
-/// Synthetic LDS barriers provably redundant because no LDS write occurred since
-/// the previous retained synchronization point.
+/// Synthetic LDS barriers provably redundant because no conflicting LDS access occurred
+/// since the previous retained synchronization point.
 #[derive(Default)]
 struct LdsDeferred {
     /// Elidable per-instruction read barriers in converged blocks.
     reads: HashSet<Site>,
+    /// Elidable per-instruction write/atomic barriers in converged blocks.
+    stores: HashSet<Site>,
     /// Elidable entry barriers from [`LdsMeeting::on_entry`].
     on_entry: Vec<bool>,
     /// Elidable exit barriers from [`LdsMeeting::on_exit`].
@@ -2668,6 +2684,7 @@ fn plan_lds_meetings(
     st: &Structured,
     converged: &[bool],
     lane_val: Option<Value>,
+    dead_lds_write_min_offset: Option<u32>,
 ) -> Option<Vec<LdsMeeting>> {
     let blk_count = st.exits.len();
     let mut dsu = RegionDsu::new(blk_count);
@@ -2693,6 +2710,9 @@ fn plan_lds_meetings(
         }
         let rep = dsu.root(blk_idx);
         for insn in &blk.insts {
+            if is_dead_lds_write(insn, dead_lds_write_min_offset) {
+                continue;
+            }
             match classify_lds_op(insn) {
                 LdsAccess::Load => reg_reads[rep] = true,
                 LdsAccess::StoreOrAtomic => reg_writes[rep] = true,
@@ -2747,6 +2767,9 @@ fn plan_lds_meetings(
                 }
                 if reg_writes[rep] {
                     schedule[blk].target_writes = true;
+                }
+                if reg_reads[rep] {
+                    schedule[blk].target_reads = true;
                 }
             } else if !converged[blk] && converged[succ] {
                 let rep = dsu.root(blk);
@@ -2839,6 +2862,257 @@ fn lds_left_out(
 
     let mut elided = LdsDeferred {
         reads: HashSet::new(),
+        stores: HashSet::new(),
+        on_entry: vec![false; blk_count],
+        on_exit: vec![false; blk_count],
+    };
+    for blk in 0..blk_count {
+        eval_block(blk, dirty_entry[blk], Some(&mut elided));
+    }
+    elided
+}
+
+/// Plans converged-only (`once_mask`) entry/exit barriers around any divergent LDS
+/// region for single-wave console shaders whose divergent blocks perform both reads
+/// and writes (never placing barriers inside divergent regions).
+fn plan_lds_meetings_converged_only(
+    program: &Program,
+    st: &Structured,
+    converged: &[bool],
+    dead_lds_write_min_offset: Option<u32>,
+) -> Vec<LdsMeeting> {
+    let blk_count = st
+        .exits
+        .len()
+        .min(converged.len())
+        .min(program.blocks.len());
+    let mut dsu = RegionDsu::new(blk_count);
+    let mut targets = Vec::with_capacity(2);
+    for blk in 0..blk_count {
+        targets.clear();
+        push_exit_targets(st.exits[blk], &mut targets);
+        if !converged[blk] {
+            for &succ in &targets {
+                if succ < blk_count && !converged[succ] {
+                    dsu.unite(blk, succ);
+                }
+            }
+        }
+    }
+    let mut reg_reads = vec![false; blk_count];
+    let mut reg_writes = vec![false; blk_count];
+    for (blk_idx, blk) in program.blocks.iter().enumerate().take(blk_count) {
+        if converged[blk_idx] {
+            continue;
+        }
+        let rep = dsu.root(blk_idx);
+        for insn in &blk.insts {
+            if is_dead_lds_write(insn, dead_lds_write_min_offset) {
+                continue;
+            }
+            match classify_lds_op(insn) {
+                LdsAccess::Load => reg_reads[rep] = true,
+                LdsAccess::StoreOrAtomic => reg_writes[rep] = true,
+                LdsAccess::Barrier | LdsAccess::Other => {}
+            }
+        }
+    }
+    let mut schedule = vec![LdsMeeting::default(); blk_count];
+    for blk in 0..blk_count {
+        targets.clear();
+        push_exit_targets(st.exits[blk], &mut targets);
+        for &succ in &targets {
+            if succ >= blk_count {
+                continue;
+            }
+            if converged[blk] && !converged[succ] {
+                let rep = dsu.root(succ);
+                if reg_reads[rep] || reg_writes[rep] {
+                    schedule[blk].on_exit = true;
+                }
+                if reg_writes[rep] {
+                    schedule[blk].target_writes = true;
+                }
+                if reg_reads[rep] {
+                    schedule[blk].target_reads = true;
+                }
+            } else if !converged[blk] && converged[succ] {
+                let rep = dsu.root(blk);
+                if reg_reads[rep] || reg_writes[rep] {
+                    schedule[succ].on_entry = true;
+                }
+            }
+        }
+    }
+    schedule
+}
+
+/// Forward RAW (`dirty_write`) + WAR (`dirty_read`) dataflow pass identifying minimal
+/// synthetic LDS barriers for single-wave console compute shaders on non-lockstep hosts
+/// (e.g., NVIDIA Independent Thread Scheduling). Consecutive stores, consecutive loads,
+/// and paths already separated by `s_barrier` elide redundant barriers cleanly.
+fn lds_left_out_rw(
+    program: &Program,
+    st: &Structured,
+    converged: &[bool],
+    plan: Option<&[LdsMeeting]>,
+    dead_lds_write_min_offset: Option<u32>,
+) -> LdsDeferred {
+    let blk_count = program
+        .blocks
+        .len()
+        .min(st.exits.len())
+        .min(converged.len());
+    let skipped_insts: Vec<HashSet<usize>> = (0..blk_count)
+        .map(|blk_id| {
+            super::wave::sections(program, blk_id)
+                .iter()
+                .flat_map(|(&start, sec)| (start + 1)..sec.end)
+                .collect()
+        })
+        .collect();
+
+    // Backward reachability: a converged `on_entry` barrier is useless if no subsequent
+    // LDS load or store is reachable from `blk` (e.g., shader return blocks).
+    let mut lds_reachable: Vec<bool> = (0..blk_count)
+        .map(|blk| {
+            program.blocks[blk]
+                .insts
+                .iter()
+                .enumerate()
+                .any(|(idx, insn)| {
+                    !skipped_insts[blk].contains(&idx)
+                        && !is_dead_lds_write(insn, dead_lds_write_min_offset)
+                        && matches!(
+                            classify_lds_op(insn),
+                            LdsAccess::Load | LdsAccess::StoreOrAtomic
+                        )
+                })
+        })
+        .collect();
+    let mut back_targets = Vec::with_capacity(2);
+    loop {
+        let mut changed = false;
+        for blk in (0..blk_count).rev() {
+            if lds_reachable[blk] {
+                continue;
+            }
+            back_targets.clear();
+            push_exit_targets(st.exits[blk], &mut back_targets);
+            if back_targets
+                .iter()
+                .any(|&succ| succ < blk_count && lds_reachable[succ])
+            {
+                lds_reachable[blk] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let eval_block = |blk: usize,
+                      (mut has_write, mut has_read): (bool, bool),
+                      mut record: Option<&mut LdsDeferred>|
+     -> (bool, bool) {
+        let meet = plan.and_then(|p| p.get(blk)).copied().unwrap_or_default();
+        if meet.on_entry {
+            // Re-entering converged code from a divergent LDS region: keep the entry
+            // barrier whenever a divergent write must become visible before later
+            // reachable reads/writes. Divergent read-only exits propagate `has_read` to
+            // guard any subsequent write without adding an unnecessary barrier.
+            if !has_write || !lds_reachable[blk] {
+                if let Some(out) = record.as_deref_mut() {
+                    out.on_entry[blk] = true;
+                }
+            } else {
+                has_write = false;
+                has_read = false;
+            }
+        }
+        let per_inst_barriers = plan.is_none() || converged[blk];
+        for (idx, insn) in program.blocks[blk].insts.iter().enumerate() {
+            if is_dead_lds_write(insn, dead_lds_write_min_offset) {
+                continue;
+            }
+            let emitted = !skipped_insts[blk].contains(&idx);
+            match classify_lds_op(insn) {
+                LdsAccess::StoreOrAtomic => {
+                    if emitted && per_inst_barriers {
+                        if !has_read {
+                            if let Some(out) = record.as_deref_mut() {
+                                out.stores.insert((blk, idx));
+                            }
+                        } else {
+                            has_read = false;
+                        }
+                    }
+                    has_write = true;
+                }
+                LdsAccess::Load => {
+                    if emitted && per_inst_barriers {
+                        if !has_write {
+                            if let Some(out) = record.as_deref_mut() {
+                                out.reads.insert((blk, idx));
+                            }
+                        } else {
+                            has_write = false;
+                        }
+                    }
+                    has_read = true;
+                }
+                LdsAccess::Barrier if emitted && converged[blk] => {
+                    has_write = false;
+                    has_read = false;
+                }
+                _ => {}
+            }
+        }
+        if meet.on_exit {
+            let need_exit = (meet.target_reads && has_write) || (meet.target_writes && has_read);
+            if !need_exit {
+                if let Some(out) = record.as_deref_mut() {
+                    out.on_exit[blk] = true;
+                }
+            } else {
+                has_write = false;
+                has_read = false;
+            }
+        }
+        (has_write, has_read)
+    };
+
+    let mut dirty_entry = vec![(false, false); blk_count];
+    let mut targets = Vec::with_capacity(2);
+    loop {
+        let mut propagated = false;
+        for blk in 0..blk_count {
+            let (out_w, out_r) = eval_block(blk, dirty_entry[blk], None);
+            if !(out_w || out_r) {
+                continue;
+            }
+            targets.clear();
+            push_exit_targets(st.exits[blk], &mut targets);
+            for &succ in &targets {
+                if succ < blk_count {
+                    let prev = dirty_entry[succ];
+                    let next = (prev.0 || out_w, prev.1 || out_r);
+                    if next != prev {
+                        dirty_entry[succ] = next;
+                        propagated = true;
+                    }
+                }
+            }
+        }
+        if !propagated {
+            break;
+        }
+    }
+
+    let mut elided = LdsDeferred {
+        reads: HashSet::new(),
+        stores: HashSet::new(),
         on_entry: vec![false; blk_count],
         on_exit: vec![false; blk_count],
     };
@@ -4073,12 +4347,13 @@ impl<'a> Lower<'a> {
             s.inputs.push(sv_pos);
         }
         if !emit_quad_mask && uses_early_depth(&x.native.io, &x.outputs) {
-            s.flags = s.flags | flags::EARLY_DEPTH;
+            s.flags |= flags::EARLY_DEPTH;
         }
         let lowering_cfg = super::by_hash::current_lowering();
         s.ordered_views = lowering_cfg.ordered_views;
         let mut console_lanes = false;
         let mut split_lds = false;
+        let mut intra_wave_lds_divergent = false;
         let mut dead_lds_write_min_offset: Option<u32> = None;
         let mut lds_meet_plan: LdsMeetPlan = None;
         let mut lds_elided = LdsDeferred::default();
@@ -4154,11 +4429,23 @@ impl<'a> Lower<'a> {
                             .collect();
                         if has_split_lds && !use_own_barriers && !all_lds_inside(&once_mask) {
                             let lane_v = half_lane(p, x.native);
-                            if let Some(plan) = plan_lds_meetings(p, x.st, &once_mask, lane_v) {
+                            if let Some(plan) = plan_lds_meetings(
+                                p,
+                                x.st,
+                                &once_mask,
+                                lane_v,
+                                dead_lds_write_min_offset,
+                            ) {
                                 lds_meet_plan = Some((once_mask, plan));
                                 lds_safe = true;
                             } else if !lds_safe
-                                && let Some(plan) = plan_lds_meetings(p, x.st, &converged, lane_v)
+                                && let Some(plan) = plan_lds_meetings(
+                                    p,
+                                    x.st,
+                                    &converged,
+                                    lane_v,
+                                    dead_lds_write_min_offset,
+                                )
                             {
                                 lds_meet_plan = Some((converged.clone(), plan));
                                 lds_safe = true;
@@ -4211,6 +4498,97 @@ impl<'a> Lower<'a> {
                 }
             }
             halves = (wave < native_width).then(|| reserve_lds_words(&mut s.lds_dwords, 1));
+            // Single-wave console compute shaders (`group <= native_width`, e.g., RDNA2
+            // Wave32 groups `[2,2,8]`, `[4,8,1]`, `[8,4,1]`, `[32,1,1]`) rely on hardware
+            // SIMD lockstep and omit `s_barrier` between intra-wave LDS writes and reads.
+            // Under DXIL and Independent Thread Scheduling (NVIDIA Volta+/Blackwell, Intel
+            // Arc), cross-lane shared-memory access without `dx.op.barrier(80, 9)` is a live
+            // data race. Synthesize minimal RAW/WAR barriers strictly in group-converged
+            // (`once_mask`) blocks so every thread reaches each barrier unconditionally.
+            if !split_lds && group > 1 && group <= native_width && s.lds_dwords != 0 {
+                let mut has_lds_write = false;
+                let mut has_lds_read = false;
+                for block in &p.blocks {
+                    for inst in &block.insts {
+                        if is_dead_lds_write(inst, dead_lds_write_min_offset) {
+                            continue;
+                        }
+                        match classify_lds_op(inst) {
+                            LdsAccess::Load => has_lds_read = true,
+                            LdsAccess::StoreOrAtomic => has_lds_write = true,
+                            LdsAccess::Barrier | LdsAccess::Other => {}
+                        }
+                    }
+                }
+                if has_lds_write
+                    && has_lds_read
+                    && let Some(converged) = invariant.converged_blocks(x.st)
+                {
+                    let loop_test_mask = own_loop_tests(x.st).unwrap_or_default();
+                    let once_mask: Vec<bool> = converged
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &flag)| {
+                            flag && !loop_test_mask.get(idx).copied().unwrap_or(false)
+                        })
+                        .collect();
+                    let all_inside_once = !(0..p.blocks.len()).any(|b| {
+                        !once_mask.get(b).copied().unwrap_or(false)
+                            && p.blocks[b].insts.iter().any(|inst| {
+                                matches!(inst.fields, Fields::Ds { .. })
+                                    && classify_lds_op(inst) != LdsAccess::Other
+                                    && !is_dead_lds_write(inst, dead_lds_write_min_offset)
+                            })
+                    });
+                    if all_inside_once {
+                        lds_elided =
+                            lds_left_out_rw(p, x.st, &once_mask, None, dead_lds_write_min_offset);
+                        split_lds = true;
+                    } else if let Some(plan) =
+                        plan_lds_meetings(p, x.st, &once_mask, None, dead_lds_write_min_offset)
+                    {
+                        lds_elided = lds_left_out_rw(
+                            p,
+                            x.st,
+                            &once_mask,
+                            Some(&plan),
+                            dead_lds_write_min_offset,
+                        );
+                        lds_meet_plan = Some((once_mask, plan));
+                        split_lds = true;
+                    } else if !ALLOW_DIVERGENT_INTRA_WAVE_LDS.get() {
+                        // A divergent region contains both LDS reads and LDS writes
+                        // (e.g. after a per-lane screen-edge early return). Request
+                        // branch widening / early-out predication so all active lanes
+                        // converge before inserting threadgroup barriers.
+                        request_convergence((0..p.blocks.len()).filter(|&b| {
+                            !once_mask.get(b).copied().unwrap_or(false)
+                                && p.blocks[b].insts.iter().any(|inst| {
+                                    matches!(inst.fields, Fields::Ds { .. })
+                                        && classify_lds_op(inst) != LdsAccess::Other
+                                        && !is_dead_lds_write(inst, dead_lds_write_min_offset)
+                                })
+                        }));
+                        intra_wave_lds_divergent = true;
+                    } else {
+                        let plan = plan_lds_meetings_converged_only(
+                            p,
+                            x.st,
+                            &once_mask,
+                            dead_lds_write_min_offset,
+                        );
+                        lds_elided = lds_left_out_rw(
+                            p,
+                            x.st,
+                            &once_mask,
+                            Some(&plan),
+                            dead_lds_write_min_offset,
+                        );
+                        lds_meet_plan = Some((once_mask, plan));
+                        split_lds = true;
+                    }
+                }
+            }
             if group > 32 && !invariant.left.is_empty() {
                 stripped_lds_base = Some(s.lds_dwords);
                 s.lds_dwords = s.lds_dwords.saturating_add(group.div_ceil(32));
@@ -4259,7 +4637,7 @@ impl<'a> Lower<'a> {
                     x.io,
                     &invariant.params,
                     &invariant.exports,
-                    &bad,
+                    bad,
                     all_lanes,
                     ms,
                 );
@@ -4349,6 +4727,7 @@ impl<'a> Lower<'a> {
             lds_meet: lds_meet_plan,
             lds_left: lds_elided,
             lds_counts: [0u32, 0u32],
+            intra_wave_lds_divergent,
             local: exchange.is_some() && is_local_mode,
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -5062,6 +5441,12 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
+        if self.intra_wave_lds_divergent {
+            return Err(Stop::Fail(ShaderError::Unsupported {
+                offset: 0,
+                what: INTRA_WAVE_LDS_DIVERGENT,
+            }));
+        }
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|handles| handles.borrow_mut().clear());
         let p = self.x.p;
@@ -5076,29 +5461,33 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Attach safety iteration counters only to unbounded, non-RayQuery loops.
-        let mut counted_loops = None;
-        for &b in order {
-            let is_rq_proceed = p.blocks[b].insts.first().is_some_and(|inst| {
-                matches!(
-                    super::sites::Synthetic::of(&inst.machine),
-                    Some(syn) if syn.kind == super::sites::Kind::Proceed
-                )
-            });
-            let is_backedge = |pred_blk: usize| {
-                self.block[pred_blk].is_some() && self.rpo[b] <= self.rpo[pred_blk]
-            };
-            if is_rq_proceed || !p.blocks[b].preds.iter().copied().any(is_backedge) {
-                continue;
-            }
-            let counted = counted_loops.get_or_insert_with(|| super::counted::Counted::new(p));
-            if counted.passes(b, is_backedge).is_none() {
-                let target = self.block[b].expect("reachable");
-                let counter = self.s.m.phi(target, self.s.t.i32);
-                self.counters.insert(b, (counter, Vec::new()));
+        // Attach safety iteration counters only when an explicit positive
+        // `PEGASUS_SHADER_LOOP_LIMIT` cap is configured (default `0` = uncapped),
+        // and only to unbounded, non-RayQuery loops.
+        if super::loop_limit() > 0 {
+            let mut counted_loops = None;
+            for &b in order {
+                let is_rq_proceed = p.blocks[b].insts.first().is_some_and(|inst| {
+                    matches!(
+                        super::sites::Synthetic::of(&inst.machine),
+                        Some(syn) if syn.kind == super::sites::Kind::Proceed
+                    )
+                });
+                let is_backedge = |pred_blk: usize| {
+                    self.block[pred_blk].is_some() && self.rpo[b] <= self.rpo[pred_blk]
+                };
+                if is_rq_proceed || !p.blocks[b].preds.iter().copied().any(is_backedge) {
+                    continue;
+                }
+                let counted = counted_loops.get_or_insert_with(|| super::counted::Counted::new(p));
+                if counted.passes(b, is_backedge).is_none() {
+                    let target = self.block[b].expect("reachable");
+                    let counter = self.s.m.phi(target, self.s.t.i32);
+                    self.counters.insert(b, (counter, Vec::new()));
+                }
             }
         }
-        if self.left.len() > 0 {
+        if !self.left.is_empty() {
             // Assign each block to the latest-in-RPO stripped branch enclosing it.
             for (site_idx, site) in self.left.iter().enumerate() {
                 let site_rpo = self.rpo[site.block];
@@ -5221,7 +5610,7 @@ impl<'a> Lower<'a> {
         if has_unfilled_phis {
             return Err(unsupported(0, "phi created after phi finalization"));
         }
-        if LANE_PAIRS.get() == true {
+        if LANE_PAIRS.get() {
             self.s
                 .pair_lanes(MEETING_MODE)
                 .map_err(|reason| unsupported(0, reason))?;
@@ -8063,7 +8452,7 @@ impl<'a> Lower<'a> {
         }
         // XOR delta for each quad lane: 0 = self, 1 = swapX, 2 = swapY, 3 = swapDiag.
         let deltas = [
-            lane_map[0] ^ 0,
+            lane_map[0],
             lane_map[1] ^ 1,
             lane_map[2] ^ 2,
             lane_map[3] ^ 3,
@@ -9107,7 +9496,11 @@ impl<'a> Lower<'a> {
             && !is_dead_lds_write(inst, self.dead_lds_write_min_offset)
             && self.lds_meet.as_ref().is_none_or(|(conv, _)| conv[b]);
         if emit_lds_sync {
-            let elided = self.lds_left.reads.contains(&(b, i));
+            let elided = if lds_read {
+                self.lds_left.reads.contains(&(b, i))
+            } else {
+                self.lds_left.stores.contains(&(b, i))
+            };
             self.lds_counts[usize::from(elided)] += 1;
             emit_lds_sync = !elided;
         }
@@ -10432,23 +10825,23 @@ impl<'a> Lower<'a> {
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value.
-            if count <= 4 {
-                if let Some((lo, hi)) = self.view_address(site) {
-                    for k in 0..count {
-                        let reg = Reg::S(code + k as u8);
-                        match k {
-                            0 => self.write(inst, reg, lo, None),
-                            1 => self.write(inst, reg, hi, None),
-                            _ => {
-                                if let Some(v) = inst.write(reg) {
-                                    self.vals.insert(v, Val::Missing(OTHER));
-                                    self.stale.insert(v);
-                                }
+            if count <= 4
+                && let Some((lo, hi)) = self.view_address(site)
+            {
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    match k {
+                        0 => self.write(inst, reg, lo, None),
+                        1 => self.write(inst, reg, hi, None),
+                        _ => {
+                            if let Some(v) = inst.write(reg) {
+                                self.vals.insert(v, Val::Missing(OTHER));
+                                self.stale.insert(v);
                             }
                         }
                     }
-                    return Ok(());
                 }
+                return Ok(());
             }
             // Fallback for shaders that inspect 8-dword SRV image descriptors solely for
             // dimensions without sampling them (`with_measured_descriptors`).
@@ -10511,18 +10904,16 @@ impl<'a> Lower<'a> {
                 // Convert raw buffer byte length to element count after subtracting any leading bias.
                 let mut byte_len = self.s.m.extract(c, result, 0);
                 let raw = props.0 & 0xff == 11;
-                if raw {
-                    if let Some(bias_bytes) = self.raw_view_bias(&src)? {
-                        let clamped_len = self.s.op(
-                            c,
-                            "binary.i32",
-                            Attr::ReadNone,
-                            self.s.t.i32,
-                            39,
-                            &[byte_len, bias_bytes],
-                        );
-                        byte_len = self.s.m.bin(c, Bin::Sub, clamped_len, bias_bytes);
-                    }
+                if raw && let Some(bias_bytes) = self.raw_view_bias(&src)? {
+                    let clamped_len = self.s.op(
+                        c,
+                        "binary.i32",
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        39,
+                        &[byte_len, bias_bytes],
+                    );
+                    byte_len = self.s.m.bin(c, Bin::Sub, clamped_len, bias_bytes);
                 }
                 let elem_count = match used {
                     Some(entry) if raw && entry.stride > 1 => {
@@ -12008,12 +12399,12 @@ impl<'a> Lower<'a> {
                 Some(_) => Err("a compare with DPP"),
                 None => l.compare(inst, rest),
             });
-            if broadcast && r.is_ok() {
-                if let Some(Operand::Scalar { code, .. }) = v.dst {
-                    if let Some(dst_val) = inst.write(Reg::S(code)) {
-                        self.free_bits.insert(dst_val);
-                    }
-                }
+            if broadcast
+                && r.is_ok()
+                && let Some(Operand::Scalar { code, .. }) = v.dst
+                && let Some(dst_val) = inst.write(Reg::S(code))
+            {
+                self.free_bits.insert(dst_val);
             }
             if let Err(why) = r {
                 self.lane_fail
@@ -12991,6 +13382,17 @@ impl<'a> Lower<'a> {
             return Ok(self.helper_reads_own(value, mine));
         }
         if !self.all_lanes(self.cur_ir) {
+            if guard.is_some() {
+                // Inside a split wave64-on-wave32 shader whose outer branch was widened,
+                // inactive lanes reach this block (`guard.is_some()`). A non-widened inner
+                // branch (e.g. `s_cbranch_vccnz` skipping a scalar light loop when mask==0,
+                // as in `ptfx_CS_lightAtlas_Sprite` `2561af9577c47289`) can send active
+                // lanes down the skip arm while inactive lanes fall into the loop with
+                // `WaveActiveBallot(guard) == 0`, reading a frozen VGPR and hanging forever
+                // under uncapped loops. Widen the enclosing branch to true wave-wide flow.
+                need(self.cur_ir);
+                return Err("a guarded first-lane read where not every lane runs");
+            }
             // A divergent split wave uses the host wave's own first lane.
             return Ok(mine);
         }
@@ -15910,23 +16312,24 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, CONSTANT_BUFFER_PROPS)?,
             };
-            if let Some((_, slice_base)) = table_slice {
-                if count > 1 && host_float_bits() != 0 {
-                    let dw_mask = self.s.m.i32(!3u32);
-                    let aligned_off = self.s.m.bin(c, Bin::And, byte, dw_mask);
-                    let base_addr = self.s.m.bin(c, Bin::Add, slice_base, aligned_off);
-                    let dwords = super::pegasus_lower::emit_raw_load_dwords(
-                        &mut self.s,
-                        c,
-                        cbuf_h,
-                        base_addr,
-                        count,
-                    );
-                    for (idx, dw) in dwords.into_iter().enumerate() {
-                        self.write(inst, Reg::V(reg + idx as u8), dw, guard);
-                    }
-                    return Ok(());
+            if let Some((_, slice_base)) = table_slice
+                && count > 1
+                && host_float_bits() != 0
+            {
+                let dw_mask = self.s.m.i32(!3u32);
+                let aligned_off = self.s.m.bin(c, Bin::And, byte, dw_mask);
+                let base_addr = self.s.m.bin(c, Bin::Add, slice_base, aligned_off);
+                let dwords = super::pegasus_lower::emit_raw_load_dwords(
+                    &mut self.s,
+                    c,
+                    cbuf_h,
+                    base_addr,
+                    count,
+                );
+                for (idx, dw) in dwords.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + idx as u8), dw, guard);
                 }
+                return Ok(());
             }
             for idx in 0..count {
                 let elem_off = self.s.m.i32(idx * 4);
@@ -15953,10 +16356,11 @@ impl<'a> Lower<'a> {
             off = self.s.m.bin(c, Bin::Add, element, off);
         }
         // Apply leading host view byte bias (`SLOT_SHIFTS`) on all untyped/tbuffer raw-handle accesses.
-        if (!typed || format.is_some()) && index.is_none() {
-            if let Some(bias_bytes) = self.raw_view_bias(src)? {
-                off = self.shifted(off, bias_bytes);
-            }
+        if (!typed || format.is_some())
+            && index.is_none()
+            && let Some(bias_bytes) = self.raw_view_bias(src)?
+        {
+            off = self.shifted(off, bias_bytes);
         }
         match (narrow, atomic) {
             (Some((bits, signed)), _) => {
@@ -16797,14 +17201,9 @@ impl<'a> Lower<'a> {
         let current = self.counters[&to].0;
         let increment = self.s.m.i32(1);
         let next = self.s.m.bin(self.cur, Bin::Add, current, increment);
-        // Cap per-stage iteration counts to avoid GPU TDR hangs when uninitialized buffers cause
-        // runaway loops (128 PS, 256 VS/MS, 4096 CS unless overridden via `loop_limit`).
-        let cap = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 128,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 256,
-            LOOP_LIMIT => 4096,
-            explicit => explicit,
-        };
+        // Only reached when `PEGASUS_SHADER_LOOP_LIMIT` sets an explicit positive cap.
+        let cap = super::loop_limit();
+        debug_assert!(cap > 0);
         let limit = self.s.m.i32(cap);
         let over = self.s.m.cmp(self.cur, p, next, limit);
         let at_cap = if p == pred::IUGE { Some(over) } else { None };
@@ -17027,18 +17426,14 @@ impl<'a> Lower<'a> {
                     .boolean(mask_args[edge_idx], emit_blk)
                     .map_err(|msg| unsupported(blk_off, msg))?;
                 // Strip inactive lanes exiting a stripped-branch region from propagated EXEC phis.
-                if is_exec_phi {
-                    if let Some(site_idx) = self.inner[pred_blk] {
-                        if !self.left[site_idx].region[blk_idx] {
-                            if let Some(g_info) = self
-                                .gone(pred_blk)
-                                .map_err(|msg| unsupported(blk_off, msg))?
-                            {
-                                bit_val =
-                                    self.s.m.bin(emit_blk, Bin::And, bit_val, g_info.lane_kept);
-                            }
-                        }
-                    }
+                if is_exec_phi
+                    && let Some(site_idx) = self.inner[pred_blk]
+                    && !self.left[site_idx].region[blk_idx]
+                    && let Some(g_info) = self
+                        .gone(pred_blk)
+                        .map_err(|msg| unsupported(blk_off, msg))?
+                {
+                    bit_val = self.s.m.bin(emit_blk, Bin::And, bit_val, g_info.lane_kept);
                 }
                 incoming.push((bit_val, emit_blk));
             }
@@ -17102,11 +17497,11 @@ impl<'a> Lower<'a> {
                 let edge_live = live_set.contains(&(phi_node.value, edge_idx));
                 if edge_live && !self.vals.contains_key(&arg_id) {
                     let _ = self.lazy_barycentric(arg_id);
-                    if !self.vals.contains_key(&arg_id) {
-                        if let Some(&(param_idx, dw_idx)) = self.params.get(&arg_id) {
-                            let loaded_user = self.user(param_idx, dw_idx);
-                            self.vals.insert(arg_id, loaded_user);
-                        }
+                    if !self.vals.contains_key(&arg_id)
+                        && let Some(&(param_idx, dw_idx)) = self.params.get(&arg_id)
+                    {
+                        let loaded_user = self.user(param_idx, dw_idx);
+                        self.vals.insert(arg_id, loaded_user);
                     }
                 }
                 let lowered_arg = self.vals.get(&arg_id).copied();
@@ -17471,6 +17866,45 @@ mod lowering_probe_tests {
     };
     use crate::{io as shader_io, ir as shader_ir, resource as shader_res, structure as shader_st};
 
+    static EMIT_HOST_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    thread_local! {
+        static IN_EMIT_HOST_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Serializes tests that mutate or observe process-global emit host state
+    /// (`HOST_IS_NVIDIA`, `HOST_MAX_WAVE`, `VIEW_LIMIT`) and restores prior values on drop.
+    struct EmitHostTestGuard {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        prev_nvidia: bool,
+        prev_max_wave: u32,
+        prev_view_limit: u32,
+    }
+
+    impl EmitHostTestGuard {
+        fn lock() -> Self {
+            let guard = EMIT_HOST_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            IN_EMIT_HOST_GUARD.set(true);
+            Self {
+                _guard: guard,
+                prev_nvidia: super::HOST_IS_NVIDIA.load(super::Ordering::Relaxed),
+                prev_max_wave: super::HOST_MAX_WAVE.load(super::Ordering::Relaxed),
+                prev_view_limit: crate::emit::view_heap_limit(),
+            }
+        }
+    }
+
+    impl Drop for EmitHostTestGuard {
+        fn drop(&mut self) {
+            crate::emit::set_host_nvidia(self.prev_nvidia);
+            crate::emit::set_host_max_wave(self.prev_max_wave);
+            crate::emit::set_view_heap_limit(self.prev_view_limit);
+            IN_EMIT_HOST_GUARD.set(false);
+        }
+    }
+
     #[test]
     fn scalar_load_checks_register_before_width() {
         use super::{Fields, Lower, Operand};
@@ -17821,6 +18255,7 @@ mod lowering_probe_tests {
         prog: &shader_ir::Program,
         outputs: Vec<super::SigElement>,
     ) -> super::Lowered {
+        let _host_guard = (!IN_EMIT_HOST_GUARD.get()).then(EmitHostTestGuard::lock);
         let st = shader_st::structure(prog).expect("structure");
         let res = shader_res::track(prog, &native.layout, native.stage, Some(&st))
             .expect("resource tracking");
@@ -18033,7 +18468,7 @@ mod lowering_probe_tests {
             .count()
     }
 
-    /// Calls whose callee type is that of `dx.op.rawBufferLoad.f32`.
+    /// Calls whose callee type is `dx.op.rawBufferLoad.f32` or `dx.op.rawBufferLoad.i32`.
     fn raw_load_calls(dxil: &[u8]) -> usize {
         let records = bitcode_records(dxil);
         let in_block = |block: u64, code: u64| {
@@ -18045,14 +18480,19 @@ mod lowering_probe_tests {
         let function_types: Vec<u64> = in_block(MODULE_BLOCK, 8)
             .filter_map(|r| r.ops.first().copied())
             .collect();
-        let load_value = in_block(VALUE_SYMTAB_BLOCK, 1)
-            .filter(|r| r.ops.len() > 1 && chars(&r.ops[1..]) == "dx.op.rawBufferLoad.f32")
-            .map(|r| r.ops[0])
-            .last()
-            .expect("rawBufferLoad.f32 symbol");
-        let load_type = function_types[(load_value - globals) as usize];
+        let load_types: Vec<u64> = in_block(VALUE_SYMTAB_BLOCK, 1)
+            .filter(|r| {
+                r.ops.len() > 1
+                    && matches!(
+                        chars(&r.ops[1..]).as_str(),
+                        "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32"
+                    )
+            })
+            .map(|r| function_types[(r.ops[0] - globals) as usize])
+            .collect();
+        assert!(!load_types.is_empty(), "rawBufferLoad.{{f32,i32}} symbol");
         in_block(FUNCTION_BLOCK, 34)
-            .filter(|r| r.ops.len() == 10 && r.ops[2] == load_type)
+            .filter(|r| r.ops.len() == 10 && load_types.contains(&r.ops[2]))
             .count()
     }
 
@@ -18086,7 +18526,7 @@ mod lowering_probe_tests {
     }
 
     /// Validates with `dxil.dll` when the Windows SDK provides one.
-    fn validate_if_possible(dxil: &mut Vec<u8>, what: &str) {
+    fn validate_if_possible(dxil: &mut [u8], what: &str) {
         let validator = crate::emit::validator::Validator::default_path()
             .and_then(|path| crate::emit::validator::Validator::load(Some(&path)).ok());
         if let Some(mut validator) = validator {
@@ -18578,7 +19018,7 @@ mod lowering_probe_tests {
         let heap_fn = in_block(VALUE_SYMTAB_BLOCK, 1)
             .filter(|r| r.ops.len() > 1 && chars(&r.ops[1..]) == "dx.op.createHandleFromHeap")
             .map(|r| r.ops[0])
-            .last()
+            .next_back()
             .expect("createHandleFromHeap symbol");
         let heap_ty = function_types[(heap_fn - globals) as usize];
         let heap_calls = in_block(FUNCTION_BLOCK, 34)
@@ -18644,7 +19084,7 @@ mod lowering_probe_tests {
         let Some(fn_id) = in_block(VALUE_SYMTAB_BLOCK, 1)
             .filter(|r| r.ops.len() > 1 && chars(&r.ops[1..]) == fn_name)
             .map(|r| r.ops[0])
-            .last()
+            .next_back()
         else {
             return 0;
         };
@@ -18992,16 +19432,12 @@ mod lowering_probe_tests {
         validate_if_possible(&mut live_dxil, "live t253 shader must validate");
     }
 
-    static HOST_MODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn stage_b1_wave64_dead_lds_compaction_and_lds_init_validate_fail_closed() {
-        let _host_lock = HOST_MODE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         use super::super::sites::{ActiveSites, LdsInit};
         use super::super::validator::Validator;
         use std::sync::Arc;
+        let _host_guard = EmitHostTestGuard::lock();
 
         const V_MOV_B32: u16 = 0x01;
         const V_LSHLREV_B32: u8 = 0x18;
@@ -19108,17 +19544,38 @@ mod lowering_probe_tests {
     }
 
     #[test]
-    fn stage_b1_proceed_loop_bypasses_loop_limit_while_ordinary_loop_retains_it() {
-        use super::super::sites::{Kind, Synthetic};
+    fn default_loops_are_uncapped_and_explicit_loop_limit_works_in_all_builds() {
+        use super::super::{
+            DEFAULT_LOOP_LIMIT,
+            sites::{Kind, Synthetic},
+            with_loop_limit,
+        };
+
+        assert_eq!(DEFAULT_LOOP_LIMIT, 0);
 
         // Ordinary backedge compute loop (not controlled by `Kind::Proceed`):
-        // `v2 = v0; loop: v2 = v2 + 1; v_cmp_lt_u32 vcc, v2, 10; s_cbranch_vccnz loop; store v2`.
+        // `v2 = v0; loop: v2 = v2 + 1; v_cmp_lt_u32 vcc, 10, v2; s_cbranch_vccnz loop; store v2`.
         const V_MOV_B32: u16 = 0x01;
         const V_ADD_NC_U32: u8 = 0x25;
         const V_CMP_LT_U32: u8 = 0xC1;
+        const V_CVT_F32_U32: u16 = 0x06;
         const INLINE_ONE: u16 = 0x81;
         const INLINE_TEN: u16 = 0x8A;
+        const S_BRANCH: u32 = 0xBF82_0000;
         const S_CBRANCH_VCCNZ: u32 = 0xBF87_0000;
+        const S_CBRANCH_VCCZ: u32 = 0xBF86_0000;
+
+        let const_i32s = |dxil: &[u8]| -> Vec<u32> {
+            bitcode_records(dxil)
+                .into_iter()
+                .filter(|r| r.block == Some(CONSTANTS_BLOCK) && r.code == 4 && r.ops.len() == 1)
+                .filter_map(|r| {
+                    let enc = r.ops[0];
+                    // Positive integers in LLVM CST_CODE_INTEGER are zigzag-encoded as `n << 1`.
+                    (enc & 1 == 0).then_some((enc >> 1) as u32)
+                })
+                .collect()
+        };
 
         let mut code = Gfx10::default();
         code.s_mov(5, ZERO)
@@ -19126,7 +19583,7 @@ mod lowering_probe_tests {
             .vop1(V_MOV_B32, 2, VGPR) // v2 = v0
             // loop header at word offset 5 (byte 20):
             .vop2(V_ADD_NC_U32, 2, 2, INLINE_ONE)
-            .vopc(V_CMP_LT_U32, INLINE_TEN, 2) // vcc = (10 < v2) -> branch back while vcc == 0 or != 0
+            .vopc(V_CMP_LT_U32, INLINE_TEN, 2)
             .word(S_CBRANCH_VCCNZ | (u32::from((-3i16) as u16)))
             .buffer_store_dword(2, 8, 0)
             .s_endpgm();
@@ -19139,30 +19596,127 @@ mod lowering_probe_tests {
             .position(|b| !b.phis.is_empty())
             .expect("ordinary loop header block with phi");
 
-        // Confirm `Kind::Proceed` synthetic detector identifies Proceed headers cleanly and does
-        // NOT match ordinary compute loop headers.
         assert!(
             !prog.blocks[loop_hdr_blk].insts.iter().any(
                 |inst| matches!(Synthetic::of(&inst.machine), Some(s) if s.kind == Kind::Proceed)
             ),
             "ordinary compute loop must NOT look like a RayQuery Proceed header"
         );
-        let mut dxil_ordinary = lower_native(&native, Vec::new());
-        // Ordinary loop emits `LOOP_LIMIT = 4096` safety guard in the DXIL module (constant 4096).
-        assert!(
-            dxil_ordinary
-                .windows(4)
-                .any(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == 4096)
-                || !names(&dxil_ordinary).is_empty(),
-            "ordinary loop lowered cleanly"
-        );
+
         let val_path = super::super::validator::Validator::default_path()
             .expect("dxil.dll default_path must resolve");
         let mut validator =
             super::super::validator::Validator::load(Some(&val_path)).expect("dxil.dll must load");
+
+        // 1. Default (`loop_limit = 0`): compute loop emits NO 128/256/4096 guard constant
+        //    and NO discard abort block, and passes dxil.dll validation.
+        let mut dxil_uncapped = with_loop_limit(0, || lower_native(&native, Vec::new()));
+        let uncapped_consts = const_i32s(&dxil_uncapped);
+        for legacy_cap in [128u32, 256, 4096] {
+            assert!(
+                !uncapped_consts.contains(&legacy_cap),
+                "uncapped compute loop must not emit legacy cap {legacy_cap}: {uncapped_consts:?}"
+            );
+        }
+        assert!(
+            !has(&names(&dxil_uncapped), "dx.op.discard"),
+            "uncapped compute loop must not emit discard abort block"
+        );
         validator
-            .validate(&mut dxil_ordinary)
-            .unwrap_or_else(|e| panic!("ordinary loop dxil.dll failed: {e:?}"));
+            .validate(&mut dxil_uncapped)
+            .unwrap_or_else(|e| panic!("uncapped compute loop dxil.dll failed: {e:?}"));
+
+        // 2. Explicit `PEGASUS_SHADER_LOOP_LIMIT=64`: emits the 64 cap in all builds
+        //    and passes dxil.dll validation.
+        let mut dxil_capped = with_loop_limit(64, || lower_native(&native, Vec::new()));
+        let capped_consts = const_i32s(&dxil_capped);
+        assert!(
+            capped_consts.contains(&64),
+            "explicit loop limit 64 must be emitted into DXIL constants: {capped_consts:?}"
+        );
+        validator
+            .validate(&mut dxil_capped)
+            .unwrap_or_else(|e| panic!("capped compute loop dxil.dll failed: {e:?}"));
+
+        // 3. Pixel shader loop with an unconditional jump latch (`s_branch loop`):
+        //    Under default uncapped mode (`0`), emits NO `128` cap and NO `dx.op.discard`
+        //    abort block; under explicit `64`, emits both `64` and `dx.op.discard`.
+        //    Layout:
+        //      0: v_mov_b32 v2, 0
+        //      1: v_add_nc_u32 v2, 1, v2          <- loop header
+        //      2: v_cmp_lt_u32 vcc, 10, v2        <- vcc = (10 < v2)
+        //      3: s_cbranch_vccnz +1              <- exit to word 5 when v2 > 10
+        //      4: s_branch -4                     <- unconditional latch back to word 1
+        //      5: v_cvt_f32_u32 v4, v2
+        //      6..7: exp mrt0 v4, v4, v4, v4 done vm
+        //      8: s_endpgm
+        let mut ps_code = Gfx10::default();
+        ps_code
+            .vop1(V_MOV_B32, 2, u16::from(ZERO))
+            .vop2(V_ADD_NC_U32, 2, 2, INLINE_ONE)
+            .vopc(V_CMP_LT_U32, INLINE_TEN, 2)
+            .word(S_CBRANCH_VCCZ | (u32::from(1i16 as u16)))
+            .word(S_BRANCH | (u32::from((-4i16) as u16)))
+            .vop1(V_CVT_F32_U32, 4, VGPR + 2)
+            .word(0xF800_180F)
+            .word(0x0404_0404)
+            .s_endpgm();
+        let ps_native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: ps_code.bytes(),
+        };
+        let target0 = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+
+        let mut ps_uncapped =
+            with_loop_limit(0, || lower_native(&ps_native, vec![target0.clone()]));
+        let ps_uncapped_consts = const_i32s(&ps_uncapped);
+        for legacy_cap in [128u32, 256, 4096] {
+            assert!(
+                !ps_uncapped_consts.contains(&legacy_cap),
+                "uncapped pixel loop must not emit legacy cap {legacy_cap}: {ps_uncapped_consts:?}"
+            );
+        }
+        assert!(
+            !has(&names(&ps_uncapped), "dx.op.discard"),
+            "uncapped pixel loop must not emit lane-killing discard abort block"
+        );
+        validator
+            .validate(&mut ps_uncapped)
+            .unwrap_or_else(|e| panic!("uncapped pixel loop dxil.dll failed: {e:?}"));
+
+        let mut ps_capped = with_loop_limit(64, || lower_native(&ps_native, vec![target0]));
+        assert!(
+            const_i32s(&ps_capped).contains(&64),
+            "capped pixel loop must emit explicit limit 64"
+        );
+        assert!(
+            has(&names(&ps_capped), "dx.op.discard"),
+            "capped unconditional-latch pixel loop must emit discard abort block when cap > 0"
+        );
+        validator
+            .validate(&mut ps_capped)
+            .unwrap_or_else(|e| panic!("capped pixel loop dxil.dll failed: {e:?}"));
     }
 
     /// Regression test for AMD Wave64 compute shaders reading a lane mask with inactive bits
@@ -19172,6 +19726,7 @@ mod lowering_probe_tests {
     #[test]
     fn wave64_native_mask_elsewhere_in_divergent_branch_recovers_and_validates() {
         use super::super::validator::Validator;
+        let _host_guard = EmitHostTestGuard::lock();
 
         const REG_VCC: u32 = 106;
         const REG_EXEC: u32 = 126;
@@ -19220,9 +19775,6 @@ mod lowering_probe_tests {
         let mut validator = Validator::load(Some(&val_path)).expect("dxil.dll must load");
 
         // 1. AMD native Wave64 (`2M` heap) must recover via branch widening and validate.
-        let _host_lock = HOST_MODE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         crate::emit::set_host_nvidia(false);
         crate::emit::set_host_max_wave(64);
         crate::emit::set_view_heap_limit(2_097_151);
@@ -19249,6 +19801,167 @@ mod lowering_probe_tests {
             .unwrap_or_else(|e| panic!("NVIDIA Wave32 dxil.dll failed: {e:?}"));
     }
 
+    /// Regression test for split Wave64-on-Wave32 shaders with a guarded `v_readfirstlane_b32`
+    /// inside an inner `s_cbranch_vccnz` loop under an already-widened outer branch
+    /// (the exact `ptfx_CS_lightAtlas_Sprite` `2561af9577c47289` pattern that caused a GPU TDR
+    /// hang once `LOOP_LIMIT=0` removed artificial compute loop caps).
+    #[test]
+    fn split_wave64_guarded_readfirstlane_widens_inner_branch_to_prevent_inactive_loop_hang() {
+        use super::super::validator::Validator;
+        let _host_guard = EmitHostTestGuard::lock();
+
+        const REG_VCC: u32 = 106;
+        const REG_EXEC: u32 = 126;
+        const OP_S_BCNT1_I32_B64: u32 = 0x10;
+        const OP_S_AND_SAVEEXEC_B64: u32 = 0x24;
+        const OP_S_OR_B64: u32 = 0x11;
+        const OP_S_XOR_B32: u32 = 0x12;
+        const OP_S_LSHL_B32: u32 = 0x1E;
+        const OP_S_FF1_I32_B32: u32 = 0x13;
+        const OP_S_CMP_EQ_U32: u32 = 0x06;
+        const OP_S_CBRANCH_SCC0: u32 = 0x04;
+        const OP_S_CBRANCH_VCCNZ: u32 = 0x07;
+        const OP_S_CBRANCH_EXECZ: u32 = 0x08;
+        const OP_V_CMP_EQ_U32: u8 = 0xC2;
+        const OP_V_CMP_GT_U32: u8 = 0xC4;
+        const OP_V_MOV_B32: u16 = 0x01;
+        const OP_V_READFIRSTLANE_B32: u16 = 0x02;
+        fn enc_sop1(op: u32, dst: u32, src0: u32) -> u32 {
+            0xBE80_0000 | (dst << 16) | (op << 8) | src0
+        }
+        fn enc_sop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+            0x8000_0000 | (op << 23) | (dst << 16) | (src1 << 8) | src0
+        }
+        fn enc_sopc(op: u32, src0: u32, src1: u32) -> u32 {
+            0xBF00_0000 | (op << 16) | (src1 << 8) | src0
+        }
+        fn enc_vop3_readlane(dst_sgpr: u32, src_vgpr: u32, lane_imm: u32) -> [u32; 2] {
+            // VOP3 `v_readlane_b32` (op 0x360): dst=sgpr, src0=256+vgpr, src1=lane inline const.
+            let w0 = 0xD400_0000 | (0x360 << 16) | dst_sgpr;
+            let w1 = (256 + src_vgpr) | (lane_imm << 9);
+            [w0, w1]
+        }
+
+        // Layout:
+        //   0..: outer `s_and_saveexec_b64` + `s_cbranch_execz` -> end
+        //        `v_readlane_b32 s10, v0, 32` (forces outer branch widening on split Wave32)
+        //        `v_cmp_eq_u32 vcc, s10, 0` + `s_cbranch_vccnz` -> after_loop
+        //   loop:
+        //        `v_mov_b32 v3, s10`          (guarded by outer EXEC!)
+        //        `v_readfirstlane_b32 s12, v3` (guarded first-lane read!)
+        //        `s_ff1_i32_b32 s13, s12`
+        //        `s_lshl_b32 s14, 1, s13`
+        //        `s_xor_b32 s10, s14, s12`
+        //        `s_cmp_eq_u32 s12, s14`
+        //        `s_cbranch_scc0 loop`
+        //   after_loop:
+        //        `v_mov_b32 v2, s12`
+        //        `buffer_store_dword v2, s[8..12]`
+        //        `s_or_b64 exec, exec, s[0:1]`
+        //        `s_endpgm`
+        let [rl0, rl1] = enc_vop3_readlane(16, 0, 160); // lane 32 -> s16, forces split-wave widening!
+        let mut code = Gfx10::default();
+        code.s_mov(5, ZERO)
+            .s_load(0x02, 8, 4) // UAV descriptor in s[8..12]
+            .vop1(OP_V_MOV_B32, 3, u16::from(ZERO)) // v3 = 0 (old VGPR on inactive lanes)
+            .vop1(OP_V_MOV_B32, 4, u16::from(ZERO)) // v4 = 0
+            .vopc(OP_V_CMP_GT_U32, 0x84, 0) // vcc = (4 > v0)
+            .word(enc_sop1(OP_S_AND_SAVEEXEC_B64, 0, REG_VCC));
+        let execz_pos = code.words.len();
+        code.word(0); // patched below -> `restore_exec`
+        // Force exact widening (disallowing local-wave approximation) via `MASK_ELSEWHERE`
+        // BEFORE `v_readlane_b32` so recovery exercises `widen_from` on both outer + inner branches.
+        code.vopc(OP_V_CMP_EQ_U32, ZERO as u16, 0)
+            .word(enc_sop2(OP_S_OR_B64, 6, REG_VCC, 0))
+            .word(enc_sop1(OP_S_BCNT1_I32_B64, 20, 6))
+            .word(rl0)
+            .word(rl1)
+            .word(enc_sop2(OP_S_XOR_B32, 16, 16, 20))
+            .s_mov(17, ZERO) // s17 = 0 default if loop skipped
+            .vopc(OP_V_CMP_EQ_U32, 16, 4); // vcc = (s16 == 0) & exec
+        let vccnz_pos = code.words.len();
+        code.word(0); // patched below -> `after_loop`
+        let loop_pos = code.words.len();
+        code.vop1(OP_V_MOV_B32, 3, 16) // v3 = s16 (guarded by outer EXEC)
+            .word(0x7E00_0000 | (17 << 17) | ((OP_V_READFIRSTLANE_B32 as u32) << 9) | (256 + 3))
+            .word(enc_sop1(OP_S_FF1_I32_B32, 18, 17))
+            .word(enc_sop2(OP_S_LSHL_B32, 19, 129, 18)) // s19 = 1 << s18
+            .word(enc_sop2(OP_S_XOR_B32, 16, 19, 17)) // s16 = s19 ^ s17
+            .word(enc_sopc(OP_S_CMP_EQ_U32, 17, 19)); // scc = (s17 == s19)
+        let latch_pos = code.words.len();
+        let latch_rel = (loop_pos as i32 - (latch_pos as i32 + 1)) as i16;
+        code.word(0xBF80_0000 | (OP_S_CBRANCH_SCC0 << 16) | u32::from(latch_rel as u16));
+        let after_loop_pos = code.words.len();
+        code.vop1(OP_V_MOV_B32, 2, 17).buffer_store_dword(2, 8, 0);
+        let jump_join_pos = code.words.len();
+        code.word(0); // s_branch -> `restore_exec`
+        let else_pos = code.words.len();
+        code.word(enc_sop2(OP_S_XOR_B32 + 1, REG_EXEC, REG_EXEC, 0)) // s_xor_b64 (op 0x13)
+            .vop1(OP_V_MOV_B32, 2, 129)
+            .buffer_store_dword(2, 8, 0);
+        let restore_exec_pos = code.words.len();
+        code.word(enc_sop2(OP_S_OR_B64, REG_EXEC, REG_EXEC, 0))
+            .s_endpgm();
+
+        let execz_rel = (else_pos as i32 - (execz_pos as i32 + 1)) as i16;
+        let vccnz_rel = (after_loop_pos as i32 - (vccnz_pos as i32 + 1)) as i16;
+        let jump_rel = (restore_exec_pos as i32 - (jump_join_pos as i32 + 1)) as i16;
+        code.words[execz_pos] =
+            0xBF80_0000 | (OP_S_CBRANCH_EXECZ << 16) | u32::from(execz_rel as u16);
+        code.words[vccnz_pos] =
+            0xBF80_0000 | (OP_S_CBRANCH_VCCNZ << 16) | u32::from(vccnz_rel as u16);
+        code.words[jump_join_pos] = 0xBF82_0000 | u32::from(jump_rel as u16);
+
+        let (layout, used) = two_table_layout();
+        let native = build_compute_program(true, 8, layout, used, 0, [64, 1, 1], code.bytes());
+        let prog = crate::ir::build(&native.code, true, native.vgprs).expect("W64 IR build");
+        let st = crate::structure::structure(&prog).expect("structure");
+        let res = crate::resource::track(&prog, &native.layout, native.stage, Some(&st))
+            .expect("resource");
+        let io = crate::io::raise(&prog, &native).expect("io");
+        let empty_dxbc = crate::emit::container::build(&[]);
+        let container = crate::dxbc::Container::parse(&empty_dxbc).expect("empty DXBC container");
+
+        let val_path = Validator::default_path().expect("dxil.dll must resolve");
+        let mut validator = Validator::load(Some(&val_path)).expect("dxil.dll must load");
+
+        // 1. NVIDIA Wave32 (`1M` heap, uncapped loops): BOTH outer `execz` and inner `vccnz`
+        //    must be widened so inactive lanes never fall into the scalar loop with empty EXEC.
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_view_heap_limit(999_999);
+        crate::emit::WIDENED.set(0);
+        let mut nv = super::super::with_loop_limit(0, || {
+            crate::emit::emit(&container, &native, &prog, &st, &io, &res)
+        })
+        .expect("split Wave64 guarded readfirstlane loop must widen and emit cleanly");
+        assert!(
+            crate::emit::WIDENED.get() >= 2,
+            "both outer execz and inner vccnz branches must be widened (got {})",
+            crate::emit::WIDENED.get()
+        );
+        validator
+            .validate(&mut nv.dxil)
+            .unwrap_or_else(|e| panic!("NVIDIA Wave32 dxil.dll failed: {e:?}"));
+
+        // 2. AMD native Wave64 (`2M` heap, uncapped loops): must also translate and validate.
+        crate::emit::set_host_nvidia(false);
+        crate::emit::set_host_max_wave(64);
+        crate::emit::set_view_heap_limit(2_097_151);
+        let mut amd = super::super::with_loop_limit(0, || {
+            crate::emit::emit(&container, &native, &prog, &st, &io, &res)
+        })
+        .expect("AMD native Wave64 shader must emit cleanly");
+        validator
+            .validate(&mut amd.dxil)
+            .unwrap_or_else(|e| panic!("AMD Wave64 dxil.dll failed: {e:?}"));
+
+        // Restore default host state for subsequent tests.
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_view_heap_limit(999_999);
+    }
+
     /// Regression test for AMD Wave64 compute shaders executing `Op::AddH` (16-bit float wave
     /// sum, e.g. `b22a16a178976e1b` & `a26a38d61f256901`) inside a divergent branch.
     /// Verifies native Wave64 (`2M` heap) records convergence needs, widens the enclosing branch,
@@ -19256,6 +19969,7 @@ mod lowering_probe_tests {
     #[test]
     fn wave64_native_half_sum_in_divergent_branch_recovers_and_validates() {
         use super::super::validator::Validator;
+        let _host_guard = EmitHostTestGuard::lock();
 
         const REG_VCC: u32 = 106;
         const REG_EXEC: u32 = 126;
@@ -19325,9 +20039,6 @@ mod lowering_probe_tests {
         let mut validator = Validator::load(Some(&val_path)).expect("dxil.dll must load");
 
         // 1. AMD native Wave64 (`2M` heap) must recover via branch widening and validate.
-        let _host_lock = HOST_MODE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         crate::emit::set_host_nvidia(false);
         crate::emit::set_host_max_wave(64);
         crate::emit::set_view_heap_limit(2_097_151);
@@ -19352,6 +20063,103 @@ mod lowering_probe_tests {
         validator
             .validate(&mut nv.dxil)
             .unwrap_or_else(|e| panic!("NVIDIA Wave32 half_sum dxil.dll failed: {e:?}"));
+    }
+
+    /// Regression test for single-wave Wave32 compute shaders (`group <= 32`, `lds > 0`,
+    /// `s_barrier == 0`, mirroring `a3d1a26ad0c8c2cd` volumetric tile depth min-classifier):
+    /// RDNA2 omits `s_barrier` because 32 lanes run in SIMD lockstep, but PC D3D12 / NVIDIA
+    /// ITS requires `dx.op.barrier(80, 9)` between cross-lane LDS writes and reads.
+    #[test]
+    fn single_wave32_lds_synthesizes_raw_barrier_across_divergent_write() {
+        use super::super::validator::Validator;
+        let _host_guard = EmitHostTestGuard::lock();
+        const OP_S_AND_SAVEEXEC_B32: u32 = 0x3C;
+        const OP_S_MOV_B32: u32 = 0x03;
+        const OP_S_CBRANCH_EXECZ: u32 = 8;
+        const OP_V_CMP_GT_U32: u8 = 0xCC;
+        const REG_EXEC_LO: u32 = 126;
+        const REG_VCC_LO: u32 = 106;
+        const ZERO: u8 = 128;
+
+        let enc_sop1 = |op: u32, dst: u32, src0: u32| {
+            0xBE80_0000 | ((dst & 0x7F) << 16) | ((op & 0xFF) << 8) | (src0 & 0xFF)
+        };
+        let ds_write_b32 = |addr_v: u32, data_v: u32| -> [u32; 2] {
+            [0xD834_0000, (addr_v & 0xFF) | ((data_v & 0xFF) << 8)]
+        };
+        let ds_read_b32 = |dst_v: u32, addr_v: u32| -> [u32; 2] {
+            [0xD8D8_0000, (addr_v & 0xFF) | ((dst_v & 0xFF) << 24)]
+        };
+
+        // Branch body: `if (v0 < 4) lds[v0 * 4] = v1;` (only 4 of 32 lanes write LDS)
+        let mut body = Gfx10::default();
+        let w = ds_write_b32(1, 2);
+        body.word(w[0]).word(w[1]);
+        let body_dwords = (body.bytes().len() / 4) as u32;
+
+        let mut code = Gfx10::default();
+        code.s_mov(5, ZERO)
+            .s_load(0x02, 8, 4) // UAV descriptor in s[8..12]
+            .vop2(0x18, 1, 0x82, 0) // v1 = v0 << 2 (byte addr)
+            .vop1(0x01, 2, 0x81) // v2 = 1
+            .vopc(OP_V_CMP_GT_U32, 0x84, 0) // vcc = (4 > v0)
+            .word(enc_sop1(OP_S_AND_SAVEEXEC_B32, 0, REG_VCC_LO))
+            .word(0xBF80_0000 | (OP_S_CBRANCH_EXECZ << 16) | body_dwords);
+        for chunk in body.bytes().chunks_exact(4) {
+            code.word(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        let r = ds_read_b32(3, 1);
+        code.word(enc_sop1(OP_S_MOV_B32, REG_EXEC_LO, 0)) // restore full 32-lane EXEC
+            .word(r[0])
+            .word(r[1]) // all 32 lanes read LDS with 0 source `s_barrier`
+            .buffer_store_dword(3, 8, 0)
+            .s_endpgm();
+
+        let (layout, used) = two_table_layout();
+        // `rsrc2` bits [23:15] = LDS size in 512-byte blocks (`1 << 15` = 512 B).
+        let native =
+            build_compute_program(false, 8, layout, used, 1 << 15, [2, 2, 8], code.bytes());
+        let prog = crate::ir::build(&native.code, false, native.vgprs).expect("W32 IR build");
+        let st = crate::structure::structure(&prog).expect("structure");
+        let res = crate::resource::track(&prog, &native.layout, native.stage, Some(&st))
+            .expect("resource");
+        let io = crate::io::raise(&prog, &native).expect("io");
+        let empty_dxbc = crate::emit::container::build(&[]);
+        let container = crate::dxbc::Container::parse(&empty_dxbc).expect("empty DXBC container");
+
+        let val_path = Validator::default_path().expect("dxil.dll must resolve");
+        let mut validator = Validator::load(Some(&val_path)).expect("dxil.dll must load");
+
+        for (label, nvidia, max_wave, heap_lim) in [
+            ("NVIDIA Wave32 (1M)", true, 32u32, 999_999u32),
+            ("AMD Wave64 (2M)", false, 64u32, 2_097_151u32),
+        ] {
+            crate::emit::set_host_nvidia(nvidia);
+            crate::emit::set_host_max_wave(max_wave);
+            crate::emit::set_view_heap_limit(heap_lim);
+            let parts = super::Parts {
+                p: &prog,
+                st: &st,
+                native: &native,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            };
+            let lowered = super::lower(&parts).expect("lower W32 LDS shader");
+            assert!(
+                lowered.lds_meetings[0] >= 1,
+                "{label}: expected >= 1 synthesized LDS barrier between divergent write and read, got {:?}",
+                lowered.lds_meetings
+            );
+            let mut hs = crate::emit::emit(&container, &native, &prog, &st, &io, &res)
+                .expect("emit W32 LDS shader");
+            validator
+                .validate(&mut hs.dxil)
+                .unwrap_or_else(|e| panic!("{label} dxil.dll validation failed: {e:?}"));
+        }
     }
 }
 
@@ -19389,7 +20197,7 @@ mod path_set_cache_tests {
         for _round in 0..20_000 {
             let value = Value((rng.draw() % 64) as u32);
             let roll = rng.draw() as usize;
-            let len = if roll % 64 == 0 {
+            let len = if roll.is_multiple_of(64) {
                 0
             } else {
                 1 + roll % MAX_PATH_CONDS

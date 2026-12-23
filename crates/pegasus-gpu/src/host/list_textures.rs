@@ -329,8 +329,7 @@ impl HostList {
         let entries = held(&self.entries);
         let own = entries
             .iter()
-            .filter(|(texture, _, _)| Arc::ptr_eq(texture, host_copy))
-            .last();
+            .rfind(|(texture, _, _)| Arc::ptr_eq(texture, host_copy));
         Some(own.map_or(submitted, |&(_, _, layout)| layout))
     }
 

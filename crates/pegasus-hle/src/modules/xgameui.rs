@@ -65,10 +65,10 @@ fn format_text_entry_payload(
         chars = text_value.chars().count(),
         "xgameui text entry accepted"
     );
-    if char_limit != 0 {
-        if let Some((byte_cutoff, _)) = text_value.char_indices().nth(char_limit as usize) {
-            text_value.truncate(byte_cutoff);
-        }
+    if char_limit != 0
+        && let Some((byte_cutoff, _)) = text_value.char_indices().nth(char_limit as usize)
+    {
+        text_value.truncate(byte_cutoff);
     }
     text_value.push('\0');
     Ok(text_value.into_bytes())

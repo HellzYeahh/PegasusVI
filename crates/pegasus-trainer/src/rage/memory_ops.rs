@@ -297,37 +297,35 @@ pub fn set_relationship(
     } else {
         3
     };
-    if info.is_1021() {
-        if let Some(obj) = pe_scan::read_u64(info.base + REL_OBJECT_PTR_RVA)
+    if info.is_1021()
+        && let Some(obj) = pe_scan::read_u64(info.base + REL_OBJECT_PTR_RVA)
             .map(|v| v as usize)
             .filter(|&p| p >= 0x10000)
-        {
-            if let (Some(high), Some(low), Some(blk_u32)) = (
-                pe_scan::read_u32(obj + 0x188).map(|v| v as i32),
-                pe_scan::read_u32(obj + 0x18C).map(|v| v as i32),
-                pe_scan::read_u32(obj + 0x190),
-            ) {
-                let blocked = ((blk_u32 >> 8) & 0xFF) as u8;
-                if (0..=100).contains(&low) && low <= high && high <= 100 && blocked <= 1 {
-                    let hi_ptr = (obj + 0x188) as *mut i32;
-                    let lo_ptr = (obj + 0x18C) as *mut i32;
-                    let blk_ptr = (obj + 0x191) as *mut u8;
-                    // SAFETY: Verified 1.0.2.1 relationship range fields; restored immediately after native call.
-                    unsafe {
-                        hi_ptr.write_unaligned(high.max(clamped));
-                        lo_ptr.write_unaligned(low.min(clamped));
-                        blk_ptr.write_unaligned(0);
-                    }
-                    let _ = natives.call(natives::RELATION_SET, &[clamped as u64, 0]);
-                    let _ = natives.call(natives::RELATION_GRADE, &[grade as u64]);
-                    unsafe {
-                        hi_ptr.write_unaligned(high);
-                        lo_ptr.write_unaligned(low);
-                        blk_ptr.write_unaligned(blocked);
-                    }
-                    return Ok(clamped);
-                }
+        && let (Some(high), Some(low), Some(blk_u32)) = (
+            pe_scan::read_u32(obj + 0x188).map(|v| v as i32),
+            pe_scan::read_u32(obj + 0x18C).map(|v| v as i32),
+            pe_scan::read_u32(obj + 0x190),
+        )
+    {
+        let blocked = ((blk_u32 >> 8) & 0xFF) as u8;
+        if (0..=100).contains(&low) && low <= high && high <= 100 && blocked <= 1 {
+            let hi_ptr = (obj + 0x188) as *mut i32;
+            let lo_ptr = (obj + 0x18C) as *mut i32;
+            let blk_ptr = (obj + 0x191) as *mut u8;
+            // SAFETY: Verified 1.0.2.1 relationship range fields; restored immediately after native call.
+            unsafe {
+                hi_ptr.write_unaligned(high.max(clamped));
+                lo_ptr.write_unaligned(low.min(clamped));
+                blk_ptr.write_unaligned(0);
             }
+            let _ = natives.call(natives::RELATION_SET, &[clamped as u64, 0]);
+            let _ = natives.call(natives::RELATION_GRADE, &[grade as u64]);
+            unsafe {
+                hi_ptr.write_unaligned(high);
+                lo_ptr.write_unaligned(low);
+                blk_ptr.write_unaligned(blocked);
+            }
+            return Ok(clamped);
         }
     }
     let _ = natives.call(natives::RELATION_SET, &[clamped as u64, 0]);

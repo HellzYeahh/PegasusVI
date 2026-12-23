@@ -169,7 +169,7 @@ impl CloseWork {
                 job.byte_len,
                 false,
             );
-            drop(step_guard);
+            let _ = step_guard;
         }
 
         #[cfg(feature = "diagnostics")]

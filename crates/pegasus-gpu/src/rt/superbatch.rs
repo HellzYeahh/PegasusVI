@@ -486,6 +486,11 @@ impl PendingBlasBatch {
                 || has_cross_overlap(&self.host_scratch_spans, &host_scratch_spans))
         {
             self.scratch_overlap = true;
+            if super::phase78_opt_enabled() {
+                // Once overlap is detected, `should_force_own_scratch` is permanently true and
+                // future calls skip overlap checks; free retained scratch span history immediately.
+                self.host_scratch_spans.clear();
+            }
         }
         for task in &tasks {
             self.targets.insert(task.target_name);
@@ -499,7 +504,18 @@ impl PendingBlasBatch {
         for span in title_scratch_spans {
             push_merged_span(&mut self.title_scratch_spans, span);
         }
-        self.host_scratch_spans.extend(host_scratch_spans);
+        if super::phase78_opt_enabled() {
+            if !self.scratch_overlap {
+                // Merge contiguous/adjacent host scratch slices (`[a, b) + [b, c) -> [a, c)`)
+                // so linear scratch cursors stay O(1) spans across large fused super-batches
+                // while preserving 100% exact cross-overlap detection.
+                for span in host_scratch_spans {
+                    push_merged_span(&mut self.host_scratch_spans, span);
+                }
+            }
+        } else {
+            self.host_scratch_spans.extend(host_scratch_spans);
+        }
         self.calls_in = self.calls_in.saturating_add(1);
         self.estimated_own_scratch = self.estimated_own_scratch.saturating_add(scratch_est);
         self.estimated_decode_bytes = self.estimated_decode_bytes.saturating_add(decode_est);
@@ -567,6 +583,25 @@ fn push_merged_span(spans: &mut Vec<(u64, u64)>, span: (u64, u64)) {
 
 /// True if any two spans within `spans` overlap each other.
 pub(super) fn has_internal_overlap(spans: &[(u64, u64)]) -> bool {
+    if spans.len() < 2 {
+        return false;
+    }
+    // O(n) fast path for RAGE's monotonically increasing non-overlapping scratch slices.
+    let mut prev_hi = 0u64;
+    let mut monotonic_disjoint = true;
+    for &(lo, hi) in spans {
+        if lo >= hi {
+            continue;
+        }
+        if lo < prev_hi {
+            monotonic_disjoint = false;
+            break;
+        }
+        prev_hi = hi;
+    }
+    if monotonic_disjoint {
+        return false;
+    }
     for (i, &(a_lo, a_hi)) in spans.iter().enumerate() {
         for &(b_lo, b_hi) in &spans[i + 1..] {
             if spans_overlap(a_lo, a_hi, b_lo, b_hi) {
@@ -1738,5 +1773,35 @@ mod tests {
         assert!(blas_batch.would_exceed_cap_for(2, 0x2000, 0, 0, 16 << 20, true));
         // On non-RDNA 2 GPUs, 3 + 300 == 303 still fuses without capping at 4.
         assert!(!blas_batch.would_exceed_cap_for(300, 0x1000, 0, 0, 16 << 20, false));
+    }
+
+    #[test]
+    fn has_internal_overlap_fast_path_matches_general_overlap_semantics() {
+        // Monotonic disjoint spans (RAGE linear scratch cursor): O(n) fast path -> false.
+        let linear: Vec<(u64, u64)> = (0..64u64)
+            .map(|i| (0x10_0000 + i * 0x1000, 0x10_0000 + (i + 1) * 0x1000))
+            .collect();
+        assert!(!has_internal_overlap(&linear));
+
+        // Out-of-order disjoint spans -> false.
+        assert!(!has_internal_overlap(&[
+            (0x3000, 0x4000),
+            (0x1000, 0x2000),
+            (0x2000, 0x3000),
+        ]));
+
+        // Monotonic with one overlapping adjacent pair -> true.
+        assert!(has_internal_overlap(&[
+            (0x1000, 0x2000),
+            (0x1800, 0x3000),
+            (0x3000, 0x4000),
+        ]));
+
+        // Out-of-order with distant overlap -> true.
+        assert!(has_internal_overlap(&[
+            (0x5000, 0x6000),
+            (0x1000, 0x2000),
+            (0x5800, 0x6800),
+        ]));
     }
 }

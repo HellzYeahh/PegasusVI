@@ -151,14 +151,14 @@ pub(crate) fn note_fallback_depth(tex: Arc<HostTexture>) {
         {
             return;
         }
-        (d.Width as u64).saturating_mul(u64::from(d.Height))
+        d.Width.saturating_mul(u64::from(d.Height))
     };
     let replace = match &c.fallback_depth {
         None => true,
         Some(prev) => {
             // SAFETY: live D3D12 resource held by `Arc`.
             let pd = unsafe { prev.texture.GetDesc() };
-            new_area > (pd.Width as u64).saturating_mul(u64::from(pd.Height))
+            new_area > pd.Width.saturating_mul(u64::from(pd.Height))
         }
     };
     if replace {

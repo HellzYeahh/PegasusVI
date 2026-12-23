@@ -65,6 +65,7 @@ const READ_NAP: Duration = Duration::from_millis(1);
 /// The stripe of the record at `handle`: by its 32-byte slot, with higher
 /// address bits mixed in so that tables on a power-of-two stride do not all
 /// fall in one stripe.
+#[inline(always)]
 pub(super) fn stripe(handle: u64) -> &'static AtomicU64 {
     let slot = handle >> 5;
     let mixed = (slot ^ handle >> 14) as usize % STRIPES;
@@ -99,6 +100,7 @@ pub(crate) fn writing(at: u64) -> WriteGuard {
 /// Reads the first `N` words of the record at `at` (3 gives tag, index and
 /// generation; 8 gives a view's full record), retrying until the words all
 /// come from one write.
+#[inline]
 pub(crate) fn read_record<const N: usize>(at: u64) -> [u32; N] {
     #[cfg(test)]
     use super::seqlock_tests::{nap, pause, read_words};
@@ -114,7 +116,7 @@ pub(crate) fn read_record<const N: usize>(at: u64) -> [u32; N] {
     let mut retried = false;
     loop {
         let seen = word.load(Acquire);
-        if seen % STRIPE_DONE == 0 {
+        if seen.is_multiple_of(STRIPE_DONE) {
             let snapshot = read_words::<N>(at);
             // Acquire fence: the record loads above finish before the stripe
             // word is checked again below.
@@ -151,13 +153,36 @@ pub(crate) fn read_record<const N: usize>(at: u64) -> [u32; N] {
 
 /// The first `N` words at `at`. On a 16-byte boundary (any slot of the
 /// title's heaps) every 16 bytes are fetched with a single load.
+#[inline]
 pub(super) fn read_words<const N: usize>(at: u64) -> [u32; N] {
     // The crate builds for x86-64 only (see `drawstat::ticks`), so SSE
     // loads are always there.
     use core::arch::x86_64::__m128i;
-    if at % 16 != 0 {
+    if !at.is_multiple_of(16) {
         // SAFETY: the handle is a descriptor slot the title passes back.
         return unsafe { (at as *const [u32; N]).read_unaligned() };
+    }
+    if N == 8 {
+        // SAFETY: aligned and inside the 32-byte view descriptor slot. Each
+        // volatile read compiles to a single 16-byte SSE load.
+        let (lo, hi): ([u32; 4], [u32; 4]) = unsafe {
+            let p = at as *const __m128i;
+            (
+                std::mem::transmute::<__m128i, [u32; 4]>(p.read_volatile()),
+                std::mem::transmute::<__m128i, [u32; 4]>(p.add(1).read_volatile()),
+            )
+        };
+        let words = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
+        let mut out = [0u32; N];
+        out.copy_from_slice(&words[..N]);
+        return out;
+    }
+    if N == 3 {
+        // SAFETY: aligned and inside a descriptor slot (at least 16 bytes).
+        let lo: [u32; 4] = unsafe { std::mem::transmute((at as *const __m128i).read_volatile()) };
+        let mut out = [0u32; N];
+        out.copy_from_slice(&lo[..N]);
+        return out;
     }
     let mut out = [0u32; N];
     for (n, quad) in out.chunks_mut(4).enumerate() {
@@ -353,4 +378,41 @@ pub(crate) fn records_line(frame_count: f64) {
          at the null (the slot held, shown or made again since); {remade:.1} slots made again whatever their record, \
          {kept:.2} of those left showing what they already showed"
     );
+}
+
+#[cfg(test)]
+mod read_words_tests {
+    use super::read_words;
+
+    #[repr(C, align(32))]
+    struct AlignedBuf([u32; 12]);
+
+    #[test]
+    fn read_words_specialized_8_and_3_match_aligned_and_unaligned_loads() {
+        let buf = AlignedBuf([
+            0x1111_0001,
+            0x2222_0002,
+            0x3333_0003,
+            0x4444_0004,
+            0x5555_0005,
+            0x6666_0006,
+            0x7777_0007,
+            0x8888_0008,
+            0x9999_0009,
+            0xAAAA_000A,
+            0xBBBB_000B,
+            0xCCCC_000C,
+        ]);
+        let aligned = buf.0.as_ptr() as u64;
+        assert_eq!(aligned % 16, 0);
+        assert_eq!(read_words::<8>(aligned), buf.0[0..8]);
+        assert_eq!(read_words::<3>(aligned), buf.0[0..3]);
+        assert_eq!(read_words::<5>(aligned), buf.0[0..5]);
+
+        let unaligned = unsafe { buf.0.as_ptr().add(1) } as u64;
+        assert_ne!(unaligned % 16, 0);
+        assert_eq!(read_words::<8>(unaligned), buf.0[1..9]);
+        assert_eq!(read_words::<3>(unaligned), buf.0[1..4]);
+        assert_eq!(read_words::<5>(unaligned), buf.0[1..6]);
+    }
 }

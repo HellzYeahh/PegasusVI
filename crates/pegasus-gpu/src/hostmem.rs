@@ -298,15 +298,15 @@ fn attach_sentinel(object: &ID3D12Object, bucket: HostPool, domain: MemoryPlace,
     // Credit first: if D3D12 refuses the sentinel, dropping it debits the same amount.
     LEDGER.credit(bucket, domain, amount);
     // SAFETY: live D3D12 object; D3D12 AddRefs `sentinel` and releases it upon object destruction.
-    if let Err(err) = unsafe { object.SetPrivateDataInterface(&SENTINEL_GUID, &sentinel) } {
-        if LEDGER.untagged_objects.fetch_add(1, Ordering::Relaxed) == 0 {
-            tracing::warn!(
-                error = %err,
-                pool = bucket.label(),
-                bytes = amount,
-                "hostmem: SetPrivateDataInterface rejected (logged once)"
-            );
-        }
+    if let Err(err) = unsafe { object.SetPrivateDataInterface(&SENTINEL_GUID, &sentinel) }
+        && LEDGER.untagged_objects.fetch_add(1, Ordering::Relaxed) == 0
+    {
+        tracing::warn!(
+            error = %err,
+            pool = bucket.label(),
+            bytes = amount,
+            "hostmem: SetPrivateDataInterface rejected (logged once)"
+        );
     }
 }
 

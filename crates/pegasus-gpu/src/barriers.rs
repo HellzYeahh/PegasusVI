@@ -2057,8 +2057,10 @@ mod pass22c_tests {
             [sync::COPY, sync::COMPUTE_SHADING | sync::EXECUTE_INDIRECT],
             [access::COPY_DEST, access::INDIRECT_ARGUMENT],
         );
-        let mut call = title::Translation::default();
-        call.globals = vec![g1, g2];
+        let mut call = title::Translation {
+            globals: vec![g1, g2],
+            ..Default::default()
+        };
         call.coalesce();
         assert_eq!(
             call.globals.len(),

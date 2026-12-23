@@ -7,5 +7,6 @@
 *.rdc
 *.png
 !assets/pegasus-logo.png
+!assets/screenshots/*.png
 *.profraw
 *.profdata

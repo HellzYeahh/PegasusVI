@@ -2,9 +2,11 @@
 //! AVX-512 SIMD hot-loop hooks.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::title_mem::{TitleImage, TrampolineSlot};
+
+const RETAIL_TITLE_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// Kill-switch for Pass 4 RAGE de-consolization and Zen 4 AVX-512 hooks
 /// (`clwb` writeback bypass, 16-wide sphere culling). Defaults to enabled;
@@ -513,9 +515,247 @@ extern "system" fn sphere_cull_avx512(
     }
 }
 
-/// Installs Pass 4 Zen 4 / AVX-512 native RAGE hot-loop replacements when
-/// `PEGASUS_RAGE_HOOKS` is enabled and the host CPU supports AVX-512F + VL + FMA.
+// === Pass 23A RAGE Thread Priority & Optional Job-Pool Trim Hooks ===
+
+/// Retail `.rdata` `sysDependencyScheduler` pool descriptor passed in `r8` to `+0x1ad0d60`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JobPoolDesc {
+    queue_blocks: u32,
+    worker_count: u32,
+    priority: i32,
+    reserved_pad: u32,
+    cpu_ids: *const i32,
+}
+
+const _JOB_POOL_DESC_ABI: () = {
+    assert!(std::mem::size_of::<JobPoolDesc>() == 0x18);
+};
+
+static JOB_POOL_SPAWN_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static LIVE_SUBRENDER_WORKERS: AtomicUsize = AtomicUsize::new(8);
+
+fn parse_job_pool_trim_env(raw: Option<&str>) -> bool {
+    let Some(token) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    token == "1"
+        || token.eq_ignore_ascii_case("on")
+        || token.eq_ignore_ascii_case("true")
+        || token.eq_ignore_ascii_case("yes")
+}
+
+/// Opt-in A/B knob (`PEGASUS_JOB_POOL_TRIM=1`, default OFF) that scales RAGE
+/// `sysDependencyScheduler` Pool 0/1 worker counts to the host CPU topology.
+#[inline]
+pub fn job_pool_trim_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_JOB_POOL_TRIM");
+        let active = parse_job_pool_trim_env(raw.as_deref().and_then(|v| v.to_str()));
+        if active {
+            tracing::info!(
+                "title_hooks: opt-in sysDependencyScheduler job-pool trimming active (PEGASUS_JOB_POOL_TRIM=1)"
+            );
+        }
+        active
+    })
+}
+
+/// Multi-hardware `sysDependencyScheduler` Pool 0/1 worker-count solver.
+///
+/// Preserves the stock `8:5` ratio between Pool 0 and Pool 1 while reserving
+/// `2` fixed pools (Pool 2 + Pool 3) plus `subrender_workers` so total heavy
+/// threads track `1.00x` active logical CPUs (`4+2` on `8C/16T` with `8`
+/// subrender workers, up to `11+7` on `16C/32T+`). Never grows past stock if
+/// a non-null per-worker `cpu_ids` array is supplied.
+fn compute_trimmed_job_pool_workers(
+    pool_id: u32,
+    stock_workers: u32,
+    cpu_ids_is_null: bool,
+    active_logical_cpus: usize,
+    subrender_workers: usize,
+    trim_enabled: bool,
+) -> u32 {
+    if !trim_enabled || (pool_id != 0 && pool_id != 1) {
+        return stock_workers;
+    }
+    let budget = active_logical_cpus
+        .saturating_sub(2 + subrender_workers)
+        .clamp(2, 18);
+    let pool0 = ((budget * 8 + 6) / 13).clamp(1, budget - 1).min(11) as u32;
+    let pool1 = (budget as u32).saturating_sub(pool0).clamp(1, 7);
+    let scaled = if pool_id == 0 { pool0 } else { pool1 };
+    if cpu_ids_is_null {
+        scaled
+    } else {
+        scaled.min(stock_workers)
+    }
+}
+
+extern "system" fn hook_job_pool_spawn(pool_slot: usize, pool_id: u32, desc: *const JobPoolDesc) {
+    // SAFETY: Matches 3-arg `+0x1ad0d60(pool_slot, pool_id, desc)`.
+    let orig: extern "system" fn(usize, u32, *const JobPoolDesc) =
+        unsafe { JOB_POOL_SPAWN_ORIG.load_fn() };
+    if desc.is_null() {
+        orig(pool_slot, pool_id, desc);
+        return;
+    }
+    // SAFETY: Title passes a valid 0x18-byte `.rdata` pool descriptor; `+0x1ad0d60`
+    // only reads `r8` synchronously and never retains the descriptor pointer.
+    let stock = unsafe { *desc };
+    let prio_fix = pegasus_hle::modules::placement::cpu_prio_fix_enabled();
+    let pool_trim = job_pool_trim_enabled();
+    let phys_cores = pegasus_hle::modules::placement::active_domain_physical_cores();
+    let logical_cpus = pegasus_hle::modules::placement::active_domain_logical_cpus();
+    let subrender_workers = LIVE_SUBRENDER_WORKERS.load(Ordering::Relaxed);
+
+    let mut adjusted = stock;
+    adjusted.priority = pegasus_hle::modules::placement::normalize_job_pool_priority(
+        pool_id,
+        stock.priority,
+        phys_cores,
+        prio_fix,
+    );
+    adjusted.worker_count = compute_trimmed_job_pool_workers(
+        pool_id,
+        stock.worker_count,
+        stock.cpu_ids.is_null(),
+        logical_cpus,
+        subrender_workers,
+        pool_trim,
+    );
+
+    tracing::info!(
+        pool_id,
+        stock_workers = stock.worker_count,
+        effective_workers = adjusted.worker_count,
+        stock_priority = stock.priority,
+        effective_priority = adjusted.priority,
+        prio_fix,
+        pool_trim,
+        "title_hooks: sysDependencyScheduler pool configured"
+    );
+    orig(pool_slot, pool_id, &adjusted as *const JobPoolDesc);
+}
+
+/// Matches the 24-byte retail prologue of `sysIpcThreadTrampoline` (`+0x0221_5EA0`),
+/// accepting both the raw `mov rdx, gs:[0x58]` encoding on disk and the 9-byte
+/// `call rel32; nop4` rewrite applied by `pegasus-loader::tls` when `tls_slot != 0`.
+fn trampoline_prologue_matches(bytes: &[u8]) -> bool {
+    const HEAD: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x20];
+    const RAW_GS_RDX: &[u8] = &[0x65, 0x48, 0x8B, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00];
+    const TLS_NOP4: &[u8] = &[0x0F, 0x1F, 0x40, 0x00];
+    const TAIL: &[u8] = &[0x48, 0x89, 0xCE, 0x48, 0x8B, 0x41, 0x10, 0x48, 0x8B, 0x0A];
+
+    if bytes.len() < 24 {
+        return false;
+    }
+    if &bytes[0..5] != HEAD || &bytes[14..24] != TAIL {
+        return false;
+    }
+    &bytes[5..14] == RAW_GS_RDX || (bytes[5] == 0xE8 && &bytes[10..14] == TLS_NOP4)
+}
+
+/// Byte-verifies retail RAGE thread markers and detours `+0x1ad0d60`
+/// (`sysDependencyScheduler` pool spawner) for priority normalization and
+/// optional `PEGASUS_JOB_POOL_TRIM=1` worker scaling.
+fn install_cpu_scheduler_hooks(build_hash: &str, img: TitleImage) {
+    if build_hash != RETAIL_TITLE_HASH {
+        return;
+    }
+
+    const TRAMPOLINE_RVA: usize = 0x0221_5EA0;
+    const TRAMPOLINE_VERIFY_LEN: usize = 24;
+    const SUBRENDER_RVA: usize = 0x043C_4140;
+    const SUBRENDER_BYTES: &[u8] = &[
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC,
+        0x28,
+    ];
+    const JOB_WORKER_RVA: usize = 0x0221_C1F0;
+    const JOB_WORKER_BYTES: &[u8] = &[
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC,
+        0x38, 0x01, 0x00, 0x00,
+    ];
+    const SUBRENDER_COUNT_RVA: usize = 0x043C_38DC;
+    const SUBRENDER_COUNT_PREFIX: &[u8] = &[0xC7, 0x05, 0x7A, 0x9D, 0x87, 0x05];
+
+    const JOB_POOL_SPAWN_FN: pegasus_game::hooks::Function = pegasus_game::hooks::Function {
+        rva: 0x01AD_0D60,
+        entry: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
+            0x40,
+        ],
+        rip_fixups: &[],
+    };
+
+    // SAFETY: Mapped retail title image verified by SHA/BLAKE3 hash; no title threads running yet.
+    let markers_ok = unsafe {
+        trampoline_prologue_matches(img.code_slice(TRAMPOLINE_RVA, TRAMPOLINE_VERIFY_LEN))
+            && img.code_slice(SUBRENDER_RVA, SUBRENDER_BYTES.len()) == SUBRENDER_BYTES
+            && img.code_slice(JOB_WORKER_RVA, JOB_WORKER_BYTES.len()) == JOB_WORKER_BYTES
+    };
+    if markers_ok {
+        pegasus_hle::modules::placement::register_title_thread_markers(
+            pegasus_hle::modules::placement::TitleThreadMarkers {
+                trampoline_entry: img.rva(TRAMPOLINE_RVA),
+                subrender_entry: img.rva(SUBRENDER_RVA),
+                job_worker_entry: img.rva(JOB_WORKER_RVA),
+            },
+        );
+        tracing::info!(
+            "title_hooks: registered retail RAGE thread markers (trampoline/subrender/job_worker)"
+        );
+    } else {
+        tracing::warn!(
+            "title_hooks: retail RAGE thread marker prologue mismatch; skipping thread role registration"
+        );
+    }
+
+    // Read the live subrender worker count patched earlier by `worker_scaling`.
+    // SAFETY: Reads the 10-byte `mov dword ptr [rip+...], imm32` inside mapped `.text`.
+    let count_site = unsafe { img.code_slice(SUBRENDER_COUNT_RVA, 10) };
+    if count_site[..6] == *SUBRENDER_COUNT_PREFIX {
+        let count = u32::from_le_bytes([count_site[6], count_site[7], count_site[8], count_site[9]])
+            as usize;
+        if (1..=16).contains(&count) {
+            LIVE_SUBRENDER_WORKERS.store(count, Ordering::Relaxed);
+        }
+    }
+
+    let prio_fix = pegasus_hle::modules::placement::cpu_prio_fix_enabled();
+    let pool_trim = job_pool_trim_enabled();
+    if !prio_fix && !pool_trim {
+        return;
+    }
+
+    // SAFETY: Exact retail build hash and verified 15-byte prologue with zero RIP-relative ops.
+    match unsafe {
+        img.install_detour(
+            &JOB_POOL_SPAWN_FN,
+            hook_job_pool_spawn as *const () as usize,
+            &JOB_POOL_SPAWN_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            prio_fix,
+            pool_trim,
+            subrender_workers = LIVE_SUBRENDER_WORKERS.load(Ordering::Relaxed),
+            "title_hooks: detoured sysDependencyScheduler pool spawner at title+{:#x}",
+            JOB_POOL_SPAWN_FN.rva
+        ),
+        Err(err) => tracing::warn!(
+            "title_hooks: sysDependencyScheduler pool spawner detour failed at title+{:#x}: {err}",
+            JOB_POOL_SPAWN_FN.rva
+        ),
+    }
+}
+
+/// Installs Pass 23A CPU scheduler/priority hooks (`PEGASUS_CPU_PRIO_FIX` /
+/// `PEGASUS_JOB_POOL_TRIM`) and Pass 4 Zen 4 / AVX-512 native RAGE hot-loop
+/// replacements when `PEGASUS_RAGE_HOOKS` is enabled.
 pub fn rage_accel(build_hash: &str, img: TitleImage) {
+    install_cpu_scheduler_hooks(build_hash, img);
     if !rage_hooks_on() {
         return;
     }
@@ -523,21 +763,20 @@ pub fn rage_accel(build_hash: &str, img: TitleImage) {
     if is_x86_feature_detected!("avx512f")
         && is_x86_feature_detected!("avx512vl")
         && is_x86_feature_detected!("fma")
+        && let Some(cull_fn) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.sphere_cull)
     {
-        if let Some(cull_fn) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.sphere_cull) {
-            // SAFETY: Exact build match, verified 6-byte prologue, no title threads running yet.
-            let replace_res =
-                unsafe { img.install_replace(&cull_fn, sphere_cull_avx512 as *const () as usize) };
-            match replace_res {
-                Ok(()) => tracing::info!(
-                    "title_hooks: sphere_cull at title+{:#x} replaced with Zen 4 AVX-512 16-wide compress",
-                    cull_fn.rva
-                ),
-                Err(err) => tracing::warn!(
-                    "title_hooks: sphere_cull replace failed at title+{:#x}: {err}",
-                    cull_fn.rva
-                ),
-            }
+        // SAFETY: Exact build match, verified 6-byte prologue, no title threads running yet.
+        let replace_res =
+            unsafe { img.install_replace(&cull_fn, sphere_cull_avx512 as *const () as usize) };
+        match replace_res {
+            Ok(()) => tracing::info!(
+                "title_hooks: sphere_cull at title+{:#x} replaced with Zen 4 AVX-512 16-wide compress",
+                cull_fn.rva
+            ),
+            Err(err) => tracing::warn!(
+                "title_hooks: sphere_cull replace failed at title+{:#x}: {err}",
+                cull_fn.rva
+            ),
         }
     }
 }
@@ -702,5 +941,143 @@ mod tests {
             assert_eq!(got_idx[got_n as usize], 0xDEAD_BEEF);
             assert_eq!(got_d2[got_n as usize].to_bits(), (-999.0f32).to_bits());
         }
+    }
+
+    #[test]
+    fn job_pool_trim_env_defaults_off_and_accepts_opt_in() {
+        use super::parse_job_pool_trim_env;
+
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("no"),
+        ] {
+            assert!(!parse_job_pool_trim_env(off), "{off:?} must keep trim off");
+        }
+        for on in [
+            Some("1"),
+            Some("on"),
+            Some("ON"),
+            Some(" true "),
+            Some("yes"),
+        ] {
+            assert!(parse_job_pool_trim_env(on), "{on:?} must enable trim");
+        }
+    }
+
+    #[test]
+    fn job_pool_trim_scales_cleanly_across_6c_8c_12c_16c_and_respects_kill_switch() {
+        use super::compute_trimmed_job_pool_workers;
+
+        // Default OFF leaves all four pools strictly at stock counts.
+        for (pool, stock) in [(0, 8), (1, 5), (2, 1), (3, 1)] {
+            assert_eq!(
+                compute_trimmed_job_pool_workers(pool, stock, true, 16, 8, false),
+                stock
+            );
+        }
+
+        // 6C/12T (P=8) -> 1+1 (+2 fixed = 4 job + 8 subrender = 12 threads, 1.00x).
+        assert_eq!(compute_trimmed_job_pool_workers(0, 8, true, 12, 8, true), 1);
+        assert_eq!(compute_trimmed_job_pool_workers(1, 5, true, 12, 8, true), 1);
+
+        // 8C/16T 7800X3D (P=8) -> 4+2 (+2 fixed = 8 job + 8 subrender = 16 threads, 1.00x).
+        assert_eq!(compute_trimmed_job_pool_workers(0, 8, true, 16, 8, true), 4);
+        assert_eq!(compute_trimmed_job_pool_workers(1, 5, true, 16, 8, true), 2);
+
+        // 12C/24T (P=10) -> 7+5 (+2 fixed = 14 job + 10 subrender = 24 threads, 1.00x).
+        assert_eq!(
+            compute_trimmed_job_pool_workers(0, 8, true, 24, 10, true),
+            7
+        );
+        assert_eq!(
+            compute_trimmed_job_pool_workers(1, 5, true, 24, 10, true),
+            5
+        );
+
+        // 16C/32T (P=12) -> 11+7 (+2 fixed = 20 job + 12 subrender = 32 threads, 1.00x).
+        assert_eq!(
+            compute_trimmed_job_pool_workers(0, 8, true, 32, 12, true),
+            11
+        );
+        assert_eq!(
+            compute_trimmed_job_pool_workers(1, 5, true, 32, 12, true),
+            7
+        );
+
+        // 32C/64T stays cleanly bounded at 11+7.
+        assert_eq!(
+            compute_trimmed_job_pool_workers(0, 8, true, 64, 12, true),
+            11
+        );
+        assert_eq!(
+            compute_trimmed_job_pool_workers(1, 5, true, 64, 12, true),
+            7
+        );
+
+        // Fixed single-worker pools (Pool 2 & Pool 3) are never altered.
+        assert_eq!(
+            compute_trimmed_job_pool_workers(2, 1, true, 32, 12, true),
+            1
+        );
+        assert_eq!(
+            compute_trimmed_job_pool_workers(3, 1, true, 32, 12, true),
+            1
+        );
+
+        // Safety guard: non-null cpu_ids array prevents scaling above stock.
+        assert_eq!(
+            compute_trimmed_job_pool_workers(0, 8, false, 32, 12, true),
+            8
+        );
+        assert_eq!(
+            compute_trimmed_job_pool_workers(1, 5, false, 32, 12, true),
+            5
+        );
+        assert_eq!(
+            compute_trimmed_job_pool_workers(0, 8, false, 16, 8, true),
+            4
+        );
+    }
+
+    #[test]
+    fn trampoline_prologue_accepts_raw_and_tls_rewritten_bytes_and_rejects_mismatches() {
+        use super::trampoline_prologue_matches;
+
+        let stock: [u8; 24] = [
+            0x56, 0x48, 0x83, 0xEC, 0x20, // push rsi; sub rsp, 0x20
+            0x65, 0x48, 0x8B, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00, // mov rdx, gs:[0x58]
+            0x48, 0x89, 0xCE, 0x48, 0x8B, 0x41, 0x10, 0x48, 0x8B, 0x0A, // mov rsi, rcx; ...
+        ];
+        assert!(trampoline_prologue_matches(&stock));
+
+        // TLS redirect replaces bytes[5..14] with `call rel32; nop4` (`E8 xx xx xx xx 0F 1F 40 00`).
+        let mut tls_rewritten = stock;
+        tls_rewritten[5..14]
+            .copy_from_slice(&[0xE8, 0x12, 0x34, 0x56, 0xFE, 0x0F, 0x1F, 0x40, 0x00]);
+        assert!(trampoline_prologue_matches(&tls_rewritten));
+
+        // Truncated slice must fail.
+        assert!(!trampoline_prologue_matches(&stock[..23]));
+
+        // Corrupted head, tail, opcode, or nop4 must fail.
+        let mut bad_head = stock;
+        bad_head[0] = 0x57;
+        assert!(!trampoline_prologue_matches(&bad_head));
+
+        let mut bad_tail = tls_rewritten;
+        bad_tail[23] = 0x0B;
+        assert!(!trampoline_prologue_matches(&bad_tail));
+
+        let mut bad_call_op = tls_rewritten;
+        bad_call_op[5] = 0xE9;
+        assert!(!trampoline_prologue_matches(&bad_call_op));
+
+        let mut bad_nop = tls_rewritten;
+        bad_nop[13] = 0x90;
+        assert!(!trampoline_prologue_matches(&bad_nop));
     }
 }

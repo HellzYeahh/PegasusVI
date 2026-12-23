@@ -315,8 +315,8 @@ impl Lower<'_> {
 
         let tree_span = self.s.m.i32(1u32 << depth);
         let in_range = self.s.m.cmp(block_id, pred::IULT, m0_val, tree_span);
-        let selected = self.s.m.select(block_id, in_range, layer[0], zero_val);
-        selected
+
+        self.s.m.select(block_id, in_range, layer[0], zero_val)
     }
 }
 

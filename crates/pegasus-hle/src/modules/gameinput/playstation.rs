@@ -2044,9 +2044,10 @@ mod win_hid {
         use super::{PadSession, collect_live_states, gi, remap_right_click_to_menu};
 
         fn pad_buttons(bits: u32) -> gi::PadState {
-            let mut p = gi::PadState::default();
-            p.buttons = bits;
-            p
+            gi::PadState {
+                buttons: bits,
+                ..Default::default()
+            }
         }
 
         #[test]
@@ -2106,9 +2107,10 @@ mod playstation_tests {
     };
 
     fn pad_with_buttons(bits: u32) -> gi::PadState {
-        let mut state = gi::PadState::default();
-        state.buttons = bits;
-        state
+        gi::PadState {
+            buttons: bits,
+            ..Default::default()
+        }
     }
 
     fn make_dualsense_usb_packet(sticks: [u8; 4], triggers: [u8; 2], buttons: [u8; 3]) -> [u8; 64] {

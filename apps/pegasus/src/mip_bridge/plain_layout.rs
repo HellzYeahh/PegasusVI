@@ -27,11 +27,7 @@ pub(super) unsafe fn copy_cpu_image_to_buffer(
     caller_tag: &str,
 ) {
     let src_slice_bytes = (image.row_len as usize) * (image.rows as usize);
-    let src_slices = if src_slice_bytes != 0 {
-        image.bytes.len() / src_slice_bytes
-    } else {
-        0
-    };
+    let src_slices = image.bytes.len().checked_div(src_slice_bytes).unwrap_or(0);
     if image.row_len != measures.pitch_bytes
         || image.rows != measures.row_count
         || src_slices < (measures.slice_depth as usize)
@@ -55,16 +51,12 @@ pub(super) unsafe fn copy_cpu_image_to_buffer(
             let src_off = z_idx * src_slice_bytes + y_idx * (image.row_len as usize);
             let dst_off =
                 z_idx * (measures.slice_pitch as usize) + y_idx * (measures.pitch_bytes as usize);
-            if dst_off + copy_cols <= dst_len {
-                if let Some(row_bytes) = image.bytes.get(src_off..src_off + copy_cols) {
-                    // SAFETY: Bounds verified against `dst_len` above.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            row_bytes.as_ptr(),
-                            dst.add(dst_off),
-                            copy_cols,
-                        );
-                    }
+            if dst_off + copy_cols <= dst_len
+                && let Some(row_bytes) = image.bytes.get(src_off..src_off + copy_cols)
+            {
+                // SAFETY: Bounds verified against `dst_len` above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(row_bytes.as_ptr(), dst.add(dst_off), copy_cols);
                 }
             }
         }
@@ -174,7 +166,7 @@ extern "system" fn vt_linear_copy(layout: *const LinearLayout, dst: *mut u8, src
     // SAFETY: Valid `LinearLayout` and caller-owned buffers of at least `slice_pitch * slice_depth` bytes.
     unsafe {
         let len = ((*layout).slice_pitch as usize) * ((*layout).slice_depth as usize);
-        if (dst as *const u8) != src && len != 0 {
+        if !std::ptr::eq(dst.cast_const(), src) && len != 0 {
             std::ptr::copy_nonoverlapping(src, dst, len);
         }
     }

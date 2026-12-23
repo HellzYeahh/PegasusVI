@@ -142,14 +142,5 @@ pub(super) fn take_here(p: &Pending) -> bool {
     claimable
 }
 
-/// Puts `p`, asked for and not yet taken, at the very front.
-pub(super) fn to_front(p: &Arc<Pending>) {
-    let mut lanes = lock();
-    if p.place.load(Ordering::Relaxed) == ASKED {
-        // The older entry further back is dropped once this one is taken.
-        lanes.asked.push_front(Arc::clone(p));
-    }
-}
-
 #[cfg(test)]
 mod cases;

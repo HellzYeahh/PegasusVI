@@ -18,12 +18,12 @@ fn a_budget_is_chosen_only_for_small_cards_when_the_launch_names_none() {
     for card in [8 * GIB, 16 * GIB] {
         assert_eq!(pool_budget_for(2000 * MIB, card, card), 2000 * MIB);
     }
-    // Under 10 GiB: a third of the smaller of the card and the process budget, on 64 KiB.
+    // Under 10 GiB: half of the smaller of the card and the process budget, on 64 KiB.
     assert_eq!(
         pool_budget_for(0, 8 * GIB, 8 * GIB),
-        (8 * GIB / 3) & !0xFFFF
+        (8 * GIB / 2) & !0xFFFF
     );
-    assert_eq!(pool_budget_for(0, 6 * GIB, 8 * GIB), 2 * GIB);
+    assert_eq!(pool_budget_for(0, 6 * GIB, 8 * GIB), 3 * GIB);
     // From 10 GiB, or with nothing known of the card: the title's own.
     for (process, card) in [
         (8 * GIB, 16 * GIB),
@@ -95,7 +95,7 @@ fn pin_budget_by_card() {
             }
         }
     }
-    assert_eq!(fnv(&text), 14645528748054089056, "{text}");
+    assert_eq!(fnv(&text), 8985842089770631306, "{text}");
 }
 
 #[test]

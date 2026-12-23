@@ -93,6 +93,7 @@ pub(super) fn create() -> windows::core::Result<Host> {
     crate::agility12::init(&device);
 
     let graphics_queue = make_queue(&device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+    let (present_queue, present_prio) = make_present_queue(&device)?;
     let compute_queue = make_queue(&device, crate::queues::compute_type())?;
     let compute_kind = match crate::queues::compute_is_true_compute() {
         true => "D3D12_COMMAND_LIST_TYPE_COMPUTE",
@@ -100,12 +101,15 @@ pub(super) fn create() -> windows::core::Result<Host> {
     };
     tracing::info!(
         compute_queue = compute_kind,
-        "host queues: the compute queue is made"
+        present_priority = present_prio,
+        "host queues: graphics, dedicated present, and compute queues are made"
     );
     let graphics_fence = make_fence(&device)?;
+    let present_sync_fence = make_fence(&device)?;
     let compute_fence = make_fence(&device)?;
     let copy_line = make_queue(&device, D3D12_COMMAND_LIST_TYPE_COPY)?;
     super::name(&graphics_queue, || "Pegasus MAIN".into());
+    super::name(&present_queue, || "Pegasus PRESENT".into());
     super::name(&compute_queue, || "Pegasus COMPUTE".into());
     super::name(&copy_line, || "Pegasus COPY".into());
     let copy_signal = make_fence(&device)?;
@@ -143,6 +147,9 @@ pub(super) fn create() -> windows::core::Result<Host> {
     Ok(Host {
         device,
         queues: [graphics_queue, compute_queue],
+        present_queue,
+        present_sync_fence,
+        present_sync_seq: AtomicU64::new(0),
         fences: [graphics_fence, compute_fence],
         submitted: Mutex::new([0, 0]),
         signalled: [const { AtomicU64::new(0) }; 2],
@@ -284,6 +291,24 @@ fn make_queue(
     };
     // SAFETY: a plain creation from a filled description.
     unsafe { device.CreateCommandQueue(&wanted) }
+}
+
+fn make_present_queue(
+    device: &ID3D12Device,
+) -> windows::core::Result<(ID3D12CommandQueue, &'static str)> {
+    let high_desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+        ..Default::default()
+    };
+    // SAFETY: plain queue creation; gracefully falls back to NORMAL if a driver rejects HIGH.
+    match unsafe { device.CreateCommandQueue(&high_desc) } {
+        Ok(q) => Ok((q, "high")),
+        Err(_) => Ok((
+            make_queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+            "normal",
+        )),
+    }
 }
 
 fn make_fence(device: &ID3D12Device) -> windows::core::Result<ID3D12Fence> {

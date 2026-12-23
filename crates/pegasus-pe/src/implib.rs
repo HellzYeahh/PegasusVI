@@ -159,8 +159,11 @@ mod implib_tests {
     #[test]
     fn extracts_deduplicates_and_sorts_short_import_kinds() {
         // bits 0..2: 0=Code, 1=Data, 2=Const; bits 2..5: 0=Ordinal, 1=Name
+        #[allow(clippy::unusual_byte_groupings)]
         let by_name_code = build_short_import_obj(0b001_00, 9, b"Run", b"Api.dll");
+        #[allow(clippy::unusual_byte_groupings)]
         let by_name_data = build_short_import_obj(0b001_01, 9, b"Run", b"Api.dll");
+        #[allow(clippy::unusual_byte_groupings)]
         let by_ord_const = build_short_import_obj(0b000_10, 9, b"Run", b"Api.dll");
 
         let archive = pack_archive(&[

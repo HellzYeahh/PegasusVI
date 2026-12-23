@@ -25,8 +25,8 @@ The `F1` menu's footer has two lines for a row's description, so the menu states
 - **NVIDIA Reflex (`reflex`):** the driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. `boost` also holds the card at its highest clock. NVIDIA cards only.
 - **Upscaler sharpening (`upscaler_sharpening`):** sharpening of the upscaled picture: FSR's own (RCAS) under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. The title's own sharpening never runs with an upscaler.
 - **Texture detail (`texture_detail`):** streamed textures one or two levels coarser than the title asks for, at every distance. Each level down takes about three quarters off the nearest textures' memory on the card. It is for a card whose memory fills (the VRAM row of the `F2` panel).
-- **Menu transparency (`[overlay] menu_transparency`, `0`–`70`):** adjusts the backdrop translucency of the in-game `F1` Settings Menu (`0%` opaque to `70%` translucent) live with zero restart.
-- **Stats overlay transparency (`[overlay] hud_transparency`, `0`–`70`):** adjusts the backdrop translucency of the in-game `F2` Performance HUD (`0%` opaque to `70%` translucent) live across `Simple`, `Medium`, and `Extended` styles in both SDR and HDR10. Configurable in `F1 → Overlay`, Launcher **Play**, or `settings.ini`.
+- **Menu transparency (`[overlay] menu_transparency`, `0`–`70`, default `50`):** adjusts the backdrop translucency of the in-game `F1` Settings Menu and `F5` Cheat & Director Menu (`0%` opaque to `70%` translucent) live with zero restart.
+- **Stats overlay transparency (`[overlay] hud_transparency`, `0`–`70`, default `50`):** adjusts the backdrop translucency of the in-game `F2` Performance HUD (`0%` opaque to `70%` translucent) live across `Simple`, `Medium` (`FT/50ms` frametime graph), and `Extended` styles in both SDR and HDR10. Configurable in `F1 → Overlay`, Launcher **Play**, or `settings.ini`.
 
 ---
 

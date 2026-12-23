@@ -393,18 +393,19 @@ fn finalize_closed_query(list: &HostList, q: &OpenQuery) {
 }
 
 fn readback_buffer_desc(byte_width: u64) -> D3D12_RESOURCE_DESC {
-    let mut desc = D3D12_RESOURCE_DESC::default();
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = byte_width;
-    desc.Height = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.SampleDesc = DXGI_SAMPLE_DESC {
-        Count: 1,
-        Quality: 0,
-    };
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: byte_width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    }
 }
 
 fn allocate_query_pool() -> Option<QueryPool> {
@@ -796,7 +797,7 @@ pub(crate) fn report(frame_count: f64) {
         let mut guard = PIPELINES_INSIDE.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard).into_iter().collect()
     };
-    pipelines.sort_by(|a, b| b.1.cmp(&a.1));
+    pipelines.sort_by_key(|a| std::cmp::Reverse(a.1));
     pipelines.truncate(6);
     let top_text = if pipelines.is_empty() {
         String::from("none")

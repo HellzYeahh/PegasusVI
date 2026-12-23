@@ -50,21 +50,21 @@ impl SamplerKey {
 
     fn to_d3d12(self) -> D3D12_STATIC_SAMPLER_DESC {
         let k = self.0;
-        let mut desc = D3D12_STATIC_SAMPLER_DESC::default();
-        desc.Filter = D3D12_FILTER(k[0] as i32);
-        desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE(k[1] as i32);
-        desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE(k[2] as i32);
-        desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE(k[3] as i32);
-        desc.MipLODBias = f32::from_bits(k[4]);
-        desc.MaxAnisotropy = k[5];
-        desc.ComparisonFunc = D3D12_COMPARISON_FUNC(k[6] as i32);
-        desc.BorderColor = D3D12_STATIC_BORDER_COLOR(k[7] as i32);
-        desc.MinLOD = f32::from_bits(k[8]);
-        desc.MaxLOD = f32::from_bits(k[9]);
-        desc.ShaderRegister = 0;
-        desc.RegisterSpace = 0;
-        desc.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        desc
+        D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER(k[0] as i32),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(k[1] as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(k[2] as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(k[3] as i32),
+            MipLODBias: f32::from_bits(k[4]),
+            MaxAnisotropy: k[5],
+            ComparisonFunc: D3D12_COMPARISON_FUNC(k[6] as i32),
+            BorderColor: D3D12_STATIC_BORDER_COLOR(k[7] as i32),
+            MinLOD: f32::from_bits(k[8]),
+            MaxLOD: f32::from_bits(k[9]),
+            ShaderRegister: 0,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }
     }
 }
 
@@ -340,19 +340,19 @@ mod tests {
             let mut expect = PLACE_PREFIX.to_vec();
             expect.extend_from_slice(&(idx as u32).to_le_bytes());
             assert_eq!(encoded, expect);
-            assert_eq!(claim_own_run(), false, "no ephemeral key");
+            assert!(!claim_own_run(), "no ephemeral key");
         }
 
         let mut novel = CANONICAL_SAMPLERS[0];
         novel.0[4] = 0.25f32.to_bits();
         let novel_encoded = places(dev, &[to_static_sampler(novel)]);
         assert_eq!(novel_encoded.len(), PLACE_PREFIX.len() + 4 + 16);
-        assert_eq!(claim_own_run(), true, "an ephemeral key");
-        assert_eq!(claim_own_run(), false, "no ephemeral key");
+        assert!(claim_own_run(), "an ephemeral key");
+        assert!(!claim_own_run(), "no ephemeral key");
         assert_eq!(novel_encoded, places(dev, &[to_static_sampler(novel)]));
-        assert_eq!(claim_own_run(), true, "an ephemeral key");
+        assert!(claim_own_run(), "an ephemeral key");
         assert!(places(dev, &[]).is_empty());
-        assert_eq!(claim_own_run(), false, "no ephemeral key");
+        assert!(!claim_own_run(), "no ephemeral key");
         assert_eq!(order_identity(), TITLE_ORDER, "canonical places");
     }
 }

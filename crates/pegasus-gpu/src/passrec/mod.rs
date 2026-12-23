@@ -128,7 +128,7 @@ fn program_name(program: &HostPipeline) -> String {
 fn park(mut exec: Exec) {
     let mut unsent = lock(&UNSENT);
     let by_list = unsent.get_or_insert_with(HashMap::new);
-    let on_list = by_list.entry(exec.list_id).or_insert_with(Vec::new);
+    let on_list = by_list.entry(exec.list_id).or_default();
     exec.nth = on_list.len() as u32;
     on_list.push(exec);
 }

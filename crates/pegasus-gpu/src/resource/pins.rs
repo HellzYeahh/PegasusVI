@@ -326,7 +326,7 @@ fn depth_on_card(native: bool) {
         (false, _) => TWIN_DEPTH_LINE,
     };
     assert_eq!(host_line(depth), want, "native {native}");
-    assert_eq!(host_waits(depth), false);
+    assert!(!host_waits(depth));
     let address = gpu_address(depth);
     assert_eq!(resource_release(depth), 0);
     assert_eq!(object_at(address), None);

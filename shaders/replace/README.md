@@ -44,8 +44,10 @@ console layout plus `.interface` when translation is unavailable).
   types installed by the host: `ByteAddressBuffer` / `RWByteAddressBuffer` for
   raw and structured buffer views, `Buffer<float4>` / `RWBuffer<float4>` for
   typed format buffers, `Texture*<float4>` / `RWTexture*<float4>` for standard
-  textures, and `RWTexture*<uint>` / `RWTexture*<uint2>` for 32/64-bit texture
-  atomics.
+  float/unorm textures, `Texture*<uint4>` for integer-format textures
+  (`R16_UINT`, `X24_TYPELESS_G8_UINT`, matching `pegasus-shader`'s
+  `texel_only_read_as_integer` lowering), and `RWTexture*<uint>` /
+  `RWTexture*<uint2>` for 32/64-bit texture atomics.
 - Vertex, pixel, and mesh replacements must match the exact input/output semantic
   signatures of the translated stage.
 
@@ -174,3 +176,18 @@ replacement, save its console container with `PEGASUS_SHADER_SAVE=<dir>` and run
 ```
 pegasus translate <hash>.<stage>.cdxil --pipelines --list
 ```
+
+## Pass 24A Tier-S Surgical Replacements
+
+Clean-room dual-heap (`1M` / `2M`), Wave32/Wave64-portable SM 6.6 replacements
+kept after the Pass 24 live RTX 5090 zero-trap A/B audit (all zero `[WaveSize]`
+lock, zero `LDC >= 200 && VGPR >= 112` traps; foliage pixel candidates
+`64ea0f3428db6a24` / `6539386abadf88c7` were reverted because translated + Pass 24B
+`space2` codegen outperformed raw-heap HLSL on RTX 5090):
+
+| File | Stage | Title Shader | Summary |
+|---|---|---|---|
+| `02384a60fda6f2d0.compute.hlsl` | `cs_6_6` | `CS_DefragHeap_ComputeRelocations` | Wave-portable `WavePrefixCountBits` / `WaveActiveCountBits` + compact `groupshared` merge replacing serial 1-lane scan |
+| `240cb516c1af0bc3.compute.hlsl` | `cs_6_6` | `CS_ShadowRenderTiledMiscHair` | Clean-room sibling of `65de113e23fa4fdd`; 83 pure-ALU branches flattened, vectorized loads, 3 flat barriers, `s0..s4` |
+| `2620618869072a85.compute.hlsl` | `cs_6_6` | `CS_RTConstantCostShadowsTileClassificationNormalCones` | Eliminates all 16 console Wave64 waterfalls, 2x 16-way fp16 VGPR switches, 4x branched RMWs; portable wave appends (`rt_lights=1` untouched) |
+| `31d703207b51549a.compute.hlsl` | `cs_6_6` | `CS_ShadowRenderTiledMiscAlpha` | Clean-room sibling of `65de113e23fa4fdd`; 83 pure-ALU branches flattened, vectorized loads, 5 flat barriers, `s0..s4` |

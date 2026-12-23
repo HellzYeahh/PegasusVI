@@ -23,13 +23,18 @@
 //!    `min(4, max(2, physical_cores / 2))` via `std::thread::available_parallelism()`
 //!    (overridable via `PEGASUS_FG_REPLAY_WORKERS=1..=4`).
 
+use std::collections::VecDeque;
+use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 
 /// Maximum items per atomic 16-bit-indexed dispatch chunk.
 const MAX_CHUNK_ITEMS: usize = 0xFFFE;
+
+/// Bounded capacity of the background early-replay queue (zero per-job heap allocs).
+const MAX_BG_QUEUE: usize = 256;
 
 /// Minimum total `StreamCmd`s across `>= 2` items before waking replay workers (unless the
 /// batch contains `>= PARALLEL_MIN_LISTS_ANY_SIZE` lists where driver `Close()` cost dominates).
@@ -38,6 +43,30 @@ pub(crate) const PARALLEL_MIN_CMDS: usize = 96;
 /// Always parallelize batches with at least this many disjoint `DeferredClose` lists
 /// regardless of per-list command count to overlap driver `ID3D12GraphicsCommandList::Close()`.
 pub(crate) const PARALLEL_MIN_LISTS_ANY_SIZE: usize = 4;
+
+/// Whether `PEGASUS_CPU_PRIO_FIX` (default ON) should elevate `pegasus-replay-0..3` to
+/// `THREAD_PRIORITY_ABOVE_NORMAL` (`+1`), matching `rage-render-main`, `rage-subrender`,
+/// `pegasus-submit`, `Pool 0/1`, and `dstorage` above background OS noise while staying
+/// strictly below `+2` `pegasus-frame-pacer` and Pool 3 audio/DSP.
+#[inline]
+pub(crate) fn cpu_prio_fix_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_CPU_PRIO_FIX");
+        let trimmed = raw
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::trim);
+        let enabled = !matches!(trimmed, Some(s) if s == "0" || s.eq_ignore_ascii_case("off"));
+        tracing::info!(
+            flag = "PEGASUS_CPU_PRIO_FIX",
+            enabled,
+            scope = "pegasus-replay",
+            "replay worker priority elevation"
+        );
+        enabled
+    })
+}
 
 fn configured_worker_count() -> usize {
     if let Some(raw) = pegasus_core::env::var_os("PEGASUS_FG_REPLAY_WORKERS")
@@ -75,11 +104,35 @@ impl Default for BatchMeta {
 
 fn noop_call(_ctx: *const (), _idx: usize) {}
 
+#[derive(Clone, Copy)]
+struct BgJob {
+    key: usize,
+    claim_fn: fn(usize) -> bool,
+    run_fn: fn(usize),
+    mark_done_fn: fn(usize),
+}
+
+struct WakeState {
+    meta: BatchMeta,
+    bg_queue: VecDeque<BgJob>,
+}
+
+impl WakeState {
+    fn new() -> Self {
+        Self {
+            meta: BatchMeta::default(),
+            bg_queue: VecDeque::with_capacity(MAX_BG_QUEUE),
+        }
+    }
+}
+
 struct SharedPool {
-    wake_mu: Mutex<BatchMeta>,
+    wake_mu: Mutex<WakeState>,
     wake_cv: Condvar,
     done_mu: Mutex<()>,
     done_cv: Condvar,
+    early_done_mu: Mutex<()>,
+    early_done_cv: Condvar,
     /// Packed `(generation_48 << 16) | next_idx_16`.
     cursor: AtomicU64,
     remaining: AtomicUsize,
@@ -89,10 +142,12 @@ struct SharedPool {
 impl SharedPool {
     fn new() -> Self {
         Self {
-            wake_mu: Mutex::new(BatchMeta::default()),
+            wake_mu: Mutex::new(WakeState::new()),
             wake_cv: Condvar::new(),
             done_mu: Mutex::new(()),
             done_cv: Condvar::new(),
+            early_done_mu: Mutex::new(()),
+            early_done_cv: Condvar::new(),
             cursor: AtomicU64::new(0),
             remaining: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
@@ -232,11 +287,12 @@ impl ReplayPool {
         self.shared.panicked.store(false, Ordering::Relaxed);
 
         let generation = {
-            let mut meta = self
+            let mut state = self
                 .shared
                 .wake_mu
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let meta = &mut state.meta;
             let mut next_gen = meta.generation.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
             if next_gen == 0 {
                 next_gen = 1;
@@ -260,6 +316,11 @@ impl ReplayPool {
         self.shared
             .drain_batch(generation, len, trampoline::<T, F>, ctx_addr);
 
+        self.finish_generation(generation, len);
+    }
+
+    #[inline]
+    fn finish_generation(&self, generation: u64, len: usize) {
         // Short bounded spin for sub-microsecond worker tails, then Condvar wait.
         for _ in 0..64 {
             if self.shared.remaining.load(Ordering::Acquire) == 0 {
@@ -294,17 +355,196 @@ impl ReplayPool {
             );
         }
     }
+
+    /// Launches a disjoint slice onto background replay workers WITHOUT blocking the caller
+    /// thread, returning an RAII [`AsyncBatchGuard`] that guarantees all workers join before
+    /// `items` can be accessed or dropped.
+    ///
+    /// Returns `None` when `items` is empty, exceeds `MAX_CHUNK_ITEMS`, or this pool has no
+    /// background workers.
+    pub(crate) fn start_async_batch<'p, 'a, T: Send>(
+        &'p self,
+        items: &'a mut [T],
+        call_fn: fn(*const (), usize),
+    ) -> Option<AsyncBatchGuard<'p, 'a, T>> {
+        let len = items.len();
+        if len == 0 || len > MAX_CHUNK_ITEMS || self.handles.is_empty() {
+            return None;
+        }
+        let serial = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let base_addr = items.as_mut_ptr() as usize;
+
+        self.shared.remaining.store(len, Ordering::Release);
+        self.shared.panicked.store(false, Ordering::Relaxed);
+
+        let generation = {
+            let mut state = self
+                .shared
+                .wake_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.meta.shutdown {
+                return None;
+            }
+            let meta = &mut state.meta;
+            let mut next_gen = meta.generation.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
+            if next_gen == 0 {
+                next_gen = 1;
+            }
+            meta.generation = next_gen;
+            meta.len = len;
+            meta.call_fn = call_fn;
+            meta.ctx = base_addr;
+            self.shared
+                .cursor
+                .store(SharedPool::pack_cursor(next_gen, 0), Ordering::Release);
+            if len == 1 {
+                self.shared.wake_cv.notify_one();
+            } else {
+                self.shared.wake_cv.notify_all();
+            }
+            next_gen
+        };
+
+        Some(AsyncBatchGuard {
+            pool: self,
+            _serial: serial,
+            generation,
+            len,
+            call_fn,
+            base_addr,
+            joined: false,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Enqueues a background early-replay job onto idle replay workers with zero heap
+    /// allocation. `on_enqueue` runs under `wake_mu` to transition the caller's state from
+    /// `IDLE -> QUEUED`; `claim_fn` runs under `wake_mu` when a worker pops the job to
+    /// transition `QUEUED -> RUNNING`; `mark_done_fn` runs under `early_done_mu` after
+    /// `run_fn` completes so waiters never race with lifetime release.
+    pub(crate) fn try_enqueue_bg(
+        &self,
+        key: usize,
+        on_enqueue: fn(usize) -> bool,
+        claim_fn: fn(usize) -> bool,
+        run_fn: fn(usize),
+        mark_done_fn: fn(usize),
+    ) -> bool {
+        if self.handles.is_empty() {
+            return false;
+        }
+        let mut state = self
+            .shared
+            .wake_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.meta.shutdown || state.bg_queue.len() >= MAX_BG_QUEUE {
+            return false;
+        }
+        if !on_enqueue(key) {
+            return false;
+        }
+        state.bg_queue.push_back(BgJob {
+            key,
+            claim_fn,
+            run_fn,
+            mark_done_fn,
+        });
+        self.shared.wake_cv.notify_one();
+        true
+    }
+
+    /// Cancels a queued background job before any worker claims it, or blocks until an
+    /// in-flight worker finishes running it and releases all references to `key`.
+    /// Returns `true` if cancelled before execution, `false` if already running/finished.
+    pub(crate) fn cancel_or_wait_bg(
+        &self,
+        key: usize,
+        is_running_fn: fn(usize) -> bool,
+        reset_idle_fn: fn(usize),
+    ) -> bool {
+        {
+            let mut state = self
+                .shared
+                .wake_mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = state.bg_queue.iter().position(|job| job.key == key) {
+                state.bg_queue.remove(pos);
+                reset_idle_fn(key);
+                return true;
+            }
+        }
+        let mut done = self
+            .shared
+            .early_done_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while is_running_fn(key) {
+            done = self
+                .shared
+                .early_done_cv
+                .wait(done)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        reset_idle_fn(key);
+        false
+    }
+}
+
+/// RAII join guard for a pipelined asynchronous foreground batch running on [`ReplayPool`].
+///
+/// Guarantees every replay worker finishes accessing the borrowed slice before the guard
+/// drops (even across panics), letting `pegasus-submit` overlap `ExecuteCommandLists` of
+/// chunk `k` with parallel `DeferredClose` replay of chunk `k + 1`.
+pub(crate) struct AsyncBatchGuard<'p, 'a, T: Send> {
+    pool: &'p ReplayPool,
+    _serial: MutexGuard<'p, ()>,
+    generation: u64,
+    len: usize,
+    call_fn: fn(*const (), usize),
+    base_addr: usize,
+    joined: bool,
+    _marker: PhantomData<&'a mut [T]>,
+}
+
+impl<T: Send> AsyncBatchGuard<'_, '_, T> {
+    /// Participates in stealing any remaining items and blocks until the batch completes.
+    #[inline]
+    pub(crate) fn join(mut self) {
+        self.join_inner();
+    }
+
+    fn join_inner(&mut self) {
+        if self.joined {
+            return;
+        }
+        self.joined = true;
+        self.pool
+            .shared
+            .drain_batch(self.generation, self.len, self.call_fn, self.base_addr);
+        self.pool.finish_generation(self.generation, self.len);
+        pegasus_framegraph::record_parallel_replay(self.len as u64);
+    }
+}
+
+impl<T: Send> Drop for AsyncBatchGuard<'_, '_, T> {
+    fn drop(&mut self) {
+        self.join_inner();
+    }
 }
 
 impl Drop for ReplayPool {
     fn drop(&mut self) {
         {
-            let mut meta = self
+            let mut state = self
                 .shared
                 .wake_mu
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            meta.shutdown = true;
+            state.meta.shutdown = true;
+            state.bg_queue.clear();
             self.shared.wake_cv.notify_all();
         }
         for handle in self.handles.drain(..) {
@@ -314,20 +554,68 @@ impl Drop for ReplayPool {
 }
 
 fn worker_loop(shared: &SharedPool) {
+    #[cfg(windows)]
+    if cpu_prio_fix_enabled() {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: current thread's own pseudo handle.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
     let mut seen_gen = 0u64;
     loop {
-        let (gen_now, len, call_fn, ctx) = {
-            let mut meta = shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
-            while meta.generation == seen_gen && !meta.shutdown {
-                meta = shared.wake_cv.wait(meta).unwrap_or_else(|e| e.into_inner());
+        enum Work {
+            Foreground(u64, usize, fn(*const (), usize), usize),
+            Background(BgJob),
+            Shutdown,
+        }
+        let work = {
+            let mut state = shared.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.meta.shutdown {
+                    break Work::Shutdown;
+                }
+                if state.meta.generation != seen_gen {
+                    seen_gen = state.meta.generation;
+                    break Work::Foreground(
+                        state.meta.generation,
+                        state.meta.len,
+                        state.meta.call_fn,
+                        state.meta.ctx,
+                    );
+                }
+                if let Some(job) = state.bg_queue.pop_front() {
+                    if (job.claim_fn)(job.key) {
+                        break Work::Background(job);
+                    }
+                    continue;
+                }
+                state = shared
+                    .wake_cv
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
             }
-            if meta.shutdown {
-                return;
-            }
-            seen_gen = meta.generation;
-            (meta.generation, meta.len, meta.call_fn, meta.ctx)
         };
-        shared.drain_batch(gen_now, len, call_fn, ctx);
+        match work {
+            Work::Shutdown => return,
+            Work::Foreground(gen_now, len, call_fn, ctx) => {
+                shared.drain_batch(gen_now, len, call_fn, ctx);
+            }
+            Work::Background(job) => {
+                if catch_unwind(AssertUnwindSafe(|| (job.run_fn)(job.key))).is_err() {
+                    tracing::error!(
+                        key = format_args!("{:#x}", job.key),
+                        "early replay: worker caught panic during background CmdStream materialize"
+                    );
+                }
+                let _done = shared
+                    .early_done_mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (job.mark_done_fn)(job.key);
+                shared.early_done_cv.notify_all();
+            }
+        }
     }
 }
 
@@ -339,10 +627,57 @@ fn global_pool() -> &'static ReplayPool {
         let pool = ReplayPool::new(count);
         tracing::info!(
             workers = pool.worker_count(),
+            prio_elevated = cpu_prio_fix_enabled(),
             "framegraph: parallel DeferredClose replay pool ready (PEGASUS_FG_PARALLEL_REPLAY=1)"
         );
         pool
     })
+}
+
+/// Starts a pipelined asynchronous replay batch on the global persistent replay pool.
+pub(crate) fn start_deferred_batch<'a, T: Send>(
+    items: &'a mut [T],
+    call_fn: fn(*const (), usize),
+) -> Option<AsyncBatchGuard<'static, 'a, T>> {
+    if items.is_empty() || !pegasus_framegraph::parallel_replay_enabled() {
+        return None;
+    }
+    let pool = global_pool();
+    if pool.worker_count() <= 1 {
+        return None;
+    }
+    pool.start_async_batch(items, call_fn)
+}
+
+/// Schedules a background early-replay job on the global persistent replay pool.
+pub(crate) fn enqueue_early_replay(
+    key: usize,
+    on_enqueue: fn(usize) -> bool,
+    claim_fn: fn(usize) -> bool,
+    run_fn: fn(usize),
+    mark_done_fn: fn(usize),
+) -> bool {
+    if !pegasus_framegraph::parallel_replay_enabled() {
+        return false;
+    }
+    let pool = global_pool();
+    if pool.worker_count() <= 1 {
+        return false;
+    }
+    pool.try_enqueue_bg(key, on_enqueue, claim_fn, run_fn, mark_done_fn)
+}
+
+/// Cancels or waits for an early-replay job on the global persistent replay pool.
+pub(crate) fn cancel_or_wait_early_replay(
+    key: usize,
+    is_running_fn: fn(usize) -> bool,
+    reset_idle_fn: fn(usize),
+) -> bool {
+    let Some(pool) = GLOBAL_POOL.get() else {
+        reset_idle_fn(key);
+        return true;
+    };
+    pool.cancel_or_wait_bg(key, is_running_fn, reset_idle_fn)
 }
 
 /// Returns `true` when `batch_len` disjoint `DeferredClose` items carrying `total_cmds`
@@ -449,5 +784,139 @@ mod tests {
         let mut items = vec![10u32, 20, 30];
         pool.for_each_mut(&mut items, &|v| *v += 5);
         assert_eq!(items, vec![15, 25, 35]);
+        assert!(
+            pool.start_async_batch(&mut items, |_, _| {}).is_none(),
+            "single-worker pool must not start async batches"
+        );
+    }
+
+    #[test]
+    fn async_batch_guard_overlaps_and_joins_on_drop_and_explicit_join() {
+        fn add_ten(base: *const (), idx: usize) {
+            // SAFETY: test slice is pinned for the guard's lifetime.
+            unsafe {
+                let slot = &mut *(base as *mut u32).add(idx);
+                *slot += 10;
+            }
+        }
+
+        let pool = ReplayPool::new(3);
+        for round in 0..50 {
+            let mut items: Vec<u32> = (0..16).map(|i| round * 100 + i).collect();
+            {
+                let guard = pool
+                    .start_async_batch(&mut items, add_ten)
+                    .expect("multi-worker pool starts async batch");
+                // Simulate concurrent caller work (`ExecuteCommandLists`).
+                std::hint::spin_loop();
+                if round % 2 == 0 {
+                    guard.join();
+                }
+            }
+            for (i, &val) in items.iter().enumerate() {
+                assert_eq!(val, round * 100 + i as u32 + 10);
+            }
+        }
+
+        // Single-item async prefetch must also complete cleanly.
+        let mut single = [42u32];
+        pool.start_async_batch(&mut single, add_ten)
+            .expect("single-item prefetch")
+            .join();
+        assert_eq!(single, [52]);
+    }
+
+    #[test]
+    fn bg_early_replay_runs_cancels_and_recovers_from_panic_without_deadlock() {
+        use std::sync::atomic::AtomicU8;
+
+        const IDLE: u8 = 0;
+        const QUEUED: u8 = 1;
+        const RUNNING: u8 = 2;
+        const DONE: u8 = 3;
+
+        struct FakeItem {
+            state: AtomicU8,
+            ran: AtomicUsize,
+            should_panic: bool,
+        }
+
+        fn on_enqueue(key: usize) -> bool {
+            let item = unsafe { &*(key as *const FakeItem) };
+            item.state
+                .compare_exchange(IDLE, QUEUED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        }
+        fn claim(key: usize) -> bool {
+            let item = unsafe { &*(key as *const FakeItem) };
+            item.state
+                .compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        }
+        fn run(key: usize) {
+            let item = unsafe { &*(key as *const FakeItem) };
+            if item.should_panic {
+                panic!("simulated early replay panic");
+            }
+            item.ran.fetch_add(1, Ordering::Relaxed);
+        }
+        fn mark_done(key: usize) {
+            let item = unsafe { &*(key as *const FakeItem) };
+            item.state.store(DONE, Ordering::Release);
+        }
+        fn is_running(key: usize) -> bool {
+            let item = unsafe { &*(key as *const FakeItem) };
+            item.state.load(Ordering::Acquire) == RUNNING
+        }
+        fn reset_idle(key: usize) {
+            let item = unsafe { &*(key as *const FakeItem) };
+            item.state.store(IDLE, Ordering::Release);
+        }
+
+        let pool = ReplayPool::new(3);
+        let items: Vec<FakeItem> = (0..32)
+            .map(|i| FakeItem {
+                state: AtomicU8::new(IDLE),
+                ran: AtomicUsize::new(0),
+                should_panic: i == 7,
+            })
+            .collect();
+
+        for item in &items {
+            let key = std::ptr::from_ref(item) as usize;
+            assert!(pool.try_enqueue_bg(key, on_enqueue, claim, run, mark_done));
+        }
+
+        // Wait or cancel every item; none may deadlock, and every item returns to IDLE.
+        for item in &items {
+            let key = std::ptr::from_ref(item) as usize;
+            let st = item.state.load(Ordering::Acquire);
+            if st == DONE {
+                reset_idle(key);
+            } else if st != IDLE {
+                let _ = pool.cancel_or_wait_bg(key, is_running, reset_idle);
+            }
+            assert_eq!(item.state.load(Ordering::Acquire), IDLE);
+            assert!(item.ran.load(Ordering::Relaxed) <= 1);
+        }
+
+        // Subsequent job after the simulated panic must still execute cleanly.
+        let probe = FakeItem {
+            state: AtomicU8::new(IDLE),
+            ran: AtomicUsize::new(0),
+            should_panic: false,
+        };
+        let key = std::ptr::from_ref(&probe) as usize;
+        assert!(pool.try_enqueue_bg(key, on_enqueue, claim, run, mark_done));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while probe.state.load(Ordering::Acquire) != DONE {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for bg job"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(probe.ran.load(Ordering::Relaxed), 1);
+        reset_idle(key);
     }
 }

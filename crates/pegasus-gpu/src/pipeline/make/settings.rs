@@ -87,20 +87,22 @@ pub(super) fn wait_budget() -> Option<Duration> {
     })
 }
 
-/// `PEGASUS_QUAD_VARIANT_WAIT=1`: draws wait for their quad mask variant
-/// as they once did. Off by default: an unbuilt variant used to be built on
-/// the asking title thread (2.7 s once, the frame held), while drawing with
-/// the base pipeline meanwhile only covers the pixels the mask would skip,
-/// for the few frames until a compile thread has it.
+/// `PEGASUS_QUAD_VARIANT_WAIT`: draws wait for their quad mask variant by
+/// default so no frame mis-renders with the unmasked base pipeline. Set to
+/// `0` / `off` / `false` / `no` to explicitly opt out and fall back to the
+/// base pipeline while the variant compiles.
+pub(super) fn quad_variants_waited_from(raw: Option<&str>) -> bool {
+    raw.map(reading) != Some(Reading::No)
+}
+
 pub(super) fn quad_variants_waited_for() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // Read straight from the process environment, without the legacy
-        // prefix fallback the other switches have.
-        let on = std::env::var("PEGASUS_QUAD_VARIANT_WAIT").is_ok_and(|value| value == "1");
-        if on {
+        let raw = std::env::var("PEGASUS_QUAD_VARIANT_WAIT").ok();
+        let on = quad_variants_waited_from(raw.as_deref());
+        if !on {
             tracing::info!(
-                "pipelines: draws wait for quad mask variants (PEGASUS_QUAD_VARIANT_WAIT)"
+                "pipelines: draws skip waiting for quad mask variants (PEGASUS_QUAD_VARIANT_WAIT=0)"
             );
         }
         on
@@ -114,17 +116,20 @@ pub(super) enum WaitPlan {
     NoWait,
     /// Wait for a compile thread, within this per-frame budget.
     Capped(Duration),
-    /// The usual wait ([`super::waits`]).
+    /// Wait unconditionally until the pipeline is built ([`super::waits::until_built`]).
     Usual,
 }
 
 /// What a draw asking for a pipeline does while it is built.
 ///
-/// Work whose loss would persist (`lasting`) always takes the usual wait. A
-/// quad mask variant is skipped unless variants are waited for, and also
-/// whenever a budget is set. Otherwise a budget caps the wait, until the
-/// pipeline has lost one draw to it; after that it is waited for in full,
-/// so a one-off draw is lost at most once.
+/// Work whose loss would persist (`loss_lasts`) always takes [`WaitPlan::Usual`].
+/// By default (`per_frame_cap = None`, `variants_waited_for = true`), every
+/// pipeline — including quad mask variants — waits unconditionally via
+/// [`WaitPlan::Usual`]. A quad mask variant skips waiting only if explicitly
+/// opted out (`variants_waited_for = false`) or when an opt-in per-frame budget
+/// (`PEGASUS_PIPELINE_WAIT_MS`) is configured. Otherwise a budget caps the wait
+/// until the pipeline has lost one draw to it; after that it is waited for in
+/// full so a one-off draw is lost at most once.
 pub(super) fn plan_wait(
     loss_lasts: bool,
     quad_variant: bool,
@@ -264,13 +269,8 @@ pub(super) fn compile_stack_bytes() -> Option<usize> {
     }
 }
 
-/// The breakable-glass alpha prepass pixel program, which crashes AMD's
-/// `amdxc64` compiler on RDNA 3 and 4 cards. Not built on AMD unless
-/// `PEGASUS_AMD_GLASS_PREPASS=1`.
-const GLASS_PREPASS_ON_AMD: &str = "cad3ecfdcdcf2a7d";
-
 /// `PEGASUS_LEAVE_OUT`: comma-separated 16-digit shader hashes whose
-/// pipelines are never built.
+/// pipelines are never built (strictly opt-in; empty by default).
 fn named_to_leave_out() -> &'static [String] {
     static NAMED: OnceLock<Vec<String>> = OnceLock::new();
     NAMED.get_or_init(|| {
@@ -282,28 +282,13 @@ fn named_to_leave_out() -> &'static [String] {
     })
 }
 
-fn glass_prepass_skipped(shaders: &[Arc<Shader>]) -> bool {
-    static KEPT_BY_USER: OnceLock<bool> = OnceLock::new();
-    static AMD: OnceLock<bool> = OnceLock::new();
-    let kept = *KEPT_BY_USER.get_or_init(|| {
-        pegasus_core::env::var_os("PEGASUS_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")
-    });
-    if kept {
-        return false;
-    }
-    let amd = *AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    amd && shaders
-        .iter()
-        .any(|s| s.hash.eq_ignore_ascii_case(GLASS_PREPASS_ON_AMD))
-}
-
 /// Why a pipeline with these shaders is never built, if it is not.
+/// Zero pipelines are skipped by default on any GPU vendor (NVIDIA, AMD, or
+/// Intel); only explicit opt-in `PEGASUS_LEAVE_OUT` hashes are excluded.
 pub(super) fn never_built(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     let named = named_to_leave_out();
     if !named.is_empty() && shaders.iter().any(|s| named.contains(&s.hash)) {
         return Some("named in PEGASUS_LEAVE_OUT");
     }
-    glass_prepass_skipped(shaders).then_some(
-        "amdxc64 crashes on the breakable-glass prepass (PEGASUS_AMD_GLASS_PREPASS=1 builds it)",
-    )
+    None
 }

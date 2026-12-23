@@ -308,7 +308,7 @@ impl Shader {
             Ok(tr) => {
                 let ov_path = crate::shader_replace::apply(eff_hash, self.stage, &mut tr.host);
                 tr.from_override = ov_path.is_some();
-                tr.override_variant = classify_override_path(ov_path.as_deref());
+                tr.override_variant = classify_override_path(ov_path);
                 if *used_standalone && !tr.from_override {
                     outcome = Err(String::from(
                         "untranslatable shader whose standalone replacement was refused",
@@ -460,7 +460,7 @@ impl Shader {
             if let Ok(tr) = &mut outcome {
                 let ov_path = crate::shader_replace::apply(eff_hash, self.stage, &mut tr.host);
                 tr.from_override = ov_path.is_some();
-                tr.override_variant = classify_override_path(ov_path.as_deref());
+                tr.override_variant = classify_override_path(ov_path);
                 tr.host.promoted.clear();
             }
             outcome.ok()

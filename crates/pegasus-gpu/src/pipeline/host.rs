@@ -44,15 +44,17 @@ unsafe impl Sync for TitleGraphics {}
 
 impl Default for TitleGraphics {
     fn default() -> Self {
-        let mut rt_blend = D3D12_RENDER_TARGET_BLEND_DESC::default();
-        rt_blend.SrcBlend = D3D12_BLEND_ONE;
-        rt_blend.DestBlend = D3D12_BLEND_ZERO;
-        rt_blend.BlendOp = D3D12_BLEND_OP_ADD;
-        rt_blend.SrcBlendAlpha = D3D12_BLEND_ONE;
-        rt_blend.DestBlendAlpha = D3D12_BLEND_ZERO;
-        rt_blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-        rt_blend.LogicOp = D3D12_LOGIC_OP_NOOP;
-        rt_blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let rt_blend = D3D12_RENDER_TARGET_BLEND_DESC {
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_ZERO,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            ..Default::default()
+        };
 
         let stencil_nop = D3D12_DEPTH_STENCILOP_DESC {
             StencilFailOp: D3D12_STENCIL_OP_KEEP,
@@ -61,22 +63,28 @@ impl Default for TitleGraphics {
             StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
         };
 
-        let mut depth = D3D12_DEPTH_STENCIL_DESC::default();
-        depth.DepthEnable = true.into();
-        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-        depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
-        depth.StencilReadMask = u8::MAX;
-        depth.StencilWriteMask = u8::MAX;
-        depth.FrontFace = stencil_nop;
-        depth.BackFace = stencil_nop;
+        let depth = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+            DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+            StencilReadMask: u8::MAX,
+            StencilWriteMask: u8::MAX,
+            FrontFace: stencil_nop,
+            BackFace: stencil_nop,
+            ..Default::default()
+        };
 
-        let mut rasterizer = D3D12_RASTERIZER_DESC::default();
-        rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
-        rasterizer.CullMode = D3D12_CULL_MODE_BACK;
-        rasterizer.DepthClipEnable = true.into();
+        let rasterizer = D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_BACK,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
 
-        let mut blend = D3D12_BLEND_DESC::default();
-        blend.RenderTarget = [rt_blend; 8];
+        let blend = D3D12_BLEND_DESC {
+            RenderTarget: [rt_blend; 8],
+            ..Default::default()
+        };
 
         let mut g = Self {
             blend,
@@ -311,17 +319,17 @@ impl TitleGraphics {
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
-        let mut ext = D3D12_DEPTH_STENCIL_DESC1::default();
-        ext.DepthBoundsTestEnable = self.depth_bounds.into();
-        ext.DepthEnable = self.depth.DepthEnable;
-        ext.DepthWriteMask = self.depth.DepthWriteMask;
-        ext.DepthFunc = self.depth.DepthFunc;
-        ext.StencilEnable = self.depth.StencilEnable;
-        ext.StencilReadMask = self.depth.StencilReadMask;
-        ext.StencilWriteMask = self.depth.StencilWriteMask;
-        ext.FrontFace = self.depth.FrontFace;
-        ext.BackFace = self.depth.BackFace;
-        ext
+        D3D12_DEPTH_STENCIL_DESC1 {
+            DepthBoundsTestEnable: self.depth_bounds.into(),
+            DepthEnable: self.depth.DepthEnable,
+            DepthWriteMask: self.depth.DepthWriteMask,
+            DepthFunc: self.depth.DepthFunc,
+            StencilEnable: self.depth.StencilEnable,
+            StencilReadMask: self.depth.StencilReadMask,
+            StencilWriteMask: self.depth.StencilWriteMask,
+            FrontFace: self.depth.FrontFace,
+            BackFace: self.depth.BackFace,
+        }
     }
 
     fn slots(&self) -> u32 {
@@ -875,10 +883,10 @@ fn dxil_slice(tr: Option<&Translated>) -> &[u8] {
 }
 
 fn make_bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
-    let mut bc = D3D12_SHADER_BYTECODE::default();
-    bc.pShaderBytecode = bytes.as_ptr().cast();
-    bc.BytecodeLength = bytes.len();
-    bc
+    D3D12_SHADER_BYTECODE {
+        pShaderBytecode: bytes.as_ptr().cast(),
+        BytecodeLength: bytes.len(),
+    }
 }
 
 struct PipelineBuilder<'a> {
@@ -1519,10 +1527,11 @@ fn compute_desc(
     root: &ID3D12RootSignature,
     cs: D3D12_SHADER_BYTECODE,
 ) -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
-    let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC::default();
-    desc.pRootSignature = non_owning_root(root);
-    desc.CS = cs;
-    desc
+    D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: non_owning_root(root),
+        CS: cs,
+        ..Default::default()
+    }
 }
 
 fn graphics_desc(
@@ -1537,26 +1546,27 @@ fn graphics_desc(
         CONSOLE_TOPO_RECTS | CONSOLE_TOPO_QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
         _ => g.topology,
     };
-    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
-    desc.pRootSignature = non_owning_root(root);
-    desc.VS = vs;
-    desc.PS = ps;
-    desc.GS = rect_gs.map_or_else(D3D12_SHADER_BYTECODE::default, |gs| make_bytecode(gs));
-    desc.BlendState = host_blend(&g.blend, &g.targets);
-    desc.SampleMask = mask;
-    desc.RasterizerState = g.rasterizer;
-    desc.DepthStencilState = g.depth;
-    desc.InputLayout = D3D12_INPUT_LAYOUT_DESC {
-        pInputElementDescs: g.inputs.as_ptr(),
-        NumElements: g.inputs.len() as u32,
-    };
-    desc.IBStripCutValue = g.strip_cut;
-    desc.PrimitiveTopologyType = topology;
-    desc.NumRenderTargets = g.targets.NumRenderTargets;
-    desc.RTVFormats = g.targets.RTFormats;
-    desc.DSVFormat = g.depth_format;
-    desc.SampleDesc = g.samples;
-    desc
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: non_owning_root(root),
+        VS: vs,
+        PS: ps,
+        GS: rect_gs.map_or_else(D3D12_SHADER_BYTECODE::default, |gs| make_bytecode(gs)),
+        BlendState: host_blend(&g.blend, &g.targets),
+        SampleMask: mask,
+        RasterizerState: g.rasterizer,
+        DepthStencilState: g.depth,
+        InputLayout: D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: g.inputs.as_ptr(),
+            NumElements: g.inputs.len() as u32,
+        },
+        IBStripCutValue: g.strip_cut,
+        PrimitiveTopologyType: topology,
+        NumRenderTargets: g.targets.NumRenderTargets,
+        RTVFormats: g.targets.RTFormats,
+        DSVFormat: g.depth_format,
+        SampleDesc: g.samples,
+        ..Default::default()
+    }
 }
 
 /// Concise text summary of depth/stencil/cull/blend state pinned by `creation_pins`.

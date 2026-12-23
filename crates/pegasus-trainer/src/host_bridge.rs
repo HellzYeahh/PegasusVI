@@ -154,11 +154,11 @@ fn init_logging() {
 pub fn log_line(msg: &str) {
     init_logging();
     eprintln!("[pegasus_trainer] {msg}");
-    if let Ok(mut guard) = LOG_FILE.lock() {
-        if let Some(file) = guard.as_mut() {
-            let _ = writeln!(file, "{msg}");
-            let _ = file.flush();
-        }
+    if let Ok(mut guard) = LOG_FILE.lock()
+        && let Some(file) = guard.as_mut()
+    {
+        let _ = writeln!(file, "{msg}");
+        let _ = file.flush();
     }
 }
 

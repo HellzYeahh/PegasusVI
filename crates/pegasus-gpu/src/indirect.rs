@@ -358,11 +358,13 @@ fn build(device: &ID3D12Device, hlsl: &str) -> windows::core::Result<ClampPso> {
     // SAFETY: `code_blob` stays alive through `CreateComputePipelineState`; non-owning root sig ref.
     let state = unsafe {
         let bytes = blob_bytes(&code_blob);
-        let mut pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC::default();
-        pso_desc.pRootSignature = std::mem::transmute_copy(&signature);
-        pso_desc.CS = D3D12_SHADER_BYTECODE {
-            pShaderBytecode: bytes.as_ptr().cast(),
-            BytecodeLength: bytes.len(),
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&signature),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            ..Default::default()
         };
         device.CreateComputePipelineState(&pso_desc)?
     };
@@ -406,7 +408,7 @@ fn validate_layout(
 ) -> Option<u64> {
     let (kind, stride, record_count) = layout;
     let min_bytes = min_record_bytes(kind)?;
-    if stride < min_bytes || stride % 4 != 0 || src_offset % 4 != 0 {
+    if stride < min_bytes || stride % 4 != 0 || !src_offset.is_multiple_of(4) {
         return None;
     }
     if count_offset.is_some_and(|off| off % 4 != 0) {
@@ -641,7 +643,7 @@ fn record_clamp(
             dst_buf.GetGPUVirtualAddress() + dst_off,
         )
     };
-    if src_base % 4 != 0 || dst_va % 4 != 0 || budget_va % 4 != 0 {
+    if src_base % 4 != 0 || dst_va % 4 != 0 || !budget_va.is_multiple_of(4) {
         return false;
     }
     let Some((src_va, src_word_off)) = rebase_window(src_base, src_off, span_bytes) else {

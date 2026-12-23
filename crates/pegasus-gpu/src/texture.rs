@@ -679,10 +679,14 @@ mod unit_tests {
             let pitch = row + 256;
             let stride = pitch * mip.height;
 
-            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            fp.Offset = 512;
-            fp.Footprint.RowPitch = pitch;
-            fp.Footprint.Depth = d;
+            let fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 512,
+                Footprint: windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT {
+                    RowPitch: pitch,
+                    Depth: d,
+                    ..Default::default()
+                },
+            };
             let part = TexturePart {
                 mip: 0,
                 slice,

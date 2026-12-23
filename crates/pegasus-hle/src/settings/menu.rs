@@ -330,7 +330,7 @@ fn pick_to_dropdown_idx(choice: ChoicePick) -> usize {
     }
 }
 
-// Transparency scales have an explicit zero instead of a second "Default (0%)".
+// Transparency scales use explicit percentages (default 50%) instead of a duplicate "Default (50%)" entry.
 fn first_choice(spec: &Setting) -> usize {
     usize::from(!matches!(
         spec.target,
@@ -782,7 +782,7 @@ fn apply_control_choice(s: &mut SettingsRuntime, row: ControlsEntry, idx: usize)
             let mode = AutoCenterMode::ALL
                 .get(idx)
                 .copied()
-                .unwrap_or_else(|| AutoCenterMode::On);
+                .unwrap_or(AutoCenterMode::On);
             mouse::set_vehicle_auto_center_mode(mode)
         }
         _ => return,
@@ -1543,9 +1543,9 @@ fn reset_active_tab(s: &mut SettingsRuntime) {
         if s.slots[opt_idx].env_override.is_some()
             || s.slots[opt_idx].saved.is_some()
             || (s.slots[opt_idx].spec.target == Target::MenuTransparency
-                && overlay::menu_transparency() != 0)
+                && overlay::menu_transparency() != overlay::DEFAULT_TRANSPARENCY)
             || (s.slots[opt_idx].spec.target == Target::HudTransparency
-                && overlay::hud_transparency() != 0)
+                && overlay::hud_transparency() != overlay::DEFAULT_TRANSPARENCY)
             || (s.slots[opt_idx].spec.target == Target::PerfOverlay
                 && pegasus_gpu::overlay::perf::is_shown())
             || (s.slots[opt_idx].spec.target == Target::OverlayStyle
@@ -1692,7 +1692,7 @@ fn commit_setting_change(rt: &mut SettingsRuntime, slot_idx: usize, new_pick: Ch
             Target::MenuTransparency | Target::HudTransparency
         ) =>
         {
-            "0"
+            "50"
         }
         None => "default",
     };
@@ -1806,8 +1806,22 @@ fn live_display_text(opt: &SettingSlot, menu: &MenuState) -> String {
         return opt.display_number(v);
     }
     match opt.spec.target {
-        Target::MenuTransparency => format!("{}%", overlay::menu_transparency()),
-        Target::HudTransparency => format!("{}%", overlay::hud_transparency()),
+        Target::MenuTransparency => {
+            let live = overlay::menu_transparency();
+            if opt.saved.is_none() && live == overlay::DEFAULT_TRANSPARENCY {
+                opt.display_text(None)
+            } else {
+                format!("{live}%")
+            }
+        }
+        Target::HudTransparency => {
+            let live = overlay::hud_transparency();
+            if opt.saved.is_none() && live == overlay::DEFAULT_TRANSPARENCY {
+                opt.display_text(None)
+            } else {
+                format!("{live}%")
+            }
+        }
         Target::PerfOverlay => {
             let live = pegasus_gpu::overlay::perf::is_shown();
             super::display_choice(Target::PerfOverlay, if live { "on" } else { "off" })
@@ -2942,7 +2956,7 @@ mod unit_tests {
         commit_setting_change(&mut s, fg_mult_idx, Some(2)); // 4x (3 generated) while Off
         super::super::sync_frame_generation(&s.slots);
         commit_setting_change(&mut s, fg_en_idx, Some(1)); // On -> 4x active
-        pegasus_gpu::dlssfg::ask(0);
+        commit_setting_change(&mut s, fg_en_idx, None); // Reset global FG state for sibling tests
         let _ = std::fs::remove_file(&s.path);
     }
 
@@ -3075,7 +3089,7 @@ mod unit_tests {
         MENU_VISIBLE_FLAG.store(true, Ordering::Release);
         *lock_runtime() = Some(s);
         on_mouse_up();
-        assert!(input_with_keys(0, true, &[b'B']));
+        assert!(input_with_keys(0, true, b"B"));
         assert_eq!(mouse::format_binding("walk"), "B");
         assert_eq!(mouse::profile(), Profile::Custom);
         // Release swallowed key.
@@ -3131,7 +3145,7 @@ mod unit_tests {
         let mut s = test_state();
         let initial = overlay::menu_transparency();
         let saved = file::generate_default_ini();
-        assert!(saved.contains("menu_transparency = 0\n"));
+        assert!(saved.contains("menu_transparency = 50\n"));
         s.doc = file::IniDoc::from_str("[overlay]\n; keep\n");
         let idx = s
             .slots
@@ -3139,13 +3153,18 @@ mod unit_tests {
             .position(|o| o.spec.target == Target::MenuTransparency)
             .unwrap();
         let spec = s.slots[idx].spec;
-        assert_eq!(spec.target.layer_default(), Some("0"));
+        assert_eq!(spec.target.layer_default(), Some("50"));
         assert_eq!(spec.when, When::Now);
         for invalid in ["7", "10%", "80", "-10", "50.0"] {
             assert!(parse_setting_value(spec, invalid).is_none());
         }
         apply_layer_target(spec.target, None);
-        assert_eq!(overlay::menu_transparency(), 0);
+        assert_eq!(overlay::menu_transparency(), 50);
+        assert_eq!(
+            live_display_text(&s.slots[idx], &s.menu),
+            s.slots[idx].display_text(None)
+        );
+        assert!(live_display_text(&s.slots[idx], &s.menu).contains("50%"));
         handle_menu_actions(&mut s, NEXT_PAGE);
         let pos = on_tab(&s, 1).iter().position(|&i| i == idx).unwrap();
         s.menu.cursor[1] = pos;
@@ -3155,7 +3174,7 @@ mod unit_tests {
             popup.items,
             ["0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%"]
         );
-        assert_eq!(popup.selected_index, 0);
+        assert_eq!(popup.selected_index, 5);
         handle_menu_actions(&mut s, UP);
         let layout = compute_layout(&build_view(&s));
         let &(item, cell) = layout.dropdown_items.last().unwrap();
@@ -3186,11 +3205,11 @@ mod unit_tests {
         assert!(s.doc.to_ini_string().contains("menu_transparency = 70"));
         s.path = path;
         reset_active_tab(&mut s);
-        assert_eq!(overlay::menu_transparency(), 0);
+        assert_eq!(overlay::menu_transparency(), 50);
         assert!(
             std::fs::read_to_string(&s.path)
                 .unwrap()
-                .contains("menu_transparency = 0\n")
+                .contains("menu_transparency = 50\n")
         );
         overlay::set_menu_transparency(initial);
         std::fs::remove_file(&s.path).unwrap();
@@ -3207,7 +3226,7 @@ mod unit_tests {
         let initial_menu = overlay::menu_transparency();
         let initial_hud = overlay::hud_transparency();
         let saved = file::generate_default_ini();
-        assert!(saved.contains("hud_transparency = 0\n"));
+        assert!(saved.contains("hud_transparency = 50\n"));
         s.doc = file::IniDoc::from_str("[overlay]\n; keep-hud\n");
 
         let menu_idx = s
@@ -3231,7 +3250,7 @@ mod unit_tests {
 
         let spec = s.slots[hud_idx].spec;
         assert_eq!(spec.key, "hud_transparency");
-        assert_eq!(spec.target.layer_default(), Some("0"));
+        assert_eq!(spec.target.layer_default(), Some("50"));
         assert_eq!(spec.when, When::Now);
         for invalid in ["7", "10%", "80", "-10", "50.0"] {
             assert!(parse_setting_value(spec, invalid).is_none());
@@ -3240,8 +3259,13 @@ mod unit_tests {
         // Seed menu transparency to verify strict independence in both directions.
         overlay::set_menu_transparency(60);
         apply_layer_target(spec.target, None);
-        assert_eq!(overlay::hud_transparency(), 0);
+        assert_eq!(overlay::hud_transparency(), 50);
         assert_eq!(overlay::menu_transparency(), 60);
+        assert_eq!(
+            live_display_text(&s.slots[hud_idx], &s.menu),
+            s.slots[hud_idx].display_text(None)
+        );
+        assert!(live_display_text(&s.slots[hud_idx], &s.menu).contains("50%"));
 
         handle_menu_actions(&mut s, NEXT_PAGE);
         s.menu.cursor[1] = hud_pos;
@@ -3251,7 +3275,7 @@ mod unit_tests {
             popup.items,
             ["0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%"]
         );
-        assert_eq!(popup.selected_index, 0);
+        assert_eq!(popup.selected_index, 5);
         handle_menu_actions(&mut s, UP);
         let layout = compute_layout(&build_view(&s));
         let &(item, cell) = layout.dropdown_items.last().unwrap();
@@ -3288,14 +3312,14 @@ mod unit_tests {
         assert!(s.doc.to_ini_string().contains("hud_transparency = 70"));
         s.path = path;
 
-        // Resetting Overlay tab resets both transparency sliders cleanly to 0.
+        // Resetting Overlay tab resets both transparency sliders cleanly to 50%.
         reset_active_tab(&mut s);
-        assert_eq!(overlay::hud_transparency(), 0);
-        assert_eq!(overlay::menu_transparency(), 0);
+        assert_eq!(overlay::hud_transparency(), 50);
+        assert_eq!(overlay::menu_transparency(), 50);
         assert!(
             std::fs::read_to_string(&s.path)
                 .unwrap()
-                .contains("hud_transparency = 0\n")
+                .contains("hud_transparency = 50\n")
         );
 
         overlay::set_menu_transparency(initial_menu);
@@ -3495,7 +3519,6 @@ mod unit_tests {
     fn every_rows_footer_texts_fit_in_every_locale_at_every_scale() {
         use super::super::TEST_STATE_SERIAL;
         let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        pegasus_gpu::dlssfg::ask(0);
         let mut s = test_state();
         let mut lost = Vec::new();
         let mut rows_seen = 0;
@@ -4001,7 +4024,7 @@ mod unit_tests {
             &mut active_guard,
             0,
             0x4,
-            &[b'W'],
+            b"W",
             base_t + Duration::from_millis(80),
         );
         assert_eq!(release_step, (false, false));

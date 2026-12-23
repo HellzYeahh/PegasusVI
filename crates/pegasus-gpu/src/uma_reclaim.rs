@@ -150,7 +150,7 @@ enum DiscardOutcome {
 /// virtual pages committed (`DiscardVirtualMemory`, with `MEM_RESET` fallback for Wine/Proton).
 fn discard_os_run(from: usize, to: usize) -> DiscardOutcome {
     use windows_sys::Win32::System::Memory as memory;
-    debug_assert!(from < to && from % OS_PAGE == 0 && to % OS_PAGE == 0);
+    debug_assert!(from < to && from.is_multiple_of(OS_PAGE) && to.is_multiple_of(OS_PAGE));
     let bytes = to - from;
     // SAFETY: Caller has verified `[from, to)` are committed, read-only post-upload asset pages
     // that remain committed after discard and are not read again on CPU until reallocated/rewritten.

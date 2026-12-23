@@ -1484,7 +1484,7 @@ mod lane_bdd {
 
             let mut in_edges = vec![Vec::new(); block_count];
             for (pred_idx, block) in prog.blocks.iter().enumerate() {
-                for (edge_k, succ_idx) in block.exit.successors().into_iter().enumerate() {
+                for (edge_k, succ_idx) in block.exit.successors().enumerate() {
                     in_edges[succ_idx].push((pred_idx, edge_k == 0));
                 }
             }

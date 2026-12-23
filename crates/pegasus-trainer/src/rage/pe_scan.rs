@@ -104,7 +104,7 @@ impl TitleImageInfo {
             return None;
         }
         let lfanew = read_u32(base + 0x3C)? as usize;
-        if lfanew < 0x40 || lfanew > 0x1000 || !is_readable(base + lfanew, 0x120) {
+        if !(0x40..=0x1000).contains(&lfanew) || !is_readable(base + lfanew, 0x120) {
             return None;
         }
         let pe_sig = read_u32(base + lfanew)?;
@@ -244,12 +244,11 @@ pub fn locate_title_base_fallback() -> Option<usize> {
         if base == 0 {
             continue;
         }
-        if matches_scarlett_pdb(base) {
-            if let Some(info) = TitleImageInfo::parse(base) {
-                if best.is_none_or(|(_, sz)| info.size_of_image > sz) {
-                    best = Some((base, info.size_of_image));
-                }
-            }
+        if matches_scarlett_pdb(base)
+            && let Some(info) = TitleImageInfo::parse(base)
+            && best.is_none_or(|(_, sz)| info.size_of_image > sz)
+        {
+            best = Some((base, info.size_of_image));
         }
     }
     best.map(|(b, _)| b)

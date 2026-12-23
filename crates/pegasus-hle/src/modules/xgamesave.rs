@@ -175,11 +175,7 @@ fn is_valid_container_name(name: &str) -> bool {
     valid_prefix && valid_leaf
 }
 
-fn serialize_manifest<'a>(
-    container_name: &str,
-    display_name: &str,
-    blob_names: &[&'a str],
-) -> Vec<u8> {
+fn serialize_manifest(container_name: &str, display_name: &str, blob_names: &[&str]) -> Vec<u8> {
     let payload_len = 8
         + container_name.len()
         + display_name.len()
@@ -532,12 +528,11 @@ fn scan_containers(root: &Path) -> Vec<CommittedRevision> {
             }
             continue;
         }
-        if let Some(decoded_name) = decode_legacy_component(&folder) {
-            if let Some(migrated_dir) = migrate_legacy_dir(root, &decoded_name, &path) {
-                if let Ok(Some(rev)) = probe_named_slot(&migrated_dir, &decoded_name) {
-                    found.push(rev);
-                }
-            }
+        if let Some(decoded_name) = decode_legacy_component(&folder)
+            && let Some(migrated_dir) = migrate_legacy_dir(root, &decoded_name, &path)
+            && let Ok(Some(rev)) = probe_named_slot(&migrated_dir, &decoded_name)
+        {
+            found.push(rev);
         }
     }
     found

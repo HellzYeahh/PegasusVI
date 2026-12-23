@@ -31,7 +31,7 @@
 //!   slots — never writing to `shader_cache`, `pipeline::blobs`, or `warm-manifest`
 //!   (`shader-abi` stays 100% bit-identical, `created_without_blob == 0`).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pegasus_framegraph::hooks::{
@@ -682,18 +682,94 @@ pub(crate) fn before_compute_dispatch(
 }
 
 // ---------------------------------------------------------------------------
-// On-demand, zero-cache-churn variant pipeline builders & OnceLock caches
+// On-demand, zero-cache-churn async variant pipeline builders & OnceLock caches
 // ---------------------------------------------------------------------------
 
-static WATER_TWIN_PSO: OnceLock<HostPipeline> = OnceLock::new();
-static WATER_TWIN_INIT: Mutex<()> = Mutex::new(());
+const VARIANT_IDLE: u8 = 0;
+const VARIANT_BUILDING: u8 = 1;
+const VARIANT_READY: u8 = 2;
+const VARIANT_FAILED: u8 = 3;
+
+/// Background-compiled PSO slot so toggling `fg_rt_water` or `fg_rt_lights` live never stalls
+/// the main render thread while DXIL translation + `CreateComputePipelineState` runs.
+struct AsyncVariantSlot {
+    state: AtomicU8,
+    pso: OnceLock<HostPipeline>,
+}
+
+impl AsyncVariantSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(VARIANT_IDLE),
+            pso: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn get_ready(&self) -> Option<&HostPipeline> {
+        (self.state.load(Ordering::Acquire) == VARIANT_READY)
+            .then(|| self.pso.get())
+            .flatten()
+    }
+
+    /// Spawns a one-shot background builder thread (`8 MiB` stack for shader translation)
+    /// when `self` is idle; returns `None` (`Keep`) immediately with zero render-thread stall.
+    /// `build` returns `Ok(Some(pso))` on success, `Ok(None)` when the build permanently failed,
+    /// or `Err(())` to return to `VARIANT_IDLE` (retryable when a twin shader appears later).
+    fn get_or_spawn(
+        &'static self,
+        thread_name: &'static str,
+        build: impl FnOnce() -> Result<Option<HostPipeline>, ()> + Send + 'static,
+    ) -> Option<&'static HostPipeline> {
+        let state = self.state.load(Ordering::Acquire);
+        if state == VARIANT_READY {
+            return self.pso.get();
+        }
+        if state != VARIANT_IDLE {
+            return None;
+        }
+        if self
+            .state
+            .compare_exchange(
+                VARIANT_IDLE,
+                VARIANT_BUILDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let spawned = std::thread::Builder::new()
+            .name(thread_name.to_owned())
+            .stack_size(8 << 20)
+            .spawn(move || match build() {
+                Ok(Some(built)) => {
+                    let _ = self.pso.set(built);
+                    self.state.store(VARIANT_READY, Ordering::Release);
+                }
+                Ok(None) => {
+                    self.state.store(VARIANT_FAILED, Ordering::Release);
+                }
+                Err(()) => {
+                    self.state.store(VARIANT_IDLE, Ordering::Release);
+                }
+            });
+        if spawned.is_err() {
+            self.state.store(VARIANT_FAILED, Ordering::Release);
+        }
+        None
+    }
+}
+
+static WATER_TWIN_SLOT: AsyncVariantSlot = AsyncVariantSlot::new();
 static WATER_TWIN_DISK_PROBED: AtomicBool = AtomicBool::new(false);
 static WATER_TWIN_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 
-static WATER_BUDGET_PSO: OnceLock<Option<HostPipeline>> = OnceLock::new();
-static LIGHTS_LOCAL_PSO: OnceLock<Option<HostPipeline>> = OnceLock::new();
-static LIGHTS_DIR_COUNTS_PSO: OnceLock<Option<HostPipeline>> = OnceLock::new();
-static LIGHTS_DIR_WRITE_PSO: OnceLock<Option<HostPipeline>> = OnceLock::new();
+static WATER_BUDGET_SLOT: AsyncVariantSlot = AsyncVariantSlot::new();
+static LIGHTS_LOCAL_SLOT: AsyncVariantSlot = AsyncVariantSlot::new();
+static LIGHTS_DIR_COUNTS_SLOT: AsyncVariantSlot = AsyncVariantSlot::new();
+static LIGHTS_DIR_WRITE_SLOT: AsyncVariantSlot = AsyncVariantSlot::new();
 
 fn resolve_variant_pipeline(
     variant_id: u32,
@@ -702,112 +778,113 @@ fn resolve_variant_pipeline(
 ) -> Option<&'static HostPipeline> {
     match variant_id {
         VARIANT_WATER_TWIN => resolve_water_twin_pso(),
-        VARIANT_WATER_BUDGET => WATER_BUDGET_PSO
-            .get_or_init(|| {
-                build_gfx10_patched_compute(
-                    stock_host,
-                    HASH_REFLECTION_RAY_BUDGET,
-                    WATER_BUDGET_CODE_LEN,
-                    WATER_BUDGET_CODE_FNV,
-                    &WATER_BUDGET_EDITS,
-                    "[compute 03e3e26783a5799b (fg:rt-water-budget)]",
-                )
-            })
-            .as_ref(),
-        VARIANT_LIGHTS_LOCAL => LIGHTS_LOCAL_PSO
-            .get_or_init(|| {
-                build_gfx10_patched_compute(
-                    stock_host,
-                    HASH_LOCAL_SHADOW_TILE_CLASSIFY,
-                    LIGHTS_LOCAL_CODE_LEN,
-                    LIGHTS_LOCAL_CODE_FNV,
-                    &LIGHTS_LOCAL_EDITS,
-                    "[compute 2620618869072a85 (fg:rt-lights-local)]",
-                )
-            })
-            .as_ref(),
-        VARIANT_LIGHTS_DIR_COUNTS => LIGHTS_DIR_COUNTS_PSO
-            .get_or_init(|| {
-                build_full_rt_replace_compute(
-                    stock_host,
-                    shader_hash,
-                    "[compute 67353810417f6c19 (fg:rt-lights-dir-counts)]",
-                )
-            })
-            .as_ref(),
-        VARIANT_LIGHTS_DIR_WRITE => LIGHTS_DIR_WRITE_PSO
-            .get_or_init(|| {
-                build_full_rt_replace_compute(
-                    stock_host,
-                    shader_hash,
-                    "[compute 4e9b58cc637d9272 (fg:rt-lights-dir-write)]",
-                )
-            })
-            .as_ref(),
+        VARIANT_WATER_BUDGET => spawn_gfx10_patched_compute(
+            &WATER_BUDGET_SLOT,
+            "pegasus-rt-water-budget",
+            stock_host,
+            HASH_REFLECTION_RAY_BUDGET,
+            WATER_BUDGET_CODE_LEN,
+            WATER_BUDGET_CODE_FNV,
+            &WATER_BUDGET_EDITS,
+            "[compute 03e3e26783a5799b (fg:rt-water-budget)]",
+        ),
+        VARIANT_LIGHTS_LOCAL => spawn_gfx10_patched_compute(
+            &LIGHTS_LOCAL_SLOT,
+            "pegasus-rt-lights-local",
+            stock_host,
+            HASH_LOCAL_SHADOW_TILE_CLASSIFY,
+            LIGHTS_LOCAL_CODE_LEN,
+            LIGHTS_LOCAL_CODE_FNV,
+            &LIGHTS_LOCAL_EDITS,
+            "[compute 2620618869072a85 (fg:rt-lights-local)]",
+        ),
+        VARIANT_LIGHTS_DIR_COUNTS => spawn_full_rt_replace_compute(
+            &LIGHTS_DIR_COUNTS_SLOT,
+            "pegasus-rt-dir-counts",
+            stock_host,
+            shader_hash,
+            "[compute 67353810417f6c19 (fg:rt-lights-dir-counts)]",
+        ),
+        VARIANT_LIGHTS_DIR_WRITE => spawn_full_rt_replace_compute(
+            &LIGHTS_DIR_WRITE_SLOT,
+            "pegasus-rt-dir-write",
+            stock_host,
+            shader_hash,
+            "[compute 4e9b58cc637d9272 (fg:rt-lights-dir-write)]",
+        ),
         _ => None,
     }
 }
 
 fn resolve_water_twin_pso() -> Option<&'static HostPipeline> {
-    if let Some(ready) = WATER_TWIN_PSO.get() {
+    if let Some(ready) = WATER_TWIN_SLOT.get_ready() {
         return Some(ready);
     }
-    let _guard = WATER_TWIN_INIT.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(ready) = WATER_TWIN_PSO.get() {
-        return Some(ready);
-    }
-    let search_disk = !WATER_TWIN_DISK_PROBED.swap(true, Ordering::AcqRel);
-    let Some(raw_container) = lookup_console_container(HASH_WATER_PREPASS_PURE_RT, search_disk)
-    else {
-        if !WATER_TWIN_MISSING_LOGGED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                src = HASH_WATER_PREPASS_SSR,
-                twin = HASH_WATER_PREPASS_PURE_RT,
-                "framegraph rt-water: pure-RT twin 049459e0c78e0d50 not yet available; failing closed to stock SSR water pass"
-            );
-        }
+    if WATER_TWIN_SLOT.state.load(Ordering::Acquire) != VARIANT_IDLE {
         return None;
-    };
-
-    crate::descriptor::host::probe_view_limit();
-    let parsed = match Container::parse(&raw_container) {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(reason = %err, "framegraph rt-water: twin container parse failed");
-            return None;
-        }
-    };
-    let progs = match parsed.part(FourCC::DXIL) {
-        Some(sec) => match pegasus_shader::native_programs(sec.data) {
-            Ok(p) => p,
-            Err(err) => {
-                tracing::warn!(reason = %err, "framegraph rt-water: twin native_programs failed");
-                return None;
+    }
+    // Fast-path before spawning: if disk was already probed once and the twin is still not in
+    // the in-memory container cache, avoid spawning a thread every dispatch.
+    if WATER_TWIN_DISK_PROBED.load(Ordering::Acquire)
+        && lookup_console_container(HASH_WATER_PREPASS_PURE_RT, false).is_none()
+    {
+        return None;
+    }
+    WATER_TWIN_SLOT.get_or_spawn("pegasus-rt-water-twin", || {
+        let search_disk = !WATER_TWIN_DISK_PROBED.swap(true, Ordering::AcqRel);
+        let Some(raw_container) = lookup_console_container(HASH_WATER_PREPASS_PURE_RT, search_disk)
+        else {
+            if !WATER_TWIN_MISSING_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    src = HASH_WATER_PREPASS_SSR,
+                    twin = HASH_WATER_PREPASS_PURE_RT,
+                    "framegraph rt-water: pure-RT twin 049459e0c78e0d50 not yet available; failing closed to stock SSR water pass"
+                );
             }
-        },
-        None => Vec::new(),
-    };
-    // Pure in-memory translation (never writes to `shader_cache` on disk).
-    let host_shader = match pegasus_shader::emit::translate_baseline(&raw_container) {
-        Ok(sh) => sh,
-        Err(err) => {
-            tracing::warn!(reason = %err, "framegraph rt-water: twin translate_baseline failed");
-            return None;
-        }
-    };
-    let translated = assemble_translated(host_shader, progs);
-    let synth = crate::pipeline::synthetic_compute_shader(HASH_WATER_PREPASS_PURE_RT, translated);
-    let built = HostPipeline::build_ephemeral_compute(
-        synth,
-        "[compute 049459e0c78e0d50 (fg:rt-water-twin)]",
-    )?;
-    tracing::info!(
-        src = HASH_WATER_PREPASS_SSR,
-        twin = HASH_WATER_PREPASS_PURE_RT,
-        "framegraph rt-water: compiled in-memory pure-RT water pre-pass twin PSO"
-    );
-    let _ = WATER_TWIN_PSO.set(built);
-    WATER_TWIN_PSO.get()
+            return Err(());
+        };
+
+        crate::descriptor::host::probe_view_limit();
+        let parsed = match Container::parse(&raw_container) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(reason = %err, "framegraph rt-water: twin container parse failed");
+                return Ok(None);
+            }
+        };
+        let progs = match parsed.part(FourCC::DXIL) {
+            Some(sec) => match pegasus_shader::native_programs(sec.data) {
+                Ok(p) => p,
+                Err(err) => {
+                    tracing::warn!(reason = %err, "framegraph rt-water: twin native_programs failed");
+                    return Ok(None);
+                }
+            },
+            None => Vec::new(),
+        };
+        // Pure in-memory translation (never writes to `shader_cache` on disk).
+        let host_shader = match pegasus_shader::emit::translate_baseline(&raw_container) {
+            Ok(sh) => sh,
+            Err(err) => {
+                tracing::warn!(reason = %err, "framegraph rt-water: twin translate_baseline failed");
+                return Ok(None);
+            }
+        };
+        let translated = assemble_translated(host_shader, progs);
+        let synth = crate::pipeline::synthetic_compute_shader(HASH_WATER_PREPASS_PURE_RT, translated);
+        let Some(built) = HostPipeline::build_ephemeral_compute(
+            synth,
+            "[compute 049459e0c78e0d50 (fg:rt-water-twin)]",
+        ) else {
+            return Ok(None);
+        };
+        tracing::info!(
+            src = HASH_WATER_PREPASS_SSR,
+            twin = HASH_WATER_PREPASS_PURE_RT,
+            "framegraph rt-water: compiled in-memory pure-RT water pre-pass twin PSO"
+        );
+        Ok(Some(built))
+    })
 }
 
 /// Pure GFX10 byte patcher verifying exact `(byte_len, fnv1a_64)` before writing
@@ -883,14 +960,23 @@ fn translate_patched_compute_container(
     Ok(assemble_translated(host_shader, progs))
 }
 
-fn build_gfx10_patched_compute(
+#[allow(clippy::too_many_arguments)]
+fn spawn_gfx10_patched_compute(
+    slot: &'static AsyncVariantSlot,
+    thread_name: &'static str,
     stock_host: &HostPipeline,
-    canonical_hash: &str,
+    canonical_hash: &'static str,
     expected_len: usize,
     expected_fnv: u64,
-    edits: &[(usize, u32)],
-    label: &str,
-) -> Option<HostPipeline> {
+    edits: &'static [(usize, u32)],
+    label: &'static str,
+) -> Option<&'static HostPipeline> {
+    if let Some(ready) = slot.get_ready() {
+        return Some(ready);
+    }
+    if slot.state.load(Ordering::Acquire) != VARIANT_IDLE {
+        return None;
+    }
     let stage = stock_host.stages.first()?;
     let raw_container = stage.shader.console_code();
     if raw_container.is_empty() {
@@ -898,11 +984,17 @@ fn build_gfx10_patched_compute(
             hash = canonical_hash,
             "framegraph sec45: stock compute shader has no raw console container; failing closed"
         );
+        slot.state.store(VARIANT_FAILED, Ordering::Release);
         return None;
     }
-    let translated =
-        match translate_patched_compute_container(raw_container, expected_len, expected_fnv, edits)
-        {
+    let raw_owned = raw_container.to_vec();
+    slot.get_or_spawn(thread_name, move || {
+        let translated = match translate_patched_compute_container(
+            &raw_owned,
+            expected_len,
+            expected_fnv,
+            edits,
+        ) {
             Ok(tr) => tr,
             Err(reason) => {
                 tracing::warn!(
@@ -910,47 +1002,71 @@ fn build_gfx10_patched_compute(
                     reason = %reason,
                     "framegraph sec45: GFX10 variant translation failed; failing closed to stock"
                 );
-                return None;
+                return Ok(None);
             }
         };
-    let synth = crate::pipeline::synthetic_compute_shader(canonical_hash, translated);
-    let built = HostPipeline::build_ephemeral_compute(synth, label)?;
-    tracing::info!(
-        hash = canonical_hash,
-        label,
-        "framegraph sec45: compiled in-memory GFX10-patched compute variant PSO"
-    );
-    Some(built)
+        let synth = crate::pipeline::synthetic_compute_shader(canonical_hash, translated);
+        let Some(built) = HostPipeline::build_ephemeral_compute(synth, label) else {
+            return Ok(None);
+        };
+        tracing::info!(
+            hash = canonical_hash,
+            label,
+            "framegraph sec45: compiled in-memory GFX10-patched compute variant PSO"
+        );
+        Ok(Some(built))
+    })
 }
 
-fn build_full_rt_replace_compute(
+fn spawn_full_rt_replace_compute(
+    slot: &'static AsyncVariantSlot,
+    thread_name: &'static str,
     stock_host: &HostPipeline,
     shader_hash: &str,
-    label: &str,
-) -> Option<HostPipeline> {
+    label: &'static str,
+) -> Option<&'static HostPipeline> {
+    if let Some(ready) = slot.get_ready() {
+        return Some(ready);
+    }
+    if slot.state.load(Ordering::Acquire) != VARIANT_IDLE {
+        return None;
+    }
     let stage = stock_host.stages.first()?;
     let base_tr = stage.translated();
     let mut alt_host = base_tr.host.clone();
-    let _path =
-        crate::shader_replace::apply_full_rt_variant(shader_hash, "compute", &mut alt_host)?;
-    let alt_tr = Translated {
-        host: alt_host,
-        used: base_tr.used.clone(),
-        writes: base_tr.writes,
-        writes_by_address: base_tr.writes_by_address,
-        writes_images: base_tr.writes_images,
-        group_size: base_tr.group_size,
-        from_override: true,
-        override_variant: "full-rt",
-    };
-    let synth = crate::pipeline::synthetic_compute_shader(shader_hash, alt_tr);
-    let built = HostPipeline::build_ephemeral_compute(synth, label)?;
-    tracing::info!(
-        hash = shader_hash,
-        label,
-        "framegraph sec45: compiled in-memory dual-heap full-rt replacement PSO"
-    );
-    Some(built)
+    let used = base_tr.used.clone();
+    let writes = base_tr.writes;
+    let writes_by_address = base_tr.writes_by_address;
+    let writes_images = base_tr.writes_images;
+    let group_size = base_tr.group_size;
+    let owned_hash = shader_hash.to_owned();
+    slot.get_or_spawn(thread_name, move || {
+        let Some(_path) =
+            crate::shader_replace::apply_full_rt_variant(&owned_hash, "compute", &mut alt_host)
+        else {
+            return Ok(None);
+        };
+        let alt_tr = Translated {
+            host: alt_host,
+            used,
+            writes,
+            writes_by_address,
+            writes_images,
+            group_size,
+            from_override: true,
+            override_variant: "full-rt",
+        };
+        let synth = crate::pipeline::synthetic_compute_shader(&owned_hash, alt_tr);
+        let Some(built) = HostPipeline::build_ephemeral_compute(synth, label) else {
+            return Ok(None);
+        };
+        tracing::info!(
+            hash = owned_hash,
+            label,
+            "framegraph sec45: compiled in-memory dual-heap full-rt replacement PSO"
+        );
+        Ok(Some(built))
+    })
 }
 
 #[cfg(test)]
@@ -1159,5 +1275,71 @@ mod tests {
         let snap = telemetry_snapshot();
         assert_eq!(snap.tlas_gpu_va, 0xDEAD_BEEF_1000);
         assert!(snap.scene_handles_captured >= 1);
+    }
+
+    #[test]
+    fn async_variant_slot_never_blocks_and_handles_retry_and_failure() {
+        static RETRY_SLOT: AsyncVariantSlot = AsyncVariantSlot::new();
+        static FAIL_SLOT: AsyncVariantSlot = AsyncVariantSlot::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        // First call spawns background builder and returns `None` immediately (0 ms stall).
+        assert!(
+            RETRY_SLOT
+                .get_or_spawn("test-rt-retry", move || {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+                    let _ = done_tx.send(());
+                    Err(())
+                })
+                .is_none()
+        );
+        assert_eq!(RETRY_SLOT.state.load(Ordering::Acquire), VARIANT_BUILDING);
+        // Second call while building is a lock-free `None` without respawning.
+        assert!(
+            RETRY_SLOT
+                .get_or_spawn("test-rt-retry-2", || panic!(
+                    "must not respawn while building"
+                ))
+                .is_none()
+        );
+        let _ = tx.send(());
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("builder finished");
+        for _ in 0..100 {
+            if RETRY_SLOT.state.load(Ordering::Acquire) == VARIANT_IDLE {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(RETRY_SLOT.state.load(Ordering::Acquire), VARIANT_IDLE);
+
+        // Permanent failure transitions cleanly to `VARIANT_FAILED` and never respawns.
+        let (f_tx, f_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        assert!(
+            FAIL_SLOT
+                .get_or_spawn("test-rt-fail", move || {
+                    let _ = f_tx.send(());
+                    Ok(None)
+                })
+                .is_none()
+        );
+        f_rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("fail builder finished");
+        for _ in 0..100 {
+            if FAIL_SLOT.state.load(Ordering::Acquire) == VARIANT_FAILED {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(FAIL_SLOT.state.load(Ordering::Acquire), VARIANT_FAILED);
+        assert!(
+            FAIL_SLOT
+                .get_or_spawn("test-rt-fail-2", || panic!(
+                    "must not respawn after failure"
+                ))
+                .is_none()
+        );
     }
 }

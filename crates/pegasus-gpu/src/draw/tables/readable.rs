@@ -195,9 +195,7 @@ fn buffer_side(
             ds::add(ds::FINDS + super::super::Seeker::TableBuffer as usize, 1);
         }
         looked_up = crate::descriptor::host::buffer_copy(view);
-        let Some((copy_of, address, len)) = looked_up.as_ref() else {
-            return None;
-        };
+        let (copy_of, address, len) = looked_up.as_ref()?;
         (&**copy_of, *address, *len)
     };
     let (copy_of, address, len) = copy;
@@ -417,6 +415,7 @@ impl CastTextures {
     }
 
     /// `texture` moves to unordered access.
+    #[allow(clippy::wrong_self_convention)]
     pub(in crate::draw) fn to_unordered(&mut self, texture: usize) {
         #[cfg(feature = "diagnostics")]
         {

@@ -10,9 +10,31 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use pegasus_shader::ResourceType;
 use windows::Win32::Graphics::Direct3D12::*;
+
+/// Runtime toggle for Pass 23C hot-path draw/bind/descriptor optimizations
+/// (`PEGASUS_BIND_OPT=1` default ON; `=0` or `off` reverts to the baseline bind path).
+#[inline]
+pub(crate) fn bind_opt_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_BIND_OPT");
+        let trimmed = raw
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::trim);
+        let enabled = !matches!(trimmed, Some(s) if s == "0" || s.eq_ignore_ascii_case("off"));
+        tracing::info!(
+            flag = "PEGASUS_BIND_OPT",
+            enabled,
+            "pegasus-gpu perf toggle"
+        );
+        enabled
+    })
+}
 
 use crate::descriptor::stage::ListLife;
 use crate::host::{ClearKeepingRoom, FastMap, FastSet, HostList};
@@ -161,7 +183,12 @@ pub(crate) struct State {
     /// avoiding repeated `list.pipelines` and `list.deferred` mutex locks on
     /// repeat pipeline binds within the same command list.
     kept_list_id: u64,
+    kept_pso_recent: [usize; 4],
+    kept_pso_cursor: u8,
     kept_pipelines: FastSet<usize>,
+    /// Distinct `Arc::as_ptr(&pipeline.name)` already recorded via `list.used_pipeline_arc`
+    /// on `kept_list_id`, avoiding repeat `list.pipelines` locks when variants share a name.
+    kept_pipeline_names: FastSet<usize>,
     /// Dynamic descriptor slots the list borrowed, as (title heap, first
     /// slot, count), given back once it has run or at its reset or release.
     dynamic: Vec<(usize, u32, u32)>,
@@ -315,9 +342,7 @@ impl BindScratch {
 impl Drop for State {
     fn drop(&mut self) {
         self.flush_counts();
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
     }
 }
 
@@ -375,7 +400,10 @@ impl State {
             inputs_held,
             counts: unsent_counts,
             kept_list_id,
+            kept_pso_recent,
+            kept_pso_cursor,
             kept_pipelines,
+            kept_pipeline_names,
             state_epoch,
             pending_indirect,
             last_indirect,
@@ -386,7 +414,10 @@ impl State {
             mega_collector,
         } = self;
         *kept_list_id = 0;
+        *kept_pso_recent = [0; 4];
+        *kept_pso_cursor = 0;
         kept_pipelines.clear();
+        kept_pipeline_names.clear();
         *state_epoch = state_epoch.wrapping_add(1);
         *pending_indirect = None;
         *last_indirect = None;
@@ -394,9 +425,7 @@ impl State {
         *last_fg_compute_bind = (0, 0);
         mega_collector.clear();
         unsent_counts.flush();
-        for &(title_heap, from, slots) in borrowed_slots.iter() {
-            crate::descriptor::release_dynamic(title_heap, from, slots);
-        }
+        crate::descriptor::release_dynamic_batch(borrowed_slots);
         *title_pso = 0;
         *title_heaps = [0; 2];
         graphics_roots.clear_keeping_room();
@@ -458,6 +487,7 @@ impl State {
         if next != self.heaps {
             self.heaps = next;
             self.asked_tables = [(0, [0; 2], 0); 2];
+            self.tables.note_all_tables_changed();
             self.bump_state_epoch();
         }
     }

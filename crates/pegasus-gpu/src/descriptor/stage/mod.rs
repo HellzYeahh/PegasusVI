@@ -77,7 +77,7 @@ mod report;
 mod sweep;
 
 pub(crate) use bind::{
-    FoundBy, ListEntry, TakenSlot, carry, find, forgot, of_nothing, quick, take,
+    FoundBy, ListEntry, TakenSlot, carry, carry_owned, find, forgot, of_nothing, quick, take,
 };
 pub(crate) use changes::{changed, changes_in, changes_told, move_count};
 // Only `crate::draw`'s diagnostics compare against the log from outside.

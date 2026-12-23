@@ -780,10 +780,10 @@ mod run_unit_tests {
 
     #[test]
     fn runtime_crash_log_resolves_to_sibling_logs_folder_from_data_dir() {
-        let rt_data = std::path::Path::new(r"D:\MockRoot\pegasus\data");
+        let rt_data = std::path::Path::new(r"C:\Games\pegasus-v3\data");
         assert_eq!(
             super::resolve_runtime_crash_log(rt_data),
-            std::path::PathBuf::from(r"D:\MockRoot\pegasus\logs\crashes.log")
+            std::path::PathBuf::from(r"C:\Games\pegasus-v3\logs\crashes.log")
         );
         let custom = std::path::Path::new(r"C:\CustomRoot\state");
         assert_eq!(

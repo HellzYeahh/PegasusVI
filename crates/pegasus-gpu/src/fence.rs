@@ -175,7 +175,7 @@ pub(crate) fn set(fence_ptr: This, reached: u64) {
 /// `ID3D12Fence::Signal` (CPU-side signal from title).
 pub(crate) extern "system" fn signal(this: This, reached: u64) -> HRESULT {
     set(this, reached);
-    queue::release_held(false, PassReleaser::Fence);
+    queue::release_held(PassReleaser::Fence);
     S_OK
 }
 

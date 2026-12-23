@@ -505,8 +505,8 @@ pub(crate) mod log_capture {
             lines: Arc::clone(&storage),
         };
         tracing::subscriber::with_default(sink, body);
-        let captured = std::mem::take(&mut *storage.lock().unwrap());
-        captured
+
+        std::mem::take(&mut *storage.lock().unwrap())
     }
 }
 

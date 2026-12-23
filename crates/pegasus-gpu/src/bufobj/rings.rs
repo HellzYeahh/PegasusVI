@@ -370,7 +370,7 @@ mod tests {
         );
         let addrs = [member.base, 0x7000_2000, 0x7000_3000];
         // The ring object: its counter at +0x20 is read when a use is said.
-        let ring = vec![0u64; 8];
+        let ring = [0u64; 8];
         let ring_at = ring.as_ptr() as usize;
         assert!(!panics(|| opened(
             0x5a5a_0001,

@@ -141,6 +141,7 @@ impl Farewell {
     }
 
     /// Says the farewell, as the last reference goes.
+    #[allow(clippy::boxed_local)]
     fn say(self: Box<Farewell>) {
         #[cfg(feature = "diagnostics")]
         if self.what == crate::shows::WHAT {

@@ -333,17 +333,17 @@ impl TileLookup {
             && tile_w % span_elems == 0
             && (0..tile_w / span_elems).all(|col| {
                 let origin = coord_off[0][col * span_elems];
-                (origin as usize) % span_bytes == 0
+                (origin as usize).is_multiple_of(span_bytes)
                     && (0..span_elems).all(|step| {
                         coord_off[0][col * span_elems + step] == origin + (step * elem_sz) as u32
                     })
             })
             && coord_off[1]
                 .iter()
-                .all(|&off| (off as usize) % span_bytes == 0)
+                .all(|&off| (off as usize).is_multiple_of(span_bytes))
             && coord_off[2]
                 .iter()
-                .all(|&off| (off as usize) % span_bytes == 0);
+                .all(|&off| (off as usize).is_multiple_of(span_bytes));
 
         if !uniform_spans {
             span_elems = 1;
@@ -363,14 +363,14 @@ impl TileLookup {
             {
                 return false;
             }
-            let cols_aligned =
-                (0..num_cols).all(|col| (coord_off[0][col * span_elems] as usize) % strip_sz == 0);
+            let cols_aligned = (0..num_cols)
+                .all(|col| (coord_off[0][col * span_elems] as usize).is_multiple_of(strip_sz));
             if !cols_aligned {
                 return false;
             }
             (0..tile_h).step_by(row_group).all(|row_base| {
                 let origin = coord_off[1][row_base];
-                (origin as usize) % strip_sz == 0
+                (origin as usize).is_multiple_of(strip_sz)
                     && (1..row_group)
                         .all(|dr| coord_off[1][row_base + dr] == origin + (dr * span_bytes) as u32)
             })
@@ -1298,41 +1298,51 @@ impl Layout {
                         slice_off + ((lookup.coord_off[1][origin_y + row_i] as usize) | z_mask);
                     let lin_row_off = z_linear_base + row_i * row_pitch;
                     match uniform_chunk {
-                        Some(8) if tile_row_off % 8 == 0 => transfer_span_list::<8, DETILE>(
-                            src,
-                            dst,
-                            prefix,
-                            tile_row_off,
-                            lin_row_off,
-                        ),
-                        Some(16) if tile_row_off % 16 == 0 => transfer_span_list::<16, DETILE>(
-                            src,
-                            dst,
-                            prefix,
-                            tile_row_off,
-                            lin_row_off,
-                        ),
-                        Some(32) if tile_row_off % 32 == 0 => transfer_span_list::<32, DETILE>(
-                            src,
-                            dst,
-                            prefix,
-                            tile_row_off,
-                            lin_row_off,
-                        ),
-                        Some(64) if tile_row_off % 64 == 0 => transfer_span_list::<64, DETILE>(
-                            src,
-                            dst,
-                            prefix,
-                            tile_row_off,
-                            lin_row_off,
-                        ),
-                        Some(128) if tile_row_off % 128 == 0 => transfer_span_list::<128, DETILE>(
-                            src,
-                            dst,
-                            prefix,
-                            tile_row_off,
-                            lin_row_off,
-                        ),
+                        Some(8) if tile_row_off.is_multiple_of(8) => {
+                            transfer_span_list::<8, DETILE>(
+                                src,
+                                dst,
+                                prefix,
+                                tile_row_off,
+                                lin_row_off,
+                            )
+                        }
+                        Some(16) if tile_row_off.is_multiple_of(16) => {
+                            transfer_span_list::<16, DETILE>(
+                                src,
+                                dst,
+                                prefix,
+                                tile_row_off,
+                                lin_row_off,
+                            )
+                        }
+                        Some(32) if tile_row_off.is_multiple_of(32) => {
+                            transfer_span_list::<32, DETILE>(
+                                src,
+                                dst,
+                                prefix,
+                                tile_row_off,
+                                lin_row_off,
+                            )
+                        }
+                        Some(64) if tile_row_off.is_multiple_of(64) => {
+                            transfer_span_list::<64, DETILE>(
+                                src,
+                                dst,
+                                prefix,
+                                tile_row_off,
+                                lin_row_off,
+                            )
+                        }
+                        Some(128) if tile_row_off.is_multiple_of(128) => {
+                            transfer_span_list::<128, DETILE>(
+                                src,
+                                dst,
+                                prefix,
+                                tile_row_off,
+                                lin_row_off,
+                            )
+                        }
                         _ => transfer_span_list::<0, DETILE>(
                             src,
                             dst,
@@ -1434,8 +1444,8 @@ fn transfer_macro_tile<const DETILE: bool>(
         let strips = &lkp.x_strip_idx[..whole_spans.min(lkp.x_strip_idx.len())];
         let strip_aligned = !strips.is_empty()
             && match lkp.strip_plan {
-                CacheStripPlan::Quad16 | CacheStripPlan::Pair32 => job.z_mask % 64 == 0,
-                CacheStripPlan::Pair16 => job.z_mask % 32 == 0,
+                CacheStripPlan::Quad16 | CacheStripPlan::Pair32 => job.z_mask.is_multiple_of(64),
+                CacheStripPlan::Pair16 => job.z_mask.is_multiple_of(32),
                 CacheStripPlan::PerRow => false,
             };
         if strip_aligned {

@@ -99,7 +99,9 @@ impl Drop for ScopeGuard {
             return;
         }
         let inner_stage = ACTIVE_STAGE.with(|cell| cell.borrow_mut().take());
+        #[allow(clippy::drop_non_drop)]
         drop(inner_stage);
+        #[allow(clippy::drop_non_drop)]
         drop(self.scope_zone.take());
         let restore = self.suspended_stage.take();
         ACTIVE_STAGE.with(|cell| *cell.borrow_mut() = restore);
@@ -152,6 +154,7 @@ pub(crate) fn to(scope: SubmitScope) {
         return;
     }
     let prev = ACTIVE_STAGE.with(|cell| cell.borrow_mut().take());
+    #[allow(clippy::drop_non_drop)]
     drop(prev);
     let next = open_scope_zone(scope);
     ACTIVE_STAGE.with(|cell| *cell.borrow_mut() = Some(next));

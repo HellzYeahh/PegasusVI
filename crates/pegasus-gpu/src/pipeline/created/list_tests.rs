@@ -276,7 +276,7 @@ fn golden_description() -> String {
         StencilDepthFailOp: D3D12_STENCIL_OP(1), StencilPassOp: D3D12_STENCIL_OP(1), StencilFunc: D3D12_COMPARISON_FUNC(8) }";
     let mut text = String::new();
     text += "D3D12_BLEND_DESC { AlphaToCoverageEnable: BOOL(0), IndependentBlendEnable: BOOL(0), RenderTarget: [";
-    text += &vec![target.as_str(); 8].join(", ");
+    text += &[target.as_str(); 8].join(", ");
     text += "] } 21930 ";
     text += "D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE(3), CullMode: D3D12_CULL_MODE(3), \
         FrontCounterClockwise: BOOL(0), DepthBias: 0, DepthBiasClamp: 0.0, SlopeScaledDepthBias: 0.0, \

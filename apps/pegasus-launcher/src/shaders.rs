@@ -169,10 +169,10 @@ fn evaluate_cache_freshness(
             CacheFreshness::StaleExeNewer
         };
     }
-    if let (Some(m_ts), Some(e_ts)) = (manifest_mtime, exe_mtime) {
-        if m_ts < e_ts {
-            return CacheFreshness::StaleExeNewer;
-        }
+    if let (Some(m_ts), Some(e_ts)) = (manifest_mtime, exe_mtime)
+        && m_ts < e_ts
+    {
+        return CacheFreshness::StaleExeNewer;
     }
     CacheFreshness::WarmAndFresh
 }
@@ -190,22 +190,22 @@ pub fn inspect_shader_cache(runtime_root: &Path) -> ShaderCacheStats {
     if let Ok(meta) = fs::metadata(&manifest_path) {
         manifest_mtime = meta.modified().ok();
         let len = meta.len() as usize;
-        if len >= MANIFEST_HEADER_LEN_V1 {
-            if let Ok(mut f) = fs::File::open(&manifest_path) {
-                use std::io::Read;
-                let mut hdr_buf = [0u8; MANIFEST_HEADER_LEN_V2];
-                let to_read = len.min(MANIFEST_HEADER_LEN_V2);
-                if f.read_exact(&mut hdr_buf[..to_read]).is_ok() {
-                    if let Some(mut hdr) = parse_manifest_header(&hdr_buf[..to_read]) {
-                        let hdr_len = if hdr.static_shader_abi.is_some() {
-                            MANIFEST_HEADER_LEN_V2
-                        } else {
-                            MANIFEST_HEADER_LEN_V1
-                        };
-                        hdr.entries = ((len - hdr_len) / MANIFEST_ENTRY_BYTES) as u64;
-                        parsed_header = Some(hdr);
-                    }
-                }
+        if len >= MANIFEST_HEADER_LEN_V1
+            && let Ok(mut f) = fs::File::open(&manifest_path)
+        {
+            use std::io::Read;
+            let mut hdr_buf = [0u8; MANIFEST_HEADER_LEN_V2];
+            let to_read = len.min(MANIFEST_HEADER_LEN_V2);
+            if f.read_exact(&mut hdr_buf[..to_read]).is_ok()
+                && let Some(mut hdr) = parse_manifest_header(&hdr_buf[..to_read])
+            {
+                let hdr_len = if hdr.static_shader_abi.is_some() {
+                    MANIFEST_HEADER_LEN_V2
+                } else {
+                    MANIFEST_HEADER_LEN_V1
+                };
+                hdr.entries = ((len - hdr_len) / MANIFEST_ENTRY_BYTES) as u64;
+                parsed_header = Some(hdr);
             }
         }
     }
@@ -270,17 +270,17 @@ impl PrewarmProgress {
 pub fn parse_prewarm_line(line: &str, prog: &mut PrewarmProgress) -> bool {
     let mut changed = false;
 
-    if let Some(q) = extract_kv_u64(line, "queued=") {
-        if q > prog.total {
-            prog.total = q;
-            changed = true;
-        }
+    if let Some(q) = extract_kv_u64(line, "queued=")
+        && q > prog.total
+    {
+        prog.total = q;
+        changed = true;
     }
-    if let Some(l) = extract_kv_u64(line, "listed=") {
-        if l > prog.total {
-            prog.total = l;
-            changed = true;
-        }
+    if let Some(l) = extract_kv_u64(line, "listed=")
+        && l > prog.total
+    {
+        prog.total = l;
+        changed = true;
     }
     if let Some(b) = extract_kv_u64(line, "built=") {
         prog.compiled = prog.compiled.max(b);

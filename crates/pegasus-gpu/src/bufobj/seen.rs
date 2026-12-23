@@ -363,7 +363,7 @@ pub(crate) fn missed(addr: usize, until: usize) {
     let rows = misses.get_or_insert_with(HashMap::new);
     let row = rows
         .entry((desc.outcome, desc.loaned, desc.chain))
-        .or_insert_with(Default::default);
+        .or_default();
     row.hits += 1;
     let desc_end = desc.end();
     if until > desc_end {

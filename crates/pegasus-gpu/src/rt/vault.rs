@@ -530,10 +530,10 @@ pub(super) fn should_skip_foliage_refit(
     let Some(d2) = dist_sq else {
         return false;
     };
-    if !(d2 > NEAR_RADIUS_SQ) {
+    if !d2.is_finite() || d2 <= NEAR_RADIUS_SQ {
         return false;
     }
-    (mix64(target_name).wrapping_add(epoch)) % u64::from(stride) != 0
+    !(mix64(target_name).wrapping_add(epoch)).is_multiple_of(u64::from(stride))
 }
 
 /// Looks up the latest cached squared distance (meters^2) for bottom-level `target_name`.
@@ -558,7 +558,7 @@ pub(super) fn sample_tlas_distances(title_descs_addr: u64, count: u32) {
         return;
     }
     let tick = TLAS_SAMPLE_TICK.fetch_add(1, Ordering::Relaxed);
-    if tick % 32 != 0 {
+    if !tick.is_multiple_of(32) {
         return;
     }
     thread_local! {
@@ -726,12 +726,18 @@ mod tests {
     };
 
     fn dummy_geom(opaque: bool, verts: u32, indices: u32) -> D3D12_RAYTRACING_GEOMETRY_DESC {
-        let mut tri = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC::default();
-        tri.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
-        tri.VertexCount = verts;
-        tri.VertexBuffer.StrideInBytes = 12;
-        tri.IndexFormat = DXGI_FORMAT_R16_UINT;
-        tri.IndexCount = indices;
+        let tri = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+            VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+            VertexCount: verts,
+            VertexBuffer:
+                windows::Win32::Graphics::Direct3D12::D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: 0,
+                    StrideInBytes: 12,
+                },
+            IndexFormat: DXGI_FORMAT_R16_UINT,
+            IndexCount: indices,
+            ..Default::default()
+        };
         D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE(0),
             Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(i32::from(opaque)),
@@ -763,7 +769,7 @@ mod tests {
 
         // 24 GiB & 32 GiB Resident Mode ON -> 2.0-3.0 GiB Normal, halved SoftCapped, 0 under pressure.
         let (cap24, _) = vault_caps_for(24 * GIB, 24 * GIB, true, false, Pressure::Normal);
-        assert!(cap24 >= 2048 * MIB && cap24 <= 3072 * MIB);
+        assert!((2048 * MIB..=3072 * MIB).contains(&cap24));
         let (cap32, _) = vault_caps_for(32 * GIB, 31 * GIB, true, false, Pressure::Normal);
         assert_eq!(cap32, 3072 * MIB);
 

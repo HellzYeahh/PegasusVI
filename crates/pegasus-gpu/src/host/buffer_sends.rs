@@ -372,7 +372,12 @@ impl Host {
         );
         record_shared(&small.1, &lent);
         drop(lent);
-        if self.send_off(&small.1, &mut ahead, "shared geometry upload failed") {
+        if self.send_off(
+            &small.1,
+            small.0.allocator_raw(),
+            &mut ahead,
+            "shared geometry upload failed",
+        ) {
             self.card_sent(MAIN);
         }
         keep_small(submission, small, Vec::new());
@@ -518,7 +523,7 @@ impl Host {
                 .collect();
             if let Some(hazard) = crate::pegasus_async::hazard_fence_for(&dests) {
                 if gathered.is_some()
-                    && let Some(slot) = pre_wait_rt.as_deref_mut()
+                    && let Some(slot) = pre_wait_rt
                 {
                     *slot = Some(slot.map_or(hazard, |cur| cur.max(hazard)));
                 } else {
@@ -540,6 +545,7 @@ impl Host {
         record_readbacks(&small.1, &readbacks);
         if self.send_off(
             &small.1,
+            small.0.allocator_raw(),
             &mut gathered,
             "readback objects' bytes could not be sent up",
         ) {
@@ -729,7 +735,7 @@ fn shared_uploads_ride_main_with_overlaps_and_no_remap() {
     let count = COPY_COUNTS[COPY_LIST_COUNT].load(Relaxed);
     // Repeat with no new mapping, then read in the very same MAIN call.
     for (first, last, a, b) in [(128, 1024, 0x31, 0x72), (1024, 128, 0x72, 0x31)] {
-        let mut ahead = Vec::new();
+        let mut ahead = super::send_lists::AheadLists::default();
         let batch = pieces::Uploads {
             shared: vec![upload(dst, first, 512), upload(dst, last, 640)],
             dedicated: vec![upload(&own, 128, 0)],
@@ -747,8 +753,8 @@ fn shared_uploads_ride_main_with_overlaps_and_no_remap() {
             read.1.Close().unwrap();
         }
         read.0.list_closed();
-        ahead.push(Some(read.1.cast().unwrap()));
-        let fence = host.send_lists(&mut held, MAIN, &ahead).unwrap();
+        ahead.push(Some(read.1.cast().unwrap()), read.0.allocator_raw());
+        let fence = host.send_lists(&mut held, MAIN, &ahead.lists).unwrap();
         let started = std::time::Instant::now();
         // SAFETY: the fence belongs to MAIN and Map follows completion.
         let bytes = unsafe {

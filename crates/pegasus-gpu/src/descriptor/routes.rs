@@ -145,6 +145,34 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Gives back a whole batch of `(heap, first, n)` dynamic descriptor runs while holding
+/// `VISIBLE.read()` once instead of per run.
+pub(crate) fn release_dynamic_batch(runs: &[(usize, u32, u32)]) {
+    if runs.is_empty() {
+        return;
+    }
+    let spans = VISIBLE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut last_heap = 0usize;
+    let mut last_mirror: Option<&HostHeap> = None;
+    for &(heap, first, n) in runs {
+        if heap != last_heap {
+            last_heap = heap;
+            last_mirror = if spans.iter().any(|span| span.heap == heap) {
+                // SAFETY: a listed heap is live while `VISIBLE` read lock is held.
+                let title_heap = unsafe { &*(heap as *const Heap) };
+                made_host(title_heap)
+            } else {
+                None
+            };
+        }
+        if let Some(mirror_heap) = last_mirror {
+            mirror_heap.release(first, n);
+        }
+    }
+}
+
 /// Runs `write`, which stores to the record at `at`, so that no build of
 /// that slot's host slot runs at the same time. Once the host heap exists
 /// that means its per-slot record lock (`host::HostHeap::apart`); before

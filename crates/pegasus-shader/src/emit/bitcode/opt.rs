@@ -775,6 +775,33 @@ impl Module {
                     facts.record_cmp(inverse, lhs, rhs, !holds);
                 }
             }
+            Op::Select(cond, t, f) if self.opt_p24_mask & super::super::P24_BOOL_SELECT != 0 => {
+                let tk = self.int_k(t).and_then(|(b, v)| (b == 1).then_some(v != 0));
+                let fk = self.int_k(f).and_then(|(b, v)| (b == 1).then_some(v != 0));
+                match (holds, tk, fk) {
+                    // `select(c, t, false) == true` => `c == true && t == true`
+                    (true, _, Some(false)) => {
+                        self.record_branch_fact(cond, true, facts, next_budget);
+                        self.record_branch_fact(t, true, facts, next_budget);
+                    }
+                    // `select(c, false, f) == true` => `c == false && f == true`
+                    (true, Some(false), _) => {
+                        self.record_branch_fact(cond, false, facts, next_budget);
+                        self.record_branch_fact(f, true, facts, next_budget);
+                    }
+                    // `select(c, true, f) == false` => `c == false && f == false`
+                    (false, Some(true), _) => {
+                        self.record_branch_fact(cond, false, facts, next_budget);
+                        self.record_branch_fact(f, false, facts, next_budget);
+                    }
+                    // `select(c, t, true) == false` => `c == true && t == false`
+                    (false, _, Some(true)) => {
+                        self.record_branch_fact(cond, true, facts, next_budget);
+                        self.record_branch_fact(t, false, facts, next_budget);
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -828,8 +855,7 @@ impl Module {
             },
             Op::Bin(Bin::Add, a, b) => self
                 .u32_max_bound(*a, depth - 1)
-                .checked_add(self.u32_max_bound(*b, depth - 1))
-                .unwrap_or(u32::MAX),
+                .saturating_add(self.u32_max_bound(*b, depth - 1)),
             Op::Bin(Bin::Or, a, b) => {
                 let u = self.u32_max_bound(*a, depth - 1) | self.u32_max_bound(*b, depth - 1);
                 if u == 0 {
@@ -1130,7 +1156,7 @@ impl Module {
 
     /// Returns true when instruction `inst_id` is an immutable buffer load eligible
     /// for dominator-tree CSE under [`FIXED`].
-    fn is_readonly_buf_load(&self, inst_id: u32, cat: &ReadonlyBufferCatalog) -> bool {
+    pub(super) fn is_readonly_buf_load(&self, inst_id: u32, cat: &ReadonlyBufferCatalog) -> bool {
         let Op::Call(callee, call_args) = &self.insts[inst_id as usize].op else {
             return false;
         };
@@ -1724,6 +1750,7 @@ mod tests {
 
     use super::*;
 
+    #[allow(clippy::enum_variant_names)]
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum ModelKey {
         BinOp(u8, V, V),

@@ -190,10 +190,9 @@ impl LauncherConfig {
             .game_dir
             .as_ref()
             .is_none_or(|d| !d.join("game_scarlett_master.exe").is_file())
+            && let Some(found) = auto_detect_game_dir(runtime_root)
         {
-            if let Some(found) = auto_detect_game_dir(runtime_root) {
-                cfg.game_dir = Some(found);
-            }
+            cfg.game_dir = Some(found);
         }
         cfg
     }
@@ -223,14 +222,14 @@ impl LauncherConfig {
         fs::write(&ini_path, body).with_context(|| format!("writing {}", ini_path.display()))?;
 
         // Keep `game-dir.txt` synced whenever `self.game_dir` points to a valid title directory.
-        if let Some(gd) = &self.game_dir {
-            if gd.join("game_scarlett_master.exe").is_file() {
-                let gdf = runtime_root.join("game-dir.txt");
-                let desired_str = gd.to_string_lossy();
-                let existing = fs::read_to_string(&gdf).ok();
-                if existing.as_deref().map(str::trim) != Some(desired_str.as_ref()) {
-                    let _ = fs::write(&gdf, format!("{desired_str}\r\n"));
-                }
+        if let Some(gd) = &self.game_dir
+            && gd.join("game_scarlett_master.exe").is_file()
+        {
+            let gdf = runtime_root.join("game-dir.txt");
+            let desired_str = gd.to_string_lossy();
+            let existing = fs::read_to_string(&gdf).ok();
+            if existing.as_deref().map(str::trim) != Some(desired_str.as_ref()) {
+                let _ = fs::write(&gdf, format!("{desired_str}\r\n"));
             }
         }
         Ok(())
@@ -259,25 +258,24 @@ pub fn resolve_runtime_root(override_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = override_dir {
         return dir.to_path_buf();
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            if exe_dir.join("bin").join("pegasus.exe").is_file() {
-                return exe_dir.to_path_buf();
-            }
-            if exe_dir
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
-            {
-                if let Some(parent) = exe_dir.parent() {
-                    return parent.to_path_buf();
-                }
-            }
-            // During dev runs from `PegasusVI-v2/target/...`, detect sibling `pegasus-v3` then `pegasus-v2`.
-            if let Some(sibling) = detect_sibling_runtime(exe_dir) {
-                return sibling;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        if exe_dir.join("bin").join("pegasus.exe").is_file() {
             return exe_dir.to_path_buf();
         }
+        if exe_dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && let Some(parent) = exe_dir.parent()
+        {
+            return parent.to_path_buf();
+        }
+        // During dev runs from `PegasusVI-v2/target/...`, detect sibling `pegasus-v3` then `pegasus-v2`.
+        if let Some(sibling) = detect_sibling_runtime(exe_dir) {
+            return sibling;
+        }
+        return exe_dir.to_path_buf();
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
@@ -310,12 +308,11 @@ pub fn auto_detect_game_dir(runtime_root: &Path) -> Option<PathBuf> {
     }
 
     let gdf = runtime_root.join("game-dir.txt");
-    if let Ok(txt) = fs::read_to_string(&gdf) {
-        if let Some(first) = txt.lines().next().map(str::trim) {
-            if !first.is_empty() {
-                candidates.push(PathBuf::from(first));
-            }
-        }
+    if let Ok(txt) = fs::read_to_string(&gdf)
+        && let Some(first) = txt.lines().next().map(str::trim)
+        && !first.is_empty()
+    {
+        candidates.push(PathBuf::from(first));
     }
 
     candidates.push(runtime_root.to_path_buf());
@@ -892,10 +889,10 @@ pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings
 
     // Redirect stdout/stderr into `logs/play.log` so Crash Doctor always has fresh diagnostics.
     let play_log = logs_dir.join("play.log");
-    if let Ok(log_out) = fs::File::create(&play_log) {
-        if let Ok(log_err) = log_out.try_clone() {
-            cmd.stdout(log_out).stderr(log_err);
-        }
+    if let Ok(log_out) = fs::File::create(&play_log)
+        && let Ok(log_err) = log_out.try_clone()
+    {
+        cmd.stdout(log_out).stderr(log_err);
     }
 
     let prev_logs_crash_len = file_len_or_zero(&logs_dir.join("crashes.log"));
@@ -1255,7 +1252,7 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         fs::write(
             logs.join("pegasus.log"),
-            "INFO booting world\nWARN loading D:\\Users\\TestPlayer\\secret.bin\nINFO two years ago complete\n",
+            "INFO booting world\nWARN loading C:\\Users\\TestPlayer\\secret.bin\nINFO two years ago complete\n",
         )
         .unwrap();
 

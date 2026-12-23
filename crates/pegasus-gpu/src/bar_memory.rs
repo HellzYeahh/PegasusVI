@@ -528,8 +528,8 @@ impl DirectBarFeed {
         self.write_range_with(
             address,
             len,
-            |src, dst, n| crate::safecopy::copy_known(src, dst, n),
-            |src, buf| crate::host::read_title(src, buf),
+            crate::safecopy::copy_known,
+            crate::host::read_title,
         )
     }
 
@@ -653,7 +653,7 @@ mod tests {
         let writer_thread = std::thread::spawn(move || {
             let mut round = 0usize;
             while !halt_writer.load(Ordering::Relaxed) {
-                if round % 3 == 0 {
+                if round.is_multiple_of(3) {
                     // Inline path (<= 8)
                     let base = (round & 0xFF) * 0x1000;
                     writer.update(&[(base, base + 0x100), (base + 0x400, base + 0x500)]);
@@ -801,7 +801,7 @@ mod tests {
 
             let supported = probe_gpu_upload_heap(&dev);
             println!("GPUUploadHeapSupported = {supported}");
-            if supported == false {
+            if !supported {
                 // Non-ReBAR GPU: clean skip, fallback verified.
                 return;
             }

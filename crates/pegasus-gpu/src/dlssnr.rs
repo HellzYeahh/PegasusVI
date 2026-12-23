@@ -1638,9 +1638,7 @@ pub(crate) fn evaluate_world(
     };
     let out_tex = surfs.world_out[out_slot].clone();
 
-    let Some(cmd_idx) = sess.acquire_cmd_slot(gpu) else {
-        return None;
-    };
+    let cmd_idx = sess.acquire_cmd_slot(gpu)?;
 
     let mut active_feat = sess.feature.clone().filter(|f| f.key == feat_key);
     let mut newly_built: Option<Option<Arc<NgxNrFeature>>> = None;

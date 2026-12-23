@@ -91,6 +91,7 @@ impl ImdctPlan {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_into(
         &self,
         coeffs: &[f32],

@@ -110,7 +110,7 @@ struct TransientPoolMap {
 impl TransientPoolMap {
     fn mark_for(&self, page_addr: usize) -> Option<&AtomicUsize> {
         let rel = page_addr.wrapping_sub(self.pool_base);
-        if rel % self.page_bytes != 0 {
+        if !rel.is_multiple_of(self.page_bytes) {
             return None;
         }
         self.page_marks.get(rel / self.page_bytes)
@@ -559,7 +559,7 @@ extern "system" fn hook_frameheap_flip() -> u64 {
         // SAFETY: Flip runs on the update thread with frame heaps stable.
         unsafe { publish_flip_state(env) };
         let flips = FLIP_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-        if flips % METRIC_LOG_INTERVAL == 0 {
+        if flips.is_multiple_of(METRIC_LOG_INTERVAL) {
             log_metrics_snapshot();
         }
     }
@@ -606,14 +606,12 @@ extern "system" fn hook_enqueue_lists(batch: usize, arg_b: usize, arg_c: usize) 
                 },
             );
         }
-        if let Some((old_mem, old_cursor)) = transition.departed_page {
-            if old_cursor > old_mem {
-                if let Some(mark) = LEDGER.resolve_pool(env).and_then(|p| p.mark_for(old_mem)) {
-                    if mark.load(Ordering::Acquire) == old_cursor {
-                        hf::written(old_mem, old_cursor - old_mem, hf::FeedEvent::TransientHeld);
-                    }
-                }
-            }
+        if let Some((old_mem, old_cursor)) = transition.departed_page
+            && old_cursor > old_mem
+            && let Some(mark) = LEDGER.resolve_pool(env).and_then(|p| p.mark_for(old_mem))
+            && mark.load(Ordering::Acquire) == old_cursor
+        {
+            hf::written(old_mem, old_cursor - old_mem, hf::FeedEvent::TransientHeld);
         }
     }
     orig(batch, arg_b, arg_c)
@@ -932,21 +930,21 @@ extern "system" fn hook_material_set_param(
     let _guard = SetterGuard::enter(mat_ptr);
     let ret = orig(mat_ptr, param_raw, src_ptr, size);
     let param_idx = param_raw & 0xFF;
-    if param_idx != 0 {
-        if let Some(env) = BRIDGE_ENV.get() {
-            let m = &env.spec.materials;
-            // SAFETY: Material and shader param table are live after the setter returns.
-            unsafe {
-                if let Some(layout) =
-                    MaterialLayout::inspect(&env.spec, mat_ptr).filter(|l| l.handles_ptr != 0)
-                {
-                    let params_tbl = TitleImage::read::<usize>(layout.shader_ptr + m.params_at);
-                    if params_tbl != 0 {
-                        let blk = TitleImage::read::<u16>(
-                            params_tbl + m.param_stride * (param_idx - 1) + m.param_block_at,
-                        );
-                        layout.flush_block(&env.spec, usize::from(blk));
-                    }
+    if param_idx != 0
+        && let Some(env) = BRIDGE_ENV.get()
+    {
+        let m = &env.spec.materials;
+        // SAFETY: Material and shader param table are live after the setter returns.
+        unsafe {
+            if let Some(layout) =
+                MaterialLayout::inspect(&env.spec, mat_ptr).filter(|l| l.handles_ptr != 0)
+            {
+                let params_tbl = TitleImage::read::<usize>(layout.shader_ptr + m.params_at);
+                if params_tbl != 0 {
+                    let blk = TitleImage::read::<u16>(
+                        params_tbl + m.param_stride * (param_idx - 1) + m.param_block_at,
+                    );
+                    layout.flush_block(&env.spec, usize::from(blk));
                 }
             }
         }
@@ -968,21 +966,21 @@ extern "system" fn hook_material_copy_param(
     }
     let ret = orig(mat_ptr, param_raw, src_mat, src_param);
     let param_idx = param_raw & 0xFF;
-    if param_idx != 0 {
-        if let Some(env) = BRIDGE_ENV.get() {
-            let m = &env.spec.materials;
-            // SAFETY: Material and shader param table are live upon return.
-            unsafe {
-                if let Some(layout) =
-                    MaterialLayout::inspect(&env.spec, mat_ptr).filter(|l| l.handles_ptr != 0)
-                {
-                    let params_tbl = TitleImage::read::<usize>(layout.shader_ptr + m.params_at);
-                    if params_tbl != 0 {
-                        let rec = params_tbl + m.param_stride * (param_idx - 1);
-                        if TitleImage::read::<u8>(rec + m.param_kind_at) == m.param_constant {
-                            let blk = TitleImage::read::<u16>(rec + m.param_block_at);
-                            layout.flush_block(&env.spec, usize::from(blk));
-                        }
+    if param_idx != 0
+        && let Some(env) = BRIDGE_ENV.get()
+    {
+        let m = &env.spec.materials;
+        // SAFETY: Material and shader param table are live upon return.
+        unsafe {
+            if let Some(layout) =
+                MaterialLayout::inspect(&env.spec, mat_ptr).filter(|l| l.handles_ptr != 0)
+            {
+                let params_tbl = TitleImage::read::<usize>(layout.shader_ptr + m.params_at);
+                if params_tbl != 0 {
+                    let rec = params_tbl + m.param_stride * (param_idx - 1);
+                    if TitleImage::read::<u8>(rec + m.param_kind_at) == m.param_constant {
+                        let blk = TitleImage::read::<u16>(rec + m.param_block_at);
+                        layout.flush_block(&env.spec, usize::from(blk));
                     }
                 }
             }
@@ -1114,14 +1112,14 @@ extern "system" fn hook_hit_record_build(
                 pegasus_hle::rt_omm::record_hit_record_tls(drawable_geom, &raw);
             }
             #[cfg(feature = "diagnostics")]
-            if let Some(env) = BRIDGE_ENV.get() {
-                if TitleImage::read::<u32>(rec + env.spec.hit_table_at) != 0 {
-                    let mat = TitleImage::read::<usize>(geom);
-                    if let Some(layout) =
-                        MaterialLayout::inspect(&env.spec, mat).filter(|l| l.handles_ptr != 0)
-                    {
-                        report_material_table_slots(pegasus_hle::tableslots::HIT, mat, &layout);
-                    }
+            if let Some(env) = BRIDGE_ENV.get()
+                && TitleImage::read::<u32>(rec + env.spec.hit_table_at) != 0
+            {
+                let mat = TitleImage::read::<usize>(geom);
+                if let Some(layout) =
+                    MaterialLayout::inspect(&env.spec, mat).filter(|l| l.handles_ptr != 0)
+                {
+                    report_material_table_slots(pegasus_hle::tableslots::HIT, mat, &layout);
                 }
             }
         }
@@ -1180,13 +1178,13 @@ extern "system" fn hook_drawpacket_build(
         return orig(item, model, arg_a, arg_b, arg_e);
     }
     let ret = orig(item, model, arg_a, arg_b, arg_e);
-    if item != 0 {
-        if let Some(env) = BRIDGE_ENV.get() {
-            // SAFETY: `item` remains live upon return to caller.
-            let draw_rec = unsafe { TitleImage::read::<usize>(item + env.spec.draw_record_at) };
-            if draw_rec != 0 {
-                hf::written(draw_rec, env.spec.draw_record, hf::FeedEvent::HeapWriteBack);
-            }
+    if item != 0
+        && let Some(env) = BRIDGE_ENV.get()
+    {
+        // SAFETY: `item` remains live upon return to caller.
+        let draw_rec = unsafe { TitleImage::read::<usize>(item + env.spec.draw_record_at) };
+        if draw_rec != 0 {
+            hf::written(draw_rec, env.spec.draw_record, hf::FeedEvent::HeapWriteBack);
         }
     }
     ret
@@ -1345,37 +1343,36 @@ unsafe fn invoke_view_finish_guarded(vis: usize, orig: extern "system" fn(usize)
         let mut dropped = 0usize;
         for idx in 0..count {
             let entry = entries_ptr + vi.entry * idx;
-            if idx >= first_bad {
-                if let Some((obj, key, pool)) = probe_missing(idx) {
-                    dropped += 1;
-                    let case_no = UNHELD_FILTERED_COUNT.fetch_add(1, Ordering::Relaxed);
-                    if case_no < 32 || case_no.is_power_of_two() {
-                        let entity = TitleImage::read::<usize>(entry + vi.entry_entity_at);
-                        let low4_held = resolve_object_instance_key(vi, env.img, obj, pool & 0x0F)
-                            .is_some_and(|k| instance_map_contains(vi, env.img, k));
-                        let has_item =
-                            find_entity_view_item(&env.spec, entity, view_id as u32) != 0;
-                        let map_grps: u32 = env.img.global_volatile(vi.map);
-                        let map_ents: u32 = env.img.global_volatile(vi.map + 4);
-                        tracing::warn!(
-                            entry = idx,
-                            view = view_id,
-                            total = count,
-                            object = format_args!("{obj:#x}"),
-                            pool_id = pool,
-                            inst_key = format_args!("{key:#010x}"),
-                            entity = format_args!("{entity:#x}"),
-                            has_item,
-                            low4_pool = pool & 0x0F,
-                            low4_held,
-                            map_grps,
-                            map_ents,
-                            case = case_no + 1,
-                            "heap_feed_bridge: filtered unheld view-finish entry to avoid infinite probe"
-                        );
-                    }
-                    continue;
+            if idx >= first_bad
+                && let Some((obj, key, pool)) = probe_missing(idx)
+            {
+                dropped += 1;
+                let case_no = UNHELD_FILTERED_COUNT.fetch_add(1, Ordering::Relaxed);
+                if case_no < 32 || case_no.is_power_of_two() {
+                    let entity = TitleImage::read::<usize>(entry + vi.entry_entity_at);
+                    let low4_held = resolve_object_instance_key(vi, env.img, obj, pool & 0x0F)
+                        .is_some_and(|k| instance_map_contains(vi, env.img, k));
+                    let has_item = find_entity_view_item(&env.spec, entity, view_id as u32) != 0;
+                    let map_grps: u32 = env.img.global_volatile(vi.map);
+                    let map_ents: u32 = env.img.global_volatile(vi.map + 4);
+                    tracing::warn!(
+                        entry = idx,
+                        view = view_id,
+                        total = count,
+                        object = format_args!("{obj:#x}"),
+                        pool_id = pool,
+                        inst_key = format_args!("{key:#010x}"),
+                        entity = format_args!("{entity:#x}"),
+                        has_item,
+                        low4_pool = pool & 0x0F,
+                        low4_held,
+                        map_grps,
+                        map_ents,
+                        case = case_no + 1,
+                        "heap_feed_bridge: filtered unheld view-finish entry to avoid infinite probe"
+                    );
                 }
+                continue;
             }
             let slice = std::slice::from_raw_parts(entry as *const u64, words_per_entry);
             filtered.extend_from_slice(slice);

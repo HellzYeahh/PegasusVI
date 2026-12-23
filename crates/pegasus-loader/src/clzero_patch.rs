@@ -698,7 +698,7 @@ mod tests {
             0x48, 0x83, 0xC7, 0x50, // add rdi, 0x50
             0xC3, // ret
         ];
-        buf[0x00..0x00 + fp_fn.len()].copy_from_slice(&fp_fn);
+        buf[0x00..fp_fn.len()].copy_from_slice(&fp_fn);
         let pdata = [PdataRange {
             begin: sec_rva,
             end: sec_rva + fp_fn.len(),

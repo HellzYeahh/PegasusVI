@@ -37,10 +37,7 @@ use windows_sys::Win32::System::Memory::{
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
     VirtualQueryEx,
 };
-use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
-};
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::BOOL;
@@ -145,7 +142,7 @@ fn enable_lock_memory_privilege() -> bool {
         unsafe { CloseHandle(token) };
         return false;
     }
-    let mut tp = TOKEN_PRIVILEGES {
+    let tp = TOKEN_PRIVILEGES {
         PrivilegeCount: 1,
         Privileges: [LUID_AND_ATTRIBUTES {
             Luid: luid,
@@ -154,14 +151,7 @@ fn enable_lock_memory_privilege() -> bool {
     };
     // SAFETY: valid token handle and single-entry `TOKEN_PRIVILEGES`.
     let adjusted = unsafe {
-        AdjustTokenPrivileges(
-            token,
-            0,
-            &mut tp,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
+        AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut())
     } != 0;
     // SAFETY: `GetLastError` checks whether Windows actually granted `SeLockMemoryPrivilege`
     // (AdjustTokenPrivileges returns nonzero even with `ERROR_NOT_ALL_ASSIGNED`).
@@ -233,6 +223,7 @@ fn large_pages_ready() -> bool {
 /// write-watch preservation (`(flags & XMEM_FLAG_GRAPHICS) == 0`), fixed-commit 2 MiB
 /// alignment, and non-32bit bounds.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn eligible_for_large_pages(
     choose_addr: bool,
     is_placeholder: bool,
@@ -1005,7 +996,13 @@ impl BackingSection {
                 let committed = (perf.CommitTotal as u64).saturating_mul(page);
                 let limit = (perf.CommitLimit as u64).saturating_mul(page);
                 let real_phys = (perf.PhysicalTotal as u64).saturating_mul(page);
-                let (_, sim_limit) = pegasus_core::sim::clamp_commit(committed, limit, real_phys);
+                let (sim_committed, sim_limit) = pegasus_core::sim::clamp_commit_for_process(
+                    committed,
+                    limit,
+                    real_phys,
+                    pegasus_gpu::process_commit_bytes(),
+                );
+                perf.CommitTotal = (sim_committed / page) as usize;
                 perf.CommitLimit = (sim_limit / page) as usize;
             }
             let diagnosis =
@@ -1891,18 +1888,13 @@ pub extern "system" fn XMemGetWorkingSetStatistics(
     if stats_out.is_null() {
         return 0;
     }
-    let mut proc_mem = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: queries current process memory counters into sized struct.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut proc_mem, proc_mem.cb) };
+    let resident_used = pegasus_gpu::process_resident_private_bytes() as usize;
     let (gpu_optimal, standard) = pegasus_gpu::console::current().title_memory();
     let title_cap = gpu_optimal + standard - TRANSFERRED_BYTES.load(Ordering::Relaxed);
     let stats = WorkingSet {
         title: MemoryBudgetPair {
             limit: title_cap,
-            used: proc_mem.PagefileUsage,
+            used: resident_used,
         },
         gpu_optimal: MemoryBudgetPair {
             limit: gpu_optimal,

@@ -50,8 +50,10 @@ fn synthetic_previews() {
             tel.status_toast = "Weather updated".into();
             tel.status_seq = 1;
         }
-        let mut t = CheatToggles::default();
-        t.fast_regen = true;
+        let t = CheatToggles {
+            fast_regen: true,
+            ..Default::default()
+        };
         let entries = ui.build_entries(&t, &tel);
         assert!(ui.update_view(&entries, &tel, now));
         let (s, x, y) = ui.paint(now + Duration::from_millis(250), true).unwrap();

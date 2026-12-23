@@ -2430,8 +2430,8 @@ impl EmptyWaveLoopAnalyzer<'_> {
             stack.push((true, node));
             stack.extend(nexts.into_iter().map(|succ| (false, succ)));
         }
-        let detected = false;
-        detected
+
+        false
     }
 }
 

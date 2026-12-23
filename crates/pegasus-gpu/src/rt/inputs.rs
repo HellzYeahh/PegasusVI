@@ -167,24 +167,30 @@ pub(super) struct Described {
 /// the others are 0.
 pub(super) fn describe(at: u64, marker: u64) -> Result<Described, Rejection> {
     let raw = title_bytes::<56>(at).ok_or(Rejection::NotReadable)?;
-    if le32(&raw, 0) != TRIANGLE_GEOMETRY.0 as u32 {
+    describe_from_raw(&raw, marker)
+}
+
+/// Translates an already-read 56-byte console geometry description into host form
+/// (shared by [`describe`] and bulk-read multi-geometry BLAS preparation).
+pub(super) fn describe_from_raw(raw: &[u8; 56], marker: u64) -> Result<Described, Rejection> {
+    if le32(raw, 0) != TRIANGLE_GEOMETRY.0 as u32 {
         return Err(Rejection::NotTriangles);
     }
-    let stride_word = le64(&raw, 48);
+    let stride_word = le64(raw, 48);
     let geometry = Described {
         desc: D3D12_RAYTRACING_GEOMETRY_DESC::default(),
-        transform: le64(&raw, 8),
-        index_format: le32(&raw, 16),
-        vertex_format: le32(&raw, 20),
-        indices: le32(&raw, 24),
-        vertices: le32(&raw, 28),
-        ib: le64(&raw, 32),
-        vb: le64(&raw, 40),
+        transform: le64(raw, 8),
+        index_format: le32(raw, 16),
+        vertex_format: le32(raw, 20),
+        indices: le32(raw, 24),
+        vertices: le32(raw, 28),
+        ib: le64(raw, 32),
+        vb: le64(raw, 40),
         stride: stride_word & 0x7FFF,
         swap: stride_word & 0x8000 != 0,
     };
     let unit = component(geometry.vertex_format).ok_or(Rejection::BadVertexFormat)?;
-    if geometry.vertices != 0 && geometry.stride % unit != 0 {
+    if geometry.vertices != 0 && !geometry.stride.is_multiple_of(unit) {
         return Err(Rejection::Misaligned);
     }
     let (index_dxgi, index_count) = match geometry.index_format {
@@ -219,7 +225,7 @@ pub(super) fn describe(at: u64, marker: u64) -> Result<Described, Rejection> {
     };
     let host_geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
         // Only OPAQUE and NO_DUPLICATE_ANYHIT_INVOCATION are D3D12 geometry flags.
-        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS((le32(&raw, 4) & 3) as i32),
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS((le32(raw, 4) & 3) as i32),
         Type: TRIANGLE_GEOMETRY,
         Anonymous: shape,
     };

@@ -176,7 +176,7 @@ impl<const N: usize> VtableBuilder<N> {
 
     /// Binds a function pointer to the vtable entry at `byte_offset`.
     pub(super) const fn bind(mut self, byte_offset: usize, func: *const ()) -> Self {
-        assert!(byte_offset % 8 == 0);
+        assert!(byte_offset.is_multiple_of(8));
         let slot = byte_offset / 8;
         assert!(slot >= 3 && slot < N);
         self.slots[slot] = func;
@@ -392,10 +392,10 @@ pub extern "system" fn QueryApiImpl(
         }
     }
 
-    if !out_interface.is_null() {
-        if let Some(singleton) = find_interface(provider_id, interface_id) {
-            return put(out_interface, ptr::from_ref(singleton).cast_mut().cast());
-        }
+    if !out_interface.is_null()
+        && let Some(singleton) = find_interface(provider_id, interface_id)
+    {
+        return put(out_interface, ptr::from_ref(singleton).cast_mut().cast());
     }
 
     if record_unsupported_query((provider_id, interface_id)) {

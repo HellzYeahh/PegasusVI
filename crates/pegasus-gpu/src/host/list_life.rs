@@ -370,6 +370,18 @@ impl HostList {
         self.forget_recording();
         let mut slots = seize(&self.leases);
         *slots = Default::default();
+        for raw in &self.allocator_raws {
+            raw.store(0, Ordering::Release);
+        }
+    }
+
+    /// Returns the raw `ID3D12CommandAllocator` COM pointer currently backing lease
+    /// slot `slot` (`LIST_SLOT`, `PRELUDE_SLOT`, `BEHIND_SLOT`), or `0` if none.
+    #[inline]
+    pub(crate) fn allocator_raw(&self, slot: usize) -> usize {
+        self.allocator_raws
+            .get(slot)
+            .map_or(0, |raw| raw.load(Ordering::Acquire))
     }
 
     /// Whether the list was given back ([`HostList::give_back`]) and has not
@@ -419,8 +431,16 @@ impl HostList {
     ) -> windows::core::Result<()> {
         let mut slots = seize(&self.leases);
         slots[side].take();
+        self.allocator_raws[side].store(0, Ordering::Release);
         let family = self.allocator_kind();
-        let fresh = crate::submitzones::host(|| crate::allocators::open(family, list))?;
+        let fresh = crate::submitzones::host(|| {
+            if self.for_title {
+                crate::allocators::open(family, list)
+            } else {
+                crate::allocators::open_dedicated(family, list)
+            }
+        })?;
+        self.allocator_raws[side].store(fresh.allocator_raw(), Ordering::Release);
         slots[side] = Some(fresh);
         if side == LIST_SLOT {
             self.recorded_into.store(true, Ordering::Relaxed);

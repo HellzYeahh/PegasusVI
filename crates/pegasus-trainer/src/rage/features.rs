@@ -538,7 +538,7 @@ pub fn on_script_tick(ctx: &ScriptContext<'_>) {
     tick_fow_reveal(ctx, st);
 
     // 3. Periodic (~4 Hz) telemetry + bodyguard maintenance + nearest NPC refresh.
-    if st.slow_counter % 15 == 0 {
+    if st.slow_counter.is_multiple_of(15) {
         refresh_telemetry_and_npcs(ctx, st, ped);
         maintain_bodyguards(ctx, st, ped);
     }
@@ -1260,7 +1260,7 @@ fn tick_toggles(
     let n = &ctx.natives;
     let prev = &st.prev_toggles;
     let pidx = n.player_index() as u64;
-    let slow = st.slow_counter % 20 == 0;
+    let slow = st.slow_counter.is_multiple_of(20);
 
     // God mode
     if t.god_mode {
@@ -1282,7 +1282,7 @@ fn tick_toggles(
     }
 
     // Fast Health Regen (4% max HP every ~0.5s while alive)
-    if t.fast_regen && st.slow_counter % 30 == 0 {
+    if t.fast_regen && st.slow_counter.is_multiple_of(30) {
         let hp = n
             .call(natives::GET_ENTITY_HEALTH, &[ped.lo, ped.hi])
             .map(ret_i32)
@@ -1599,19 +1599,19 @@ fn tick_toggles(
     {
         apply_weapon_impact(n, ped, t.impact_mode);
     }
-    if t.explosive_melee {
-        if let Some(r) = n.call(natives::GET_MELEE_TARGET_FOR_PED, &[ped.lo, ped.hi]) {
-            let target = EntityRef::from_ret(r);
-            if n.exists(target)
-                && n.coords(target).dist(n.coords(ped)) < 2.4
-                && st.slow_counter % 8 == 0
-            {
-                let tc = n.coords(target).to_cells();
-                let _ = n.call(
-                    natives::ADD_EXPLOSION,
-                    &[tc[0], tc[1], 2, f32_cell(1.0), 1, 0, f32_cell(0.3)],
-                );
-            }
+    if t.explosive_melee
+        && let Some(r) = n.call(natives::GET_MELEE_TARGET_FOR_PED, &[ped.lo, ped.hi])
+    {
+        let target = EntityRef::from_ret(r);
+        if n.exists(target)
+            && n.coords(target).dist(n.coords(ped)) < 2.4
+            && st.slow_counter.is_multiple_of(8)
+        {
+            let tc = n.coords(target).to_cells();
+            let _ = n.call(
+                natives::ADD_EXPLOSION,
+                &[tc[0], tc[1], 2, f32_cell(1.0), 1, 0, f32_cell(0.3)],
+            );
         }
     }
     if t.one_hit_kill && (slow || !prev.one_hit_kill) {
@@ -2194,30 +2194,31 @@ fn tick_teleport_landing(ctx: &ScriptContext<'_>, st: &mut ScriptState) {
     }
 
     // 2.5s post-landing anti-fall-through rescue watch
-    if let Some(mut watch) = st.rescue_watch.take() {
-        if watch.frames_left > 0 && n.exists(watch.entity) {
-            watch.frames_left -= 1;
-            let cur = n.coords(watch.entity);
-            if cur.z < watch.floor_z {
-                watch.rescues += 1;
-                if watch.rescues <= 2 {
-                    n.set_coords(
-                        watch.entity,
-                        Vec3::new(watch.pos.x, watch.pos.y, watch.pos.z + 1.5),
-                    );
-                    let z = Vec3::default().to_cells();
-                    let _ = n.call(
-                        natives::SET_ENTITY_VELOCITY,
-                        &[watch.entity.lo, watch.entity.hi, z[0], z[1]],
-                    );
-                } else {
-                    n.set_coords(watch.entity, watch.home);
-                    push_toast("Ground missing: safely returned to origin");
-                    return;
-                }
+    if let Some(mut watch) = st.rescue_watch.take()
+        && watch.frames_left > 0
+        && n.exists(watch.entity)
+    {
+        watch.frames_left -= 1;
+        let cur = n.coords(watch.entity);
+        if cur.z < watch.floor_z {
+            watch.rescues += 1;
+            if watch.rescues <= 2 {
+                n.set_coords(
+                    watch.entity,
+                    Vec3::new(watch.pos.x, watch.pos.y, watch.pos.z + 1.5),
+                );
+                let z = Vec3::default().to_cells();
+                let _ = n.call(
+                    natives::SET_ENTITY_VELOCITY,
+                    &[watch.entity.lo, watch.entity.hi, z[0], z[1]],
+                );
+            } else {
+                n.set_coords(watch.entity, watch.home);
+                push_toast("Ground missing: safely returned to origin");
+                return;
             }
-            st.rescue_watch = Some(watch);
         }
+        st.rescue_watch = Some(watch);
     }
 }
 

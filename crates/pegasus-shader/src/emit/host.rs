@@ -719,7 +719,7 @@ mod tests {
                     |i, out, size| {
                         if let Some(out) = out {
                             fills.push(i);
-                            (*out).pDescription = b"detail\0".as_ptr();
+                            (*out).pDescription = c"detail".as_ptr().cast();
                             (*out).DescriptionByteLength = 7;
                             return i == 4;
                         }

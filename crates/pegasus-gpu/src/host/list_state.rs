@@ -22,7 +22,7 @@ pub(super) const HELD_LATELY: usize = 64;
 
 /// Where in `HostList::leases` the lease of the list itself, of its
 /// prelude and of its list behind are kept.
-pub(super) const LIST_SLOT: usize = 0;
+pub(crate) const LIST_SLOT: usize = 0;
 pub(super) const PRELUDE_SLOT: usize = 1;
 pub(super) const BEHIND_SLOT: usize = 2;
 
@@ -138,6 +138,9 @@ pub(crate) struct HostList {
     /// again, given back (`HostList::release`) or dropped. `None` in the
     /// list's own place once it was given back: nothing in it may run.
     pub(super) leases: Mutex<[Option<crate::allocators::AllocatorLease>; 3]>,
+    /// Lock-free mirror of the raw `ID3D12CommandAllocator` COM pointer for each
+    /// lease slot (`LIST_SLOT`, `PRELUDE_SLOT`, `BEHIND_SLOT`), `0` when absent.
+    pub(super) allocator_raws: [AtomicUsize; 3],
     /// The names of the pipelines the list binds, which a slow
     /// submission's report lists.
     pub(super) pipelines: Mutex<Vec<Arc<str>>>,

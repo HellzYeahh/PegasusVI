@@ -749,7 +749,7 @@ fn scrub_generic_users_paths(input: &str) -> String {
 
         if let Some(user_start) = matched {
             // Scan ahead to find a path separator (`\`/`/`) or closing quote so usernames
-            // containing spaces (e.g. `D:\Users\John Doe\Documents`) are scrubbed intact
+            // containing spaces (e.g. `C:\Users\John Doe\Documents`) are scrubbed intact
             // without consuming unrelated prose after a bare unquoted path.
             let mut seg_end = user_start;
             while seg_end < bytes.len()
@@ -789,12 +789,17 @@ pub fn build_safe_diagnostic_report(
     health: &HealthReport,
     doctor: &DoctorReport,
 ) -> String {
+    let parity_label = if qs.is_console_parity() {
+        "1:1".to_owned()
+    } else {
+        format!("custom(+{})", qs.fidelity_override_count())
+    };
     let raw = format!(
         "=== PegasusVI v{} Safe Diagnostic Report ===\n\
          GPU        : {} ({:.1} GiB VRAM, budget={:.1} GiB, used={:.1} GiB, tier={}, ReBAR={:?})\n\
          CPU        : {} [{}] ({} threads, CLZERO={}, AVX-512={})\n\
          Memory     : {:.0} GiB RAM, {:.1} GiB disk free\n\
-         Settings   : profile={}, resident={}, upscaler={}, mode={}, generator={}, fg={}, hud={}\n\
+         Settings   : profile={}, parity={}, resident={}, upscaler={}, mode={}, generator={}, fg={}, hud={}\n\
          PC Health  : {} OK, {} WARN, {} MISSING\n\
          Crash Doc  : [{}] {} — {}\n\
          Evidence   : {}\n\
@@ -815,6 +820,7 @@ pub fn build_safe_diagnostic_report(
         hw.ram_gib(),
         hw.disk_free_gib(),
         qs.console_profile.label(),
+        parity_label,
         if qs.high_vram_resident { "on" } else { "off" },
         qs.upscaler.label(),
         qs.upscaler_mode.unwrap_or("custom"),
@@ -882,7 +888,7 @@ mod tests {
     fn privacy_scrubber_strips_usernames_and_install_dirs() {
         let rt = Path::new(r"E:\SecretGames\pegasus-v2");
         let gd = Path::new(r"E:\SecretGames\TitleRoot");
-        let dirty = r#"Loaded E:\SecretGames\pegasus-v2\bin\pegasus.exe for D:\Users\AliceSmith\Documents\test.log and E:/SecretGames/TitleRoot/game.exe and D:\Users\John Doe\Documents\save.dat and "D:\Users\Jane Mary Doe" and Dir D:\Users\BobSmith failed"#;
+        let dirty = r#"Loaded E:\SecretGames\pegasus-v2\bin\pegasus.exe for C:\Users\AliceSmith\Documents\test.log and E:/SecretGames/TitleRoot/game.exe and C:\Users\John Doe\Documents\save.dat and "C:\Users\Jane Mary Doe" and Dir C:\Users\BobSmith failed"#;
         let clean = scrub_privacy_paths(dirty, rt, Some(gd));
         assert!(!clean.contains("AliceSmith"));
         assert!(!clean.contains("John"));

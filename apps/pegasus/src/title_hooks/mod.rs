@@ -12,6 +12,7 @@
 //! - [`platform`]: UI resolution pool sizing, audio mix lock fix, settings manager,
 //!   and Pass 4 RAGE Zen 4 AVX-512 SIMD replacements.
 //! - [`timecycle`]: Pass 15B-2 live zero-`.rpf`-edit `CTimecycle` PC visual dials.
+//! - [`subrender_sched`]: Pass 23B deadlock-free LPT Subrender phase scheduler.
 //! - [`diag`]: diagnostics-only mip streaming and speech instrumentation.
 
 #[cfg(feature = "diagnostics")]
@@ -20,6 +21,7 @@ mod memory;
 mod platform;
 mod rendering;
 mod safeframe;
+pub(crate) mod subrender_sched;
 mod timecycle;
 mod upscaling;
 mod view;

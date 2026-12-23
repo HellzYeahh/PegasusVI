@@ -131,14 +131,14 @@ impl SettingTarget {
             Self::DlssNrIntensity => Some("100%"),
             Self::HdrPaperWhite => Some("200"),
             Self::HdrPeakNits => Some("auto"),
-            Self::UpscalerScale => Some("performance"),
+            Self::UpscalerScale => Some("quality"),
             Self::Exposure => Some("0.0 EV"),
             Self::Reflex => Some("on"),
             Self::FrameGeneration => Some("2x"),
             Self::ConsoleProfile => Some("series-x"),
             Self::TextureDetail => Some("full"),
             Self::OverlayStyle => Some("extended"),
-            Self::MenuTransparency | Self::HudTransparency => Some("0"),
+            Self::MenuTransparency | Self::HudTransparency => Some("50"),
             Self::GameplayViewWidth => Some("100"),
             Self::HudSafeframe => Some("auto"),
             Self::Timecycle(_) => Some("console_default"),
@@ -349,6 +349,7 @@ const DIST_SCALE_STD: &[OptionChoice] = &[
 ];
 const STEPS_0_TO_3: &[OptionChoice] = &[opt("0", 0.0), opt("1", 1.0), opt("2", 2.0), opt("3", 3.0)];
 
+#[allow(clippy::too_many_arguments)]
 const fn make_opt(
     page: MenuTab,
     key: LabelStr,
@@ -371,6 +372,7 @@ const fn make_opt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn block_opt(
     page: MenuTab,
     key: LabelStr,
@@ -1050,7 +1052,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Overlay,
         "menu_transparency",
         "Menu transparency",
-        "Show more of the scene through the menus. At 0% the panels are opaque.",
+        "Show more of the scene through the menus. Default is 50%; at 0% the panels are opaque.",
         SettingTarget::MenuTransparency,
         &[
             opt("0", 0.0),
@@ -1069,7 +1071,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Overlay,
         "hud_transparency",
         "Stats Overlay Transparency",
-        "Show more of the scene through the F2 stats overlay. At 0% the HUD is opaque.",
+        "Show more of the scene through the F2 stats overlay. Default is 50%; at 0% the HUD is opaque.",
         SettingTarget::HudTransparency,
         &[
             opt("0", 0.0),
@@ -2067,6 +2069,10 @@ mod tests {
         assert_eq!(
             SettingTarget::FrameGenerationEnabled.layer_default(),
             Some("off")
+        );
+        assert_eq!(
+            SettingTarget::UpscalerScale.layer_default(),
+            Some("quality")
         );
     }
 

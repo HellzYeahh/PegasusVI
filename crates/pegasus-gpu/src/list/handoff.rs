@@ -155,6 +155,9 @@ fn spare_list(compute: bool) -> Option<HostList> {
 /// recorded into; none if there is no spare (the list keeps its own) or
 /// the list had no host list.
 fn swap_host(list: &mut TitleList) -> Option<HostList> {
+    if let Some(hl) = list.host.as_ref() {
+        hl.coalesce.finish_or_cancel_early_replay(hl);
+    }
     let spare = spare_list(list.on_compute())?;
     list.host.replace(spare)
 }

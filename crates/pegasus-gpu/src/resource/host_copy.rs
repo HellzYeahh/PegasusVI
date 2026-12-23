@@ -415,10 +415,10 @@ pub(super) fn host_desc(asked: &ResourceDesc) -> ResourceDesc {
     }
     if native {
         format = family(format);
-    } else if flags & NO_SHADER_ACCESS == 0 {
-        if let Some(&(_, readable)) = DEPTH_FORMATS.iter().find(|&&(depth, _)| depth == format) {
-            format = readable;
-        }
+    } else if flags & NO_SHADER_ACCESS == 0
+        && let Some(&(_, readable)) = DEPTH_FORMATS.iter().find(|&&(depth, _)| depth == format)
+    {
+        format = readable;
     }
     let srgb = SRGB.iter().any(|&(with_srgb, _)| with_srgb == format);
     if flags & UNORDERED != 0 && srgb {

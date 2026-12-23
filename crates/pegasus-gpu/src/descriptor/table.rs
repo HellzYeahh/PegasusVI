@@ -133,9 +133,9 @@ pub(super) const SHAPE_NUMBERS_KEPT: usize = 512;
 
 thread_local! {
     /// A small per-thread cache of recently numbered shapes, indexed by
-    /// hash. Numbers never change once given, so most placed view creations
-    /// are answered here without touching shared state.
-    static RECENT: RefCell<Vec<Option<(Shape, u32)>>> = const { RefCell::new(Vec::new()) };
+    /// hash (storing the full 64-bit hash first so collisions reject in 1 compare
+    /// without scanning 112 bytes of `Shape`).
+    static RECENT: RefCell<Vec<Option<(u64, Shape, u32)>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Diagnostics: shapes numbered, by where the number came from: the
@@ -158,13 +158,16 @@ pub(crate) fn shapes_line(frame_count: f64) {
 /// The number of `shape` ([`Views::number`]): from the thread's recent ones
 /// when there, else from [`NUMBERS`], and under [`VIEWS`]' lock only for a
 /// shape that has none yet. `None` when the numbers are used up.
+#[inline]
 fn number_for(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let came = |from: usize| NUMBERED_BY[from].fetch_add(1, Ordering::Relaxed);
     let hash = shape_hash(&shape);
     let near = hash as usize % SHAPE_NUMBERS_KEPT;
     let recent = RECENT.with_borrow(|kept| match kept.get(near) {
-        Some(Some((known, number))) if *known == shape => Some(*number),
+        Some(Some((known_hash, known, number))) if *known_hash == hash && *known == shape => {
+            Some(*number)
+        }
         _ => None,
     });
     if let Some(number) = recent {
@@ -186,7 +189,7 @@ fn number_for(shape: Shape) -> Option<u32> {
         if cache.is_empty() {
             cache.resize(SHAPE_NUMBERS_KEPT, None);
         }
-        cache[near] = Some((shape, number));
+        cache[near] = Some((hash, shape, number));
     });
     Some(number)
 }
@@ -217,7 +220,7 @@ fn size_code(size: u32) -> Option<u64> {
         return Some(u64::from(size));
     }
     let units = size / 256;
-    (size % 256 == 0 && units < SMALL).then(|| u64::from(SMALL | units))
+    (size.is_multiple_of(256) && units < SMALL).then(|| u64::from(SMALL | units))
 }
 
 /// The record words that name the constant buffer view of `size` bytes at
@@ -248,6 +251,7 @@ pub(super) fn constant_of(i: u32, generation: u32) -> View {
 /// How many of a placed view's first ten words its dimension uses (the
 /// rest are padding or the union's unused tail, which may hold whatever
 /// the title's stack held and would make one view several shapes).
+#[inline(always)]
 fn used_words(unordered: bool, dimension: u32) -> usize {
     match (unordered, dimension) {
         // Unordered: buffer (word 9 is the tail's padding), 1D, 1D array,
@@ -275,6 +279,7 @@ fn used_words(unordered: bool, dimension: u32) -> usize {
 /// the shader view's padding before its union (word 3), and the console's
 /// trailing words (12 to 15), which the host never reads. The address
 /// (words 10 and 11) is kept.
+#[inline]
 pub(super) fn normalize_placed_desc(is_uav: bool, desc: &[u32; 16]) -> [u32; 16] {
     let used = used_words(is_uav, desc[1]);
     let mut clean = [0u32; 16];

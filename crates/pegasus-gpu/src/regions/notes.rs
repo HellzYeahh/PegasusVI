@@ -8,8 +8,7 @@ use std::{panic::Location, sync::Mutex};
 /// Kinds of work that went through title memory the GPU owns: left undone,
 /// or done there because nothing else can be. [`REFUSALS`] says each in
 /// words; `PartOverTaken` is a window outside buffers made partly over a taken
-/// buffer, `WindowBefore` one that lay over a buffer as it was taken, and
-/// `CopyPart` a title copy with a side partly in memory the GPU owns.
+/// buffer, and `CopyStraddles` a title copy with a side partly in memory the GPU owns.
 #[derive(Clone, Copy)]
 pub(crate) enum FellBack {
     RectLists,
@@ -19,12 +18,11 @@ pub(crate) enum FellBack {
     Copy,
     Window,
     PartOverTaken,
-    WindowAtTake,
     CopyStraddles,
 }
 
 /// Each [`FellBack`] kind in words, in the enum's order.
-pub(super) const REFUSALS: [&str; 9] = [
+pub(super) const REFUSALS: [&str; 8] = [
     "rectangle lists with vertices there were not drawn",
     "read backs into it were not made (a pitch or offset the host cannot copy to)",
     "bottom-of-pipe writes into it went to title memory only",
@@ -32,12 +30,11 @@ pub(super) const REFUSALS: [&str; 9] = [
     "title copies over it were not made (no host copy)",
     "windows of title memory outside buffers were made in it",
     "windows of title memory were made partly over a taken buffer (mirrored, so their bytes there are title memory's)",
-    "windows of title memory lay over a buffer already when it was taken (mirrored as before)",
     "title copies partly over it were made in title memory (a side neither wholly the GPU's nor wholly not)",
 ];
 
 /// How many of each [`FellBack`] kind since the start.
-pub(super) static REFUSALS_SEEN: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+pub(super) static REFUSALS_SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Reads of a kind that are said one by one before only those that double
 /// the count are.

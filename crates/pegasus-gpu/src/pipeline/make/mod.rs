@@ -516,7 +516,8 @@ fn wait_as_planned(p: &Arc<Pending>, frame: u64) {
         settings::quad_variants_waited_for(),
     );
     match plan {
-        // A quad mask variant: the draw uses the base pipeline meanwhile
+        // Opt-out quad mask variant (`PEGASUS_QUAD_VARIANT_WAIT=0` or explicit
+        // `PEGASUS_PIPELINE_WAIT_MS` budget): the draw uses the base pipeline meanwhile
         // (`draw::State::quad_pipeline`) and spends none of the frame's wait.
         settings::WaitPlan::NoWait => {}
         settings::WaitPlan::Capped(cap) => {
@@ -525,14 +526,9 @@ fn wait_as_planned(p: &Arc<Pending>, frame: u64) {
                 p.lost_one.store(true, Ordering::Relaxed);
             }
         }
-        settings::WaitPlan::Usual if waits::waits_without_limit() => waits::until_built(p, frame),
-        settings::WaitPlan::Usual => {
-            waits::in_frame_share(p, frame);
-            let first_frame = p.asked_in_frame() == Some(frame);
-            if p.built.get().is_none() && p.loss_lasts() && first_frame {
-                waits::past_frame_share(p, frame);
-            }
-        }
+        // Default: wait unconditionally until built regardless of whether a title
+        // build's watchdog heartbeat address is pinned (watchdog is still fed when known).
+        settings::WaitPlan::Usual => waits::until_built(p, frame),
     }
 }
 

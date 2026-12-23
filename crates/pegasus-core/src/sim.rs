@@ -199,6 +199,49 @@ const fn clamp_physical_ram_with(
 }
 
 #[inline]
+const fn clamp_physical_ram_for_process_with(
+    real_total: u64,
+    real_avail: u64,
+    proc_resident: u64,
+    sim_ram: Option<u64>,
+) -> (u64, u64) {
+    let Some(limit) = sim_ram else {
+        return (real_total, real_avail);
+    };
+    let sim_total = if limit < real_total {
+        limit
+    } else {
+        real_total
+    };
+    // Keep this process's live resident memory 100% real and unclamped, while
+    // capping unrelated background workstation load to a realistic clean-OS
+    // baseline (<= 25% of simulated RAM) so a 32-64 GiB dev host's IDEs do not
+    // starve a simulated 16 GiB gaming PC before the game even loads.
+    let real_used = real_total.saturating_sub(real_avail);
+    let other_used = real_used.saturating_sub(proc_resident);
+    let os_cap = sim_total / 4;
+    let sim_other = if other_used < os_cap {
+        other_used
+    } else {
+        os_cap
+    };
+    let sim_used = proc_resident.saturating_add(sim_other);
+    let sim_avail = sim_total.saturating_sub(sim_used);
+    // Never pretend the machine has more free RAM than the real host has.
+    let bounded = if sim_avail < real_avail {
+        sim_avail
+    } else {
+        real_avail
+    };
+    let capped = if bounded < sim_total {
+        bounded
+    } else {
+        sim_total
+    };
+    (sim_total, capped)
+}
+
+#[inline]
 const fn clamp_commit_with(
     real_committed: u64,
     real_limit: u64,
@@ -226,6 +269,47 @@ const fn clamp_commit_with(
     (real_committed, sim_limit)
 }
 
+#[inline]
+const fn clamp_commit_for_process_with(
+    real_committed: u64,
+    real_limit: u64,
+    real_total_phys: u64,
+    proc_commit: u64,
+    sim_commit: Option<u64>,
+    sim_ram: Option<u64>,
+) -> (u64, u64) {
+    if sim_commit.is_none() && sim_ram.is_none() {
+        return (real_committed, real_limit);
+    }
+    let (_, sim_limit) = clamp_commit_with(
+        real_committed,
+        real_limit,
+        real_total_phys,
+        sim_commit,
+        sim_ram,
+    );
+    // Keep this process's live private commit 100% real and unclamped, while
+    // capping unrelated background workstation commit noise to a clean-OS
+    // baseline (<= 1/6 of simulated commit limit, e.g. ~2.67 GiB on a 16 GiB
+    // cap). Also preserve real host spare as a hard upper bound so AnvilSim
+    // never hides genuine host commit exhaustion.
+    let other_commit = real_committed.saturating_sub(proc_commit);
+    let os_cap = sim_limit / 6;
+    let sim_other = if other_commit < os_cap {
+        other_commit
+    } else {
+        os_cap
+    };
+    let sim_committed = proc_commit.saturating_add(sim_other);
+    let real_spare = real_limit.saturating_sub(real_committed);
+    let sim_spare = sim_limit.saturating_sub(sim_committed);
+    if sim_spare > real_spare {
+        (sim_limit.saturating_sub(real_spare), sim_limit)
+    } else {
+        (sim_committed, sim_limit)
+    }
+}
+
 /// Clamps reported dedicated VRAM (`real_dedicated.min(sim)` when `PEGASUS_SIM_VRAM_MB` is set).
 #[inline]
 pub fn clamp_vram_dedicated(real_dedicated: u64) -> u64 {
@@ -247,6 +331,17 @@ pub fn clamp_physical_ram(real_total: u64, real_avail: u64) -> (u64, u64) {
     clamp_physical_ram_with(real_total, real_avail, sim_ram_bytes())
 }
 
+/// Process-aware physical RAM clamping for `AnvilSim`: keeps `proc_resident` 100% real while
+/// isolating simulated `ullAvailPhys` from unrelated background workstation apps.
+#[inline]
+pub fn clamp_physical_ram_for_process(
+    real_total: u64,
+    real_avail: u64,
+    proc_resident: u64,
+) -> (u64, u64) {
+    clamp_physical_ram_for_process_with(real_total, real_avail, proc_resident, sim_ram_bytes())
+}
+
 /// Clamps system virtual commit `(committed, limit)` while keeping `committed` 100% real.
 ///
 /// Uses `PEGASUS_SIM_COMMIT_MB` directly when set; otherwise subtracts the physical RAM
@@ -262,11 +357,45 @@ pub fn clamp_commit(real_committed: u64, real_limit: u64, real_total_phys: u64) 
     )
 }
 
+/// Process-aware virtual commit clamping for `AnvilSim`: keeps `proc_commit` 100% real while
+/// capping unrelated background workstation commit noise to a clean-OS baseline.
+#[inline]
+pub fn clamp_commit_for_process(
+    real_committed: u64,
+    real_limit: u64,
+    real_total_phys: u64,
+    proc_commit: u64,
+) -> (u64, u64) {
+    clamp_commit_for_process_with(
+        real_committed,
+        real_limit,
+        real_total_phys,
+        proc_commit,
+        sim_commit_bytes(),
+        sim_ram_bytes(),
+    )
+}
+
 /// Clamps `MEMORYSTATUSEX::ullAvailPageFile` consistently with [`clamp_commit`].
 #[inline]
 pub fn clamp_avail_pagefile(real_avail_pf: u64, real_total_pf: u64, real_total_phys: u64) -> u64 {
     let real_committed = real_total_pf.saturating_sub(real_avail_pf);
     let (committed, sim_limit) = clamp_commit(real_committed, real_total_pf, real_total_phys);
+    sim_limit.saturating_sub(committed)
+}
+
+/// Process-aware `MEMORYSTATUSEX::ullAvailPageFile` clamping consistent with
+/// [`clamp_commit_for_process`].
+#[inline]
+pub fn clamp_avail_pagefile_for_process(
+    real_avail_pf: u64,
+    real_total_pf: u64,
+    real_total_phys: u64,
+    proc_commit: u64,
+) -> u64 {
+    let real_committed = real_total_pf.saturating_sub(real_avail_pf);
+    let (committed, sim_limit) =
+        clamp_commit_for_process(real_committed, real_total_pf, real_total_phys, proc_commit);
     sim_limit.saturating_sub(committed)
 }
 
@@ -351,6 +480,67 @@ mod tests {
             clamp_commit_with(14 * GIB, 48 * GIB, 32 * GIB, sim_commit, sim_16g),
             (14 * GIB, 24 * GIB)
         );
+    }
+
+    #[test]
+    fn process_aware_clamping_isolates_dev_workstation_noise_without_hiding_real_bloat() {
+        let sim_16g = Some(16 * GIB);
+
+        // Dev workstation (32 GiB RAM, 64 GiB commit) has 24 GiB background IDE commit
+        // and 16 GiB background RAM, while game uses 7.5 GiB resident WS & 10.5 GiB commit.
+        // Simulated 16 GiB gaming PC sees clean OS overhead (<= 4 GiB RAM, <= 2.67 GiB commit),
+        // leaving healthy headroom instead of falsely slamming into 0.0 GiB!
+        let (ram_total, ram_avail) = clamp_physical_ram_for_process_with(
+            32 * GIB,
+            8_704 * MIB, // 32 GiB - 23.5 GiB used (7.5 GiB game + 16 GiB IDE)
+            7_680 * MIB,
+            sim_16g,
+        );
+        assert_eq!(ram_total, 16 * GIB);
+        // 16 GiB - (7.5 GiB game + 4 GiB OS cap) = 4.5 GiB free.
+        assert_eq!(ram_avail, 4_608 * MIB);
+
+        let (commit_used, commit_limit) = clamp_commit_for_process_with(
+            34 * GIB, // 10.5 GiB game + 23.5 GiB IDE
+            64 * GIB,
+            32 * GIB,
+            10_752 * MIB,
+            sim_16g,
+            sim_16g,
+        );
+        assert_eq!(commit_limit, 16 * GIB);
+        // 10.5 GiB game + (16 GiB / 6 = 2,730.67 MiB) OS cap -> ~2.83 GiB real spare.
+        assert_eq!(commit_used, 10_752 * MIB + (16 * GIB) / 6);
+        assert!(commit_limit.saturating_sub(commit_used) > 2 * GIB);
+
+        // If the game itself genuinely bloats to 15.5 GiB commit, simulated commit still hits
+        // zero spare (15.5 + 2.67 > 16 GiB) — real regressions are NEVER masked.
+        let (bloat_used, bloat_limit) = clamp_commit_for_process_with(
+            35 * GIB,
+            64 * GIB,
+            32 * GIB,
+            15_872 * MIB,
+            sim_16g,
+            sim_16g,
+        );
+        assert_eq!(bloat_limit, 16 * GIB);
+        assert_eq!(bloat_limit.saturating_sub(bloat_used), 0);
+
+        // Real host pressure is NEVER hidden: if the real host only has 512 MiB commit spare
+        // or 1 GiB free RAM, simulated spare cannot exceed real host spare.
+        let (tight_commit, tight_limit) = clamp_commit_for_process_with(
+            65_024 * MIB,
+            64 * GIB,
+            32 * GIB,
+            8 * GIB,
+            sim_16g,
+            sim_16g,
+        );
+        assert_eq!(tight_limit.saturating_sub(tight_commit), 512 * MIB);
+
+        let (_, tight_ram_avail) =
+            clamp_physical_ram_for_process_with(32 * GIB, GIB, 8 * GIB, sim_16g);
+        assert_eq!(tight_ram_avail, GIB);
     }
 
     #[test]

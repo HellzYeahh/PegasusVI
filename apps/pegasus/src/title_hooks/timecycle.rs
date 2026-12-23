@@ -53,10 +53,10 @@ unsafe fn verify_timecycle_image(img: TitleImage, cfg: &TimecycleHookSpec) -> Re
     }
     let update_addr = img.rva(cfg.update_frame_rva);
     let cap_addr = img.rva(cfg.refl_rough_cap_rva);
-    if update_addr % align_of::<f32>() != 0 {
+    if !update_addr.is_multiple_of(align_of::<f32>()) {
         return Err(format!("unaligned [U] frame address {update_addr:#x}"));
     }
-    if cap_addr % align_of::<u64>() != 0 {
+    if !cap_addr.is_multiple_of(align_of::<u64>()) {
         return Err(format!("unaligned g_refl_rough_cap address {cap_addr:#x}"));
     }
 

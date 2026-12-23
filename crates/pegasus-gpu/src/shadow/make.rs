@@ -242,7 +242,7 @@ impl Shadow {
         // buffer and is never asked for here.
         let shift = (1..stride)
             .take_while(|&k| k * LINE <= into)
-            .find(|&k| (into - k * LINE) % stride == 0)?;
+            .find(|&k| (into - k * LINE).is_multiple_of(stride))?;
         let from = shift * LINE;
         let width = grid.span.checked_sub(from).filter(|&left| left > 0)?;
         let mut placed = grid

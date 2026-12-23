@@ -87,12 +87,11 @@ pub(crate) fn listed(frame_idx: u64) -> bool {
         .contains(&frame_idx);
 
     static POLLED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
-    if POLLED_AT.swap(frame_idx, Ordering::Relaxed) != frame_idx {
-        if let Some(dir) = capture_dir() {
-            if std::fs::remove_file(dir.join("now")).is_ok() {
-                ARMED_DEMAND_FRAME.store(frame_idx.saturating_add(2), Ordering::Relaxed);
-            }
-        }
+    if POLLED_AT.swap(frame_idx, Ordering::Relaxed) != frame_idx
+        && let Some(dir) = capture_dir()
+        && std::fs::remove_file(dir.join("now")).is_ok()
+    {
+        ARMED_DEMAND_FRAME.store(frame_idx.saturating_add(2), Ordering::Relaxed);
     }
 
     let first_world = WORLD_ENTRY_FRAME.load(Ordering::Relaxed);
@@ -356,20 +355,24 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
 /// Allocates a row-major `D3D12_HEAP_TYPE_READBACK` buffer of `byte_len` bytes
 /// in `COPY_DEST` state and registers it under `HostPool::Diagnostics`.
 fn alloc_readback_buffer(device: &d3d::ID3D12Device, byte_len: u64) -> Option<d3d::ID3D12Resource> {
-    let mut heap = d3d::D3D12_HEAP_PROPERTIES::default();
-    heap.Type = d3d::D3D12_HEAP_TYPE_READBACK;
-
-    let mut desc = d3d::D3D12_RESOURCE_DESC::default();
-    desc.Dimension = d3d::D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = byte_len;
-    desc.Layout = d3d::D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc.SampleDesc = dxgi::DXGI_SAMPLE_DESC {
-        Count: 1,
-        Quality: 0,
+    let heap = d3d::D3D12_HEAP_PROPERTIES {
+        Type: d3d::D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
     };
-    desc.MipLevels = 1;
-    desc.DepthOrArraySize = 1;
-    desc.Height = 1;
+
+    let desc = d3d::D3D12_RESOURCE_DESC {
+        Dimension: d3d::D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: byte_len,
+        Layout: d3d::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        SampleDesc: dxgi::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        MipLevels: 1,
+        DepthOrArraySize: 1,
+        Height: 1,
+        ..Default::default()
+    };
 
     let mut created: Option<d3d::ID3D12Resource> = None;
     // SAFETY: Valid D3D12 device and initialized buffer descriptors.
@@ -460,15 +463,21 @@ fn read_back_plane(
 
     // SAFETY: `cmd` is open and both copy locations refer to live resources kept alive across the call.
     unsafe {
-        let mut dst = d3d::D3D12_TEXTURE_COPY_LOCATION::default();
-        dst.pResource = std::mem::transmute_copy(&rb);
-        dst.Type = d3d::D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.Anonymous.PlacedFootprint = placed;
+        let dst = d3d::D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&rb),
+            Type: d3d::D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: d3d::D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: placed,
+            },
+        };
 
-        let mut src = d3d::D3D12_TEXTURE_COPY_LOCATION::default();
-        src.pResource = std::mem::transmute_copy(texture);
-        src.Type = d3d::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        src.Anonymous.SubresourceIndex = subresource;
+        let src = d3d::D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: d3d::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: d3d::D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: subresource,
+            },
+        };
 
         cmd.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
     }
@@ -838,10 +847,10 @@ mod diag {
                     "frame-{frame_idx}-{ord:02}-{res_ptr:?}-{}x{}-f{}-p{pitch}.raw",
                     desc.Width, desc.Height, desc.Format.0
                 );
-                if let Some(dir) = capture_dir() {
-                    if let Err(error) = std::fs::write(dir.join(fname), raw_plane) {
-                        tracing::warn!(%error, "capture: raw texels of a target not written");
-                    }
+                if let Some(dir) = capture_dir()
+                    && let Err(error) = std::fs::write(dir.join(fname), raw_plane)
+                {
+                    tracing::warn!(%error, "capture: raw texels of a target not written");
                 }
             }
             match texels::picture(
@@ -1440,30 +1449,41 @@ mod diag {
         x: u32,
         y: u32,
     ) {
-        let mut footprint = d3d::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        footprint.Offset = dst_offset;
-        footprint.Footprint.Format = format;
-        footprint.Footprint.RowPitch = 256;
-        footprint.Footprint.Width = 1;
-        footprint.Footprint.Height = 1;
-        footprint.Footprint.Depth = 1;
+        let footprint = d3d::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: dst_offset,
+            Footprint: d3d::D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: format,
+                RowPitch: 256,
+                Width: 1,
+                Height: 1,
+                Depth: 1,
+            },
+        };
 
-        let mut dst = d3d::D3D12_TEXTURE_COPY_LOCATION::default();
-        dst.pResource = unsafe { std::mem::transmute_copy(dst_buf) };
-        dst.Type = d3d::D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.Anonymous.PlacedFootprint = footprint;
+        let dst = d3d::D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(dst_buf) },
+            Type: d3d::D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: d3d::D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        };
 
-        let mut src = d3d::D3D12_TEXTURE_COPY_LOCATION::default();
-        src.pResource = unsafe { std::mem::transmute_copy(src_tex) };
-        src.Type = d3d::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        src.Anonymous.SubresourceIndex = 0;
+        let src = d3d::D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(src_tex) },
+            Type: d3d::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: d3d::D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
 
-        let mut box_1x1 = d3d::D3D12_BOX::default();
-        box_1x1.back = 1;
-        box_1x1.left = x;
-        box_1x1.right = x + 1;
-        box_1x1.top = y;
-        box_1x1.bottom = y + 1;
+        let box_1x1 = d3d::D3D12_BOX {
+            back: 1,
+            left: x,
+            right: x + 1,
+            top: y,
+            bottom: y + 1,
+            ..Default::default()
+        };
 
         unsafe { cmd.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&box_1x1)) };
     }

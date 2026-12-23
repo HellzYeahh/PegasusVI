@@ -36,23 +36,30 @@ pub(super) struct Carried {
     pub(super) set_place: u32,
 }
 
-/// The carried words for four payload words of record `r`.
-fn seal(r: &SlotRecord, a: u32, b: u32, c: u32, tag: u32) -> [u32; 5] {
+/// Computes the 32-bit seal word for four payload words of record `r`.
+#[inline(always)]
+fn seal_check(r: &SlotRecord, a: u32, b: u32, c: u32, tag: u32) -> u32 {
     let mut hasher = WordHasher::default();
     hasher.write_u64(record_key(r.view_index, r.generation_word));
     hasher.write_u64(u64::from(a) | (u64::from(b) << 32));
     hasher.write_u64(u64::from(c) | (u64::from(tag) << 32));
-    let check = (hasher.finish() >> 32) as u32 | 1;
-    [a, b, c, tag, check]
+    (hasher.finish() >> 32) as u32 | 1
 }
 
-/// Whether the carried words of `r` hold a valid check.
-fn sealed(r: &SlotRecord) -> bool {
-    let [a, b, c, tag, check] = r.carried_words;
-    check != 0 && seal(r, a, b, c, tag)[4] == check
+/// The carried words for four payload words of record `r`.
+#[inline(always)]
+fn seal(r: &SlotRecord, a: u32, b: u32, c: u32, tag: u32) -> [u32; 5] {
+    [a, b, c, tag, seal_check(r, a, b, c, tag)]
+}
+
+/// Whether the carried words of `r` hold a valid check (caller verified `check != 0`).
+#[inline(always)]
+fn sealed_nonzero(r: &SlotRecord, a: u32, b: u32, c: u32, tag: u32, check: u32) -> bool {
+    seal_check(r, a, b, c, tag) == check
 }
 
 /// Words for a per-frame slot.
+#[inline]
 pub(super) fn carried_words(r: &SlotRecord, c: &Carried) -> [u32; 5] {
     seal(
         r,
@@ -64,45 +71,52 @@ pub(super) fn carried_words(r: &SlotRecord, c: &Carried) -> [u32; 5] {
 }
 
 /// Words for placed entry `number` at `generation`.
+#[inline]
 pub(super) fn entry_words(r: &SlotRecord, number: u32, generation: u32) -> [u32; 5] {
     seal(r, number, generation, 0, ENTRY_TAG)
 }
 
 /// Words for `len` bytes of the fed heap at `at` (`super::super::host::fed_bytes`).
+#[inline]
 pub(super) fn bytes_words(r: &SlotRecord, at: u64, len: u32) -> [u32; 5] {
     seal(r, len, at as u32, (at >> 32) as u32, BYTES_TAG)
 }
 
 /// The placed entry `r` carries, as (number, generation).
+#[inline(always)]
 pub(super) fn carried_entry(r: &SlotRecord) -> Option<(u32, u32)> {
     let [number, generation, high, tag, check] = r.carried_words;
-    let shaped = check != 0 && tag == ENTRY_TAG && high == 0;
-    (shaped && sealed(r)).then_some((number, generation))
+    if check == 0 || tag != ENTRY_TAG || high != 0 {
+        return None;
+    }
+    sealed_nonzero(r, number, generation, 0, ENTRY_TAG, check).then_some((number, generation))
 }
 
 /// The fed-heap bytes `r` carries, as (address, length). A list names them
 /// by their place in the heap view (`crate::draw`,
 /// `pegasus_shader::emit::BYTES_IN_HEAP`).
+#[inline(always)]
 pub(crate) fn fed_bytes_of(r: &SlotRecord) -> Option<(u64, u32)> {
     let [len, low, high, tag, check] = r.carried_words;
-    if check == 0 || tag != BYTES_TAG || !sealed(r) {
+    if check == 0 || tag != BYTES_TAG || !sealed_nonzero(r, len, low, high, BYTES_TAG, check) {
         return None;
     }
     Some((u64::from(low) | (u64::from(high) << 32), len))
 }
 
 /// The per-frame slot `r` carries, if its set still owns that slot.
+#[inline(always)]
 pub(super) fn carried(r: &SlotRecord) -> Option<Carried> {
     let [slot, low, high, tag, check] = r.carried_words;
     if check == 0 || tag == ENTRY_TAG || tag == BYTES_TAG {
         return None;
     }
-    let region = region()?;
-    let index = region.base.checked_add(slot)?;
     let owned_by = u64::from(low) | (u64::from(high) << 32);
-    if !sealed(r) || owned_by == 0 {
+    if owned_by == 0 || !sealed_nonzero(r, slot, low, high, tag, check) {
         return None;
     }
+    let region = region()?;
+    let index = region.base.checked_add(slot)?;
     let owner = region.owner.get(slot as usize)?;
     (owner.load(Acquire) == owned_by).then_some(Carried {
         index,

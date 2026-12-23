@@ -117,6 +117,7 @@ impl TitleResource {
 
     /// The creation allocated this memory (bit 2) and took it from this
     /// heap (cpu_kind 0 or 1).
+    #[allow(clippy::wrong_self_convention)]
     fn from_this_heap(&self) -> bool {
         allocated(self.memory_flags) && cpu_kind(self.memory_flags) < 2
     }

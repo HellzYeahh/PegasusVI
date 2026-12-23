@@ -1,4 +1,4 @@
-//! D3D12.X translation layer targeting host PC D3D12 (Agility SDK 1.620.2+).
+//! D3D12.X translation layer targeting host PC D3D12 (Agility SDK 1.621.0).
 //!
 //! Title command lists are configured with zero inline-write limits so every
 //! command recording packet enters Rust COM methods and translates onto host
@@ -156,6 +156,17 @@ pub use host::{
     on_presenter_message, on_report, pass_presenter_message,
 };
 pub use hostmem::note_title_wc_allocator;
+
+/// Returns this process's resident private working-set bytes (falling back to
+/// private commit on older OS builds / Wine where the extended counter is zero).
+pub fn process_resident_private_bytes() -> u64 {
+    host::resident_private_bytes()
+}
+
+/// Returns this process's current private committed virtual memory bytes.
+pub fn process_commit_bytes() -> u64 {
+    host::commit_bytes()
+}
 pub use pipeline::static_shader_abi_hex;
 pub use titleviews::title_view_mapped;
 pub use watch::{

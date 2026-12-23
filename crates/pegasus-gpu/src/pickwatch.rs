@@ -165,7 +165,7 @@ pub(crate) fn say_pick(
 /// Tracks four stipple/threshold floats and logs transitions below/above `1.0`.
 pub(crate) fn floats(shader_id: &str, table_addr: u64, values: [f32; 4]) {
     let raw_bits = values.map(f32::to_bits);
-    let any_sub_one = values.iter().any(|&v| !(v >= 1.0));
+    let any_sub_one = values.iter().any(|&v| !v.is_finite() || v < 1.0);
     let mut map = float_cache().lock().unwrap_or_else(|p| p.into_inner());
 
     let should_log = if any_sub_one {

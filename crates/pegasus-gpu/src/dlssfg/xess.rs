@@ -268,11 +268,9 @@ pub(crate) struct Key {
 fn interval_us(fps: u32, extra: u32) -> u32 {
     // The title setting caps *native* frames. XeLL's cap includes generated frames.
     let rate = u64::from(fps) * (1 + u64::from(extra));
-    if rate == 0 {
-        0
-    } else {
-        ((1_000_000 + rate / 2) / rate).max(1) as u32
-    }
+    (1_000_000 + rate / 2)
+        .checked_div(rate)
+        .map_or(0, |us| us.max(1) as u32)
 }
 
 fn supported(format: dxgi::DXGI_FORMAT) -> bool {
@@ -350,13 +348,15 @@ impl Frame {
         // before a proxy can own this HWND, even if the requested probe failed.
         if active_provider().is_some_and(|p| p != FgProvider::Xess) {
             let mut guard = lock_unpoison(&SESSION_LOCK);
+            guard = super::drain_pacer_under_lock(guard);
             if let Some(session) = guard.as_mut() {
-                session.pending_presents.clear();
-                session.gen_anchor = None;
                 session.drain_gpu();
                 // A timed-out legacy fence still owns its lists and back buffers.
                 // Keep them pinned and retry retirement on the next native frame.
-                if unsafe { session.fence.GetCompletedValue() } < session.fence_seq {
+                let still_busy = session.pacer_active
+                    || unsafe { session.eval_fence.GetCompletedValue() } < session.eval_seq
+                    || unsafe { session.present_fence.GetCompletedValue() } < session.present_seq;
+                if still_busy {
                     fail("legacy FG queue drain timed out".into());
                     return frame;
                 }
@@ -707,7 +707,7 @@ impl Session {
                 Some(_) => Ok(pair),
             });
         let bypass = bypass
-            .or_else(|| movie_gate_active().then_some(Bypass::Movie))
+            .or_else(|| movie_gate_active_for_frame(packet.is_ok()).then_some(Bypass::Movie))
             .or_else(|| (!provider_usable(FgProvider::Xess)).then_some(Bypass::Disabled));
         let mut sample = summary::Call::new(packet.err(), bypass);
         if let (None, Ok((input, cam))) = (bypass, packet) {

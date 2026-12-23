@@ -542,11 +542,12 @@ static REAPER_QUEUED: AtomicUsize = AtomicUsize::new(0);
 
 type ReaperBatch = (usize, Vec<(u64, Released)>);
 
+static REAPER_CHANNEL: OnceLock<Option<std::sync::mpsc::SyncSender<ReaperBatch>>> = OnceLock::new();
+
 /// The reaper's channel: a thread below normal priority that drops what
 /// it is sent. `None` if the thread could not start.
 fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<ReaperBatch>> {
-    static CHANNEL: OnceLock<Option<std::sync::mpsc::SyncSender<ReaperBatch>>> = OnceLock::new();
-    let channel = CHANNEL.get_or_init(|| {
+    let channel = REAPER_CHANNEL.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::sync_channel::<ReaperBatch>(64);
         let spawned = std::thread::Builder::new()
             .name("pegasus-reaper".into())
@@ -571,6 +572,32 @@ fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<ReaperBatch>> {
         spawned.ok().map(|_| send)
     });
     channel.as_ref()
+}
+
+/// Synchronously drains any in-flight batches queued on the background `pegasus-reaper`
+/// thread so no COM references (e.g. swap-chain back buffers or command allocators) linger
+/// asynchronously across `ResizeBuffers` or swap-chain recreation. No-op if the reaper
+/// thread has never been started.
+pub(crate) fn flush_reaper() {
+    let Some(Some(channel)) = REAPER_CHANNEL.get() else {
+        return;
+    };
+    struct Barrier(Option<std::sync::mpsc::SyncSender<()>>);
+    impl Drop for Barrier {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let sentinel = Released {
+        bytes: 0,
+        object: Box::new(Barrier(Some(tx))),
+    };
+    if channel.send((0, vec![(0, sentinel)])).is_ok() {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
 }
 
 /// Hands `what` (of `bytes` bytes, made into a batch by `batch`) to the

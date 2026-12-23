@@ -43,7 +43,7 @@ pub(super) fn probe(iid: *const Iid, accepted: &[Iid]) -> HRESULT {
     }
 }
 
-fn validate_argument_descs<'a>(desc: &'a Desc) -> Result<&'a [[u32; 4]], HRESULT> {
+fn validate_argument_descs(desc: &Desc) -> Result<&[[u32; 4]], HRESULT> {
     if desc.num_argument_descs == 0 {
         return Ok(&[]);
     }

@@ -366,6 +366,7 @@ impl Host {
     }
 
     /// Whether the host adapter is AMD's.
+    #[allow(dead_code)]
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter_desc1()
             .is_some_and(|desc| desc.VendorId == AMD)

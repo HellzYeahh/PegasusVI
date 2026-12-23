@@ -168,7 +168,7 @@ fn is_valu_compare_write(st: &Structured, inst: &Inst, reg: Reg, val: Value) -> 
 fn is_inherently_divergent(inst: &Inst) -> bool {
     let mnemonic = inst.name();
     match inst.fields {
-        Fields::Sop { src: _, .. } | Fields::Smem { .. } => false,
+        Fields::Sop { .. } | Fields::Smem { .. } => false,
         Fields::Valu(ref valu) => {
             if matches!(mnemonic, "v_readfirstlane_b32" | "v_readlane_b32") {
                 return false;
@@ -341,7 +341,7 @@ impl WaveUniformity {
                 .or_insert_with(|| wave::sections(program, def_blk));
             if let Some((_, sec)) = blk_sections
                 .iter()
-                .find(|&(&start, ref sec)| inst_pos > start && inst_pos < sec.end)
+                .find(|&(&start, sec)| inst_pos > start && inst_pos < sec.end)
             {
                 match sec.shapes.get(&cur_val) {
                     Some(&wave::Shape::Value(inner)) => {
@@ -378,7 +378,7 @@ impl WaveUniformity {
                     }
                     continue;
                 }
-                Fields::Sop { src: _, .. } => {
+                Fields::Sop { .. } => {
                     let writes_mask_or_exec = inst.writes.iter().any(|&(reg, w)| {
                         matches!(reg, Reg::S(_)) && (is_lane_mask_val(st, w) || is_exec_reg(reg))
                     });
@@ -492,7 +492,7 @@ fn eval_instruction(
     };
 
     match inst.fields {
-        Fields::Sop { src: _, .. } => {
+        Fields::Sop { .. } => {
             let writes_mask_or_exec = inst.writes.iter().any(|&(reg, w)| {
                 matches!(reg, Reg::S(_)) && (is_lane_mask_val(st, w) || is_exec_reg(reg))
             });
@@ -684,7 +684,7 @@ pub(in crate::emit) fn find(
                 }
                 if let Some((_, sec)) = blk_sections[blk_id]
                     .iter()
-                    .find(|&(&start, ref sec)| inst_pos > start && inst_pos < sec.end)
+                    .find(|&(&start, sec)| inst_pos > start && inst_pos < sec.end)
                 {
                     for &(_, written) in &inst.writes {
                         let shape_ok = sec.shapes.get(&written).is_some_and(|shape| match *shape {

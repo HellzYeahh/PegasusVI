@@ -46,13 +46,86 @@ use crate::host;
 pub(crate) const MAX_QUEUED_PACKETS: usize = 16;
 
 /// Baseline hot inter-submission Ring-3 wait window in microseconds before parking on `Condvar`.
-/// 1500 µs covers typical intra-frame RAGE submission gaps (~9 packets per 16–22 ms frame)
-/// using low-power hardware `MWAITX`/`UMWAIT` (~150 ns wakeups, zero ALU spin) while still
-/// yielding to `Condvar` (`0.0%` idle CPU) during menus, stalls, and long waits.
-/// Dynamically adapted per wait cycle by Operation Chronos (`crate::chronos`).
-pub(crate) const DEFAULT_HOT_WINDOW_US: u64 = 1_500;
+/// 200 µs captures tight back-to-back submission bursts (~150 ns hardware wakeups) without
+/// holding an SMT sibling across multi-millisecond `DRAIN_DL_WAIT` recording gaps.
+/// Dynamically adapted per wait cycle by Operation Chronos (`crate::chronos`), or overridden
+/// explicitly via `PEGASUS_SUBMIT_HOT_US` (`0..=10000`).
+pub(crate) const DEFAULT_HOT_WINDOW_US: u64 = 200;
+/// Maximum allowed explicit `PEGASUS_SUBMIT_HOT_US` override in microseconds.
+const MAX_SUBMIT_HOT_OVERRIDE_US: u64 = 10_000;
 /// Per-slice Ring-3 wait timeout in microseconds (bounds shutdown & timer responsiveness).
 const SLICE_US: u64 = 50;
+
+fn parse_submit_hot_us_override(raw: Option<&str>) -> Option<u64> {
+    let token = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    token
+        .parse::<u64>()
+        .ok()
+        .map(|us| us.min(MAX_SUBMIT_HOT_OVERRIDE_US))
+}
+
+fn submit_hot_us_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_SUBMIT_HOT_US");
+        let parsed = parse_submit_hot_us_override(raw.as_deref().and_then(|v| v.to_str()));
+        if let Some(us) = parsed {
+            tracing::info!(
+                hot_window_us = us,
+                "pegasus_submit: explicit Ring-3 hot wait window override active (PEGASUS_SUBMIT_HOT_US)"
+            );
+        }
+        parsed
+    })
+}
+
+#[inline]
+fn effective_hot_window_us(frame_in_flight: bool) -> u64 {
+    submit_hot_us_override().unwrap_or_else(|| crate::chronos::hot_window_us(frame_in_flight))
+}
+
+fn parse_cpu_prio_fix_env(raw: Option<&str>) -> bool {
+    let Some(token) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !(token == "0"
+        || token.eq_ignore_ascii_case("off")
+        || token.eq_ignore_ascii_case("false")
+        || token.eq_ignore_ascii_case("no"))
+}
+
+fn cpu_prio_fix_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_CPU_PRIO_FIX");
+        parse_cpu_prio_fix_env(raw.as_deref().and_then(|v| v.to_str()))
+    })
+}
+
+#[cfg(windows)]
+fn elevate_submit_thread_priority() {
+    if !cpu_prio_fix_enabled() {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // SAFETY: Current thread pseudo-handle and documented Win32 priority constant (+1).
+    let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0 };
+    if ok {
+        tracing::info!(
+            priority = THREAD_PRIORITY_ABOVE_NORMAL,
+            "pegasus_submit: elevated worker thread to ABOVE_NORMAL (+1) (PEGASUS_CPU_PRIO_FIX=1)"
+        );
+    } else {
+        tracing::warn!(
+            "pegasus_submit: SetThreadPriority(ABOVE_NORMAL) failed; worker stays at NORMAL"
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn elevate_submit_thread_priority() {}
 
 const STAT_IMMEDIATE_POPS: usize = 0;
 const STAT_RING3_WAKES: usize = 1;
@@ -343,7 +416,7 @@ mod ring3_hw {
                 tracing::info!(
                     backend = "AMD-MWAITX",
                     tsc_per_us,
-                    hot_window_us = super::DEFAULT_HOT_WINDOW_US,
+                    hot_window_us = super::effective_hot_window_us(true),
                     "pegasus_submit: Ring-3 MONITORX/MWAITX waiter verified and active"
                 );
                 return Ring3Config {
@@ -373,7 +446,7 @@ mod ring3_hw {
                 tracing::info!(
                     backend = "Intel-UMWAIT",
                     tsc_per_us,
-                    hot_window_us = super::DEFAULT_HOT_WINDOW_US,
+                    hot_window_us = super::effective_hot_window_us(true),
                     "pegasus_submit: Ring-3 UMONITOR/UMWAIT (C0.2) waiter verified and active"
                 );
                 return Ring3Config {
@@ -473,6 +546,10 @@ pub(crate) fn report_line(frame_count: f64) {
 pub(crate) struct SubmitPacket {
     pub(crate) queue: usize,
     pub(crate) lists: Vec<Option<ID3D12CommandList>>,
+    /// Parallel `1:1` raw `ID3D12CommandAllocator` COM pointer for every entry in `lists`
+    /// (`0` if unknown), used to prove allocator disjointness before overlapping
+    /// `DeferredClose::try_start_prefetch` with `ExecuteCommandLists`.
+    pub(crate) list_allocators: Vec<usize>,
     pub(crate) deferred_closes: Vec<crate::pegasus_coalesce::DeferredClose>,
     pub(crate) ops: Vec<crate::pegasus_async::SubmitOp>,
     pub(crate) final_fence: u64,
@@ -521,6 +598,7 @@ impl<T: Send + 'static> FifoWorker<T> {
     fn spawn(
         name: &str,
         max_depth: usize,
+        elevate_priority: bool,
         mut execute: impl FnMut(T, bool) + Send + 'static,
     ) -> Option<Self> {
         // Probe Ring-3 support once before starting the worker thread.
@@ -546,6 +624,9 @@ impl<T: Send + 'static> FifoWorker<T> {
         let builder = std::thread::Builder::new().name(name.into());
         let started = builder.spawn(move || {
             host::mark_frame_thread();
+            if elevate_priority {
+                elevate_submit_thread_priority();
+            }
             let slice_ticks = SLICE_US.saturating_mul(wait_cfg.tsc_per_us);
             let use_ring3 = wait_cfg.backend != Ring3Backend::SpinCondvar;
 
@@ -572,10 +653,8 @@ impl<T: Send + 'static> FifoWorker<T> {
                         // cycle and boosts only while a frame submission burst is active.
                         let mut woke_ring3 = false;
                         let hot_ticks = if use_ring3 {
-                            crate::chronos::hot_window_us(
-                                crate::chronos::is_frame_submission_active(),
-                            )
-                            .saturating_mul(wait_cfg.tsc_per_us)
+                            effective_hot_window_us(crate::chronos::is_frame_submission_active())
+                                .saturating_mul(wait_cfg.tsc_per_us)
                         } else {
                             0
                         };
@@ -706,6 +785,7 @@ fn worker() -> Option<&'static FifoWorker<SubmitPacket>> {
             FifoWorker::spawn(
                 "pegasus-submit",
                 MAX_QUEUED_PACKETS,
+                true,
                 |packet, after_idle| {
                     if let Some(host) = crate::host::host() {
                         host.execute_async_packet(packet, after_idle);
@@ -719,6 +799,7 @@ fn worker() -> Option<&'static FifoWorker<SubmitPacket>> {
 /// Enqueues `packet` for strictly-ordered asynchronous execution on
 /// `pegasus-submit`. Returns `Err(packet)` if the worker could not be started
 /// so the caller can execute synchronously without losing work.
+#[allow(clippy::result_large_err)]
 pub(crate) fn enqueue(packet: SubmitPacket) -> Result<(), SubmitPacket> {
     let Some(w) = worker() else {
         return Err(packet);
@@ -779,7 +860,7 @@ mod tests {
     fn fifo_queue_preserves_strict_order_and_drains_cleanly() {
         let log = Arc::new(Mutex::new(Vec::<usize>::new()));
         let log_w = log.clone();
-        let w = FifoWorker::spawn("test-submit-fifo", 8, move |n: usize, _| {
+        let w = FifoWorker::spawn("test-submit-fifo", 8, false, move |n: usize, _| {
             log_w.lock().unwrap().push(n);
         })
         .expect("spawn test worker");
@@ -808,7 +889,7 @@ mod tests {
     fn hybrid_waiter_wakes_across_both_hot_ring3_and_cold_condvar_gaps() {
         let count = Arc::new(AtomicUsize::new(0));
         let cnt_w = count.clone();
-        let w = FifoWorker::spawn("test-submit-hybrid", 8, move |_: u32, _| {
+        let w = FifoWorker::spawn("test-submit-hybrid", 8, false, move |_: u32, _| {
             cnt_w.fetch_add(1, Ordering::AcqRel);
         })
         .expect("spawn hybrid worker");
@@ -841,7 +922,7 @@ mod tests {
         let act_w = active.clone();
         let cnt_w = count.clone();
 
-        let w = FifoWorker::spawn("test-submit-bp", 4, move |_: u32, _| {
+        let w = FifoWorker::spawn("test-submit-bp", 4, false, move |_: u32, _| {
             let cur = act_w.fetch_add(1, Ordering::AcqRel) + 1;
             max_w.fetch_max(cur, Ordering::AcqRel);
             std::thread::sleep(std::time::Duration::from_micros(200));
@@ -868,7 +949,7 @@ mod tests {
     fn consecutive_burst_drains_preserve_order_without_lost_wakes() {
         let sum = Arc::new(AtomicU64::new(0));
         let sum_w = sum.clone();
-        let w = FifoWorker::spawn("test-submit-burst", 8, move |v: u64, _| {
+        let w = FifoWorker::spawn("test-submit-burst", 8, false, move |v: u64, _| {
             sum_w.fetch_add(v, Ordering::Relaxed);
         })
         .expect("spawn burst worker");
@@ -891,13 +972,18 @@ mod tests {
     fn fifo_worker_reports_after_idle_on_empty_wait_and_false_on_queued_backlog() {
         let log = Arc::new(Mutex::new(Vec::<(u32, bool)>::new()));
         let log_w = log.clone();
-        let w = FifoWorker::spawn("test-submit-idle-flag", 8, move |id: u32, after_idle| {
-            log_w.lock().unwrap().push((id, after_idle));
-            if id == 1 {
-                // Hold the worker long enough for packets 2 and 3 to queue up behind it.
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        })
+        let w = FifoWorker::spawn(
+            "test-submit-idle-flag",
+            8,
+            false,
+            move |id: u32, after_idle| {
+                log_w.lock().unwrap().push((id, after_idle));
+                if id == 1 {
+                    // Hold the worker long enough for packets 2 and 3 to queue up behind it.
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            },
+        )
         .expect("spawn idle-flag worker");
 
         // Let the worker park on empty queue first.
@@ -937,5 +1023,30 @@ mod tests {
             "packet after idle gap must report after_idle=true"
         );
         w.shutdown();
+    }
+
+    #[test]
+    fn default_hot_window_and_env_override_parser_match_pass23a_diet() {
+        assert_eq!(DEFAULT_HOT_WINDOW_US, 200);
+        assert_eq!(parse_submit_hot_us_override(None), None);
+        assert_eq!(parse_submit_hot_us_override(Some("")), None);
+        assert_eq!(parse_submit_hot_us_override(Some("invalid")), None);
+        assert_eq!(parse_submit_hot_us_override(Some("0")), Some(0));
+        assert_eq!(parse_submit_hot_us_override(Some(" 250 ")), Some(250));
+        assert_eq!(parse_submit_hot_us_override(Some("1500")), Some(1_500));
+        assert_eq!(
+            parse_submit_hot_us_override(Some("999999")),
+            Some(MAX_SUBMIT_HOT_OVERRIDE_US)
+        );
+    }
+
+    #[test]
+    fn submit_cpu_prio_fix_env_defaults_on_and_honors_kill_switch() {
+        assert!(parse_cpu_prio_fix_env(None));
+        assert!(parse_cpu_prio_fix_env(Some("1")));
+        assert!(parse_cpu_prio_fix_env(Some("on")));
+        assert!(!parse_cpu_prio_fix_env(Some("0")));
+        assert!(!parse_cpu_prio_fix_env(Some("off")));
+        assert!(!parse_cpu_prio_fix_env(Some("false")));
     }
 }

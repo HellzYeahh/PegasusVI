@@ -174,6 +174,7 @@ impl SlotMarks {
 
     /// Whether staged slot `slot` is ready, with nothing to do, for a use of
     /// `use_kind` in `list` (`texture`: it views a texture), and for how long.
+    #[inline(always)]
     pub(in crate::draw) fn ready(
         &mut self,
         list: &HostList,
@@ -237,6 +238,7 @@ impl SlotMarks {
         }
     }
 
+    #[inline(always)]
     pub(in crate::draw) fn sync_refresh(&mut self, list: &HostList) {
         let refresh = list.refresh_epoch_key().1;
         if refresh == self.refresh_seen {
@@ -248,6 +250,7 @@ impl SlotMarks {
         self.emptied.buffers += 1;
     }
 
+    #[inline(always)]
     pub(in crate::draw) fn sync_textures(&mut self, list: &HostList) {
         let written = list.texture_write_turns();
         if written == self.writes_seen {

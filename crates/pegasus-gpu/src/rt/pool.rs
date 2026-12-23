@@ -168,9 +168,10 @@ pub(super) fn pool_book() -> MutexGuard<'static, Option<Pool>> {
 /// `None` when the pool is full or no heap memory can be had for the mapping (counted).
 pub(super) fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Slice>> {
     let rounded = len.max(16).next_multiple_of(16);
-    let (taken, reserved) = match pool_book().as_mut() {
-        Some(pool) => (pool.take(rounded, triangles, array), pool.sparse.clone()),
-        None => return None,
+    let (taken, reserved) = {
+        let mut guard = pool_book();
+        let pool = guard.as_mut()?;
+        (pool.take(rounded, triangles, array), pool.sparse.clone())
     };
     // Mapping happens with the pool's lock let go; a range that cannot be mapped is dropped
     // here and gives its bytes back through its `Drop`.

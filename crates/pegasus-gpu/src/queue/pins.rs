@@ -83,11 +83,15 @@ pub(super) mod adapter {
         })
     }
 
-    /// One pass over the queues, as a signal (`all` false) or the forced
-    /// pass of a present (`all` true) makes it.
-    pub(super) fn pass(all: bool) {
+    /// One pass over the queues, advancing only satisfied waits.
+    pub(super) fn pass() {
         let _one = line::take_pass(PassReleaser::Fence);
-        line::run_lines_with(all, send_mark);
+        line::run_lines_with(send_mark);
+    }
+
+    /// Runs `release_at_present`, waiting cleanly until all standing waits are met.
+    pub(super) fn present_release() {
+        line::release_at_present();
     }
 
     /// Tests that give queues something to hold take this: a forced pass
@@ -155,7 +159,7 @@ fn new_fence(start: u64) -> This {
 
 /// A pass as a fence signal asks for it.
 fn fence_pass() {
-    crate::queue::release_held(false, crate::queue::PassReleaser::Fence)
+    crate::queue::release_held(crate::queue::PassReleaser::Fence)
 }
 
 fn wait_on(q: This, fence: This, value: u64) -> HRESULT {
@@ -351,7 +355,7 @@ fn fence_waits_hold_signals_in_order() {
     assert!(line.contains(&format!("{:#x}", gate as usize)));
 
     // A pass with the first fence short of its value moves nothing.
-    adapter::pass(false);
+    adapter::pass();
     assert_eq!(fence_at(progress), 4);
     assert!(adapter::is_waiting(q));
 
@@ -378,19 +382,69 @@ fn fence_waits_hold_signals_in_order() {
 }
 
 #[test]
-fn a_forced_pass_runs_past_an_unmet_fence() {
+fn release_at_present_waits_for_concurrent_fence_and_memory_waits_without_forced_bypass() {
     let _serial = adapter::serial();
-    let q = new_queue(2);
-    let gate = new_fence(0);
+    static WORD: AtomicU64 = AtomicU64::new(0);
+    WORD.store(0, std::sync::atomic::Ordering::Release);
+    let address = WORD.as_ptr() as u64;
+
+    // 1. Concurrent Pending::Memory satisfaction: release_at_present must NOT
+    //    bypass the unmet memory wait, and must release PASS so a concurrent
+    //    writer can publish the value and let the queued signal run afterward.
+    let q = new_queue(0);
     let progress = new_fence(0);
-    assert_eq!(wait_on(q, gate, 5), S_OK);
-    assert_eq!(signal_on(q, progress, 6), S_OK);
-    adapter::pass(false);
+    adapter::hold_value(q, address, EQUAL, 0xCAFE);
+    assert_eq!(signal_on(q, progress, 10), S_OK);
+    adapter::pass();
     assert_eq!(fence_at(progress), 0);
-    adapter::pass(true);
-    assert_eq!(fence_at(progress), 6);
+    assert!(adapter::is_waiting(q));
+
+    let progress_addr = progress as usize;
+    let mem_writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Before publication, the dependent signal MUST NOT have fired.
+        assert_eq!(
+            fence_at(progress_addr as This),
+            0,
+            "present must not bypass an unmet memory wait"
+        );
+        WORD.store(0xCAFE, std::sync::atomic::Ordering::Release);
+    });
+    adapter::present_release();
+    mem_writer.join().expect("memory writer thread panicked");
+    assert_eq!(fence_at(progress), 10);
     assert!(!adapter::is_waiting(q));
-    assert_eq!(fence_at(gate), 0);
+
+    // 2. Concurrent Pending::Fence satisfaction via ID3D12Fence::Signal:
+    //    release_at_present must drop PASS while waiting so the signalling
+    //    thread can acquire PASS without deadlocking and never skips the wait.
+    let gate = new_fence(0);
+    assert_eq!(wait_on(q, gate, 5), S_OK);
+    assert_eq!(signal_on(q, progress, 20), S_OK);
+    adapter::pass();
+    assert_eq!(fence_at(progress), 10);
+    assert!(adapter::is_waiting(q));
+
+    let gate_addr = gate as usize;
+    let fence_signaller = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Before the fence reaches 5, the signal behind it MUST NOT have run.
+        assert_eq!(
+            fence_at(progress_addr as This),
+            10,
+            "present must not bypass an unmet fence wait"
+        );
+        // Calls crate::fence::signal which acquires PASS via release_held.
+        assert_eq!(crate::fence::signal(gate_addr as This, 5), S_OK);
+    });
+    adapter::present_release();
+    fence_signaller
+        .join()
+        .expect("fence signaller thread panicked");
+    assert_eq!(fence_at(gate), 5);
+    assert_eq!(fence_at(progress), 20);
+    assert!(!adapter::is_waiting(q));
+
     for o in [q, gate, progress] {
         drop_ref(o);
     }
@@ -446,9 +500,10 @@ fn releasing_a_waiting_queue_drops_what_it_holds() {
 const EQUAL: u32 = 3;
 
 #[test]
-fn memory_value_waits_stand_until_met_or_forced() {
+fn memory_value_waits_stand_until_met() {
     let _serial = adapter::serial();
     static WORD: AtomicU64 = AtomicU64::new(0);
+    WORD.store(0, std::sync::atomic::Ordering::Release);
     let address = WORD.as_ptr() as u64;
 
     // Met later: nothing moves before, everything after.
@@ -457,21 +512,12 @@ fn memory_value_waits_stand_until_met_or_forced() {
     adapter::hold_value(q, address, EQUAL, 0x51);
     assert!(adapter::holds_more(q, progress));
     assert_eq!(signal_on(q, progress, 3), S_OK);
-    adapter::pass(false);
+    adapter::pass();
     assert_eq!(fence_at(progress), 0);
     assert!(adapter::is_waiting(q));
     WORD.store(0x51, std::sync::atomic::Ordering::Release);
-    adapter::pass(false);
+    adapter::pass();
     assert_eq!(fence_at(progress), 3);
-    assert!(!adapter::is_waiting(q));
-
-    // Not met at a present: the forced pass runs past it.
-    adapter::hold_value(q, address, EQUAL, 0x77);
-    assert_eq!(signal_on(q, progress, 5), S_OK);
-    adapter::pass(false);
-    assert_eq!(fence_at(progress), 3);
-    adapter::pass(true);
-    assert_eq!(fence_at(progress), 5);
     assert!(!adapter::is_waiting(q));
 
     // A fence wait for a reached value behind an unmet value wait is held,
@@ -480,17 +526,17 @@ fn memory_value_waits_stand_until_met_or_forced() {
     adapter::hold_value(q, address, EQUAL, 0x99);
     assert_eq!(wait_on(q, reached, 1), S_OK);
     assert_eq!(signal_on(q, progress, 8), S_OK);
-    adapter::pass(false);
-    assert_eq!(fence_at(progress), 5);
+    adapter::pass();
+    assert_eq!(fence_at(progress), 3);
     WORD.store(0x99, std::sync::atomic::Ordering::Release);
-    adapter::pass(false);
+    adapter::pass();
     assert_eq!(fence_at(progress), 8);
     assert!(!adapter::is_waiting(q));
 
     // A wait at address 0 counts as met.
     adapter::hold_value(q, 0, EQUAL, 1);
     assert_eq!(signal_on(q, progress, 11), S_OK);
-    adapter::pass(false);
+    adapter::pass();
     assert_eq!(fence_at(progress), 11);
     assert!(!adapter::is_waiting(q));
 

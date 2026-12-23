@@ -24,6 +24,7 @@
 
 #![allow(non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{
     Mutex, Once, OnceLock,
@@ -51,6 +52,13 @@ const REL_PROCESSOR_CORE: u32 = 0;
 const REL_CACHE: u32 = 2;
 /// Win32 `CREATE_SUSPENDED` thread creation flag.
 const WIN32_CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Win32 thread priority levels used by RAGE and PegasusVI scheduling normalization.
+pub const THREAD_PRIORITY_LOWEST: i32 = -2;
+pub const THREAD_PRIORITY_NORMAL: i32 = 0;
+pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+pub const THREAD_PRIORITY_HIGHEST: i32 = 2;
+pub const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 
 /// Physical processor core reported by the host OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,6 +366,8 @@ struct DomainMasks {
     background: Option<u64>,
     /// Physical core count inside the active title domain (fast domain if pinned, else allowed).
     active_physical_cores: usize,
+    /// Logical processor count inside the active title domain (fast domain if pinned, else allowed).
+    active_logical_cpus: usize,
 }
 
 /// Pure topology-to-domain solver (unit-tested across 7950X3D, 14900K, and 7800X3D).
@@ -374,6 +384,7 @@ fn compute_domain_masks(topology: &HostTopology, allowed: u64) -> DomainMasks {
             fast: None,
             background: None,
             active_physical_cores: count_phys(allowed),
+            active_logical_cpus: allowed.count_ones() as usize,
         };
     };
     let pinned = preferred & allowed;
@@ -382,6 +393,7 @@ fn compute_domain_masks(topology: &HostTopology, allowed: u64) -> DomainMasks {
             fast: None,
             background: None,
             active_physical_cores: count_phys(allowed),
+            active_logical_cpus: allowed.count_ones() as usize,
         };
     }
     let complement = allowed & !pinned;
@@ -389,6 +401,7 @@ fn compute_domain_masks(topology: &HostTopology, allowed: u64) -> DomainMasks {
         fast: Some(pinned),
         background: (complement != 0).then_some(complement),
         active_physical_cores: count_phys(pinned),
+        active_logical_cpus: pinned.count_ones() as usize,
     }
 }
 
@@ -446,11 +459,17 @@ fn fast_domains() -> DomainMasks {
         if active_policy() == PlacementPolicy::FastDomain {
             compute_fast_domains()
         } else {
-            let phys = HostTopology::query().map(|t| t.cores.len()).unwrap_or(0);
+            let (phys, logical) = HostTopology::query()
+                .map(|t| {
+                    let logical_mask = t.cores.iter().fold(0u64, |acc, c| acc | c.logical_mask);
+                    (t.cores.len(), logical_mask.count_ones() as usize)
+                })
+                .unwrap_or((0, 0));
             DomainMasks {
                 fast: None,
                 background: None,
                 active_physical_cores: phys,
+                active_logical_cpus: logical,
             }
         }
     })
@@ -477,6 +496,202 @@ pub fn background_domain_mask() -> Option<usize> {
 /// Physical core count available inside the active title compute domain (`0` if unknown).
 pub fn active_domain_physical_cores() -> usize {
     fast_domains().active_physical_cores
+}
+
+/// Logical CPU count available inside the active title compute domain.
+pub fn active_domain_logical_cpus() -> usize {
+    let count = fast_domains().active_logical_cpus;
+    if count > 0 {
+        count
+    } else {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(16)
+    }
+}
+
+// === OS Priority Inversion Fix & Dynamic Priority Boost Protection ===
+
+fn parse_cpu_prio_fix_env(raw: Option<&str>) -> bool {
+    let Some(token) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !(token == "0"
+        || token.eq_ignore_ascii_case("off")
+        || token.eq_ignore_ascii_case("false")
+        || token.eq_ignore_ascii_case("no"))
+}
+
+/// Whether Pass 23A OS priority inversion fixes and Windows dynamic priority boost
+/// protection are enabled (`PEGASUS_CPU_PRIO_FIX=1` default ON; `=0`/`off` kill-switch).
+#[inline]
+pub fn cpu_prio_fix_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_CPU_PRIO_FIX");
+        let active = parse_cpu_prio_fix_env(raw.as_deref().and_then(|v| v.to_str()));
+        tracing::info!(
+            active,
+            "placement: OS priority inversion fix & dynamic priority boost (PEGASUS_CPU_PRIO_FIX)"
+        );
+        active
+    })
+}
+
+/// Identified role of a title worker thread observed at `CreateThread` / `SetThreadPriority`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleThreadRole {
+    /// Parallel command-list recording worker (`rage-subrender-w*`, entry `+0x43c4140`).
+    Subrender,
+    /// `sysDependencyScheduler` job-pool worker (`rage-job-p{0..3}`, entry `+0x221c1f0`).
+    JobPool(u32),
+    /// Any other title thread (main, present, render-main, audio mixer, streaming).
+    Other,
+}
+
+/// Byte-verified runtime entry addresses for classifying RAGE title threads in `CreateThread`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TitleThreadMarkers {
+    pub trampoline_entry: usize,
+    pub subrender_entry: usize,
+    pub job_worker_entry: usize,
+}
+
+static TITLE_THREAD_MARKERS: OnceLock<TitleThreadMarkers> = OnceLock::new();
+static THREAD_ROLES: OnceLock<Mutex<HashMap<u32, TitleThreadRole>>> = OnceLock::new();
+
+/// Registers byte-verified retail title entry addresses used to identify RAGE
+/// `rage-subrender-w*` and `rage-job-p*` threads when created by `sysIpcCreateThread`.
+pub fn register_title_thread_markers(markers: TitleThreadMarkers) {
+    let _ = TITLE_THREAD_MARKERS.set(markers);
+}
+
+fn thread_roles() -> &'static Mutex<HashMap<u32, TitleThreadRole>> {
+    THREAD_ROLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Pure, multi-hardware thread-priority normalization policy.
+///
+/// Eliminates BOTH the Xbox console priority inversion (13 `Prio +2` `Pool 0/1` workers
+/// preempting `Prio 0` `rage-subrender-w*`) AND the Pass 23.1 reverse priority inversion
+/// (13 `Prio +1` render/replay/submit threads starving `Prio 0` `Pool 0/1` visibility/LOD/
+/// foliage/streaming and `dstorage` workers during high-speed driving):
+/// - `+2 (HIGHEST)`: `pegasus-frame-pacer` (async FG flips) and `Pool 3` audio/DSP.
+/// - `+1 (ABOVE_NORMAL)`: `rage-render-main`, `rage-subrender`, `pegasus-replay`,
+///   `pegasus-submit`, `Pool 0/1` (visibility/LOD/foliage/streaming), and `dstorage` —
+///   cooperative peers above `0` Windows OS noise and `-2` `Pool 2`/pipeline compilers.
+#[inline]
+pub fn normalize_thread_priority(
+    role: TitleThreadRole,
+    requested_priority: i32,
+    host_physical_cores: usize,
+    prio_fix_enabled: bool,
+) -> i32 {
+    let _ = host_physical_cores;
+    if !prio_fix_enabled {
+        return requested_priority;
+    }
+    match role {
+        TitleThreadRole::Subrender => THREAD_PRIORITY_ABOVE_NORMAL,
+        TitleThreadRole::JobPool(0 | 1) => THREAD_PRIORITY_ABOVE_NORMAL,
+        TitleThreadRole::JobPool(3) => requested_priority.min(THREAD_PRIORITY_HIGHEST),
+        TitleThreadRole::JobPool(_) | TitleThreadRole::Other => requested_priority,
+    }
+}
+
+/// Pure priority policy for a `sysDependencyScheduler` pool descriptor (`+0x1ad0d60`).
+#[inline]
+pub fn normalize_job_pool_priority(
+    pool_id: u32,
+    requested_priority: i32,
+    host_physical_cores: usize,
+    prio_fix_enabled: bool,
+) -> i32 {
+    normalize_thread_priority(
+        TitleThreadRole::JobPool(pool_id),
+        requested_priority,
+        host_physical_cores,
+        prio_fix_enabled,
+    )
+}
+
+fn classify_title_thread_start(
+    markers: TitleThreadMarkers,
+    start_routine: *const c_void,
+    start_param: *mut c_void,
+) -> TitleThreadRole {
+    if start_routine as usize != markers.trampoline_entry || start_param.is_null() {
+        return TitleThreadRole::Other;
+    }
+    // SAFETY: `sysIpcCreateThread` (`+0x1ad0fd0`) allocates a 24-byte trampoline param block
+    // `{ real_entry: usize, real_arg: usize, handle: usize }` before calling `CreateThread`.
+    let real_entry = unsafe { (start_param as *const usize).read_unaligned() };
+    if real_entry == markers.subrender_entry {
+        return TitleThreadRole::Subrender;
+    }
+    if real_entry == markers.job_worker_entry {
+        // SAFETY: `real_arg` at `+0x08` points to the 0x40-byte worker context initialized
+        // in `+0x1ad0d60` with `[ctx + 0x08] = pool_ptr` and `[pool_ptr + 0x10] = pool_id`.
+        let real_arg = unsafe { (start_param as *const usize).add(1).read_unaligned() };
+        if real_arg != 0 {
+            let pool_ptr = unsafe { ((real_arg + 0x08) as *const usize).read_unaligned() };
+            if pool_ptr != 0 {
+                let pool_id = unsafe { ((pool_ptr + 0x10) as *const u32).read_unaligned() };
+                if pool_id <= 3 {
+                    return TitleThreadRole::JobPool(pool_id);
+                }
+            }
+        }
+    }
+    TitleThreadRole::Other
+}
+
+fn classify_created_thread(
+    start_routine: *const c_void,
+    start_param: *mut c_void,
+) -> TitleThreadRole {
+    TITLE_THREAD_MARKERS
+        .get()
+        .map_or(TitleThreadRole::Other, |&markers| {
+            classify_title_thread_start(markers, start_routine, start_param)
+        })
+}
+
+fn thread_id_for_handle(handle: *mut c_void) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let get_tid = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32);
+    get_tid(handle)
+}
+
+fn register_thread_role(handle: *mut c_void, role: TitleThreadRole) {
+    if role == TitleThreadRole::Other {
+        return;
+    }
+    let tid = thread_id_for_handle(handle);
+    if tid != 0 {
+        let mut roles = thread_roles().lock().unwrap_or_else(|e| e.into_inner());
+        roles.insert(tid, role);
+    }
+}
+
+fn lookup_thread_role(handle: *mut c_void) -> TitleThreadRole {
+    let tid = thread_id_for_handle(handle);
+    if tid == 0 {
+        return TitleThreadRole::Other;
+    }
+    let roles = thread_roles().lock().unwrap_or_else(|e| e.into_inner());
+    roles.get(&tid).copied().unwrap_or(TitleThreadRole::Other)
+}
+
+fn ensure_process_priority_boost_enabled() {
+    let get_proc = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void);
+    let set_boost = host!(
+        "kernel32.dll",
+        "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32
+    );
+    let _ = set_boost(get_proc(), 0);
 }
 
 fn console_core_table() -> &'static Result<[u64; XBOX_TITLE_THREADS], TopologyIssue> {
@@ -520,6 +735,9 @@ fn console_core_table() -> &'static Result<[u64; XBOX_TITLE_THREADS], TopologyIs
 ///
 /// Must be called once before title threads begin executing.
 pub fn start() {
+    if cpu_prio_fix_enabled() {
+        ensure_process_priority_boost_enabled();
+    }
     if fast_pin_mask().is_some() {
         pegasus_gpu::on_frame_thread(bind_frame_thread);
         #[cfg(feature = "diagnostics")]
@@ -669,8 +887,9 @@ pub extern "system" fn CreateThread(
             *mut u32,
         ) -> *mut c_void
     );
+    let role = classify_created_thread(start_routine, start_param);
     if fast_pin_mask().is_none() {
-        return host_create(
+        let handle = host_create(
             security_attrs,
             stack_size,
             start_routine,
@@ -678,6 +897,10 @@ pub extern "system" fn CreateThread(
             creation_flags,
             thread_id,
         );
+        if !handle.is_null() {
+            register_thread_role(handle, role);
+        }
+        return handle;
     }
     let handle = host_create(
         security_attrs,
@@ -691,12 +914,76 @@ pub extern "system" fn CreateThread(
         return handle;
     }
     pin_thread_handle(handle, ThreadOrigin::Title);
+    register_thread_role(handle, role);
     if (creation_flags & WIN32_CREATE_SUSPENDED) == 0 {
         let host_resume =
             host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32);
         host_resume(handle);
     }
     handle
+}
+
+/// Intercepts `SetProcessPriorityBoost` so the console title (`+0x21b5ce0`) cannot
+/// disable Windows dynamic priority boost process-wide when `PEGASUS_CPU_PRIO_FIX=1`.
+pub extern "system" fn SetProcessPriorityBoost(
+    process_handle: *mut c_void,
+    disable_priority_boost: i32,
+) -> i32 {
+    static LOGGED_ONCE: Once = Once::new();
+    let host_set = host!(
+        "kernel32.dll",
+        "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32
+    );
+    if cpu_prio_fix_enabled() && disable_priority_boost != 0 {
+        ensure_process_priority_boost_enabled();
+        LOGGED_ONCE.call_once(|| {
+            tracing::info!(
+                "placement: intercepted SetProcessPriorityBoost(TRUE); keeping Windows dynamic priority boost enabled (PEGASUS_CPU_PRIO_FIX=1)"
+            );
+        });
+        return 1;
+    }
+    host_set(process_handle, disable_priority_boost)
+}
+
+/// Intercepts `SetThreadPriority` to normalize RAGE job-pool and subrender worker
+/// priorities, preventing console priority inversion on desktop schedulers.
+pub extern "system" fn SetThreadPriority(thread_handle: *mut c_void, priority: i32) -> i32 {
+    static LOGGED_SUBRENDER: Once = Once::new();
+    let role = lookup_thread_role(thread_handle);
+    let effective = normalize_thread_priority(
+        role,
+        priority,
+        active_domain_physical_cores(),
+        cpu_prio_fix_enabled(),
+    );
+    if effective != priority {
+        match role {
+            TitleThreadRole::Subrender => {
+                LOGGED_SUBRENDER.call_once(|| {
+                    tracing::info!(
+                        from = priority,
+                        to = effective,
+                        "placement: elevated rage-subrender workers to ABOVE_NORMAL (+1) (PEGASUS_CPU_PRIO_FIX=1)"
+                    );
+                });
+            }
+            TitleThreadRole::JobPool(pool_id) => {
+                tracing::debug!(
+                    pool_id,
+                    from = priority,
+                    to = effective,
+                    "placement: normalized rage-job worker thread priority"
+                );
+            }
+            TitleThreadRole::Other => {}
+        }
+    }
+    let host_set = host!(
+        "kernel32.dll",
+        "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32
+    );
+    host_set(thread_handle, effective)
 }
 
 /// Suppresses `SetThreadAffinityMask` when fast-domain pinning is active so
@@ -846,6 +1133,8 @@ pub(crate) fn module() -> HleModule {
         hle_export!(SetThreadGroupAffinity),
         hle_export!(SetThreadAffinityMask),
         hle_export!(CreateThread),
+        hle_export!(SetProcessPriorityBoost),
+        hle_export!(SetThreadPriority),
     ];
     HleModule {
         name: "placement",
@@ -1226,5 +1515,185 @@ mod placement_tests {
         assert_eq!(d_7800.fast, None);
         assert_eq!(d_7800.background, None);
         assert_eq!(d_7800.active_physical_cores, 8);
+        assert_eq!(d_7800.active_logical_cpus, 16);
+    }
+
+    #[test]
+    fn cpu_prio_fix_env_defaults_on_and_honors_kill_switch() {
+        use super::parse_cpu_prio_fix_env;
+
+        for on in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("on"),
+            Some("TRUE"),
+            Some("yes"),
+        ] {
+            assert!(parse_cpu_prio_fix_env(on), "{on:?} must enable fix");
+        }
+        for off in [
+            Some("0"),
+            Some("off"),
+            Some("OFF"),
+            Some(" false "),
+            Some("no"),
+        ] {
+            assert!(!parse_cpu_prio_fix_env(off), "{off:?} must disable fix");
+        }
+    }
+
+    #[test]
+    fn thread_priority_normalization_eliminates_inversion_across_all_core_counts() {
+        use super::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_LOWEST,
+            THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL, TitleThreadRole,
+            normalize_job_pool_priority, normalize_thread_priority,
+        };
+
+        for cores in [6usize, 8, 12, 16, 24] {
+            // Subrender workers elevate to +1 (matching rage-render-main, pegasus-submit,
+            // pegasus-replay, Pool 0/1, and dstorage) strictly above 0 OS noise.
+            assert_eq!(
+                normalize_thread_priority(
+                    TitleThreadRole::Subrender,
+                    THREAD_PRIORITY_NORMAL,
+                    cores,
+                    true
+                ),
+                THREAD_PRIORITY_ABOVE_NORMAL,
+                "Subrender must run at cooperative ABOVE_NORMAL (+1) on {cores}C"
+            );
+
+            // Job pools 0 and 1 drop from +2 -> +1 so they never preempt render workers
+            // yet never starve behind +1 render/replay threads during driving streaming.
+            assert_eq!(
+                normalize_job_pool_priority(0, THREAD_PRIORITY_HIGHEST, cores, true),
+                THREAD_PRIORITY_ABOVE_NORMAL,
+                "Pool 0 must normalize +2 -> +1 on {cores}C"
+            );
+            assert_eq!(
+                normalize_job_pool_priority(1, THREAD_PRIORITY_HIGHEST, cores, true),
+                THREAD_PRIORITY_ABOVE_NORMAL,
+                "Pool 1 must normalize +2 -> +1 on {cores}C"
+            );
+            // Idempotent when +0x1ad0d60 hook already normalized pool 0/1 to +1.
+            assert_eq!(
+                normalize_job_pool_priority(0, THREAD_PRIORITY_ABOVE_NORMAL, cores, true),
+                THREAD_PRIORITY_ABOVE_NORMAL
+            );
+
+            // Pool 3 audio/DSP normalizes from +15 -> +2 (still > +1 render, won't starve OS timers).
+            assert_eq!(
+                normalize_job_pool_priority(3, THREAD_PRIORITY_TIME_CRITICAL, cores, true),
+                THREAD_PRIORITY_HIGHEST,
+                "Pool 3 must normalize +15 -> +2 on {cores}C"
+            );
+            assert_eq!(
+                normalize_job_pool_priority(3, THREAD_PRIORITY_HIGHEST, cores, true),
+                THREAD_PRIORITY_HIGHEST
+            );
+
+            // Pool 2 stays at stock -2.
+            assert_eq!(
+                normalize_job_pool_priority(2, THREAD_PRIORITY_LOWEST, cores, true),
+                THREAD_PRIORITY_LOWEST
+            );
+
+            // Unrelated title threads (title-main +15, rage-render-main +1, Bink -1) stay untouched.
+            for &prio in &[-2, -1, 0, 1, 2, 15] {
+                assert_eq!(
+                    normalize_thread_priority(TitleThreadRole::Other, prio, cores, true),
+                    prio
+                );
+            }
+
+            // Kill-switch (PEGASUS_CPU_PRIO_FIX=0) restores exact stock console priorities.
+            assert_eq!(
+                normalize_thread_priority(
+                    TitleThreadRole::Subrender,
+                    THREAD_PRIORITY_NORMAL,
+                    cores,
+                    false
+                ),
+                THREAD_PRIORITY_NORMAL
+            );
+            assert_eq!(
+                normalize_job_pool_priority(0, THREAD_PRIORITY_HIGHEST, cores, false),
+                THREAD_PRIORITY_HIGHEST
+            );
+            assert_eq!(
+                normalize_job_pool_priority(1, THREAD_PRIORITY_HIGHEST, cores, false),
+                THREAD_PRIORITY_HIGHEST
+            );
+            assert_eq!(
+                normalize_job_pool_priority(3, THREAD_PRIORITY_TIME_CRITICAL, cores, false),
+                THREAD_PRIORITY_TIME_CRITICAL
+            );
+            assert_eq!(
+                normalize_job_pool_priority(2, THREAD_PRIORITY_LOWEST, cores, false),
+                THREAD_PRIORITY_LOWEST
+            );
+        }
+    }
+
+    #[test]
+    fn thread_start_classifier_identifies_subrender_job_pools_and_ignores_others() {
+        use super::{TitleThreadMarkers, TitleThreadRole, classify_title_thread_start};
+
+        let markers = TitleThreadMarkers {
+            trampoline_entry: 0x1422_15EA0,
+            subrender_entry: 0x1443_C4140,
+            job_worker_entry: 0x1422_1C1F0,
+        };
+
+        // 1. Subrender worker trampoline block.
+        let mut sub_param: [usize; 3] = [markers.subrender_entry, 3, 0];
+        assert_eq!(
+            classify_title_thread_start(
+                markers,
+                markers.trampoline_entry as *const _,
+                sub_param.as_mut_ptr().cast()
+            ),
+            TitleThreadRole::Subrender
+        );
+
+        // 2. Job-pool worker trampoline block with valid worker_ctx -> pool_slot -> pool_id.
+        let mut pool_slot = [0u32; 16]; // 0x40 bytes; pool_id at +0x10 (index 4)
+        pool_slot[4] = 1;
+        let mut worker_ctx: [usize; 8] = [0; 8]; // 0x40 bytes; pool_ptr at +0x08 (index 1)
+        worker_ctx[1] = pool_slot.as_mut_ptr() as usize;
+        let mut job_param: [usize; 3] = [
+            markers.job_worker_entry,
+            worker_ctx.as_mut_ptr() as usize,
+            0,
+        ];
+        assert_eq!(
+            classify_title_thread_start(
+                markers,
+                markers.trampoline_entry as *const _,
+                job_param.as_mut_ptr().cast()
+            ),
+            TitleThreadRole::JobPool(1)
+        );
+
+        // 3. Non-trampoline or unrelated entry falls back cleanly to Other.
+        assert_eq!(
+            classify_title_thread_start(
+                markers,
+                0x1400_12340 as *const _,
+                sub_param.as_mut_ptr().cast()
+            ),
+            TitleThreadRole::Other
+        );
+        let mut other_param: [usize; 3] = [0x145B_94C00, 0, 0];
+        assert_eq!(
+            classify_title_thread_start(
+                markers,
+                markers.trampoline_entry as *const _,
+                other_param.as_mut_ptr().cast()
+            ),
+            TitleThreadRole::Other
+        );
     }
 }

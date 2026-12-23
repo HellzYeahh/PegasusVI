@@ -335,6 +335,24 @@ impl Owned {
         }
     }
 
+    /// The taken GPU-owned spans `[lo, hi)` sharing a byte with `[at, at + len)`, ascending.
+    pub(super) fn taken_ranges_meeting(&self, at: usize, len: usize) -> Vec<(usize, usize)> {
+        let end = stretch(at, len);
+        match self.judged(|_, t| (t, t.verdict(t.crosses(at, end)))) {
+            Some((_, Verdict::No)) => Vec::new(),
+            Some((t, Verdict::Yes)) => vec![(t.lo, t.hi)],
+            _ => {
+                let mut ranges: Vec<(usize, usize)> = self
+                    .book()
+                    .taken_crossing(at, end)
+                    .map(|(lo, buf)| (lo, buf.end))
+                    .collect();
+                ranges.reverse();
+                ranges
+            }
+        }
+    }
+
     pub(super) fn pool_ranges(&self) -> Vec<(usize, usize)> {
         match self.judged(|p, _| (p, p.verdict(true))) {
             Some((_, Verdict::No)) => Vec::new(),

@@ -3,9 +3,9 @@
 //! Loops controlled by a single SSA induction variable initialized to a scalar
 //! constant, updated by a constant additive stride on a single back edge, and
 //! tested against a 32-bit constant via `s_cmp_*`/`s_cmpk_*` + `s_cbranch_scc*`
-//! terminate after a compile-time-known number of iterations. The lowering omits
-//! its runtime iteration guard (`lower::LOOP_LIMIT`) on such loops so shaders
-//! that legitimately iterate past the guard threshold run to completion.
+//! terminate after a compile-time-known number of iterations. When an explicit
+//! `PEGASUS_SHADER_LOOP_LIMIT` cap is enabled, the lowering omits the runtime
+//! iteration guard on such statically counted loops so they run to completion.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;

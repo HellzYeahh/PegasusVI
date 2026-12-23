@@ -1,10 +1,11 @@
 //! PegasusVI on-screen overlay compositor (`F1` Settings Menu, `F2` Perf HUD,
 //! and top pipeline compilation bar).
 //!
-//! Renders anti-aliased TrueType UI panels into RGB surfaces, packs them into
-//! the swap-chain back-buffer format on a background worker thread (for the
-//! corner HUD) or on change and during live menu transitions. Copies and
-//! blended menu draws share the same fenced D3D12 upload ring.
+//! Renders anti-aliased TrueType UI panels into RGB surfaces and packs them into
+//! the swap-chain back-buffer format on dedicated background worker threads
+//! (`pegasus-overlay` for the F2 corner HUD, `pegasus-overlay-panel` for F1/F5
+//! menus, progress bars, and toasts). Present only copies pre-packed DDR5 staging
+//! buffers into the fenced D3D12 upload ring in one contiguous burst.
 
 mod blend;
 pub mod draw;
@@ -143,6 +144,9 @@ const ALL_ANCHORS: [AnchorSlot; 5] = [
 struct LayerSlot {
     visible: atomic::AtomicBool,
     revision: atomic::AtomicU64,
+    /// Incremented on every `clear_layer` so stale in-flight or ready worker outputs
+    /// from a closed session are discarded and can never flash back onto screen.
+    epoch: atomic::AtomicU64,
     payload: Mutex<Option<(u64, OverlayPayload)>>,
 }
 
@@ -150,26 +154,31 @@ static LAYERS: [LayerSlot; 5] = [
     LayerSlot {
         visible: atomic::AtomicBool::new(false),
         revision: atomic::AtomicU64::new(0),
+        epoch: atomic::AtomicU64::new(1),
         payload: Mutex::new(None),
     },
     LayerSlot {
         visible: atomic::AtomicBool::new(false),
         revision: atomic::AtomicU64::new(0),
+        epoch: atomic::AtomicU64::new(1),
         payload: Mutex::new(None),
     },
     LayerSlot {
         visible: atomic::AtomicBool::new(false),
         revision: atomic::AtomicU64::new(0),
+        epoch: atomic::AtomicU64::new(1),
         payload: Mutex::new(None),
     },
     LayerSlot {
         visible: atomic::AtomicBool::new(false),
         revision: atomic::AtomicU64::new(0),
+        epoch: atomic::AtomicU64::new(1),
         payload: Mutex::new(None),
     },
     LayerSlot {
         visible: atomic::AtomicBool::new(false),
         revision: atomic::AtomicU64::new(0),
+        epoch: atomic::AtomicU64::new(1),
         payload: Mutex::new(None),
     },
 ];
@@ -180,8 +189,11 @@ static LAST_OUTPUT_SIZE: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static LIVE_MOD_RECT: Mutex<Option<(i32, i32, u32, u32, u32, u32)>> = Mutex::new(None);
 static TOAST_ACTIVE: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static TOAST_EXPIRES_AT: Mutex<Option<Instant>> = Mutex::new(None);
-static MENU_TRANSPARENCY: atomic::AtomicU8 = atomic::AtomicU8::new(0);
-static HUD_TRANSPARENCY: atomic::AtomicU8 = atomic::AtomicU8::new(0);
+/// Default panel and performance HUD translucency (`50%`; `0%` = opaque, `70%` = max).
+pub const DEFAULT_TRANSPARENCY: u8 = 50;
+
+static MENU_TRANSPARENCY: atomic::AtomicU8 = atomic::AtomicU8::new(DEFAULT_TRANSPARENCY);
+static HUD_TRANSPARENCY: atomic::AtomicU8 = atomic::AtomicU8::new(DEFAULT_TRANSPARENCY);
 
 fn quantize_transparency(percent: u8) -> u8 {
     (percent.min(70) + 5) / 10 * 10
@@ -219,15 +231,16 @@ fn publish_layer(anchor: AnchorSlot, payload: OverlayPayload) {
 
 fn clear_layer(anchor: AnchorSlot) {
     let _vis = VISIBILITY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    LAYERS[anchor as usize]
-        .visible
-        .store(false, Ordering::Release);
+    let layer = &LAYERS[anchor as usize];
+    layer.visible.store(false, Ordering::Release);
+    layer.epoch.fetch_add(1, Ordering::AcqRel);
     if anchor == AnchorSlot::Center {
         menu_ui::set_live_menu_rect(None);
         menu_ui::reset_animation();
     } else if anchor == AnchorSlot::CustomMod {
         *LIVE_MOD_RECT.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
+    uploader::discard_anchor(anchor);
     let still_any = LAYERS.iter().any(|l| l.visible.load(Ordering::Acquire));
     ANY_VISIBLE.store(still_any, Ordering::Release);
 }
@@ -906,7 +919,12 @@ fn srgb8_to_linear_f16_table() -> &'static [u16; 256] {
     })
 }
 
-/// Packs an RGB `Bitmap` into a D3D12 upload buffer row-by-row in `fmt`.
+/// Packs an RGB `Bitmap` into a D3D12 upload or staging buffer row-by-row in `fmt`.
+///
+/// Reuses the last packed pixel across flat horizontal runs and maintains a small
+/// stack-resident color cache for `Rgb10A2Pq` so repeated background, border, and
+/// anti-aliased glyph tones skip redundant BT.2020/PQ math while staying bit-for-bit
+/// identical to per-pixel conversion.
 ///
 /// # Safety
 /// `dst` must be valid for writes across `row_pitch * pic.height` bytes, and
@@ -914,64 +932,197 @@ fn srgb8_to_linear_f16_table() -> &'static [u16; 256] {
 unsafe fn pack_rgb_surface(pic: &Bitmap, fmt: SurfaceFormat, dst: *mut u8, row_pitch: usize) {
     let w = pic.width as usize;
     let h = pic.height as usize;
-    for row_idx in 0..h {
-        let src_row = &pic.texels[row_idx * w..(row_idx + 1) * w];
-        // SAFETY: `row_idx < h` stays within caller-guaranteed `row_pitch * h` allocation.
-        let dst_row = unsafe { dst.add(row_idx * row_pitch) };
-        match fmt {
-            SurfaceFormat::Rgba8Unorm => {
-                for (col, &[r, g, b]) in src_row.iter().enumerate() {
-                    // SAFETY: `col < w` stays within row stride.
-                    unsafe {
-                        std::ptr::write_unaligned(dst_row.add(col * 4).cast(), [r, g, b, 0xFF])
-                    };
-                }
-            }
-            SurfaceFormat::Bgra8Unorm => {
-                for (col, &[r, g, b]) in src_row.iter().enumerate() {
-                    // SAFETY: `col < w` stays within row stride.
-                    unsafe {
-                        std::ptr::write_unaligned(dst_row.add(col * 4).cast(), [b, g, r, 0xFF])
-                    };
-                }
-            }
-            SurfaceFormat::Rgb10A2Unorm => {
-                for (col, &[r, g, b]) in src_row.iter().enumerate() {
-                    let packed = (u32::from(r) * 1023 / 255)
-                        | ((u32::from(g) * 1023 / 255) << 10)
-                        | ((u32::from(b) * 1023 / 255) << 20)
-                        | (0x3u32 << 30);
-                    // SAFETY: `col < w` stays within row stride.
-                    unsafe { dst_row.add(col * 4).cast::<u32>().write_unaligned(packed) };
-                }
-            }
-            SurfaceFormat::Rgb10A2Pq(paper_white_bits) => {
-                let packer = pq_packer(paper_white_bits);
+    if w == 0 || h == 0 {
+        return;
+    }
+    match fmt {
+        SurfaceFormat::Rgba8Unorm => {
+            let mut prev_rgb = pic.texels[0];
+            let mut prev_packed = u32::from_le_bytes([prev_rgb[0], prev_rgb[1], prev_rgb[2], 0xFF]);
+            for row_idx in 0..h {
+                let src_row = &pic.texels[row_idx * w..(row_idx + 1) * w];
+                // SAFETY: `row_idx < h` stays within caller-guaranteed `row_pitch * h` allocation.
+                let dst_row = unsafe { dst.add(row_idx * row_pitch) };
                 for (col, &rgb) in src_row.iter().enumerate() {
-                    let packed = packer.pack(rgb);
-                    // SAFETY: `col < w` stays within row stride.
-                    unsafe { dst_row.add(col * 4).cast::<u32>().write_unaligned(packed) };
-                }
-            }
-            SurfaceFormat::Rgba16Float => {
-                let lut = srgb8_to_linear_f16_table();
-                let alpha_one = f32_to_ieee_f16(1.0);
-                for (col, &[r, g, b]) in src_row.iter().enumerate() {
-                    let half4 = [
-                        lut[usize::from(r)],
-                        lut[usize::from(g)],
-                        lut[usize::from(b)],
-                        alpha_one,
-                    ];
+                    if rgb != prev_rgb {
+                        prev_rgb = rgb;
+                        prev_packed = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], 0xFF]);
+                    }
                     // SAFETY: `col < w` stays within row stride.
                     unsafe {
-                        let dst_texel = dst_row.add(col * 8).cast::<[u16; 4]>();
-                        dst_texel.write_unaligned(half4);
+                        dst_row
+                            .add(col * 4)
+                            .cast::<u32>()
+                            .write_unaligned(prev_packed)
+                    };
+                }
+            }
+        }
+        SurfaceFormat::Bgra8Unorm => {
+            let mut prev_rgb = pic.texels[0];
+            let mut prev_packed = u32::from_le_bytes([prev_rgb[2], prev_rgb[1], prev_rgb[0], 0xFF]);
+            for row_idx in 0..h {
+                let src_row = &pic.texels[row_idx * w..(row_idx + 1) * w];
+                // SAFETY: `row_idx < h` stays within caller-guaranteed `row_pitch * h` allocation.
+                let dst_row = unsafe { dst.add(row_idx * row_pitch) };
+                for (col, &rgb) in src_row.iter().enumerate() {
+                    if rgb != prev_rgb {
+                        prev_rgb = rgb;
+                        prev_packed = u32::from_le_bytes([rgb[2], rgb[1], rgb[0], 0xFF]);
+                    }
+                    // SAFETY: `col < w` stays within row stride.
+                    unsafe {
+                        dst_row
+                            .add(col * 4)
+                            .cast::<u32>()
+                            .write_unaligned(prev_packed)
+                    };
+                }
+            }
+        }
+        SurfaceFormat::Rgb10A2Unorm => {
+            #[inline]
+            fn pack_10([r, g, b]: [u8; 3]) -> u32 {
+                (u32::from(r) * 1023 / 255)
+                    | ((u32::from(g) * 1023 / 255) << 10)
+                    | ((u32::from(b) * 1023 / 255) << 20)
+                    | (0x3u32 << 30)
+            }
+            let mut prev_rgb = pic.texels[0];
+            let mut prev_packed = pack_10(prev_rgb);
+            for row_idx in 0..h {
+                let src_row = &pic.texels[row_idx * w..(row_idx + 1) * w];
+                // SAFETY: `row_idx < h` stays within caller-guaranteed `row_pitch * h` allocation.
+                let dst_row = unsafe { dst.add(row_idx * row_pitch) };
+                for (col, &rgb) in src_row.iter().enumerate() {
+                    if rgb != prev_rgb {
+                        prev_rgb = rgb;
+                        prev_packed = pack_10(rgb);
+                    }
+                    // SAFETY: `col < w` stays within row stride.
+                    unsafe {
+                        dst_row
+                            .add(col * 4)
+                            .cast::<u32>()
+                            .write_unaligned(prev_packed)
+                    };
+                }
+            }
+        }
+        SurfaceFormat::Rgb10A2Pq(paper_white_bits) => {
+            let packer = pq_packer(paper_white_bits);
+            let mut cache_keys = [0u32; 256];
+            let mut cache_vals = [0u32; 256];
+            let mut prev_rgb = pic.texels[0];
+            let mut prev_packed = packer.pack(prev_rgb);
+            let first_key = u32::from(prev_rgb[0])
+                | (u32::from(prev_rgb[1]) << 8)
+                | (u32::from(prev_rgb[2]) << 16)
+                | 0x0100_0000;
+            let first_slot = (usize::from(prev_rgb[0]).wrapping_mul(31)
+                ^ usize::from(prev_rgb[1]).wrapping_mul(17)
+                ^ usize::from(prev_rgb[2]))
+                & 0xFF;
+            cache_keys[first_slot] = first_key;
+            cache_vals[first_slot] = prev_packed;
+
+            for row_idx in 0..h {
+                let src_row = &pic.texels[row_idx * w..(row_idx + 1) * w];
+                // SAFETY: `row_idx < h` stays within caller-guaranteed `row_pitch * h` allocation.
+                let dst_row = unsafe { dst.add(row_idx * row_pitch) };
+                for (col, &rgb) in src_row.iter().enumerate() {
+                    if rgb != prev_rgb {
+                        prev_rgb = rgb;
+                        let key = u32::from(rgb[0])
+                            | (u32::from(rgb[1]) << 8)
+                            | (u32::from(rgb[2]) << 16)
+                            | 0x0100_0000;
+                        let slot = (usize::from(rgb[0]).wrapping_mul(31)
+                            ^ usize::from(rgb[1]).wrapping_mul(17)
+                            ^ usize::from(rgb[2]))
+                            & 0xFF;
+                        if cache_keys[slot] == key {
+                            prev_packed = cache_vals[slot];
+                        } else {
+                            let packed = packer.pack(rgb);
+                            cache_keys[slot] = key;
+                            cache_vals[slot] = packed;
+                            prev_packed = packed;
+                        }
+                    }
+                    // SAFETY: `col < w` stays within row stride.
+                    unsafe {
+                        dst_row
+                            .add(col * 4)
+                            .cast::<u32>()
+                            .write_unaligned(prev_packed)
+                    };
+                }
+            }
+        }
+        SurfaceFormat::Rgba16Float => {
+            let lut = srgb8_to_linear_f16_table();
+            let alpha_one = f32_to_ieee_f16(1.0);
+            let mut prev_rgb = pic.texels[0];
+            let mut prev_half4 = [
+                lut[usize::from(prev_rgb[0])],
+                lut[usize::from(prev_rgb[1])],
+                lut[usize::from(prev_rgb[2])],
+                alpha_one,
+            ];
+            for row_idx in 0..h {
+                let src_row = &pic.texels[row_idx * w..(row_idx + 1) * w];
+                // SAFETY: `row_idx < h` stays within caller-guaranteed `row_pitch * h` allocation.
+                let dst_row = unsafe { dst.add(row_idx * row_pitch) };
+                for (col, &rgb) in src_row.iter().enumerate() {
+                    if rgb != prev_rgb {
+                        prev_rgb = rgb;
+                        prev_half4 = [
+                            lut[usize::from(rgb[0])],
+                            lut[usize::from(rgb[1])],
+                            lut[usize::from(rgb[2])],
+                            alpha_one,
+                        ];
+                    }
+                    // SAFETY: `col < w` stays within row stride.
+                    unsafe {
+                        dst_row
+                            .add(col * 8)
+                            .cast::<[u16; 4]>()
+                            .write_unaligned(prev_half4);
                     }
                 }
             }
         }
     }
+}
+
+/// Packs `pic` into a reusable cached DDR5 staging buffer (`row_pitch * pic.height` bytes).
+fn pack_into_staging(pic: &Bitmap, fmt: SurfaceFormat, row_pitch: usize, staging: &mut Vec<u8>) {
+    let total = row_pitch * pic.height as usize;
+    if staging.len() < total {
+        staging.resize(total, 0);
+    } else {
+        staging.truncate(total);
+    }
+    if total == 0 {
+        return;
+    }
+    // SAFETY: `staging` holds exactly `row_pitch * pic.height` writable bytes.
+    unsafe { pack_rgb_surface(pic, fmt, staging.as_mut_ptr(), row_pitch) };
+}
+
+/// Copies a pre-packed DDR5 staging buffer into mapped write-combined upload memory in one burst.
+///
+/// # Safety
+/// `dst_wc` must be valid for writes across `src.len()` non-overlapping bytes.
+#[inline]
+unsafe fn copy_packed_to_upload(src: &[u8], dst_wc: *mut u8) {
+    if src.is_empty() {
+        return;
+    }
+    // SAFETY: caller guarantees `dst_wc` has at least `src.len()` non-overlapping writable bytes.
+    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_wc, src.len()) };
 }
 
 pub(crate) use uploader::record_overlays as record;
@@ -980,16 +1131,19 @@ mod uploader {
     #[cfg(test)]
     mod compositor_tests;
 
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
     use windows::Win32::Graphics::Direct3D12 as d3d12;
     use windows::Win32::Graphics::Dxgi::Common as dxgi;
 
+    #[cfg(test)]
+    use super::pack_rgb_surface;
     use super::placement::{self, Content, clear_panels};
     use super::{
         ALL_ANCHORS, AnchorSlot, Bitmap, LAYERS, MenuScreenRect, OverlayPayload, Rect,
-        SurfaceFormat, blend, menu_ui, pack_rgb_surface, panel_logical_size, raster_panel,
+        SurfaceFormat, blend, copy_packed_to_upload, menu_ui, pack_into_staging,
+        panel_logical_size, raster_panel,
     };
 
     /// The present fence retires these together, including on the FG queue.
@@ -1016,17 +1170,20 @@ mod uploader {
     }
 
     // SAFETY: Only inactive, unleased slots are selected under the surface mutex.
-    // HUD copies hold it. Unlocked packing reserves the slot with an exclusive
-    // ticket, pins the mapping with a backing clone and rechecks the ticket
-    // under the mutex before publishing, even if a resize replaced the surface.
+    // All rasterization and pixel packing runs off the Present thread into cached
+    // DDR5 staging buffers; Present copies ready staging buffers into an idle ring
+    // slot while holding the surface mutex.
     unsafe impl Send for RingBuffer {}
 
     struct AnchorSurface {
         target_key: (u32, u32, i32, u32),
+        epoch: u64,
         ring: Vec<RingBuffer>,
         active: Option<(usize, d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         drawn_rev: u64,
+        drawn_job_id: u64,
         requested_rev: u64,
+        requested_job_id: u64,
         margin_px: u32,
         ui_scale: f32,
         content: Content,
@@ -1047,9 +1204,13 @@ mod uploader {
     }
 
     static SURFACES: [Mutex<Option<AnchorSurface>>; 5] = [const { Mutex::new(None) }; 5];
+    static NEXT_PANEL_JOB_ID: AtomicU64 = AtomicU64::new(0);
+    static HUD_WORKER: OnceLock<Arc<HudWorkerState>> = OnceLock::new();
+    static PANEL_WORKER: OnceLock<Arc<PanelWorkerState>> = OnceLock::new();
 
     struct HudRasterJob {
         rev: u64,
+        epoch: u64,
         width: u32,
         height: u32,
         dxgi_fmt: dxgi::DXGI_FORMAT,
@@ -1059,6 +1220,7 @@ mod uploader {
 
     struct HudPackedFrame {
         rev: u64,
+        epoch: u64,
         target_key: (u32, u32, i32, u32),
         pic_w: u32,
         pic_h: u32,
@@ -1076,8 +1238,7 @@ mod uploader {
     }
 
     fn hud_worker() -> &'static Arc<HudWorkerState> {
-        static WORKER: OnceLock<Arc<HudWorkerState>> = OnceLock::new();
-        WORKER.get_or_init(|| {
+        HUD_WORKER.get_or_init(|| {
             let shared = Arc::new(HudWorkerState {
                 pending: Mutex::new(None),
                 signal: Condvar::new(),
@@ -1104,25 +1265,33 @@ mod uploader {
                     guard = state.signal.wait(guard).unwrap_or_else(|p| p.into_inner());
                 }
             };
+            let current_epoch = || {
+                LAYERS[AnchorSlot::TopLeft as usize]
+                    .epoch
+                    .load(Ordering::Acquire)
+            };
+            if current_epoch() != job.epoch {
+                continue;
+            }
             let (pic, ui_scale, _) = rasterize_payload(&job.payload, job.width, job.height);
+            if current_epoch() != job.epoch {
+                continue;
+            }
             let align = u64::from(d3d12::D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
             let pitch =
                 (u64::from(pic.width) * job.surf_fmt.stride_bytes() as u64).next_multiple_of(align);
-            let total = (pitch * u64::from(pic.height)) as usize;
             if let Ok(mut rec) = state.recycle.try_lock()
                 && let Some(buf) = rec.take()
             {
                 scratch = buf;
             }
-            if scratch.len() < total {
-                scratch.resize(total, 0);
-            } else {
-                scratch.truncate(total);
+            pack_into_staging(&pic, job.surf_fmt, pitch as usize, &mut scratch);
+            if current_epoch() != job.epoch {
+                continue;
             }
-            // SAFETY: `scratch` holds at least `pitch * pic.height` bytes.
-            unsafe { pack_rgb_surface(&pic, job.surf_fmt, scratch.as_mut_ptr(), pitch as usize) };
             let packed = HudPackedFrame {
                 rev: job.rev,
+                epoch: job.epoch,
                 target_key: (
                     job.width,
                     job.height,
@@ -1136,14 +1305,422 @@ mod uploader {
                 margin_px: (CORNER_MARGIN * ui_scale).round() as u32,
                 staging: std::mem::take(&mut scratch),
             };
-            let prev = state
-                .ready
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .replace(packed);
+            let prev = {
+                let mut ready = state.ready.lock().unwrap_or_else(|p| p.into_inner());
+                if current_epoch() != job.epoch {
+                    Some(packed)
+                } else {
+                    ready.replace(packed)
+                }
+            };
             if let Some(old) = prev {
                 scratch = old.staging;
             }
+        }
+    }
+
+    enum EpochSource {
+        Global,
+        #[cfg(test)]
+        Custom(Arc<[AtomicU64; 5]>),
+    }
+
+    enum MotionSource {
+        Global,
+        #[cfg(test)]
+        Custom(Arc<menu_ui::LiveMotion>),
+    }
+
+    pub(super) struct PanelRasterJob {
+        pub(super) anchor: AnchorSlot,
+        pub(super) job_id: u64,
+        pub(super) rev: u64,
+        pub(super) epoch: u64,
+        pub(super) width: u32,
+        pub(super) height: u32,
+        pub(super) dxgi_fmt: dxgi::DXGI_FORMAT,
+        pub(super) surf_fmt: SurfaceFormat,
+        pub(super) payload: OverlayPayload,
+    }
+
+    pub(super) struct PanelPackedFrame {
+        pub(super) job_id: u64,
+        pub(super) rev: u64,
+        pub(super) epoch: u64,
+        pub(super) target_key: (u32, u32, i32, u32),
+        pub(super) pic_w: u32,
+        pub(super) pic_h: u32,
+        pub(super) row_pitch: u64,
+        pub(super) ui_scale: f32,
+        pub(super) margin_px: u32,
+        pub(super) content: Content,
+        pub(super) staging: Vec<u8>,
+    }
+
+    pub(super) struct PanelWorkerState {
+        pending: Mutex<[Option<PanelRasterJob>; 5]>,
+        signal: Condvar,
+        ready: Mutex<[Option<PanelPackedFrame>; 5]>,
+        recycle: Mutex<[Option<Vec<u8>>; 5]>,
+        completed_job: [AtomicU64; 5],
+        shutdown: AtomicBool,
+        epochs: EpochSource,
+        motion: MotionSource,
+    }
+
+    impl PanelWorkerState {
+        fn new(epochs: EpochSource, motion: MotionSource) -> Arc<Self> {
+            Arc::new(Self {
+                pending: Mutex::new([const { None }; 5]),
+                signal: Condvar::new(),
+                ready: Mutex::new([const { None }; 5]),
+                recycle: Mutex::new([const { None }; 5]),
+                completed_job: [const { AtomicU64::new(0) }; 5],
+                shutdown: AtomicBool::new(false),
+                epochs,
+                motion,
+            })
+        }
+
+        #[inline]
+        fn current_epoch(&self, anchor: AnchorSlot) -> u64 {
+            match &self.epochs {
+                EpochSource::Global => LAYERS[anchor as usize].epoch.load(Ordering::Acquire),
+                #[cfg(test)]
+                EpochSource::Custom(arr) => arr[anchor as usize].load(Ordering::Acquire),
+            }
+        }
+
+        #[inline]
+        fn sample_menu_motion(
+            &self,
+            view: &super::MenuView,
+            is_current: impl FnOnce() -> bool,
+        ) -> Option<(menu_ui::MotionFrame, bool)> {
+            match &self.motion {
+                MotionSource::Global => menu_ui::LIVE_MOTION.sample_if(view, is_current),
+                #[cfg(test)]
+                MotionSource::Custom(m) => m.sample_if(view, is_current),
+            }
+        }
+
+        #[inline]
+        fn animation_active(&self) -> bool {
+            match &self.motion {
+                MotionSource::Global => menu_ui::animation_active(),
+                #[cfg(test)]
+                MotionSource::Custom(m) => m.active(),
+            }
+        }
+
+        #[inline]
+        fn mark_completed(&self, anchor_idx: usize, job_id: u64) {
+            self.completed_job[anchor_idx].fetch_max(job_id, Ordering::Release);
+        }
+
+        #[inline]
+        pub(super) fn completed_job_id(&self, anchor: AnchorSlot) -> u64 {
+            self.completed_job[anchor as usize].load(Ordering::Acquire)
+        }
+
+        pub(super) fn enqueue(&self, job: PanelRasterJob) {
+            let idx = job.anchor as usize;
+            let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            guard[idx] = Some(job);
+            self.signal.notify_one();
+        }
+
+        pub(super) fn take_ready(&self, anchor: AnchorSlot) -> Option<PanelPackedFrame> {
+            self.ready.lock().unwrap_or_else(|p| p.into_inner())[anchor as usize].take()
+        }
+
+        pub(super) fn recycle_staging(&self, anchor: AnchorSlot, staging: Vec<u8>) {
+            if let Ok(mut rec) = self.recycle.try_lock() {
+                rec[anchor as usize] = Some(staging);
+            }
+        }
+
+        fn restore_ready_or_recycle(&self, anchor: AnchorSlot, enc: PanelPackedFrame) {
+            let idx = anchor as usize;
+            let mut ready = self.ready.lock().unwrap_or_else(|p| p.into_inner());
+            if ready[idx].is_none() && self.current_epoch(anchor) == enc.epoch {
+                ready[idx] = Some(enc);
+            } else {
+                drop(ready);
+                self.recycle_staging(anchor, enc.staging);
+            }
+        }
+
+        pub(super) fn discard(&self, anchor: AnchorSlot) {
+            let idx = anchor as usize;
+            let cancelled = {
+                let mut pend = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+                pend[idx].take()
+            };
+            if let Some(job) = cancelled {
+                self.mark_completed(idx, job.job_id);
+            }
+            let dropped = {
+                let mut ready = self.ready.lock().unwrap_or_else(|p| p.into_inner());
+                ready[idx].take()
+            };
+            if let Some(old) = dropped {
+                self.recycle_staging(anchor, old.staging);
+            }
+        }
+
+        #[inline]
+        pub(super) fn should_accept_frame(
+            enc: &PanelPackedFrame,
+            current_epoch: u64,
+            target_key: (u32, u32, i32, u32),
+            drawn_job_id: u64,
+        ) -> bool {
+            enc.epoch == current_epoch && enc.target_key == target_key && enc.job_id > drawn_job_id
+        }
+
+        #[inline]
+        pub(super) fn is_in_flight(
+            &self,
+            anchor: AnchorSlot,
+            requested_job_id: u64,
+            drawn_job_id: u64,
+        ) -> bool {
+            requested_job_id > drawn_job_id && self.completed_job_id(anchor) < requested_job_id
+        }
+
+        #[inline]
+        pub(super) fn should_dispatch(
+            &self,
+            anchor: AnchorSlot,
+            latest_rev: u64,
+            requested_rev: u64,
+            requested_job_id: u64,
+            drawn_job_id: u64,
+        ) -> bool {
+            if latest_rev == 0 {
+                return false;
+            }
+            if latest_rev != requested_rev {
+                return true;
+            }
+            anchor == AnchorSlot::Center
+                && !self.is_in_flight(anchor, requested_job_id, drawn_job_id)
+                && self.animation_active()
+        }
+
+        #[cfg(test)]
+        pub(super) fn spawn_for_test(
+            epochs: Arc<[AtomicU64; 5]>,
+            motion: Arc<menu_ui::LiveMotion>,
+        ) -> (Arc<Self>, std::thread::JoinHandle<()>) {
+            let shared = Self::new(EpochSource::Custom(epochs), MotionSource::Custom(motion));
+            let bg = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name("pegasus-overlay-panel-test".into())
+                .spawn(move || panel_worker_loop(bg))
+                .expect("spawn test panel worker");
+            (shared, handle)
+        }
+
+        #[cfg(test)]
+        pub(super) fn stop(&self) {
+            let _guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            self.shutdown.store(true, Ordering::Release);
+            self.signal.notify_one();
+        }
+    }
+
+    fn panel_worker() -> &'static Arc<PanelWorkerState> {
+        PANEL_WORKER.get_or_init(|| {
+            let shared = PanelWorkerState::new(EpochSource::Global, MotionSource::Global);
+            let bg = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name("pegasus-overlay-panel".into())
+                .spawn(move || panel_worker_loop(bg));
+            shared
+        })
+    }
+
+    pub(super) fn discard_anchor(anchor: AnchorSlot) {
+        if anchor == AnchorSlot::TopLeft {
+            if let Some(worker) = HUD_WORKER.get() {
+                {
+                    let mut pend = worker.pending.lock().unwrap_or_else(|p| p.into_inner());
+                    *pend = None;
+                }
+                let dropped = {
+                    let mut ready = worker.ready.lock().unwrap_or_else(|p| p.into_inner());
+                    ready.take()
+                };
+                if let Some(old) = dropped
+                    && let Ok(mut rec) = worker.recycle.try_lock()
+                {
+                    *rec = Some(old.staging);
+                }
+            }
+        } else if let Some(worker) = PANEL_WORKER.get() {
+            worker.discard(anchor);
+        }
+    }
+
+    enum RasterPixels {
+        MenuScratch,
+        Owned(Bitmap),
+        Shared(Arc<Bitmap>),
+    }
+
+    fn rasterize_panel_job(
+        state: &PanelWorkerState,
+        job: &PanelRasterJob,
+        menu_texels: &mut Vec<[u8; 3]>,
+    ) -> Option<(u32, u32, f32, Content, RasterPixels)> {
+        match &job.payload {
+            OverlayPayload::Menu(view) => {
+                let (frame, _) = state
+                    .sample_menu_motion(view, || state.current_epoch(job.anchor) == job.epoch)?;
+                let s = menu_ui::menu_scale(job.width, job.height);
+                let (w, h) = menu_ui::render_menu_frame_into(view, s, frame, menu_texels);
+                Some((w, h, s, Content::Menu, RasterPixels::MenuScratch))
+            }
+            OverlayPayload::Card(panel) => {
+                let (pic, s) = rasterize_card(
+                    panel,
+                    compute_hud_scale(job.height),
+                    [job.width, job.height],
+                );
+                let (w, h) = (pic.width, pic.height);
+                Some((w, h, s, Content::Card, RasterPixels::Owned(pic)))
+            }
+            OverlayPayload::RawBitmap {
+                picture,
+                pos_mode,
+                offset_x,
+                offset_y,
+            } => Some((
+                picture.width,
+                picture.height,
+                1.0,
+                Content::Bitmap(*pos_mode, *offset_x, *offset_y),
+                RasterPixels::Shared(Arc::clone(picture)),
+            )),
+        }
+    }
+
+    fn panel_worker_loop(state: Arc<PanelWorkerState>) {
+        let mut scratches: [Vec<u8>; 5] = std::array::from_fn(|_| Vec::new());
+        let mut menu_texels: Vec<[u8; 3]> = Vec::new();
+        let mut next_idx: usize = 0;
+
+        loop {
+            let job = {
+                let mut guard = state.pending.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    let mut picked = None;
+                    for offset in 0..5 {
+                        let idx = (next_idx + offset) % 5;
+                        if let Some(j) = guard[idx].take() {
+                            next_idx = (idx + 1) % 5;
+                            picked = Some(j);
+                            break;
+                        }
+                    }
+                    if let Some(j) = picked {
+                        break j;
+                    }
+                    if state.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    guard = state.signal.wait(guard).unwrap_or_else(|p| p.into_inner());
+                }
+            };
+
+            let anchor_idx = job.anchor as usize;
+            if state.current_epoch(job.anchor) != job.epoch {
+                state.mark_completed(anchor_idx, job.job_id);
+                continue;
+            }
+
+            let raster_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rasterize_panel_job(&state, &job, &mut menu_texels)
+            }));
+            let Some((pic_w, pic_h, ui_scale, content, pixels)) = raster_result.ok().flatten()
+            else {
+                state.mark_completed(anchor_idx, job.job_id);
+                continue;
+            };
+
+            if state.current_epoch(job.anchor) != job.epoch {
+                state.mark_completed(anchor_idx, job.job_id);
+                continue;
+            }
+
+            let align = u64::from(d3d12::D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            let pitch =
+                (u64::from(pic_w) * job.surf_fmt.stride_bytes() as u64).next_multiple_of(align);
+            let scratch = &mut scratches[anchor_idx];
+            if let Ok(mut rec) = state.recycle.try_lock()
+                && let Some(buf) = rec[anchor_idx].take()
+            {
+                *scratch = buf;
+            }
+            match pixels {
+                RasterPixels::MenuScratch => {
+                    let bmp = Bitmap {
+                        width: pic_w,
+                        height: pic_h,
+                        texels: std::mem::take(&mut menu_texels),
+                    };
+                    pack_into_staging(&bmp, job.surf_fmt, pitch as usize, scratch);
+                    menu_texels = bmp.texels;
+                }
+                RasterPixels::Owned(bmp) => {
+                    pack_into_staging(&bmp, job.surf_fmt, pitch as usize, scratch);
+                }
+                RasterPixels::Shared(bmp) => {
+                    pack_into_staging(&bmp, job.surf_fmt, pitch as usize, scratch);
+                }
+            }
+
+            if state.current_epoch(job.anchor) != job.epoch {
+                state.mark_completed(anchor_idx, job.job_id);
+                continue;
+            }
+
+            let margin_px = match job.anchor {
+                AnchorSlot::Center | AnchorSlot::CustomMod => 0,
+                _ => (CORNER_MARGIN * ui_scale).round() as u32,
+            };
+            let packed = PanelPackedFrame {
+                job_id: job.job_id,
+                rev: job.rev,
+                epoch: job.epoch,
+                target_key: (
+                    job.width,
+                    job.height,
+                    job.dxgi_fmt.0,
+                    job.surf_fmt.encoding_tag(),
+                ),
+                pic_w,
+                pic_h,
+                row_pitch: pitch,
+                ui_scale,
+                margin_px,
+                content,
+                staging: std::mem::take(scratch),
+            };
+            let prev = {
+                let mut ready = state.ready.lock().unwrap_or_else(|p| p.into_inner());
+                if state.current_epoch(job.anchor) != job.epoch {
+                    Some(packed)
+                } else {
+                    ready[anchor_idx].replace(packed)
+                }
+            };
+            if let Some(old) = prev {
+                *scratch = old.staging;
+            }
+            state.mark_completed(anchor_idx, job.job_id);
         }
     }
 
@@ -1424,6 +2001,7 @@ mod uploader {
         let mut guard = SURFACES[anchor as usize]
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let current_epoch = LAYERS[anchor as usize].epoch.load(Ordering::Acquire);
         let target_key = (budget, height, dxgi_fmt.0, surf_fmt.encoding_tag());
         // On a menu toggle, let a fitting F2 surface stay visible until the
         // worker returns the same revision scaled for the new free strip.
@@ -1438,12 +2016,25 @@ mod uploader {
         if guard.as_ref().is_some_and(|s| s.target_key != target_key) {
             *guard = None;
         }
+        if let Some(s) = guard.as_mut()
+            && s.epoch != current_epoch
+        {
+            s.epoch = current_epoch;
+            s.active = None;
+            s.drawn_rev = 0;
+            s.drawn_job_id = 0;
+            s.requested_rev = 0;
+            s.requested_job_id = 0;
+        }
         let surf = guard.get_or_insert_with(|| AnchorSurface {
             target_key,
+            epoch: current_epoch,
             ring: Vec::new(),
             active: None,
             drawn_rev: 0,
+            drawn_job_id: 0,
             requested_rev: 0,
+            requested_job_id: 0,
             margin_px: 0,
             ui_scale: 1.0,
             content: Content::Card,
@@ -1454,17 +2045,14 @@ mod uploader {
             if let Ok(mut ready) = worker.ready.try_lock()
                 && let Some(enc) = ready.take()
             {
-                if enc.target_key == target_key && enc.rev > surf.drawn_rev {
+                if enc.epoch == current_epoch
+                    && enc.target_key == target_key
+                    && enc.rev > surf.drawn_rev
+                {
                     let needed = enc.staging.len() as u64;
                     if let Some(slot_idx) = acquire_ring_slot(host, surf, needed) {
                         // SAFETY: idle slot with `capacity >= needed`.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                enc.staging.as_ptr(),
-                                surf.ring[slot_idx].mapped,
-                                enc.staging.len(),
-                            );
-                        }
+                        unsafe { copy_packed_to_upload(&enc.staging, surf.ring[slot_idx].mapped) };
                         let footprint = d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                             Offset: 0,
                             Footprint: d3d12::D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1500,6 +2088,7 @@ mod uploader {
                     let mut pend = worker.pending.lock().unwrap_or_else(|p| p.into_inner());
                     *pend = Some(HudRasterJob {
                         rev,
+                        epoch: current_epoch,
                         width: budget,
                         height,
                         dxgi_fmt,
@@ -1510,78 +2099,69 @@ mod uploader {
                 }
             }
         } else {
-            // Don't consume the last animation tick until an upload can take it.
-            // A concurrent present can lease the previous frame during a redraw.
-            let room = surf.ring.len() < MAX_RING_BUFFERS
-                || surf.ring.iter().enumerate().any(|(i, slot)| {
-                    Some(i) != surf.active.map(|(j, _)| j) && Arc::strong_count(&slot.lease) == 1
-                });
-            if !room || surf.requested_rev != 0 {
-                return snapshot(surf, width, height, anchor);
+            let worker = panel_worker();
+            if let Some(enc) = worker.take_ready(anchor) {
+                if PanelWorkerState::should_accept_frame(
+                    &enc,
+                    current_epoch,
+                    target_key,
+                    surf.drawn_job_id,
+                ) {
+                    let needed = enc.staging.len() as u64;
+                    if let Some(slot_idx) = acquire_ring_slot(host, surf, needed) {
+                        // SAFETY: idle unleased ring slot with `capacity >= needed`.
+                        unsafe { copy_packed_to_upload(&enc.staging, surf.ring[slot_idx].mapped) };
+                        let footprint = d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: d3d12::D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: dxgi_fmt,
+                                Width: enc.pic_w,
+                                Height: enc.pic_h,
+                                Depth: 1,
+                                RowPitch: enc.row_pitch as u32,
+                            },
+                        };
+                        surf.active = Some((slot_idx, footprint));
+                        surf.drawn_rev = enc.rev;
+                        surf.drawn_job_id = enc.job_id;
+                        surf.ui_scale = enc.ui_scale;
+                        surf.content = enc.content;
+                        surf.margin_px = enc.margin_px;
+                        worker.recycle_staging(anchor, enc.staging);
+                    } else {
+                        worker.restore_ready_or_recycle(anchor, enc);
+                        return snapshot(surf, width, height, anchor);
+                    }
+                } else {
+                    worker.recycle_staging(anchor, enc.staging);
+                }
             }
+
             let layer = &LAYERS[anchor as usize];
-            if layer.revision.load(Ordering::Acquire) == surf.drawn_rev
-                && !(anchor == AnchorSlot::Center && menu_ui::animation_active())
+            let latest = layer.revision.load(Ordering::Acquire);
+            if worker.should_dispatch(
+                anchor,
+                latest,
+                surf.requested_rev,
+                surf.requested_job_id,
+                surf.drawn_job_id,
+            ) && let Some((rev, payload)) = layer.payload.try_lock().ok().and_then(|g| g.clone())
             {
-                return snapshot(surf, width, height, anchor);
+                let job_id = NEXT_PANEL_JOB_ID.fetch_add(1, Ordering::Relaxed) + 1;
+                surf.requested_rev = rev;
+                surf.requested_job_id = job_id;
+                worker.enqueue(PanelRasterJob {
+                    anchor,
+                    job_id,
+                    rev,
+                    epoch: current_epoch,
+                    width,
+                    height,
+                    dxgi_fmt,
+                    surf_fmt,
+                    payload,
+                });
             }
-            let Some((rev, payload)) = layer.payload.try_lock().ok().and_then(|g| g.clone()) else {
-                return snapshot(surf, width, height, anchor);
-            };
-            // A resize away and back can request the same payload revision.
-            // Give each in-progress raster a unique ticket, including motion ticks.
-            let ticket = super::NEXT_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
-            surf.requested_rev = ticket;
-            drop(guard);
-            let (pic, scale, content) = rasterize_payload(&payload, width, height);
-            let align = u64::from(d3d12::D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-            let row_pitch =
-                (u64::from(pic.width) * surf_fmt.stride_bytes() as u64).next_multiple_of(align);
-            let needed = row_pitch * u64::from(pic.height);
-            let lock_surface = || {
-                SURFACES[anchor as usize]
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-            };
-            let mut guard = lock_surface();
-            let surf = guard.as_mut().filter(|s| s.requested_rev == ticket)?;
-            if let Some(slot_idx) = acquire_ring_slot(host, surf, needed) {
-                let slot = &surf.ring[slot_idx];
-                let _backing = slot.backing.clone();
-                let mapped = slot.mapped;
-                drop(guard);
-                // SAFETY: requested_rev reserves this idle slot exclusively.
-                // The COM reference pins its mapping even across a resize.
-                unsafe { pack_rgb_surface(&pic, surf_fmt, mapped, row_pitch as usize) };
-                let mut guard = lock_surface();
-                let surf = guard.as_mut().filter(|s| s.requested_rev == ticket)?;
-                surf.requested_rev = 0;
-                let footprint = d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: d3d12::D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: dxgi_fmt,
-                        Width: pic.width,
-                        Height: pic.height,
-                        Depth: 1,
-                        RowPitch: row_pitch as u32,
-                    },
-                };
-                surf.active = Some((slot_idx, footprint));
-                surf.drawn_rev = rev;
-                surf.ui_scale = scale;
-                surf.content = content;
-                surf.margin_px = match anchor {
-                    AnchorSlot::Center | AnchorSlot::CustomMod => 0,
-                    _ => (CORNER_MARGIN * scale).round() as u32,
-                };
-                return snapshot(surf, width, height, anchor);
-            }
-            surf.requested_rev = 0;
-            if matches!(content, Content::Menu) {
-                // Retry even if the animation clock settled during allocation.
-                surf.drawn_rev = 0;
-            }
-            return snapshot(surf, width, height, anchor);
         }
 
         snapshot(surf, width, height, anchor)
@@ -1675,5 +2255,741 @@ mod overlay_unit_tests {
             }
             assert_eq!(crate::hdr_color::unpack_rgb10(black), [0, 0, 0]);
         }
+    }
+
+    fn realistic_4k_menu_view(hovered_slot: usize) -> super::MenuView {
+        use super::{BadgeKind, ControlKind, MenuRowView, MenuView};
+        let specs = [
+            (
+                "Upscaler Mode",
+                BadgeKind::Restart,
+                "RESTART",
+                ControlKind::Dropdown {
+                    value: "DLSS Quality".into(),
+                    open: false,
+                },
+            ),
+            (
+                "Frame Generation",
+                BadgeKind::Restart,
+                "RESTART",
+                ControlKind::Dropdown {
+                    value: "2x DLSS".into(),
+                    open: false,
+                },
+            ),
+            (
+                "Full-Rate RT Shadows",
+                BadgeKind::Live,
+                "INSTANT",
+                ControlKind::Toggle {
+                    on: true,
+                    label: "ON".into(),
+                },
+            ),
+            (
+                "Ray-Traced Reflections",
+                BadgeKind::Live,
+                "INSTANT",
+                ControlKind::Dropdown {
+                    value: "High".into(),
+                    open: false,
+                },
+            ),
+            (
+                "Menu Transparency",
+                BadgeKind::Live,
+                "INSTANT",
+                ControlKind::Dropdown {
+                    value: "40%".into(),
+                    open: false,
+                },
+            ),
+            (
+                "HUD Transparency",
+                BadgeKind::Live,
+                "INSTANT",
+                ControlKind::Dropdown {
+                    value: "30%".into(),
+                    open: false,
+                },
+            ),
+            (
+                "Anisotropic Filtering",
+                BadgeKind::Live,
+                "INSTANT",
+                ControlKind::Dropdown {
+                    value: "16x".into(),
+                    open: false,
+                },
+            ),
+            (
+                "HDR UI Paper White",
+                BadgeKind::Live,
+                "INSTANT",
+                ControlKind::Dropdown {
+                    value: "200 nits".into(),
+                    open: false,
+                },
+            ),
+            (
+                "Performance Overlay",
+                BadgeKind::Live,
+                "INSTANT",
+                ControlKind::Toggle {
+                    on: true,
+                    label: "ON".into(),
+                },
+            ),
+        ];
+        let rows = specs
+            .into_iter()
+            .enumerate()
+            .map(|(i, (label, badge, badge_text, control))| MenuRowView {
+                label: label.into(),
+                badge,
+                badge_text: badge_text.into(),
+                control,
+                focused: i == hovered_slot,
+                hovered: i == hovered_slot,
+            })
+            .collect();
+        MenuView {
+            title: "PegasusVI".into(),
+            subtitle: "PegasusVI Settings".into(),
+            version_badge: "v3.0-dev".into(),
+            tabs: vec![
+                "Display".into(),
+                "Overlay".into(),
+                "Graphics".into(),
+                "Advanced".into(),
+                "Controls".into(),
+            ],
+            active_tab: 2,
+            hovered_tab: None,
+            close_hovered: false,
+            rows,
+            scroll_offset: 0,
+            total_rows: 14,
+            dropdown: None,
+            footer_description: "Renders ray-traced shadows at full internal resolution instead of half-rate checkerboard for crisp contact edges.".into(),
+            footer_effect: "Applies immediately in live gameplay".into(),
+            footer_effect_is_live: true,
+            footer_status: Some("All changes saved to settings.ini".into()),
+            footer_status_amber: false,
+            footer_hint: "Arrows / Wheel Navigate   Enter Toggle   Esc Close".into(),
+            reset_label: "Reset Tab".into(),
+            restart_label: "Save & Restart".into(),
+            close_label: "Close [F1]".into(),
+            reset_hovered: false,
+            restart_hovered: false,
+            footer_close_hovered: false,
+            restart_needed: false,
+        }
+    }
+
+    #[test]
+    fn microbench_4k_menu_raster_and_pq_pack() {
+        let scale = super::menu_scale(3840, 2160);
+        let v0 = realistic_4k_menu_view(2);
+        let v1 = realistic_4k_menu_view(3);
+        let fmt = SurfaceFormat::Rgb10A2Pq(200.0f32.to_bits());
+
+        // Warm font & crest caches with an isolated LiveMotion so parallel tests never race.
+        let motion = super::menu_ui::LiveMotion::new();
+        let (warm_frame, _) = motion.sample_if(&v0, || true).expect("sample_if");
+        let mut scratch_texels = Vec::new();
+        let (warm_w, warm_h) =
+            super::menu_ui::render_menu_frame_into(&v0, scale, warm_frame, &mut scratch_texels);
+        assert_eq!((warm_w, warm_h), (1056, 2160));
+        let pitch = (warm_w as usize * fmt.stride_bytes()).next_multiple_of(256);
+        let total = pitch * warm_h as usize;
+        let mut packed = vec![0u8; total];
+        let mut upload_sim = vec![0u8; total];
+
+        // Trigger live hover transition so animation_active() is true.
+        let _ = motion.sample_if(&v1, || true);
+        let iters = if cfg!(debug_assertions) { 2u32 } else { 20u32 };
+
+        let t_raster = std::time::Instant::now();
+        let mut last_w = warm_w;
+        let mut last_h = warm_h;
+        for i in 0..iters {
+            let v = if i % 2 == 0 { &v0 } else { &v1 };
+            let (frame, _) = motion.sample_if(v, || true).expect("sample_if");
+            (last_w, last_h) =
+                super::menu_ui::render_menu_frame_into(v, scale, frame, &mut scratch_texels);
+        }
+        let raster_ms = t_raster.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        let last_pic = Bitmap {
+            width: last_w,
+            height: last_h,
+            texels: scratch_texels,
+        };
+
+        let mut naive_packed = vec![0u8; total];
+        let t_naive = std::time::Instant::now();
+        for _ in 0..iters {
+            // SAFETY: `naive_packed` has `pitch * height` bytes.
+            unsafe { pack_rgb_surface_naive_ref(&last_pic, fmt, naive_packed.as_mut_ptr(), pitch) };
+        }
+        let naive_pack_ms = t_naive.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+        let t_pack = std::time::Instant::now();
+        for _ in 0..iters {
+            super::pack_into_staging(&last_pic, fmt, pitch, &mut packed);
+        }
+        let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        assert_eq!(packed, naive_packed, "4K PQ packed bytes must be bit-exact");
+
+        let t_copy = std::time::Instant::now();
+        for _ in 0..iters {
+            // SAFETY: distinct allocations of length `total`.
+            unsafe {
+                super::copy_packed_to_upload(&packed, upload_sim.as_mut_ptr());
+            }
+        }
+        let copy_ms = t_copy.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        let checksum: u64 = upload_sim.iter().step_by(4096).map(|&b| u64::from(b)).sum();
+
+        eprintln!(
+            "[BENCH 4K Rgb10A2Pq 1056x2160] raster={raster_ms:.3} ms, pack_naive={naive_pack_ms:.3} ms -> pack_fast={pack_ms:.3} ms, worker_total={:.3} ms, present_copy={copy_ms:.3} ms (bytes={total}, chk={checksum})",
+            raster_ms + pack_ms
+        );
+    }
+
+    /// Naive per-pixel reference implementation matching the pre-Pass-24.4A packer.
+    unsafe fn pack_rgb_surface_naive_ref(
+        pic: &Bitmap,
+        fmt: SurfaceFormat,
+        dst: *mut u8,
+        row_pitch: usize,
+    ) {
+        let w = pic.width as usize;
+        let h = pic.height as usize;
+        for row_idx in 0..h {
+            let src_row = &pic.texels[row_idx * w..(row_idx + 1) * w];
+            // SAFETY: `row_idx < h` stays within caller-guaranteed `row_pitch * h` allocation.
+            let dst_row = unsafe { dst.add(row_idx * row_pitch) };
+            match fmt {
+                SurfaceFormat::Rgba8Unorm => {
+                    for (col, &[r, g, b]) in src_row.iter().enumerate() {
+                        // SAFETY: `col < w` stays within row stride.
+                        unsafe {
+                            std::ptr::write_unaligned(dst_row.add(col * 4).cast(), [r, g, b, 0xFF]);
+                        }
+                    }
+                }
+                SurfaceFormat::Bgra8Unorm => {
+                    for (col, &[r, g, b]) in src_row.iter().enumerate() {
+                        // SAFETY: `col < w` stays within row stride.
+                        unsafe {
+                            std::ptr::write_unaligned(dst_row.add(col * 4).cast(), [b, g, r, 0xFF]);
+                        }
+                    }
+                }
+                SurfaceFormat::Rgb10A2Unorm => {
+                    for (col, &[r, g, b]) in src_row.iter().enumerate() {
+                        let packed = (u32::from(r) * 1023 / 255)
+                            | ((u32::from(g) * 1023 / 255) << 10)
+                            | ((u32::from(b) * 1023 / 255) << 20)
+                            | (0x3u32 << 30);
+                        // SAFETY: `col < w` stays within row stride.
+                        unsafe { dst_row.add(col * 4).cast::<u32>().write_unaligned(packed) };
+                    }
+                }
+                SurfaceFormat::Rgb10A2Pq(paper_white_bits) => {
+                    let packer = super::pq_packer(paper_white_bits);
+                    for (col, &rgb) in src_row.iter().enumerate() {
+                        let packed = packer.pack(rgb);
+                        // SAFETY: `col < w` stays within row stride.
+                        unsafe { dst_row.add(col * 4).cast::<u32>().write_unaligned(packed) };
+                    }
+                }
+                SurfaceFormat::Rgba16Float => {
+                    let lut = super::srgb8_to_linear_f16_table();
+                    let alpha_one = super::f32_to_ieee_f16(1.0);
+                    for (col, &[r, g, b]) in src_row.iter().enumerate() {
+                        let half4 = [
+                            lut[usize::from(r)],
+                            lut[usize::from(g)],
+                            lut[usize::from(b)],
+                            alpha_one,
+                        ];
+                        // SAFETY: `col < w` stays within row stride.
+                        unsafe {
+                            dst_row
+                                .add(col * 8)
+                                .cast::<[u16; 4]>()
+                                .write_unaligned(half4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_rgb_surface_matches_naive_reference_bit_exact_all_formats() {
+        // Synthetic surface with flat runs, smooth gradients, repeating alternating pairs,
+        // and deliberate color-cache hash collisions.
+        let (sw, sh) = (97u32, 33u32);
+        let mut texels = Vec::with_capacity((sw * sh) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let px = match y % 5 {
+                    0 => [14, 16, 20], // flat background run
+                    1 => [
+                        (x * 7 % 256) as u8,
+                        (y * 13 % 256) as u8,
+                        ((x + y) * 5 % 256) as u8,
+                    ], // gradient
+                    2 => {
+                        if x % 3 == 0 {
+                            [229, 184, 105]
+                        } else if x % 3 == 1 {
+                            [14, 16, 20]
+                        } else {
+                            [242, 244, 248]
+                        }
+                    }
+                    3 => {
+                        // Force collisions on `((r*31) ^ (g*17) ^ b) & 0xFF`.
+                        let base = (x % 4) as u8;
+                        [base, base.wrapping_mul(3), (x as u8).wrapping_mul(31)]
+                    }
+                    _ => [
+                        if x < 16 {
+                            0
+                        } else if x > 80 {
+                            255
+                        } else {
+                            (x * 3) as u8
+                        },
+                        if y < 16 { 0 } else { 255 },
+                        ((x ^ y) * 9 % 256) as u8,
+                    ],
+                };
+                texels.push(px);
+            }
+        }
+        let synth = Bitmap {
+            width: sw,
+            height: sh,
+            texels,
+        };
+        let real_menu = super::menu_ui::raster_menu(&realistic_4k_menu_view(2), 1.0);
+        let single = Bitmap {
+            width: 1,
+            height: 1,
+            texels: vec![[123, 45, 210]],
+        };
+
+        let formats = [
+            SurfaceFormat::Rgba8Unorm,
+            SurfaceFormat::Bgra8Unorm,
+            SurfaceFormat::Rgb10A2Unorm,
+            SurfaceFormat::Rgb10A2Pq(100.0f32.to_bits()),
+            SurfaceFormat::Rgb10A2Pq(200.0f32.to_bits()),
+            SurfaceFormat::Rgb10A2Pq(400.0f32.to_bits()),
+            SurfaceFormat::Rgba16Float,
+        ];
+
+        for (label, bmp) in [("synth", &synth), ("menu_1x", &real_menu), ("1x1", &single)] {
+            for fmt in formats {
+                let pitch = (bmp.width as usize * fmt.stride_bytes()).next_multiple_of(256);
+                let total = pitch * bmp.height as usize;
+                let mut ref_buf = vec![0xA5u8; total];
+                let mut fast_buf = vec![0xA5u8; total];
+                // SAFETY: both buffers hold `pitch * bmp.height` bytes.
+                unsafe {
+                    pack_rgb_surface_naive_ref(bmp, fmt, ref_buf.as_mut_ptr(), pitch);
+                    pack_rgb_surface(bmp, fmt, fast_buf.as_mut_ptr(), pitch);
+                }
+                assert_eq!(
+                    fast_buf, ref_buf,
+                    "bit-exact mismatch on {label} for {fmt:?}"
+                );
+            }
+        }
+    }
+
+    fn wait_completed(
+        worker: &super::uploader::PanelWorkerState,
+        anchor: super::AnchorSlot,
+        target: u64,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while worker.completed_job_id(anchor) < target {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "panel worker timeout waiting for job {target} on {anchor:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn panel_worker_discards_stale_close_outputs_for_center_and_custom_mod() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows::Win32::Graphics::Dxgi::Common as dxgi;
+
+        let epochs = Arc::new([const { AtomicU64::new(1) }; 5]);
+        let motion = Arc::new(super::menu_ui::LiveMotion::new());
+        let (worker, handle) = super::uploader::PanelWorkerState::spawn_for_test(
+            Arc::clone(&epochs),
+            Arc::clone(&motion),
+        );
+
+        // 1. Center (F1): finish job at epoch 1, then close (epoch -> 2 + discard + reset).
+        let view = Arc::new(realistic_4k_menu_view(1));
+        worker.enqueue(super::uploader::PanelRasterJob {
+            anchor: super::AnchorSlot::Center,
+            job_id: 1,
+            rev: 1,
+            epoch: 1,
+            width: 1920,
+            height: 1080,
+            dxgi_fmt: dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+            surf_fmt: SurfaceFormat::Rgb10A2Pq(200.0f32.to_bits()),
+            payload: super::OverlayPayload::Menu(Arc::clone(&view)),
+        });
+        wait_completed(&worker, super::AnchorSlot::Center, 1);
+
+        // Close before Present drains: epoch bumps, motion resets, ready slot discarded.
+        epochs[super::AnchorSlot::Center as usize].fetch_add(1, Ordering::AcqRel);
+        motion.reset();
+        worker.discard(super::AnchorSlot::Center);
+        assert!(
+            worker.take_ready(super::AnchorSlot::Center).is_none(),
+            "closed Center ready output must be dropped"
+        );
+
+        // A stale job enqueued with epoch 1 while epoch is already 2 must be discarded
+        // without repopulating ready or LiveMotion.
+        worker.enqueue(super::uploader::PanelRasterJob {
+            anchor: super::AnchorSlot::Center,
+            job_id: 2,
+            rev: 1,
+            epoch: 1,
+            width: 1920,
+            height: 1080,
+            dxgi_fmt: dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+            surf_fmt: SurfaceFormat::Rgb10A2Pq(200.0f32.to_bits()),
+            payload: super::OverlayPayload::Menu(Arc::clone(&view)),
+        });
+        wait_completed(&worker, super::AnchorSlot::Center, 2);
+        assert!(worker.take_ready(super::AnchorSlot::Center).is_none());
+        assert!(!motion.active());
+
+        // 2. CustomMod (F5): stale close while epoch advances discards output; reopened epoch 2 succeeds.
+        let bmp = Arc::new(Bitmap {
+            width: 256,
+            height: 256,
+            texels: vec![[40, 50, 60]; 256 * 256],
+        });
+        worker.enqueue(super::uploader::PanelRasterJob {
+            anchor: super::AnchorSlot::CustomMod,
+            job_id: 3,
+            rev: 10,
+            epoch: 1,
+            width: 1920,
+            height: 1080,
+            dxgi_fmt: dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+            surf_fmt: SurfaceFormat::Rgba8Unorm,
+            payload: super::OverlayPayload::RawBitmap {
+                picture: Arc::clone(&bmp),
+                pos_mode: 4,
+                offset_x: 0,
+                offset_y: 0,
+            },
+        });
+        epochs[super::AnchorSlot::CustomMod as usize].fetch_add(1, Ordering::AcqRel);
+        worker.discard(super::AnchorSlot::CustomMod);
+        wait_completed(&worker, super::AnchorSlot::CustomMod, 3);
+        if let Some(stale) = worker.take_ready(super::AnchorSlot::CustomMod) {
+            assert!(!super::uploader::PanelWorkerState::should_accept_frame(
+                &stale,
+                2,
+                (1920, 1080, dxgi::DXGI_FORMAT_R8G8B8A8_UNORM.0, 0),
+                0,
+            ));
+        }
+
+        // Reopen at epoch 2 -> frame is delivered and accepted.
+        worker.enqueue(super::uploader::PanelRasterJob {
+            anchor: super::AnchorSlot::CustomMod,
+            job_id: 4,
+            rev: 11,
+            epoch: 2,
+            width: 1920,
+            height: 1080,
+            dxgi_fmt: dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+            surf_fmt: SurfaceFormat::Rgba8Unorm,
+            payload: super::OverlayPayload::RawBitmap {
+                picture: bmp,
+                pos_mode: 4,
+                offset_x: 0,
+                offset_y: 0,
+            },
+        });
+        wait_completed(&worker, super::AnchorSlot::CustomMod, 4);
+        let ready = worker
+            .take_ready(super::AnchorSlot::CustomMod)
+            .expect("reopened CustomMod frame must be ready");
+        assert!(super::uploader::PanelWorkerState::should_accept_frame(
+            &ready,
+            2,
+            (1920, 1080, dxgi::DXGI_FORMAT_R8G8B8A8_UNORM.0, 0),
+            0,
+        ));
+        assert_eq!((ready.pic_w, ready.pic_h, ready.rev), (256, 256, 11));
+
+        worker.stop();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn panel_worker_discards_resize_and_format_mismatch_frames() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        use windows::Win32::Graphics::Dxgi::Common as dxgi;
+
+        let epochs = Arc::new([const { AtomicU64::new(1) }; 5]);
+        let motion = Arc::new(super::menu_ui::LiveMotion::new());
+        let (worker, handle) = super::uploader::PanelWorkerState::spawn_for_test(
+            Arc::clone(&epochs),
+            Arc::clone(&motion),
+        );
+
+        let view = Arc::new(realistic_4k_menu_view(2));
+        // Produce a 1080p RGBA8 frame.
+        worker.enqueue(super::uploader::PanelRasterJob {
+            anchor: super::AnchorSlot::Center,
+            job_id: 1,
+            rev: 1,
+            epoch: 1,
+            width: 1920,
+            height: 1080,
+            dxgi_fmt: dxgi::DXGI_FORMAT_R8G8B8A8_UNORM,
+            surf_fmt: SurfaceFormat::Rgba8Unorm,
+            payload: super::OverlayPayload::Menu(Arc::clone(&view)),
+        });
+        wait_completed(&worker, super::AnchorSlot::Center, 1);
+
+        let old_frame = worker
+            .take_ready(super::AnchorSlot::Center)
+            .expect("1080p frame ready");
+        let pq_200 = SurfaceFormat::Rgb10A2Pq(200.0f32.to_bits());
+        let pq_300 = SurfaceFormat::Rgb10A2Pq(300.0f32.to_bits());
+        let key_4k_pq200 = (
+            3840,
+            2160,
+            dxgi::DXGI_FORMAT_R10G10B10A2_UNORM.0,
+            pq_200.encoding_tag(),
+        );
+        let key_4k_pq300 = (
+            3840,
+            2160,
+            dxgi::DXGI_FORMAT_R10G10B10A2_UNORM.0,
+            pq_300.encoding_tag(),
+        );
+        // Old 1080p RGBA8 frame must be rejected against the new 4K HDR10 target key.
+        assert!(!super::uploader::PanelWorkerState::should_accept_frame(
+            &old_frame,
+            1,
+            key_4k_pq200,
+            0,
+        ));
+        worker.recycle_staging(super::AnchorSlot::Center, old_frame.staging);
+
+        // Dispatch fresh 4K HDR10 PQ200 frame.
+        worker.enqueue(super::uploader::PanelRasterJob {
+            anchor: super::AnchorSlot::Center,
+            job_id: 2,
+            rev: 1,
+            epoch: 1,
+            width: 3840,
+            height: 2160,
+            dxgi_fmt: dxgi::DXGI_FORMAT_R10G10B10A2_UNORM,
+            surf_fmt: pq_200,
+            payload: super::OverlayPayload::Menu(view),
+        });
+        wait_completed(&worker, super::AnchorSlot::Center, 2);
+
+        let fresh = worker
+            .take_ready(super::AnchorSlot::Center)
+            .expect("4K PQ200 frame ready");
+        assert!(super::uploader::PanelWorkerState::should_accept_frame(
+            &fresh,
+            1,
+            key_4k_pq200,
+            0,
+        ));
+        // Must also reject if paper white calibration changed (200 -> 300 nits).
+        assert!(!super::uploader::PanelWorkerState::should_accept_frame(
+            &fresh,
+            1,
+            key_4k_pq300,
+            0,
+        ));
+        assert_eq!((fresh.pic_w, fresh.pic_h), (1056, 2160));
+        assert_eq!(fresh.row_pitch, 4352);
+        assert_eq!(fresh.staging.len(), 4352 * 2160);
+
+        worker.stop();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn panel_worker_delivers_final_settled_animation_frame_and_coalesces_bursts() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        use windows::Win32::Graphics::Dxgi::Common as dxgi;
+
+        let epochs = Arc::new([const { AtomicU64::new(1) }; 5]);
+        let motion = Arc::new(super::menu_ui::LiveMotion::new());
+        let (worker, handle) = super::uploader::PanelWorkerState::spawn_for_test(
+            Arc::clone(&epochs),
+            Arc::clone(&motion),
+        );
+
+        let (w, h) = (1280u32, 720u32);
+        let fmt = SurfaceFormat::Rgb10A2Pq(200.0f32.to_bits());
+        let dxgi_fmt = dxgi::DXGI_FORMAT_R10G10B10A2_UNORM;
+        let target_key = (w, h, dxgi_fmt.0, fmt.encoding_tag());
+
+        let v0 = Arc::new(realistic_4k_menu_view(1));
+        let v1 = Arc::new(realistic_4k_menu_view(4));
+
+        // Open initial menu (rev 1) -> settles immediately with no transition.
+        let mut next_job = 1u64;
+        let mut requested_rev = 1u64;
+        let mut requested_job = next_job;
+        let mut drawn_job = 0u64;
+        worker.enqueue(super::uploader::PanelRasterJob {
+            anchor: super::AnchorSlot::Center,
+            job_id: requested_job,
+            rev: requested_rev,
+            epoch: 1,
+            width: w,
+            height: h,
+            dxgi_fmt,
+            surf_fmt: fmt,
+            payload: super::OverlayPayload::Menu(Arc::clone(&v0)),
+        });
+        wait_completed(&worker, super::AnchorSlot::Center, requested_job);
+        let init = worker
+            .take_ready(super::AnchorSlot::Center)
+            .expect("initial frame");
+        assert!(super::uploader::PanelWorkerState::should_accept_frame(
+            &init, 1, target_key, drawn_job
+        ));
+        drawn_job = init.job_id;
+        worker.recycle_staging(super::AnchorSlot::Center, init.staging);
+
+        // Burst rapid hover revisions 2..=12; pending coalesces to latest (rev 12, v1).
+        for rev in 2..=12u64 {
+            next_job += 1;
+            requested_rev = rev;
+            requested_job = next_job;
+            let payload_view = if rev == 12 {
+                Arc::clone(&v1)
+            } else {
+                Arc::new(realistic_4k_menu_view((rev as usize) % 9))
+            };
+            worker.enqueue(super::uploader::PanelRasterJob {
+                anchor: super::AnchorSlot::Center,
+                job_id: requested_job,
+                rev,
+                epoch: 1,
+                width: w,
+                height: h,
+                dxgi_fmt,
+                surf_fmt: fmt,
+                payload: super::OverlayPayload::Menu(payload_view),
+            });
+        }
+
+        // Simulate Present loop polling until animation settles and final frame is drained.
+        let mut frames_delivered = 0u32;
+        let mut final_staging = Vec::new();
+        let mut final_pitch = 0usize;
+        let mut final_rev = 0u64;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(enc) = worker.take_ready(super::AnchorSlot::Center) {
+                if super::uploader::PanelWorkerState::should_accept_frame(
+                    &enc, 1, target_key, drawn_job,
+                ) {
+                    drawn_job = enc.job_id;
+                    final_rev = enc.rev;
+                    final_pitch = enc.row_pitch as usize;
+                    final_staging = enc.staging;
+                    frames_delivered += 1;
+                } else {
+                    worker.recycle_staging(super::AnchorSlot::Center, enc.staging);
+                }
+            }
+            if worker.should_dispatch(
+                super::AnchorSlot::Center,
+                12,
+                requested_rev,
+                requested_job,
+                drawn_job,
+            ) {
+                next_job += 1;
+                requested_job = next_job;
+                worker.enqueue(super::uploader::PanelRasterJob {
+                    anchor: super::AnchorSlot::Center,
+                    job_id: requested_job,
+                    rev: 12,
+                    epoch: 1,
+                    width: w,
+                    height: h,
+                    dxgi_fmt,
+                    surf_fmt: fmt,
+                    payload: super::OverlayPayload::Menu(Arc::clone(&v1)),
+                });
+            } else if drawn_job == requested_job && !motion.active() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "animation failed to settle (drawn={drawn_job}, req={requested_job}, active={})",
+                motion.active()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+
+        assert_eq!(final_rev, 12, "coalesced final revision must be latest");
+        assert!(
+            frames_delivered >= 2,
+            "expected animated transition frames + final settled frame, got {frames_delivered}"
+        );
+        assert!(
+            !worker.should_dispatch(
+                super::AnchorSlot::Center,
+                12,
+                requested_rev,
+                requested_job,
+                drawn_job,
+            ),
+            "settled menu must not dispatch further work while idle"
+        );
+
+        // Final delivered staging bytes must match the static settled raster bit-for-bit.
+        let scale = super::menu_scale(w, h);
+        let expected_bmp = super::menu_ui::raster_menu(&v1, scale);
+        let mut expected_staging = Vec::new();
+        super::pack_into_staging(&expected_bmp, fmt, final_pitch, &mut expected_staging);
+        assert_eq!(
+            final_staging, expected_staging,
+            "final settled animated frame must match static raster bit-for-bit"
+        );
+
+        worker.stop();
+        handle.join().unwrap();
     }
 }

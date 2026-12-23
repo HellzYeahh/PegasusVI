@@ -201,7 +201,6 @@ pub(super) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
 /// (corners in bits 6:0, 13:7, 20:14, block in 31:21), then the 16-bit indices. A block's first
 /// index is (record dword 0 bit 14) << 16 | (record dword 1 bits 15:0). Triangles past the
 /// triangle dwords decode as 0 0 0. With `flip_winding`, corners 0 and 2 trade places.
-
 pub(super) const DECODE: &str = r"
 #define GROUP_WIDTH 64
 // Root constants: the triangles to decode, whether corners 0 and 2 trade places, and where the

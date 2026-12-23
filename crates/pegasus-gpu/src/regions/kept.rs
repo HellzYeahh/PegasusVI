@@ -95,7 +95,7 @@ impl KeptRanges {
         let mut block = &self.first;
         for _ in 0..index / PER_BLOCK {
             let mut next = block.later.load(Acquire);
-            if next == ptr::null_mut() {
+            if next.is_null() {
                 next = Box::into_raw(Box::new(Block::new()));
                 block.later.store(next, Release);
             }

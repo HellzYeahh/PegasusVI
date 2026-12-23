@@ -61,6 +61,7 @@ pub(super) struct Tallies<T> {
     pub(super) holder_refreshes: [T; HOLDER_KINDS],
 }
 
+#[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 
 pub(super) static TALLY: Tallies<AtomicU64> = Tallies {

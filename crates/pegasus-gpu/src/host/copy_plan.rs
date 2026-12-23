@@ -196,7 +196,7 @@ fn settle(group: &mut [BatchCopy], fate: &mut [Fate], newer: &mut ByteRanges) ->
         _ => {
             // Newest first: a copy is superseded when what the newer copies
             // wrote already spans it.
-            group.sort_unstable_by(|a, b| b.order.cmp(&a.order));
+            group.sort_unstable_by_key(|a| std::cmp::Reverse(a.order));
             newer.clear();
             let mut superseded = 0;
             for copy in group.iter() {

@@ -365,7 +365,7 @@ fn trace_depth(
     } else {
         false
     };
-    if first || (seen <= 1080 && seen % 180 == 0) {
+    if first || (seen <= 1080 && seen.is_multiple_of(180)) {
         tracing::info!(seen, declared, ?local, ?submitted, ?change,
             after = ?list.layout_zero_local(texture),
             local_writes = LOCAL_WRITES.load(Ordering::Relaxed),

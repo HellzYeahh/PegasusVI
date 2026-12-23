@@ -402,14 +402,14 @@ pub(super) fn across(
         }
     }
     crate::queues::unordered(to_queue, tally);
-    if let Some(&(value, Some(newest))) = others.last() {
-        if value > already {
-            let moved = untold(ours, newest);
-            if moved > 0 {
-                let entry = asked.get_or_insert((0, [0, 0]));
-                entry.0 = value;
-                entry.1[0] = moved;
-            }
+    if let Some(&(value, Some(newest))) = others.last()
+        && value > already
+    {
+        let moved = untold(ours, newest);
+        if moved > 0 {
+            let entry = asked.get_or_insert((0, [0, 0]));
+            entry.0 = value;
+            entry.1[0] = moved;
         }
     }
     (behind, asked)

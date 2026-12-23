@@ -866,7 +866,7 @@ impl PilotAction {
             &[INI_FLIGHT_FIRE, "flightfire"],
             &[0x20, mouse_vk::LMB, 0x60],
         ),
-        (Self::Gear, &[INI_FLIGHT_GEAR, "flightgear"], &[b'G']),
+        (Self::Gear, &[INI_FLIGHT_GEAR, "flightgear"], b"G"),
     ];
 }
 
@@ -1074,12 +1074,12 @@ fn compile_bindings(kv_map: &HashMap<String, String>) -> ControlBindings {
         handbrake_key: resolve_single_vk(kv_map, &["handbrake"], 0x20),
         rstick_hold_key: resolve_single_vk(kv_map, &["rightstickmouse", "right_stick_mouse"], 0x12),
         map_keys: resolve_map_vks(kv_map),
-        cinematic_view_keys: resolve_vk_list(kv_map, &["view", "back", "select"], &[b'V']),
+        cinematic_view_keys: resolve_vk_list(kv_map, &["view", "back", "select"], b"V"),
         walk_keys: resolve_walk_vks(kv_map),
-        horn_keys: resolve_vk_list(kv_map, &["horn"], &[b'E']),
-        radio_keys: resolve_vk_list(kv_map, &["radio_wheel"], &[b'Q']),
-        headlights_keys: resolve_vk_list(kv_map, &["headlights"], &[b'H']),
-        duck_keys: resolve_vk_list(kv_map, &["duck"], &[b'X']),
+        horn_keys: resolve_vk_list(kv_map, &["horn"], b"E"),
+        radio_keys: resolve_vk_list(kv_map, &["radio_wheel"], b"Q"),
+        headlights_keys: resolve_vk_list(kv_map, &["headlights"], b"H"),
+        duck_keys: resolve_vk_list(kv_map, &["duck"], b"X"),
         drag_left_keys: resolve_vk_list(kv_map, &[INI_DRAG_LEFT], &[])
             .into_iter()
             .filter(|&vk| vk != 0)
@@ -3331,7 +3331,7 @@ fn ingest_win32_raw_input(l_param: isize) {
         return;
     }
     let decoded = unsafe { packet.assume_init() };
-    if decoded.header.dwType != win_input::RIM_TYPEMOUSE as u32 {
+    if decoded.header.dwType != win_input::RIM_TYPEMOUSE {
         return;
     }
     let mouse_rec = unsafe { decoded.data.mouse };
@@ -3413,10 +3413,10 @@ pub fn handle_window_message(window: win_found::HWND, msg: u32, wp: usize, lp: i
         if let Some(handled) = dispatch_settings_message(window, msg, wp, lp) {
             return handled;
         }
-    } else if super::mod_bridge::is_input_captured() {
-        if let Some(handled) = dispatch_mod_bridge_message(window, msg, wp, lp) {
-            return handled;
-        }
+    } else if super::mod_bridge::is_input_captured()
+        && let Some(handled) = dispatch_mod_bridge_message(window, msg, wp, lp)
+    {
+        return handled;
     }
 
     if matches!(controls_mode(), ControlsMode::Pad) {
@@ -4194,13 +4194,11 @@ pub(super) fn mnk_pad(pressed: &[gi::KeyState]) -> gi::PadState {
 
     let eval_trigger = |bound_vk: u8, default_bit: u32, default_vk: u8| -> f32 {
         let mouse_owned_by_pilot = pilot && binds.aircraft.claims_vk(default_vk);
-        if binding_is_down(pressed, mouse_mask, bound_vk)
-            && !(pilot && binds.aircraft.claims_vk(bound_vk))
-        {
-            1.0
-        } else if !is_mouse_button_vk(bound_vk)
-            && !mouse_owned_by_pilot
-            && (mouse_mask & default_bit) != 0
+        if (binding_is_down(pressed, mouse_mask, bound_vk)
+            && !(pilot && binds.aircraft.claims_vk(bound_vk)))
+            || (!is_mouse_button_vk(bound_vk)
+                && !mouse_owned_by_pilot
+                && (mouse_mask & default_bit) != 0)
         {
             1.0
         } else {
@@ -4390,9 +4388,10 @@ mod kbm_unit_tests {
     use super::*;
 
     fn key(vk: u8) -> KeyState {
-        let mut state = KeyState::default();
-        state.virtual_key = vk;
-        state
+        KeyState {
+            virtual_key: vk,
+            ..Default::default()
+        }
     }
 
     fn modern_binds() -> ControlBindings {
@@ -4993,7 +4992,7 @@ mod kbm_unit_tests {
         assert_eq!(cfg.aircraft.vks(PilotAction::RollLeft), &[b'A', 0x64]);
         assert_eq!(cfg.aircraft.vks(PilotAction::RollRight), &[b'D', 0x66]);
         assert_eq!(cfg.aircraft.vks(PilotAction::Fire), &[0x20, 0x60]);
-        assert_eq!(cfg.aircraft.vks(PilotAction::Gear), &[b'G']);
+        assert_eq!(cfg.aircraft.vks(PilotAction::Gear), b"G");
         assert_eq!(cfg.drag_left_keys, vec![mouse_vk::X1]);
         assert_eq!(cfg.drag_right_keys, vec![mouse_vk::X2]);
         assert!(cfg.duck_keys.is_empty());
@@ -5079,7 +5078,7 @@ mod kbm_unit_tests {
             (&[0x6B], (0, 0.0, 1.0, 0.0, 0.0)),
             (&[0x6D], (0, 1.0, 0.0, 0.0, 0.0)),
             (&[0x20, 0x60], (RIGHT_SHOULDER, 0.0, 0.0, 0.0, 0.0)),
-            (&[b'G'], (LEFT_STICK, 0.0, 0.0, 0.0, 0.0)),
+            (b"G", (LEFT_STICK, 0.0, 0.0, 0.0, 0.0)),
         ];
         for (vks, expected) in matrix {
             for &vk in vks {
@@ -5458,7 +5457,7 @@ mod kbm_unit_tests {
         let (lx, ly) = radial_cursor_to_stick(800, 720, 2560, 1440);
         assert!((lx + 1.0).abs() < 1e-5 && ly.abs() < 1e-5);
         let (mx, my) = radial_cursor_to_stick(1330, 720, 2560, 1440);
-        assert!(mx >= 0.35 && mx < 0.7 && my.abs() < 1e-5);
+        assert!((0.35..0.7).contains(&mx) && my.abs() < 1e-5);
     }
 
     #[test]

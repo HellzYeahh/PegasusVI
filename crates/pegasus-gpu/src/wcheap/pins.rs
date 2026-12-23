@@ -73,12 +73,14 @@ fn in_registry(at: usize) -> bool {
 }
 
 fn empty_buf(bytes: usize) -> BookEntry {
-    let mut fresh = BookEntry::default();
-    fresh.bytes = bytes;
-    fresh
+    BookEntry {
+        bytes,
+        ..Default::default()
+    }
 }
 
 trait Kinds {
+    #[allow(clippy::wrong_self_convention)]
     fn from_heap(&self) -> bool;
 }
 
@@ -91,13 +93,12 @@ impl Kinds for TitleResource {
 // ----- Fixtures -----
 
 fn res(flags: u16, binds: u16, at: usize, bytes: usize) -> TitleResource {
-    let made = TitleResource {
+    TitleResource {
         memory_flags: flags,
         bind_flags: binds,
         address: at,
         bytes,
-    };
-    made
+    }
 }
 
 fn lock(ptr: usize, size: usize, mode: u8, resource: Option<TitleResource>) -> TitleLock {

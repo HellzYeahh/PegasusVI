@@ -709,10 +709,10 @@ fn resolve_rows_bytes(handle: u64, byte_len: usize) -> SharedArc<[u8]> {
     if let Some(prefix) = hle_mips::placed_row_prefix(handle, byte_len) {
         return prefix;
     }
-    if let Some(cached) = unpoison_read(&ROWS_DATA_CACHE).get(&handle) {
-        if cached.len() >= byte_len {
-            return SharedArc::clone(cached);
-        }
+    if let Some(cached) = unpoison_read(&ROWS_DATA_CACHE).get(&handle)
+        && cached.len() >= byte_len
+    {
+        return SharedArc::clone(cached);
     }
     let Some(rebuilt) = hle_mips::memory_start(handle, byte_len) else {
         abort_untranscribed(
@@ -956,10 +956,10 @@ pub(super) extern "system" fn hook_bc_level0(tex_raw: u64) -> u64 {
         let cache_ptr = rt.img.call1(rt.spec.calls.new16, 0x4508) as usize;
         let handle = loaded_handle_of(tex_addr);
         let item_addr = sync_level_readback_item(rt, tex_raw, 0, handle.is_none());
-        if let Some(h) = handle {
-            if item_addr != 0 {
-                populate_loaded_readback_item(rt, item_addr, h, 0x1_456E_19AE);
-            }
+        if let Some(h) = handle
+            && item_addr != 0
+        {
+            populate_loaded_readback_item(rt, item_addr, h, 0x1_456E_19AE);
         }
         TitleImage::write::<u64>(cache_ptr, item_addr as u64);
         if !is_block_format(TitleImage::read::<u8>(tex_addr + 0x3F)) {
@@ -1023,10 +1023,10 @@ pub(super) extern "system" fn hook_wind_levels(entry_raw: u64) -> u64 {
                     level,
                     false,
                 );
-                if let Some(h) = handle {
-                    if item_addr != 0 {
-                        populate_loaded_readback_item(rt, item_addr, h, 0x1_4097_83AA);
-                    }
+                if let Some(h) = handle
+                    && item_addr != 0
+                {
+                    populate_loaded_readback_item(rt, item_addr, h, 0x1_4097_83AA);
                 }
                 for off in (0..0x1000).step_by(16) {
                     TitleImage::write::<u32>(cache_ptr + off, u32::MAX);

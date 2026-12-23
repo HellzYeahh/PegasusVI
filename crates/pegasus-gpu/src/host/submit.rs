@@ -89,11 +89,14 @@ struct Bundle {
     /// (each only if it has one), then the list of copies behind the runs
     /// and the compare of copies in the card's memory.
     lists: Lists,
+    /// Parallel `1:1` raw `ID3D12CommandAllocator` COM pointer for every entry in `lists`
+    /// (`0` if unknown), maintaining `list_allocators.len() == lists.len()`.
+    list_allocators: Vec<usize>,
     /// The index in `lists` where each run's lists begin.
     starts: Vec<usize>,
     /// The layer's lists made for this submission that ride in its first
     /// call instead of going to the queue on their own.
-    ahead: Lists,
+    ahead: super::send_lists::AheadLists,
     cuts: Cuts,
     /// Ordered host-side async-RT launch & wait events attached to `lists` positions.
     rt_events: Vec<crate::pegasus_async::RtEvent>,
@@ -112,8 +115,9 @@ impl Bundle {
     fn for_runs(lists: usize) -> Bundle {
         Bundle {
             lists: Vec::with_capacity(lists * 2),
+            list_allocators: Vec::with_capacity(lists * 2),
             starts: Vec::with_capacity(lists),
-            ahead: Vec::new(),
+            ahead: super::send_lists::AheadLists::default(),
             cuts: Cuts::for_runs(lists),
             rt_events: Vec::new(),
             pre_wait_rt: None,
@@ -122,9 +126,15 @@ impl Bundle {
         }
     }
 
+    #[inline]
+    fn push_list(&mut self, list: Option<ID3D12CommandList>, allocator_raw: usize) {
+        self.lists.push(list);
+        self.list_allocators.push(allocator_raw);
+    }
+
     /// Where a maker of layer lists puts them: here when they ride along,
     /// otherwise nowhere (the maker sends them itself).
-    fn ahead_if(&mut self, ride: bool) -> Option<&mut Lists> {
+    fn ahead_if(&mut self, ride: bool) -> super::send_lists::Ahead<'_> {
         if ride { Some(&mut self.ahead) } else { None }
     }
 
@@ -132,12 +142,16 @@ impl Bundle {
     /// and moves the cuts and async-RT event positions to match.
     fn join_ahead(&mut self) {
         if self.ahead.is_empty() {
+            debug_assert_eq!(self.lists.len(), self.list_allocators.len());
             return;
         }
         let front = self.ahead.len();
-        let mut joined = std::mem::take(&mut self.ahead);
-        joined.append(&mut self.lists);
-        self.lists = joined;
+        let mut ahead = std::mem::take(&mut self.ahead);
+        ahead.lists.append(&mut self.lists);
+        self.lists = ahead.lists;
+        ahead.allocators.append(&mut self.list_allocators);
+        self.list_allocators = ahead.allocators;
+        debug_assert_eq!(self.lists.len(), self.list_allocators.len());
         self.cuts.put_ahead(front);
         for ev in &mut self.rt_events {
             ev.shift(front);
@@ -356,7 +370,10 @@ impl Host {
             && let Some(copies) =
                 crate::copyback::copy_list_behind(self, runs, number, &mut notes.moves)
         {
-            bundle.lists.push(Some(copies));
+            let behind_alloc = runs
+                .last()
+                .map_or(0, |r| r.allocator_raw(super::BEHIND_SLOT));
+            bundle.push_list(Some(copies), behind_alloc);
         }
         zones::to(Place::Flush);
         steps.flush();
@@ -405,8 +422,10 @@ impl Host {
                 None
             },
         );
-        if let Some(compare) = card.as_ref().and_then(|plan| plan.compare_list.clone()) {
-            bundle.lists.push(Some(compare));
+        if let Some(plan) = card.as_ref()
+            && let Some(compare) = plan.compare_list.clone()
+        {
+            bundle.push_list(Some(compare), plan.compare_allocator());
         }
         let sends_later = self.sends_signal(&mut held, ride, bundle.ahead.len(), &bundle.rt_events);
         if !sent_ahead && host_queue == COMPUTE {
@@ -633,24 +652,22 @@ impl Host {
             merged_streams: usize,
         }
         impl<'a> OpenPending<'a> {
-            fn flush(
-                &mut self,
-                out: &mut Lists,
-                closes: &mut Vec<crate::pegasus_coalesce::DeferredClose>,
-            ) {
+            fn flush(&mut self, bundle: &mut Bundle) {
                 if let Some(open) = self.list.take() {
                     open.coalesce.set_deferred_close(false);
                     let segments = std::mem::take(&mut self.segments);
                     let barriers = std::mem::take(&mut self.barriers);
-                    let list_index = out.len();
-                    closes.push(crate::pegasus_coalesce::DeferredClose::new(
-                        open,
-                        list_index,
-                        self.native_prefix,
-                        segments,
-                        barriers,
-                    ));
-                    out.push(open.list.cast().ok());
+                    let list_index = bundle.lists.len();
+                    bundle
+                        .deferred_closes
+                        .push(crate::pegasus_coalesce::DeferredClose::new(
+                            open,
+                            list_index,
+                            self.native_prefix,
+                            segments,
+                            barriers,
+                        ));
+                    bundle.push_list(open.list.cast().ok(), open.allocator_raw(super::LIST_SLOT));
                     crate::pegasus_coalesce::note_submitted_title_list();
                 } else {
                     self.segments.clear();
@@ -699,7 +716,7 @@ impl Host {
             if pending_auto_async_wait_at.is_some_and(|at| {
                 index >= at || rerun.waits_first || run.closes_at_write() || run.reads_rt()
             }) {
-                pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                pending_open.flush(bundle);
                 bundle.rt_events.push(crate::pegasus_async::RtEvent::Wait {
                     pos: bundle.lists.len(),
                     target: crate::pegasus_async::RtWaitTarget::AllPending,
@@ -714,17 +731,17 @@ impl Host {
             let had_async_rec = async_rec.is_some();
             if rerun.resubmitted
                 && rerun.waits_first
-                && let Some(sync) = self.sync_list(number, host_queue == COMPUTE)
+                && let Some((sync, sync_alloc)) = self.sync_list(number, host_queue == COMPUTE)
             {
-                pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
-                bundle.lists.push(Some(sync));
+                pending_open.flush(bundle);
+                bundle.push_list(Some(sync), sync_alloc);
             }
             if let Some(prelude) = run.prelude(notes) {
-                pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
-                bundle.lists.push(Some(prelude));
+                pending_open.flush(bundle);
+                bundle.push_list(Some(prelude), run.allocator_raw(super::PRELUDE_SLOT));
             }
             if let Some(rec) = async_rec {
-                pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                pending_open.flush(bundle);
                 for &(res, start, end) in &rec.read_ranges {
                     crate::pegasus_async::push_merged_range(
                         &mut in_submit_rt_reads,
@@ -740,8 +757,14 @@ impl Host {
                         rec,
                     });
             }
+            let reads_rt = run.reads_rt();
+            if reads_rt {
+                // Attach Frame N's live TLAS dependencies in strict submission order
+                // (protects both async-RT and non-async-RT hardware when LPT or parallel
+                // workers finish recording lighting/water before phase_78 publishes TLAS N).
+                crate::rt::attach_live_top_keeps(run);
+            }
             if crate::pegasus_async::is_active() {
-                let reads_rt = run.reads_rt();
                 let waits_first = rerun.waits_first;
                 let written_ranges = if !reads_rt && !waits_first {
                     run.async_rt.written_ranges()
@@ -755,7 +778,7 @@ impl Host {
                     )
                     .is_some();
                 if reads_rt || waits_first || intra_hazard {
-                    pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                    pending_open.flush(bundle);
                     let pos = bundle.lists.len();
                     bundle.rt_events.push(crate::pegasus_async::RtEvent::Wait {
                         pos,
@@ -767,7 +790,7 @@ impl Host {
                 } else if let Some(hazard) =
                     crate::pegasus_async::hazard_fence_for_ranges(&written_ranges)
                 {
-                    pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                    pending_open.flush(bundle);
                     let pos = bundle.lists.len();
                     bundle.rt_events.push(crate::pegasus_async::RtEvent::Wait {
                         pos,
@@ -860,7 +883,7 @@ impl Host {
                         // Phase 3B opt-in (`PEGASUS_FG_AUTO_ASYNC=1`): offload eligible pure-compute
                         // wave onto `AsyncRtEngine::queue` (never `Host::queues[COMPUTE]`, keeping
                         // `signalled[COMPUTE] == 0`) overlapped against disjoint `MAIN` graphics work.
-                        pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                        pending_open.flush(bundle);
                         in_submit_rt_reads.extend_from_slice(&rec.read_ranges);
                         bundle
                             .rt_events
@@ -908,7 +931,7 @@ impl Host {
                         run.finish_close_discard();
                         crate::pegasus_coalesce::note_merged_stream_list();
                     } else {
-                        pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                        pending_open.flush(bundle);
                         if bundle.deferred_closes.iter().any(|c| c.matches(run)) {
                             crate::pegasus_coalesce::DeferredClose::finish_all(std::mem::take(
                                 &mut bundle.deferred_closes,
@@ -934,15 +957,19 @@ impl Host {
                                 pending_open.merged_cmds = run.coalesce.stream_cmd_count();
                                 pending_open.merged_streams = 1;
                             } else {
-                                pending_open.merged_cmds = 0;
-                                pending_open.merged_streams = 0;
+                                let early_cmds = run.coalesce.early_materialized_cmds();
+                                pending_open.merged_cmds = early_cmds;
+                                pending_open.merged_streams = usize::from(early_cmds > 0);
                             }
                         } else {
                             if run.coalesce.is_stream_capturing() {
                                 run.materialize_stream();
                             }
                             run.finish_close();
-                            bundle.lists.push(run.list.cast().ok());
+                            bundle.push_list(
+                                run.list.cast().ok(),
+                                run.allocator_raw(super::LIST_SLOT),
+                            );
                             if run.records_for_title() {
                                 crate::pegasus_coalesce::note_submitted_title_list();
                             }
@@ -954,11 +981,11 @@ impl Host {
             // closes a group: the fence is signalled right behind it.
             let closes_group = sent_ahead && closes_at_write;
             if closes_group {
-                pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+                pending_open.flush(bundle);
             }
             bundle.cuts.placed(bundle.lists.len(), closes_group);
         }
-        pending_open.flush(&mut bundle.lists, &mut bundle.deferred_closes);
+        pending_open.flush(bundle);
         if pending_auto_async_wait_at.take().is_some() {
             bundle.rt_events.push(crate::pegasus_async::RtEvent::Wait {
                 pos: bundle.lists.len(),
@@ -977,7 +1004,7 @@ impl Host {
         runs: Runs<'_>,
         number: u64,
         ride: bool,
-        ahead: &mut Lists,
+        ahead: &mut super::send_lists::AheadLists,
         pre_wait_rt: &mut Option<u64>,
     ) {
         // Without copy batching the pieces go on their own here; with it
@@ -1186,9 +1213,11 @@ impl Host {
         if sends_later {
             self.sends_at.store(whole, Release);
         }
+        debug_assert_eq!(bundle.lists.len(), bundle.list_allocators.len());
         let packet = crate::pegasus_submit::SubmitPacket {
             queue: host_queue,
             lists: std::mem::take(&mut bundle.lists),
+            list_allocators: std::mem::take(&mut bundle.list_allocators),
             deferred_closes: std::mem::take(&mut bundle.deferred_closes),
             ops,
             final_fence: whole,

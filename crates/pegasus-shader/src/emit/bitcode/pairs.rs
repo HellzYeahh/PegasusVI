@@ -441,11 +441,18 @@ impl Module {
         };
         let op_kind = call_args.get(2).and_then(|&arg| self.int_value(arg));
         let res_ty = &self.types[entry.ty.0 as usize];
-        let supported = match (code, op_kind, res_ty) {
-            (_, Some(0), TypeDef::Int(32) | TypeDef::Float | TypeDef::Double) => true,
-            (dxop::WAVE_ACTIVE_OP, Some(2 | 3), TypeDef::Int(32) | TypeDef::Float) => true,
-            _ => false,
-        };
+        let supported = matches!(
+            (code, op_kind, res_ty),
+            (
+                _,
+                Some(0),
+                TypeDef::Int(32) | TypeDef::Float | TypeDef::Double
+            ) | (
+                dxop::WAVE_ACTIVE_OP,
+                Some(2 | 3),
+                TypeDef::Int(32) | TypeDef::Float
+            )
+        );
         if supported {
             Ok(())
         } else {

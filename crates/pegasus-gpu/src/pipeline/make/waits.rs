@@ -1,17 +1,18 @@
 //! How a title thread waits for a pipeline that is not built yet, and the
-//! thread that keeps the title's watchdog fed meanwhile.
+//! thread that keeps the title's watchdog fed meanwhile when its heartbeat
+//! address is known.
 //!
-//! Three kinds of wait:
+//! Two kinds of wait:
 //!
-//! - [`until_built`]: no limit. Used wherever the title's watchdog can be
-//!   fed (its heartbeat is known for this build). Cold runs that dropped the
+//! - [`until_built`]: unconditional wait (the default for all builds and
+//!   all pipelines, including quad mask variants). Cold runs that dropped the
 //!   first frames of work the title sets up once and then carries forward
 //!   (hair strands, sky and light caches) stayed wrong for minutes; a warm
 //!   run's late pipeline is rare and costs one load or compile, so every
-//!   draw waits.
-//! - [`in_frame_share`]: everything waits within one shared budget per
-//!   frame; [`past_frame_share`] then lets work whose loss would last wait
-//!   longer from a slowly refilling bank.
+//!   draw waits without silently dropping draws or falling back to a 500 ms
+//!   frame share. Whenever a title build registers its watchdog heartbeat
+//!   address ([`heartbeat_at`]), the background feeder thread keeps it fed
+//!   throughout compilation and waits.
 //! - [`capped`]: the opt-in per-frame budget for graphics pipelines
 //!   (`PEGASUS_PIPELINE_WAIT_MS`), which only ever waits for a compile
 //!   thread and never builds on the title thread.
@@ -21,17 +22,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{Pending, TALLY, lanes};
-
-/// Waiting allowed per title frame, across all threads.
-const FRAME_SHARE: Duration = Duration::from_millis(500);
-/// What all of one frame's waits past [`FRAME_SHARE`] may take.
-const PAST_SHARE_PER_FRAME: Duration = Duration::from_secs(4);
-/// The most the bank for waits past the share can hold. It refills at a
-/// quarter of wall time, so once-only work that comes later (a character
-/// baked as it streams in) still finds some, and no long stretch is held
-/// for more than a quarter of its length. In one cold run, 15 of 17 such
-/// waits were lost at 4 s a frame until a fixed 60 s allowance was gone.
-const BANK_CAP: Duration = Duration::from_secs(8);
 
 fn lock<T>(cell: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -78,52 +68,6 @@ pub(super) fn within_frame_share(
     );
 }
 
-/// The allowance for waits past a frame's share: what this frame has had,
-/// and the bank with the moment it was last topped up.
-pub(super) struct Bank {
-    frame: u64,
-    frame_used: Duration,
-    banked: Option<(Duration, Instant)>,
-}
-
-impl Bank {
-    pub(super) const fn new() -> Self {
-        Bank {
-            frame: u64::MAX,
-            frame_used: Duration::ZERO,
-            banked: None,
-        }
-    }
-
-    /// Hands out what `frame` may still wait at `now`; it starts full.
-    pub(super) fn grant(&mut self, frame: u64, now: Instant) -> Duration {
-        if self.frame != frame {
-            self.frame = frame;
-            self.frame_used = Duration::ZERO;
-        }
-        let (held, since) = self.banked.unwrap_or((BANK_CAP, now));
-        let available = (held + now.duration_since(since) / 4).min(BANK_CAP);
-        let granted = PAST_SHARE_PER_FRAME
-            .saturating_sub(self.frame_used)
-            .min(available);
-        self.frame_used += granted;
-        self.banked = Some((available - granted, now));
-        granted
-    }
-
-    /// Returns the unused part of a grant to the bank, and to its frame if
-    /// that frame is still the current one.
-    pub(super) fn refund(&mut self, frame: u64, granted: Duration, used: Duration) {
-        let unused = granted.saturating_sub(used);
-        if self.frame == frame {
-            self.frame_used = self.frame_used.saturating_sub(unused);
-        }
-        if let Some((held, _)) = self.banked.as_mut() {
-            *held = (*held + unused).min(BANK_CAP);
-        }
-    }
-}
-
 /// Sleeps on the built signal until `p` is built or `limit` has passed.
 /// Before each sleep the thread building `p` is raised if one has it; `p`
 /// is checked under the signal's lock, and builders set it before taking
@@ -161,67 +105,11 @@ pub(super) fn build_here(p: &Pending) {
     super::progress::one_done();
 }
 
-/// The usual wait within the frame's share. A graphics pipeline nobody has
-/// taken is built right here rather than behind the queue: the decoration
-/// bake's first draw once waited its whole share for a free thread and was
-/// dropped, though the driver needed 11 ms. Compute pipelines (up to 14 s
-/// in those runs) are left to the compile threads.
-pub(super) fn in_frame_share(p: &Pending, frame: u64) {
-    let _zone = pegasus_tracy::zone!("pipeline: wait within the frame's share");
-    static SHARE: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    within_frame_share(&SHARE, FRAME_SHARE, frame, |granted| {
-        if !p.is_compute() && lanes::take_here(p) {
-            build_here(p);
-        } else {
-            until_built_or(p, granted);
-        }
-    });
-}
-
 /// The opt-in capped wait: a compile thread only, never built here.
 pub(super) fn capped(p: &Pending, frame: u64, cap: Duration) {
     let _zone = pegasus_tracy::zone!("pipeline: capped wait for a compile thread");
     static SHARE: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     within_frame_share(&SHARE, cap, frame, |granted| until_built_or(p, granted));
-}
-
-/// Waits made past the frame's share that ended with the pipeline built,
-/// those that did not, and their milliseconds.
-pub(super) static PAST_SHARE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-/// The longer wait for work whose loss would last (`Pending::lasting`),
-/// only in the frame that first asked: a program run every frame asks
-/// again next frame and loses only one frame's output. The pipeline goes
-/// to the very front of the queue, since behind a thousand other asks no
-/// wait could outlast the queue.
-pub(super) fn past_frame_share(p: &Arc<Pending>, frame: u64) {
-    let _zone = pegasus_tracy::zone!("pipeline: wait past the frame's share");
-    static BANK: Mutex<Bank> = Mutex::new(Bank::new());
-    let granted = lock(&BANK).grant(frame, Instant::now());
-    if granted.is_zero() {
-        return;
-    }
-    let began = Instant::now();
-    if !p.is_compute() && lanes::take_here(p) {
-        build_here(p);
-    } else {
-        lanes::to_front(p);
-        until_built_or(p, granted);
-    }
-    let used = began.elapsed().min(granted);
-    lock(&BANK).refund(frame, granted, used);
-    let built = p.built.get().is_some();
-    static FIRST_LONG_WAIT: std::sync::Once = std::sync::Once::new();
-    FIRST_LONG_WAIT.call_once(|| {
-        tracing::debug!(
-            frame,
-            ms = used.as_millis() as u64,
-            built,
-            "pipeline: first wait past the frame's share for work whose loss would last"
-        );
-    });
-    PAST_SHARE[usize::from(!built)].fetch_add(1, Ordering::Relaxed);
-    PAST_SHARE[2].fetch_add(used.as_millis() as u64, Ordering::Relaxed);
 }
 
 /// The title's watchdog heartbeat address; 0 while unknown for this build.
@@ -236,20 +124,6 @@ const FEED_EVERY: Duration = Duration::from_millis(500);
 pub(super) fn heartbeat_at(address: usize) {
     HEARTBEAT_ADDRESS.store(address, Ordering::Relaxed);
     start_feeding();
-}
-
-/// Whether draws wait for their pipeline without limit: only where the
-/// watchdog can be fed.
-pub(super) fn waits_without_limit() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = HEARTBEAT_ADDRESS.load(Ordering::Relaxed) != 0;
-        tracing::info!(
-            on,
-            "pipelines: draws wait for their pipeline however long it takes (watchdog fed)"
-        );
-        on
-    })
 }
 
 /// With GPU-based validation (`PEGASUS_D3D12_DEBUG` and `PEGASUS_D3D12_GBV`)
@@ -340,6 +214,16 @@ pub(super) fn until_built(p: &Arc<Pending>, frame: u64) {
                 .wait_timeout(guard, Duration::from_secs(1))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+            if p.built.get().is_none()
+                && let Some(h) = crate::host::host_if_made()
+                // SAFETY: plain device-removal status query.
+                && unsafe { h.device.GetDeviceRemovedReason() }.is_err()
+            {
+                drop(guard);
+                crate::host::end_on_gpu_failure(format_args!(
+                    "host GPU device removed while waiting for pipeline build"
+                ));
+            }
             if began.elapsed() >= warn_after {
                 warn_after *= 2;
                 tracing::warn!(
@@ -490,31 +374,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_bank_starts_full_caps_a_frame_and_refills_at_a_quarter() {
-        let start = Instant::now();
-        let mut bank = Bank::new();
-        // Full bank, fresh frame: the per-frame cap applies.
-        assert_eq!(bank.grant(1, start), PAST_SHARE_PER_FRAME);
-        // The same frame has nothing left.
-        assert_eq!(bank.grant(1, start), Duration::ZERO);
-        // A new frame at once: only what is left in the bank.
-        assert_eq!(bank.grant(2, start), BANK_CAP - PAST_SHARE_PER_FRAME);
-        assert_eq!(bank.grant(3, start), Duration::ZERO);
-        // Eight seconds later a quarter of them, two, are back.
-        assert_eq!(
-            bank.grant(4, start + Duration::from_secs(8)),
-            Duration::from_secs(2)
-        );
-        // Unused time goes back to the bank and to its frame.
-        bank.refund(4, Duration::from_secs(2), Duration::from_millis(500));
-        let later = start + Duration::from_secs(8);
-        assert_eq!(bank.grant(4, later), Duration::from_millis(1500));
-        // Never more than the cap, however long the pause.
-        let mut idle = Bank::new();
-        let _ = idle.grant(1, start);
-        assert_eq!(
-            idle.grant(2, start + Duration::from_secs(3600)),
-            PAST_SHARE_PER_FRAME
+    fn until_built_waits_unconditionally_even_without_watchdog_heartbeat() {
+        // Watchdog heartbeat address is 0 (unknown title build hash): `until_built`
+        // must still block cleanly until the concurrent builder finishes without
+        // timing out or falling back to a 500 ms frame share.
+        assert_eq!(HEARTBEAT_ADDRESS.load(Ordering::Relaxed), 0);
+
+        let p = super::super::test_support::one_shader("pixel", "unbounded_no_wd", 8);
+        p.place.store(lanes::TAKEN, Ordering::Relaxed);
+
+        let worker_p = Arc::clone(&p);
+        let builder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = worker_p.built.set(None);
+            super::super::announce_built();
+        });
+
+        until_built(&p, 1);
+        builder.join().expect("builder thread panicked");
+        assert!(
+            p.built.get().is_some(),
+            "until_built must wait until built even when watchdog heartbeat is unset"
         );
     }
 }

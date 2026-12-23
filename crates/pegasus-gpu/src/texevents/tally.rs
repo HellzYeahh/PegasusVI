@@ -210,9 +210,9 @@ mod waits {
 
     fn age_bucket(frames: u64) -> usize {
         match frames {
-            0 | 1 | 2 => frames as usize,
+            0..=2 => frames as usize,
             3 | 4 => 3,
-            5 | 6 | 7 | 8 => 4,
+            5..=8 => 4,
             _ => 5,
         }
     }

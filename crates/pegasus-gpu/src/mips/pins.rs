@@ -108,6 +108,7 @@ fn land(at: *mut u8, from: usize, len: usize, ok: bool) {
 // ------------------------------------------------------------------ handles
 
 #[test]
+#[allow(clippy::unusual_byte_groupings)]
 fn handle_values_and_view_records() {
     assert!(is_handle(HANDLE));
     assert!(!is_handle(0x7FF0_0000_0000));

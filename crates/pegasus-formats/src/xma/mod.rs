@@ -23,19 +23,19 @@ pub use self::packet::{Frame, FrameInfo, FrameMeta, Packet, packet, read_frame, 
 
 /// Fixed XMA2 packet size in bytes.
 pub const PACKET_BYTES: usize = 2048;
-pub(self) const PACKET_BITS: usize = PACKET_BYTES * 8;
-pub(self) const PKT_HEADER_BITS: usize = 32;
+const PACKET_BITS: usize = PACKET_BYTES * 8;
+const PKT_HEADER_BITS: usize = 32;
 
 /// Decoded samples per channel emitted by a single XMA2 frame.
 pub const FRAME_SAMPLES: usize = 512;
 /// Smallest XMA2 subframe granularity in samples per channel.
 pub const SUBFRAME_SAMPLES: usize = 128;
 
-pub(self) const FRAME_LEN_FIELD_BITS: u32 = 15;
-pub(self) const FRAME_END_SENTINEL: usize = 0x7FFF;
-pub(self) const SIZE_TIERS: usize = 3;
-pub(self) const MAX_SF_BANDS: usize = 29;
-pub(self) const MAX_TILE_SUBFRAMES: usize = 32;
+const FRAME_LEN_FIELD_BITS: u32 = 15;
+const FRAME_END_SENTINEL: usize = 0x7FFF;
+const SIZE_TIERS: usize = 3;
+const MAX_SF_BANDS: usize = 29;
+const MAX_TILE_SUBFRAMES: usize = 32;
 
 /// Error returned when an XMA2 frame bitstream is malformed or truncated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

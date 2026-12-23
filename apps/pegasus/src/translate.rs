@@ -297,6 +297,17 @@ fn configure_translation_target_from_env() {
                 || trimmed.eq_ignore_ascii_case("true")
         });
     pegasus_shader::emit::set_host_nvidia(nvidia_mode);
+    if let Some(view_heap_size) = pegasus_core::env::var("PEGASUS_HOST_VIEW_HEAP")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|&n| n > 393_218)
+    {
+        // Matches `pegasus_gpu::descriptor::host::layout::title_end`:
+        // host_own = SINGLES (131_072) + STAGED (262_144) + 2 = 393_218.
+        let title_end = view_heap_size.saturating_sub(393_218);
+        pegasus_shader::emit::set_view_heap_limit(view_heap_size - 1);
+        pegasus_shader::emit::set_view_title_limit(title_end);
+    }
 }
 
 /// Walks the supplied paths (or `PEGASUS_GAME_DIR`), translating and optionally validating all shaders.
@@ -365,7 +376,9 @@ fn execute_batch(opts: BatchOptions) -> Result<()> {
             std::thread::scope(|pool| {
                 for _ in 0..active_workers {
                     pool.spawn(|| {
-                        if pegasus_tracy::ON && named_worker_init(&thread_seq) {}
+                        if pegasus_tracy::ON {
+                            named_worker_init(&thread_seq);
+                        }
                         let mut local_metrics = BatchMetrics::new(opts.emit_listing);
                         let mut verifiers = WorkerVerifiers::create(
                             opts.run_validator,

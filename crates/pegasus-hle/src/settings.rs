@@ -984,7 +984,9 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
                 value.unwrap_or(f64::from(pegasus_gpu::dlssnr::DEFAULT_INTENSITY)),
             );
         }
-        SettingTarget::UpscalerScale => pegasus_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        SettingTarget::UpscalerScale => pegasus_gpu::dlss::ask_scale(
+            value.unwrap_or(f64::from(pegasus_gpu::dlss::DEFAULT_SCALE)),
+        ),
         SettingTarget::Sharpening => pegasus_gpu::sharpen::ask(value.unwrap_or(0.0)),
         SettingTarget::Exposure => pegasus_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         SettingTarget::FrameGenerator => {
@@ -1009,10 +1011,14 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
         SettingTarget::HdrPeakNits => pegasus_gpu::hdr::ask_peak_nits(value),
         SettingTarget::Language => apply_language_selection(value),
         SettingTarget::MenuTransparency => {
-            pegasus_gpu::overlay::set_menu_transparency(value.unwrap_or_default() as u8);
+            pegasus_gpu::overlay::set_menu_transparency(
+                value.map_or(pegasus_gpu::overlay::DEFAULT_TRANSPARENCY, |v| v as u8),
+            );
         }
         SettingTarget::HudTransparency => {
-            pegasus_gpu::overlay::set_hud_transparency(value.unwrap_or_default() as u8);
+            pegasus_gpu::overlay::set_hud_transparency(
+                value.map_or(pegasus_gpu::overlay::DEFAULT_TRANSPARENCY, |v| v as u8),
+            );
         }
         SettingTarget::PerfOverlay => {
             if let Some(v) = value {
@@ -2390,7 +2396,44 @@ mod settings_unit_tests {
     fn auto_render_quality_scales_both_output_axes_on_the_existing_tile_grid() {
         let output = test_slot("resolution");
         let scale = test_slot("upscaler_mode");
+        assert_eq!(scale.spec.target.layer_default(), Some("quality"));
         let quality = super::find_choice_by_text(scale.spec, "quality").unwrap();
+        assert!(
+            (quality - f64::from(pegasus_gpu::dlss::DEFAULT_SCALE)).abs() < 1e-6,
+            "quality choice must match console default 2/3 scale"
+        );
+        // Explicit user picks continue to resolve identically.
+        for (token, expected) in [
+            ("native", 1.0),
+            ("quality", 2.0 / 3.0),
+            ("balanced", 0.58),
+            ("performance", 0.5),
+            ("ultra_performance", 1.0 / 3.0),
+        ] {
+            let pick = parse_setting_value(scale.spec, token)
+                .flatten()
+                .expect("explicit upscaler_mode token must parse");
+            assert!((scale.spec.choices[pick].value - expected).abs() < 1e-6);
+        }
+        // Console default targets: Series S 1080p -> 720p, Series X 4K -> 1440p.
+        assert_eq!(
+            pegasus_gpu::dlss::resolve_render_size(
+                None,
+                f64::from(pegasus_gpu::dlss::DEFAULT_SCALE),
+                1920,
+                1080
+            ),
+            (1280, 720)
+        );
+        assert_eq!(
+            pegasus_gpu::dlss::resolve_render_size(
+                None,
+                f64::from(pegasus_gpu::dlss::DEFAULT_SCALE),
+                3840,
+                2160
+            ),
+            (2560, 1440)
+        );
         for (preset, expected) in [
             ("1920x1200", (1280, 800)),
             ("2560x1600", (1712, 1072)),
@@ -2901,7 +2944,8 @@ mod settings_unit_tests {
         let cmd = super::build_restart_command(&captured.0, &captured.1);
         let removed: Vec<String> = cmd
             .get_envs()
-            .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
             .collect();
         for req in super::RESTART_STRIPPED_ENV_VARS {
             assert!(

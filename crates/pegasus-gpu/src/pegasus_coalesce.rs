@@ -41,8 +41,8 @@
 //!   submissions (`!sent_ahead`), and `PEGASUS_GPU_TIMING` per-command DRED timing.
 
 use std::borrow::Cow;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -75,6 +75,74 @@ pub(crate) const MAX_MERGED_STREAMS_DAG: usize = 16;
 /// `pegasus-submit`. Lets the GPU start executing early lists while later `DeferredClose`
 /// micro-streams finish replaying on `pegasus-submit`.
 pub(crate) const MAX_EXEC_CHUNK_LISTS: usize = 8;
+
+/// Minimum captured `CmdStream` command count before title `Close()` offloads early
+/// background pre-replay onto `pegasus-replay-0..2` (`PEGASUS_EARLY_REPLAY=1`).
+///
+/// Tiny/small lists (`< 384` commands when DAG is active, `< 256` otherwise) and
+/// `BARRIER_ONLY` lists stay untouched in `CmdStream` so `Host::gather` still merges
+/// 8–16 small streams and folds all pure-barrier lists without inflating submitted
+/// `ExecuteCommandLists` list count. Medium/heavy lists (`384..2047` commands — the exact
+/// tier held inside `CmdStream` by Phase 3 DAG expansion) pre-replay with full intra-stream
+/// compute-wave DAG optimization during RAGE's `DRAIN_DL_WAIT` window while staying
+/// deferred-open so subsequent `BARRIER_ONLY` and small streams still fold onto them.
+pub(crate) const EARLY_REPLAY_MIN_CMDS: usize = 256;
+pub(crate) const EARLY_REPLAY_MIN_CMDS_DAG: usize = 384;
+
+#[inline]
+pub(crate) fn early_replay_min_cmds() -> usize {
+    if pegasus_framegraph::dag_enabled() {
+        EARLY_REPLAY_MIN_CMDS_DAG
+    } else {
+        EARLY_REPLAY_MIN_CMDS
+    }
+}
+
+/// Runtime toggle for Pass 23C early `DeferredClose` replay overlap (`PEGASUS_EARLY_REPLAY=1`
+/// default ON; `=0` or `off` disables both title-`Close()` pre-replay and chunk pipelining).
+#[inline]
+pub(crate) fn early_replay_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_EARLY_REPLAY");
+        let trimmed = raw
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .map(str::trim);
+        let enabled = !matches!(trimmed, Some(s) if s == "0" || s.eq_ignore_ascii_case("off"));
+        tracing::info!(
+            flag = "PEGASUS_EARLY_REPLAY",
+            enabled,
+            min_cmds = early_replay_min_cmds(),
+            "pegasus-gpu perf toggle"
+        );
+        enabled
+    })
+}
+
+/// Pure eligibility predicate for title-`Close()` early background `CmdStream` pre-replay.
+#[inline]
+pub(crate) const fn is_early_replay_eligible(
+    deferred_open: bool,
+    stream_capturing: bool,
+    has_pending_barriers: bool,
+    has_gpu_work: bool,
+    cmd_count: usize,
+    min_cmds: usize,
+    auto_async_eligible: bool,
+) -> bool {
+    deferred_open
+        && stream_capturing
+        && !has_pending_barriers
+        && has_gpu_work
+        && cmd_count >= min_cmds
+        && !auto_async_eligible
+}
+
+const EARLY_IDLE: u8 = 0;
+const EARLY_QUEUED: u8 = 1;
+const EARLY_RUNNING: u8 = 2;
+const EARLY_DONE: u8 = 3;
 
 /// Runtime-adaptive `ExecuteCommandLists` chunk limit governed by Operation Chronos
 /// (`O(1)` lock-free atomic read, clamped to hard safety bounds `1..=16`).
@@ -591,9 +659,8 @@ impl CmdStream {
                     let mut combined = usize::from(bg_count);
                     let mut overflowed = false;
                     for &t in bg_targets {
-                        let dup = self.bg_targets[bg_first as usize..self.bg_targets.len()]
-                            .iter()
-                            .any(|e| *e == t);
+                        let dup =
+                            self.bg_targets[bg_first as usize..self.bg_targets.len()].contains(&t);
                         if dup {
                             continue;
                         }
@@ -2681,6 +2748,12 @@ pub(crate) struct ListCoalesce {
     stream_has_gpu_work: AtomicBool,
     /// Approximate command count in `stream` (read lock-free at `Host::gather`).
     stream_len: AtomicUsize,
+    /// Command count already materialized onto `HostList::list` from `stream` (via
+    /// background early replay or spill materialization) so `Host::gather` initializes
+    /// `pending_open.merged_cmds` accurately instead of `0`.
+    early_materialized_cmds: AtomicUsize,
+    /// Pass 23C background early-replay lifecycle (`EARLY_IDLE..=EARLY_DONE`).
+    early_state: AtomicU8,
     /// Shadow-captured enhanced barriers from `barriers::title_groups`.
     pending: Mutex<PendingBarriers>,
     /// Deferred micro-command stream (`Coalesce 2.0`).
@@ -2697,6 +2770,8 @@ impl ListCoalesce {
             stream_capturing: AtomicBool::new(false),
             stream_has_gpu_work: AtomicBool::new(false),
             stream_len: AtomicUsize::new(0),
+            early_materialized_cmds: AtomicUsize::new(0),
+            early_state: AtomicU8::new(EARLY_IDLE),
             pending: Mutex::default(),
             stream: Mutex::default(),
         }
@@ -2721,6 +2796,8 @@ impl ListCoalesce {
         self.non_pure_barrier.store(false, Ordering::Relaxed);
         self.stream_has_gpu_work.store(false, Ordering::Relaxed);
         self.stream_len.store(0, Ordering::Relaxed);
+        self.early_materialized_cmds.store(0, Ordering::Relaxed);
+        self.early_state.store(EARLY_IDLE, Ordering::Relaxed);
         self.stream_capturing
             .store(capture_stream, Ordering::Release);
     }
@@ -2740,12 +2817,18 @@ impl ListCoalesce {
         self.stream_len.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub(crate) fn early_materialized_cmds(&self) -> usize {
+        self.early_materialized_cmds.load(Ordering::Acquire)
+    }
+
     /// Stops stream capture and drops any buffered commands without replaying
     /// them (used when discarding a GPU-empty list before closing it).
     pub(crate) fn discard_stream(&self) {
         self.stream_capturing.store(false, Ordering::Release);
         self.stream_has_gpu_work.store(false, Ordering::Relaxed);
         self.stream_len.store(0, Ordering::Relaxed);
+        self.early_materialized_cmds.store(0, Ordering::Relaxed);
         let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         s.clear();
     }
@@ -2753,19 +2836,39 @@ impl ListCoalesce {
     /// Stops stream capture and drains any captured commands onto `target` directly.
     /// Safe to call multiple times (only the first transition replays).
     pub(crate) fn materialize_into(&self, target: &crate::host::HostList) {
+        self.materialize_into_inner(target, false);
+    }
+
+    /// Background early-replay materialization: replays `CmdStream` onto `target` while
+    /// leaving `target` deferred-open (`deferred_close = true`) so subsequent `BARRIER_ONLY`
+    /// and tiny `CmdStream` lists still coalesce onto it at `Host::gather`, promoting any
+    /// trailing `SYNC_NONE` texture barriers (`has_following_work = true`) for D3D12 `#1417`
+    /// Debug Layer legality.
+    fn early_materialize_into(&self, target: &crate::host::HostList) {
+        if self.materialize_into_inner(target, true) {
+            self.mark_non_pure_barrier();
+            STATS[EARLY_REPLAYED].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn materialize_into_inner(
+        &self,
+        target: &crate::host::HostList,
+        has_following_work: bool,
+    ) -> bool {
         if self.is_host_closed() {
             self.discard_stream();
-            return;
+            return false;
         }
         if !self.stream_capturing.swap(false, Ordering::AcqRel) {
-            return;
+            return false;
         }
         let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         if !s.cmds.is_empty() {
             target.invalidate_native_global_barrier();
             target.card_zones.reset_last_key();
             let mut tracker = ReplayTracker::fresh_empty();
-            s.replay_onto(target, &mut tracker, false, false, false);
+            s.replay_onto(target, &mut tracker, false, false, has_following_work);
             tracker.flush_pending_barriers(target.raw_d3d_list_v7());
             // Preserve every COM interface recorded onto `target` by `replay_onto` before
             // clearing `s`: unlike `replay_captured_onto` (whose stream stays alive until
@@ -2785,10 +2888,129 @@ impl ListCoalesce {
             for heap in &s.heaps {
                 target.keep(heap);
             }
+            let mat_cmds = s.cmds.len();
             s.clear();
+            self.early_materialized_cmds
+                .store(mat_cmds, Ordering::Release);
             self.stream_len.store(0, Ordering::Relaxed);
             self.stream_has_gpu_work.store(false, Ordering::Relaxed);
             STATS[STREAMS_MATERIALIZED].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// Schedules asynchronous background pre-replay of `target`'s `CmdStream` onto
+    /// `pegasus-replay-0..2` right after title `Close()` when eligible (`PEGASUS_EARLY_REPLAY=1`).
+    ///
+    /// # Safety Contract
+    /// Every lifecycle transition that moves, submits, resets, or drops `target` (`detach`,
+    /// `detach_parts`, `host_lists_of`, `reset`, `TitleList::drop`) MUST call
+    /// [`Self::finish_or_cancel_early_replay`] first so `target` stays pinned and exclusively
+    /// owned while queued or running.
+    pub(crate) fn maybe_schedule_early_replay(&self, target: &crate::host::HostList) -> bool {
+        if !early_replay_enabled() {
+            return false;
+        }
+        let cmd_count = self.stream_cmd_count();
+        let eligible_fast = is_early_replay_eligible(
+            self.is_deferred_open(),
+            self.is_stream_capturing(),
+            self.has_pending_barriers(),
+            self.has_stream_gpu_cmds(),
+            cmd_count,
+            early_replay_min_cmds(),
+            false,
+        );
+        if !eligible_fast {
+            return false;
+        }
+        if pegasus_framegraph::auto_async_enabled() && self.is_auto_async_compute_eligible() {
+            return false;
+        }
+        fn on_enqueue(addr: usize) -> bool {
+            // SAFETY: caller owns pinned `&HostList` inside `TitleList` until `finish_or_cancel`.
+            let hl = unsafe { &*(addr as *const crate::host::HostList) };
+            hl.coalesce
+                .early_state
+                .compare_exchange(
+                    EARLY_IDLE,
+                    EARLY_QUEUED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        }
+        fn claim(addr: usize) -> bool {
+            // SAFETY: invoked under `wake_mu` before `cancel_or_wait_bg` can release `hl`.
+            let hl = unsafe { &*(addr as *const crate::host::HostList) };
+            hl.coalesce
+                .early_state
+                .compare_exchange(
+                    EARLY_QUEUED,
+                    EARLY_RUNNING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        }
+        fn run(addr: usize) {
+            // SAFETY: `claim` transitioned `EARLY_QUEUED -> EARLY_RUNNING`; caller blocks in
+            // `finish_or_cancel_early_replay` until `mark_done` stores `EARLY_DONE`.
+            let hl = unsafe { &*(addr as *const crate::host::HostList) };
+            hl.coalesce.early_materialize_into(hl);
+        }
+        fn mark_done(addr: usize) {
+            // SAFETY: still exclusively owned until this Release store completes; worker
+            // never dereferences `addr` afterwards.
+            let hl = unsafe { &*(addr as *const crate::host::HostList) };
+            hl.coalesce.early_state.store(EARLY_DONE, Ordering::Release);
+        }
+        crate::parallel_replay::enqueue_early_replay(
+            std::ptr::from_ref(target) as usize,
+            on_enqueue,
+            claim,
+            run,
+            mark_done,
+        )
+    }
+
+    /// Cancels any pending background early-replay job or waits for an in-flight worker to
+    /// finish before `target` is moved, submitted, reset, or dropped.
+    ///
+    /// Fast path (`EARLY_IDLE` or `EARLY_DONE`) is a single lock-free `Acquire` load.
+    #[inline]
+    pub(crate) fn finish_or_cancel_early_replay(&self, target: &crate::host::HostList) {
+        let st = self.early_state.load(Ordering::Acquire);
+        if st == EARLY_IDLE {
+            return;
+        }
+        if st == EARLY_DONE {
+            self.early_state.store(EARLY_IDLE, Ordering::Relaxed);
+            return;
+        }
+        self.finish_or_cancel_early_replay_slow(target);
+    }
+
+    #[cold]
+    fn finish_or_cancel_early_replay_slow(&self, target: &crate::host::HostList) {
+        fn is_running(addr: usize) -> bool {
+            // SAFETY: `target` is live for the duration of this call.
+            let hl = unsafe { &*(addr as *const crate::host::HostList) };
+            hl.coalesce.early_state.load(Ordering::Acquire) == EARLY_RUNNING
+        }
+        fn reset_idle(addr: usize) {
+            // SAFETY: `target` is live for the duration of this call.
+            let hl = unsafe { &*(addr as *const crate::host::HostList) };
+            hl.coalesce.early_state.store(EARLY_IDLE, Ordering::Release);
+        }
+        let cancelled = crate::parallel_replay::cancel_or_wait_early_replay(
+            std::ptr::from_ref(target) as usize,
+            is_running,
+            reset_idle,
+        );
+        if cancelled {
+            STATS[EARLY_REPLAY_CANCELLED].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -3527,6 +3749,8 @@ impl ListCoalesce {
         self.stream_capturing.store(false, Ordering::Relaxed);
         self.stream_has_gpu_work.store(false, Ordering::Relaxed);
         self.stream_len.store(0, Ordering::Relaxed);
+        self.early_materialized_cmds.store(0, Ordering::Relaxed);
+        self.early_state.store(EARLY_IDLE, Ordering::Relaxed);
         self.drop_pending();
         let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         s.clear();
@@ -3587,6 +3811,10 @@ unsafe impl Send for ReplaySegment {}
 /// `pegasus-submit` for async late graphics submissions.
 pub(crate) struct DeferredClose {
     list: *const crate::host::HostList,
+    /// Raw `ID3D12CommandAllocator` COM pointer backing `list`'s `LIST_SLOT` lease
+    /// captured at `Host::gather` (`0` if unknown), used to guarantee strict D3D12
+    /// command-allocator disjointness during parallel replay and chunk prefetching.
+    allocator_raw: usize,
     list_index: usize,
     native_prefix: bool,
     segments: Vec<ReplaySegment>,
@@ -3608,6 +3836,7 @@ impl DeferredClose {
     ) -> Self {
         Self {
             list: std::ptr::from_ref(list),
+            allocator_raw: list.allocator_raw(crate::host::LIST_SLOT),
             list_index,
             native_prefix,
             segments,
@@ -3712,13 +3941,18 @@ impl DeferredClose {
     }
 
     /// Defense-in-depth disjointness proof before fanning out `batch` across worker threads:
-    /// verifies no two items share a target `HostList`, and no item's target `HostList` is
-    /// simultaneously a stream donor of another item in `batch`.
+    /// verifies every target has a known non-zero `ID3D12CommandAllocator`, no two items share
+    /// a target `HostList` OR backing `ID3D12CommandAllocator`, and no item's target `HostList`
+    /// is simultaneously a stream donor of another item in `batch`.
     fn all_disjoint_targets(batch: &[Self]) -> bool {
         for i in 0..batch.len() {
             let target_i = batch[i].list;
+            let alloc_i = batch[i].allocator_raw;
+            if alloc_i == 0 {
+                return false;
+            }
             for j in (i + 1)..batch.len() {
-                if std::ptr::eq(target_i, batch[j].list) {
+                if std::ptr::eq(target_i, batch[j].list) || alloc_i == batch[j].allocator_raw {
                     return false;
                 }
             }
@@ -3733,6 +3967,27 @@ impl DeferredClose {
                         return false;
                     }
                 }
+            }
+        }
+        true
+    }
+
+    /// Proves `batch` is safe to record & `Close()` on `pegasus-replay-0..2` concurrently with
+    /// `ExecuteCommandLists` on lists backed by `active_allocators`:
+    /// - Every item in `batch` satisfies [`Self::all_disjoint_targets`] (known non-zero,
+    ///   pairwise-distinct targets and allocators).
+    /// - `active_allocators` contains no unknown (`0`) entries.
+    /// - No item's backing `ID3D12CommandAllocator` appears in `active_allocators`.
+    fn prefetch_allocators_disjoint(batch: &[Self], active_allocators: &[usize]) -> bool {
+        if !Self::all_disjoint_targets(batch) {
+            return false;
+        }
+        if active_allocators.contains(&0) {
+            return false;
+        }
+        for item in batch {
+            if active_allocators.contains(&item.allocator_raw) {
+                return false;
             }
         }
         true
@@ -3770,15 +4025,56 @@ impl DeferredClose {
         Self::finish_slice(&mut items);
     }
 
+    /// Returns the exclusive index in `items` covering every sorted deferred close starting at
+    /// `start` whose `list_index < end_exclusive`.
+    #[inline]
+    pub(crate) fn slice_end_before(items: &[Self], start: usize, end_exclusive: usize) -> usize {
+        let mut end = start;
+        while end < items.len() && items[end].list_index < end_exclusive {
+            end += 1;
+        }
+        end
+    }
+
+    /// Launches a disjoint slice of upcoming `DeferredClose` items asynchronously onto
+    /// `pegasus-replay-0..2` so replay of chunk `k + 1` overlaps concurrently with
+    /// `ExecuteCommandLists` of chunk `k` on `pegasus-submit` (`PEGASUS_EARLY_REPLAY=1`),
+    /// strictly refusing overlap whenever any backing `ID3D12CommandAllocator` is shared
+    /// with `active_allocators` or unknown (`0`).
+    pub(crate) fn try_start_prefetch<'a>(
+        batch: &'a mut [Self],
+        active_allocators: &[usize],
+    ) -> Option<crate::parallel_replay::AsyncBatchGuard<'static, 'a, Self>> {
+        fn trampoline(base: *const (), idx: usize) {
+            // SAFETY: `AsyncBatchGuard` keeps `batch` exclusively borrowed for the generation
+            // and the atomic cursor assigns each `idx` to at most one worker.
+            unsafe {
+                let item = &mut *(base as *mut DeferredClose).add(idx);
+                item.finish_in_place();
+            }
+        }
+        if !early_replay_enabled()
+            || batch.is_empty()
+            || !pegasus_framegraph::parallel_replay_enabled()
+        {
+            return None;
+        }
+        if !Self::prefetch_allocators_disjoint(batch, active_allocators) {
+            STATS[PREFETCH_ALLOC_SKIPS].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let guard = crate::parallel_replay::start_deferred_batch(batch, trampoline)?;
+        STATS[PIPELINED_CHUNKS].fetch_add(1, Ordering::Relaxed);
+        Some(guard)
+    }
+
     /// Finalizes every sorted deferred close starting at `*cursor` whose `list_index < end_exclusive`,
     /// advancing `*cursor` past the finished prefix so each incremental `ExecuteCommandLists` chunk
     /// only closes the command lists it is about to submit (in parallel when eligible).
     #[inline]
     pub(crate) fn finish_before(items: &mut [Self], cursor: &mut usize, end_exclusive: usize) {
         let start = *cursor;
-        while *cursor < items.len() && items[*cursor].list_index < end_exclusive {
-            *cursor += 1;
-        }
+        *cursor = Self::slice_end_before(items, start, end_exclusive);
         Self::finish_slice(&mut items[start..*cursor]);
     }
 
@@ -4039,7 +4335,11 @@ const MERGED_STREAM_LISTS: usize = 4;
 const STATE_CALLS_ELIDED: usize = 5;
 const STREAMS_MATERIALIZED: usize = 6;
 const EARLY_KICKS: usize = 7;
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const EARLY_REPLAYED: usize = 8;
+const EARLY_REPLAY_CANCELLED: usize = 9;
+const PIPELINED_CHUNKS: usize = 10;
+const PREFETCH_ALLOC_SKIPS: usize = 11;
+static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 #[inline]
 pub(crate) fn note_early_kick() {
@@ -4109,6 +4409,10 @@ pub(crate) fn report_line(frame_count: f64) {
     let elided = STATS[STATE_CALLS_ELIDED].swap(0, Ordering::Relaxed);
     let mat = STATS[STREAMS_MATERIALIZED].swap(0, Ordering::Relaxed);
     let early_kicks = STATS[EARLY_KICKS].swap(0, Ordering::Relaxed);
+    let early_replayed = STATS[EARLY_REPLAYED].swap(0, Ordering::Relaxed);
+    let early_cancelled = STATS[EARLY_REPLAY_CANCELLED].swap(0, Ordering::Relaxed);
+    let pipelined_chunks = STATS[PIPELINED_CHUNKS].swap(0, Ordering::Relaxed);
+    let prefetch_alloc_skips = STATS[PREFETCH_ALLOC_SKIPS].swap(0, Ordering::Relaxed);
     if folded == 0 && write_only == 0 && submitted == 0 && merged == 0 {
         return;
     }
@@ -4122,11 +4426,15 @@ pub(crate) fn report_line(frame_count: f64) {
         *last = [sub_f, mer_f, eli_f, mat_f, fol_f, wr_f];
     }
     tracing::info!(
-        "coalesce lists: {:.1} submitted/f, {:.1} stream-merged/f ({:.1} state elided/f, {:.1} materialized/f), {:.1} barrier-only folded/f ({:.1} fused Barrier calls/f), {:.1} write-only skipped/f, {:.1} early-kicks/f",
+        "coalesce lists: {:.1} submitted/f, {:.1} stream-merged/f ({:.1} state elided/f, {:.1} materialized/f, {:.1} early-replayed/f [{:.1} cancelled/f], {:.1} pipelined-chunks/f [{:.1} alloc-skips/f]), {:.1} barrier-only folded/f ({:.1} fused Barrier calls/f), {:.1} write-only skipped/f, {:.1} early-kicks/f",
         sub_f,
         mer_f,
         eli_f,
         mat_f,
+        early_replayed as f64 / frame_count,
+        early_cancelled as f64 / frame_count,
+        pipelined_chunks as f64 / frame_count,
+        prefetch_alloc_skips as f64 / frame_count,
         fol_f,
         emitted as f64 / frame_count,
         wr_f,
@@ -4530,7 +4838,7 @@ mod tests {
             true,
             false,
         );
-        stream.push_barrier_all(&[], &[res_a.clone()], &[b_a2], &[], true, false);
+        stream.push_barrier_all(&[], std::slice::from_ref(&res_a), &[b_a2], &[], true, false);
         assert_eq!(stream.len(), 1);
         assert_eq!(stream.buffer_barriers.len(), 2);
         assert_eq!(
@@ -4545,7 +4853,7 @@ mod tests {
         // Coalesce 1.0 capture + fold keeps owned resources and merges duplicates on `res_a`.
         let c1 = ListCoalesce::new(false);
         let c2 = ListCoalesce::new(false);
-        c1.capture_barriers_all(&[], &[res_a.clone()], &[b_a1], &[]);
+        c1.capture_barriers_all(&[], std::slice::from_ref(&res_a), &[b_a1], &[]);
         c2.capture_barriers_all(&[], &[res_a.clone(), res_b.clone()], &[b_a2, b_b], &[]);
         assert!(c1.has_pending_barriers());
         assert!(c2.has_pending_barriers());
@@ -4633,8 +4941,9 @@ mod tests {
         let a = 0x1000usize as *const crate::host::HostList;
         let b = 0x2000usize as *const crate::host::HostList;
         let c = 0x3000usize as *const crate::host::HostList;
-        let make = |list, segs| DeferredClose {
+        let make = |list, allocator_raw, segs| DeferredClose {
             list,
+            allocator_raw,
             list_index: 0,
             native_prefix: false,
             segments: segs,
@@ -4645,31 +4954,142 @@ mod tests {
         let disjoint = [
             make(
                 a,
+                0xA001,
                 vec![ReplaySegment::Stream {
                     source: c,
                     merged: false,
                 }],
             ),
-            make(b, Vec::new()),
+            make(b, 0xA002, Vec::new()),
         ];
         assert!(DeferredClose::all_disjoint_targets(&disjoint));
 
         // Duplicate target HostList must fail disjointness proof.
-        let dup_target = [make(a, Vec::new()), make(a, Vec::new())];
+        let dup_target = [make(a, 0xA001, Vec::new()), make(a, 0xA002, Vec::new())];
         assert!(!DeferredClose::all_disjoint_targets(&dup_target));
+
+        // Distinct HostLists sharing one ID3D12CommandAllocator must fail disjointness proof.
+        let dup_alloc = [make(a, 0xA001, Vec::new()), make(b, 0xA001, Vec::new())];
+        assert!(!DeferredClose::all_disjoint_targets(&dup_alloc));
+
+        // Unknown (`0`) allocator must fail closed even on a single-item batch.
+        let unknown_alloc = [make(a, 0, Vec::new())];
+        assert!(!DeferredClose::all_disjoint_targets(&unknown_alloc));
 
         // One item's target appearing as another item's donor must fail disjointness proof.
         let cross_donor = [
             make(
                 a,
+                0xA001,
                 vec![ReplaySegment::Stream {
                     source: b,
                     merged: true,
                 }],
             ),
-            make(b, Vec::new()),
+            make(b, 0xA002, Vec::new()),
         ];
         assert!(!DeferredClose::all_disjoint_targets(&cross_donor));
+    }
+
+    #[test]
+    fn prefetch_allocator_guard_detects_cur_next_overlap_intra_batch_dup_and_unknown() {
+        let a = 0x1000usize as *const crate::host::HostList;
+        let b = 0x2000usize as *const crate::host::HostList;
+        let make = |list, allocator_raw| DeferredClose {
+            list,
+            allocator_raw,
+            list_index: 0,
+            native_prefix: false,
+            segments: Vec::new(),
+            tail_barriers: BarrierBatch::default(),
+            finished: true,
+        };
+
+        let next_disjoint = [make(a, 0xA001), make(b, 0xA002)];
+
+        // Disjoint non-zero active vs next allocators -> allowed.
+        assert!(DeferredClose::prefetch_allocators_disjoint(
+            &next_disjoint,
+            &[0xB001, 0xB002]
+        ));
+        assert!(DeferredClose::prefetch_allocators_disjoint(
+            &next_disjoint,
+            &[]
+        ));
+
+        // Cur chunk shares allocator with next chunk -> refused!
+        assert!(!DeferredClose::prefetch_allocators_disjoint(
+            &next_disjoint,
+            &[0xB001, 0xA002]
+        ));
+        assert!(!DeferredClose::prefetch_allocators_disjoint(
+            &next_disjoint,
+            &[0xA001]
+        ));
+
+        // Unknown (`0`) allocator in active chunk -> refused defensively!
+        assert!(!DeferredClose::prefetch_allocators_disjoint(
+            &next_disjoint,
+            &[0xB001, 0]
+        ));
+
+        // Intra-batch duplicate allocator -> refused even when disjoint from active chunk!
+        let next_dup = [make(a, 0xA001), make(b, 0xA001)];
+        assert!(!DeferredClose::prefetch_allocators_disjoint(
+            &next_dup,
+            &[0xB001]
+        ));
+
+        // Unknown (`0`) allocator in next batch -> refused!
+        let next_zero = [make(a, 0)];
+        assert!(!DeferredClose::prefetch_allocators_disjoint(
+            &next_zero,
+            &[0xB001]
+        ));
+    }
+
+    #[test]
+    fn early_materialized_cmds_tracks_materialized_count_and_resets_cleanly() {
+        let (mock, _log) = crate::host::pix_test_support::mock_host_list();
+        mock.coalesce.mark_opened(true);
+        assert_eq!(mock.coalesce.early_materialized_cmds(), 0);
+        assert_eq!(mock.coalesce.stream_cmd_count(), 0);
+
+        // Record pure CardZoneMark commands (zero D3D12 COM calls when cardzones::times() is off)
+        // so `materialize_into` replays cleanly on the mock host list and records the exact count.
+        for i in 0u64..5 {
+            assert!(mock.coalesce.push_card_zone(
+                &mock,
+                i + 1,
+                None,
+                Cow::Borrowed("test-zone"),
+                false,
+            ));
+        }
+        assert_eq!(mock.coalesce.stream_cmd_count(), 5);
+        assert_eq!(mock.coalesce.early_materialized_cmds(), 0);
+
+        mock.coalesce.materialize_into(&mock);
+        assert!(!mock.coalesce.is_stream_capturing());
+        assert_eq!(mock.coalesce.stream_cmd_count(), 0);
+        assert_eq!(mock.coalesce.early_materialized_cmds(), 5);
+
+        // clear_recording() and mark_opened() both reset early_materialized_cmds to 0.
+        mock.coalesce.clear_recording();
+        assert_eq!(mock.coalesce.early_materialized_cmds(), 0);
+
+        mock.coalesce.mark_opened(true);
+        assert!(
+            mock.coalesce
+                .push_card_zone(&mock, 99, None, Cow::Borrowed("test-zone-2"), false,)
+        );
+        mock.coalesce.materialize_into(&mock);
+        assert_eq!(mock.coalesce.early_materialized_cmds(), 1);
+        mock.coalesce.mark_opened(true);
+        assert_eq!(mock.coalesce.early_materialized_cmds(), 0);
+
+        // Prevent Drop from calling Close() on mock COM list.
+        let _ = mock.coalesce.claim_close();
     }
 
     #[test]
@@ -4886,5 +5306,52 @@ mod tests {
                 FgPlanOp::Node(2)
             ]
         ));
+    }
+
+    #[test]
+    fn early_replay_eligibility_preserves_barrier_only_and_tiny_list_coalescing() {
+        for min_cmds in [EARLY_REPLAY_MIN_CMDS, EARLY_REPLAY_MIN_CMDS_DAG] {
+            // Medium/heavy non-barrier GPU stream: eligible.
+            assert!(is_early_replay_eligible(
+                true, true, false, true, min_cmds, min_cmds, false
+            ));
+            assert!(is_early_replay_eligible(
+                true,
+                true,
+                false,
+                true,
+                min_cmds + 256,
+                min_cmds,
+                false
+            ));
+
+            // Small/tiny stream below threshold: ineligible so Host::gather still merges 8-16 lists.
+            assert!(!is_early_replay_eligible(
+                true,
+                true,
+                false,
+                true,
+                min_cmds - 1,
+                min_cmds,
+                false
+            ));
+            // BARRIER_ONLY list (`has_pending_barriers == true`): MUST remain foldable.
+            assert!(!is_early_replay_eligible(
+                true, true, true, true, 512, min_cmds, false
+            ));
+            // Zero GPU work or already materialized or closed or auto-async candidate: ineligible.
+            assert!(!is_early_replay_eligible(
+                false, true, false, true, 512, min_cmds, false
+            ));
+            assert!(!is_early_replay_eligible(
+                true, false, false, true, 512, min_cmds, false
+            ));
+            assert!(!is_early_replay_eligible(
+                true, true, false, false, 512, min_cmds, false
+            ));
+            assert!(!is_early_replay_eligible(
+                true, true, false, true, 512, min_cmds, true
+            ));
+        }
     }
 }

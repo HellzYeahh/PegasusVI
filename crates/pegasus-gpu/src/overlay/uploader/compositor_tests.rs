@@ -12,6 +12,7 @@ use windows::core::Interface;
 
 #[test]
 fn transparency_steps_and_limit() {
+    assert_eq!(overlay::DEFAULT_TRANSPARENCY, 50);
     let initial_menu = overlay::menu_transparency();
     let initial_hud = overlay::hud_transparency();
     overlay::set_hud_transparency(30);

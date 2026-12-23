@@ -284,11 +284,11 @@ fn has_entry(map: &DirectoryMap, key: usize, want_borrowed: bool) -> bool {
     matches!(map.by_start.get(&key), Some(o) if o.is_borrowed == want_borrowed)
 }
 
-fn overlapping_objects<'a>(
-    entries: &'a BTreeMap<usize, Arc<BufferObject>>,
+fn overlapping_objects(
+    entries: &BTreeMap<usize, Arc<BufferObject>>,
     start: usize,
     end: usize,
-) -> impl Iterator<Item = &'a Arc<BufferObject>> {
+) -> impl Iterator<Item = &Arc<BufferObject>> {
     entries
         .range(..end)
         .rev()
@@ -1275,10 +1275,10 @@ pub(crate) mod check {
             {
                 continue;
             }
-            if let Some(actual) = current_hash {
-                if actual != expected_hash {
-                    record_silent_mutation(&obj);
-                }
+            if let Some(actual) = current_hash
+                && actual != expected_hash
+            {
+                record_silent_mutation(&obj);
             }
         }
     }

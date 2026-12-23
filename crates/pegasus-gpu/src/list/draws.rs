@@ -3,8 +3,8 @@
 //! its draws, or set on the host list at once. With no host GPU these do
 //! nothing.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, Once};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -308,29 +308,52 @@ pub(super) extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, fla
     run_groups(this, [x, y, z], flags & THREAD_COUNTS != 0);
 }
 
-/// `DispatchMesh(x, y, z)`, List6's PC method. The title's mesh programs
-/// take x groups only.
+/// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH` (`10`) and
+/// `sizeof(D3D12_DISPATCH_MESH_ARGUMENTS)` (`12` bytes: `{x, y, z}`).
+pub(crate) const DISPATCH_MESH_INDIRECT_KIND: u32 = 10;
+pub(crate) const DISPATCH_MESH_INDIRECT_STRIDE: u32 = 12;
+
+/// Pure routing decision for `DispatchMeshX(x, flags, indirect_args, payload)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeshDispatchXRoute {
+    Direct([u32; 3]),
+    Indirect {
+        kind: u32,
+        stride: u32,
+        max_count: u32,
+        args_va: u64,
+    },
+}
+
+impl MeshDispatchXRoute {
+    #[inline]
+    pub(crate) const fn classify(x: u32, indirect_args: u64) -> Self {
+        if indirect_args == 0 {
+            Self::Direct([x, 1, 1])
+        } else {
+            Self::Indirect {
+                kind: DISPATCH_MESH_INDIRECT_KIND,
+                stride: DISPATCH_MESH_INDIRECT_STRIDE,
+                max_count: 1,
+                args_va: indirect_args,
+            }
+        }
+    }
+}
+
+/// `DispatchMesh(x, y, z)`, List6's PC method, propagating full 3D group
+/// dimensions `(x, y, z)` to the host.
 pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     let _span = pegasus_tracy::zone_fine!("list: mesh dispatch");
     note_draw();
-    if y * z != 1 {
-        static TOLD: Once = Once::new();
-        TOLD.call_once(|| {
-            tracing::warn!(
-                x,
-                y,
-                z,
-                "mesh dispatches: y or z above one; x groups alone run (said once)"
-            )
-        });
-    }
-    with_state_for_draw(this, |host, draw| draw.dispatch_mesh(host, x));
+    with_state_for_draw(this, |host, draw| draw.dispatch_mesh(host, x, y, z));
 }
 
 /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
 ///
-/// shortcut: a dispatch whose group count is in GPU memory (indirect) is
-/// dropped; it needs `ExecuteIndirect` once the title uses it.
+/// When `indirect_args == 0`, issues a direct `(x, 1, 1)` mesh dispatch.
+/// When `indirect_args != 0`, routes the GPU-resident 12-byte
+/// `D3D12_DISPATCH_MESH_ARGUMENTS` (`{x, y, z}`) through `ExecuteIndirect`.
 pub(super) extern "system" fn dispatch_mesh_x(
     this: This,
     x: u32,
@@ -340,14 +363,26 @@ pub(super) extern "system" fn dispatch_mesh_x(
 ) {
     let _span = pegasus_tracy::zone_fine!("list: mesh dispatch");
     note_draw();
-    if indirect_args == 0 {
-        with_state_for_draw(this, |host, draw| draw.dispatch_mesh(host, x));
-        return;
+    match MeshDispatchXRoute::classify(x, indirect_args) {
+        MeshDispatchXRoute::Direct([gx, gy, gz]) => {
+            with_state_for_draw(this, |host, draw| draw.dispatch_mesh(host, gx, gy, gz));
+        }
+        MeshDispatchXRoute::Indirect {
+            kind,
+            stride,
+            max_count,
+            args_va,
+        } => {
+            let mut executed = false;
+            with_state_for_draw(this, |host, draw| {
+                executed = draw.execute_indirect(host, (kind, stride, max_count), args_va, None);
+                draw.queried(host, executed);
+            });
+            if !executed {
+                DROPPED_INDIRECT.fetch_add(1, Relaxed);
+            }
+        }
     }
-    static TOLD: Once = Once::new();
-    TOLD.call_once(|| {
-        tracing::warn!("mesh dispatches: one with its groups in GPU memory dropped (said once)")
-    });
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -378,8 +413,11 @@ pub(super) extern "system" fn execute_indirect(
     };
     let args_at =
         crate::resource::buffer_bytes(arguments).map(|(base, _)| base as u64 + arguments_offset);
-    let count_at =
-        crate::resource::buffer_bytes(count_buffer).map(|(base, _)| base as u64 + count_offset);
+    let count_at = if count_buffer.is_null() {
+        None
+    } else {
+        crate::resource::buffer_bytes(count_buffer).map(|(base, _)| base as u64 + count_offset)
+    };
     let count_known = count_buffer.is_null() || count_at.is_some();
     let mut executed = false;
     match (layout, args_at) {
@@ -701,5 +739,28 @@ mod upload_slab_tests {
             }
         }
         assert!(bump_alloc_in_slabs(&mut slabs, 16, 3).is_none());
+    }
+
+    #[test]
+    fn dispatch_mesh_x_routes_direct_and_indirect_cleanly() {
+        use super::{
+            DISPATCH_MESH_INDIRECT_KIND, DISPATCH_MESH_INDIRECT_STRIDE, MeshDispatchXRoute,
+        };
+
+        assert_eq!(
+            MeshDispatchXRoute::classify(128, 0),
+            MeshDispatchXRoute::Direct([128, 1, 1])
+        );
+        assert_eq!(
+            MeshDispatchXRoute::classify(0, 0x0000_000D_1234_5600),
+            MeshDispatchXRoute::Indirect {
+                kind: DISPATCH_MESH_INDIRECT_KIND,
+                stride: DISPATCH_MESH_INDIRECT_STRIDE,
+                max_count: 1,
+                args_va: 0x0000_000D_1234_5600,
+            }
+        );
+        assert_eq!(DISPATCH_MESH_INDIRECT_KIND, 10);
+        assert_eq!(DISPATCH_MESH_INDIRECT_STRIDE, 12);
     }
 }

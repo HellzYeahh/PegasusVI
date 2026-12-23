@@ -420,20 +420,79 @@ fn draw_toast_bar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, heig
 // =================================================================================================
 // TAB 1: PLAY & QUICK CONFIGURATION
 // =================================================================================================
-fn console_profile_layout(card: D2D_RECT_F, y: f32) -> (D2D_RECT_F, D2D_RECT_F) {
-    let width = (card.right - card.left - 230.0).clamp(228.0, 276.0);
-    let selector = rect_wh(card.right - 20.0 - width, y + 2.0, width, 32.0);
-    let label = rect(card.left + 20.0, y, selector.left - 12.0, y + 20.0);
-    (label, selector)
+#[derive(Debug, Clone, Copy)]
+struct ConsolePresetLayout {
+    panel: D2D_RECT_F,
+    title: D2D_RECT_F,
+    pill: D2D_RECT_F,
+    restore: Option<D2D_RECT_F>,
+    selector: D2D_RECT_F,
+    spec: D2D_RECT_F,
+    detail: D2D_RECT_F,
+}
+
+fn console_preset_layout(card: D2D_RECT_F, y: f32, has_overrides: bool) -> ConsolePresetLayout {
+    let panel = rect_wh(
+        card.left + 16.0,
+        y,
+        (card.right - card.left - 32.0).max(200.0),
+        CONSOLE_PRESET_BOX_H,
+    );
+    let ix = panel.left + 10.0;
+    let ir = panel.right - 10.0;
+    let iw = (ir - ix).max(180.0);
+    let header_y = panel.top + 8.0;
+    let (pill, restore) = if has_overrides {
+        let btn_w = 86.0;
+        let btn = rect_wh(ir - btn_w, header_y, btn_w, 22.0);
+        let pill_w = 152.0;
+        let p = rect_wh(btn.left - 6.0 - pill_w, header_y, pill_w, 22.0);
+        (p, Some(btn))
+    } else {
+        let pill_w = 136.0;
+        let p = rect_wh(ir - pill_w, header_y, pill_w, 22.0);
+        (p, None)
+    };
+    let title = rect(
+        ix,
+        header_y,
+        (pill.left - 8.0).max(ix + 80.0),
+        header_y + 22.0,
+    );
+    let selector = rect_wh(ix, panel.top + 36.0, iw, 32.0);
+    let single_line_spec = iw >= 500.0;
+    let spec = rect_wh(
+        ix,
+        panel.top + 73.0,
+        iw,
+        if single_line_spec { 18.0 } else { 30.0 },
+    );
+    let detail = rect_wh(
+        ix,
+        panel.top + if single_line_spec { 96.0 } else { 104.0 },
+        iw,
+        16.0,
+    );
+    ConsolePresetLayout {
+        panel,
+        title,
+        pill,
+        restore,
+        selector,
+        spec,
+        detail,
+    }
 }
 
 fn console_profile_items(selected: ConsoleProfile) -> [(&'static str, ActionId, bool); 3] {
     ConsoleProfile::ALL.map(|p| (p.label(), ActionId::SetConsoleProfile(p), p == selected))
 }
 
-const PLAY_HERO_HEIGHT: f32 = 158.0;
-const QUICK_HEIGHT: f32 = 486.0;
-const PROVIDER_HEIGHT: f32 = 100.0;
+const PLAY_HERO_HEIGHT: f32 = 146.0;
+const PLAY_SECTION_GAP: f32 = 14.0;
+const QUICK_HEIGHT: f32 = 498.0;
+const CONSOLE_PRESET_BOX_H: f32 = 124.0;
+const PROVIDER_HEIGHT: f32 = 96.0;
 const PRESET_LABEL_WIDTH: f32 = 70.0;
 type Segment = (&'static str, ActionId, bool);
 
@@ -541,7 +600,7 @@ fn draw_provider_rows(
         let unavailable = selected == Provider::Xess && missing;
         ctx.draw_text(
             title,
-            rect_wh(x, top, 120.0, 20.0),
+            rect_wh(x, top, 120.0, 19.0),
             &ctx.text.body_semi,
             theme::TEXT_PRIMARY,
         );
@@ -557,7 +616,7 @@ fn draw_provider_rows(
         };
         ctx.draw_text(
             &note,
-            rect_wh(x + 120.0, top, w - 120.0, 20.0),
+            rect_wh(x + 120.0, top, w - 120.0, 19.0),
             &ctx.text.body_right,
             if unavailable || (generator && !rates.contains(&qs.frame_gen)) {
                 theme::AMBER
@@ -566,14 +625,14 @@ fn draw_provider_rows(
             },
         );
         ctx.draw_segmented(
-            rect_wh(x, top + 20.0, w, 32.0),
+            rect_wh(x, top + 19.0, w, 30.0),
             &provider_items(selected, generator, files),
         );
 
-        let preset_y = top + 58.0;
+        let preset_y = top + 54.0;
         ctx.draw_text(
             if generator { "FG rate" } else { "Quality" },
-            rect_wh(x, preset_y, PRESET_LABEL_WIDTH, 32.0),
+            rect_wh(x, preset_y, PRESET_LABEL_WIDTH, 30.0),
             &ctx.text.caption,
             theme::TEXT_SECONDARY,
         );
@@ -581,12 +640,12 @@ fn draw_provider_rows(
             x + PRESET_LABEL_WIDTH,
             preset_y,
             w - PRESET_LABEL_WIDTH,
-            32.0,
+            30.0,
         );
         if generator && unavailable {
             // Still allow turning off an unavailable saved request.
             ctx.draw_segmented(
-                rect_wh(presets.left, preset_y, 64.0, 32.0),
+                rect_wh(presets.left, preset_y, 64.0, 30.0),
                 &fg_rate_items(rates, qs.frame_gen),
             );
             ctx.draw_text(
@@ -595,7 +654,7 @@ fn draw_provider_rows(
                     presets.left + 76.0,
                     preset_y,
                     presets.right,
-                    preset_y + 32.0,
+                    preset_y + 30.0,
                 ),
                 &ctx.text.caption,
                 theme::AMBER,
@@ -672,13 +731,13 @@ fn draw_play_tab(
 
     ctx.draw_text(
         "GRAND THEFT AUTO VI · XBOX SERIES PC RUNTIME",
-        rect_wh(hero_r.left + 22.0, hero_r.top + 16.0, left_w, 16.0),
+        rect_wh(hero_r.left + 22.0, hero_r.top + 12.0, left_w, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
     ctx.draw_text(
         &format!("PegasusVI v{} Flagship Edition", pegasus_core::VERSION),
-        rect_wh(hero_r.left + 22.0, hero_r.top + 35.0, left_w, 24.0),
+        rect_wh(hero_r.left + 22.0, hero_r.top + 30.0, left_w, 24.0),
         &ctx.text.page_title,
         theme::TEXT_PRIMARY,
     );
@@ -698,28 +757,28 @@ fn draw_play_tab(
     };
     ctx.draw_text(
         &title_str,
-        rect_wh(hero_r.left + 22.0, hero_r.top + 63.0, left_w, 18.0),
+        rect_wh(hero_r.left + 22.0, hero_r.top + 56.0, left_w, 18.0),
         &ctx.text.caption,
         title_col,
     );
 
     // Hero inline action buttons
     ctx.draw_button(
-        rect_wh(hero_r.left + 22.0, hero_r.top + 86.0, 128.0, 26.0),
+        rect_wh(hero_r.left + 22.0, hero_r.top + 78.0, 128.0, 26.0),
         "Locate Game...",
         ActionId::LocateGame,
         true,
         false,
     );
     ctx.draw_button(
-        rect_wh(hero_r.left + 160.0, hero_r.top + 86.0, 134.0, 26.0),
+        rect_wh(hero_r.left + 160.0, hero_r.top + 78.0, 134.0, 26.0),
         "Open Runtime Dir",
         ActionId::OpenRuntimeFolder,
         true,
         false,
     );
     ctx.draw_button(
-        rect_wh(hero_r.left + 304.0, hero_r.top + 86.0, 124.0, 26.0),
+        rect_wh(hero_r.left + 304.0, hero_r.top + 78.0, 124.0, 26.0),
         "Edit settings.ini",
         ActionId::OpenSettingsIni,
         true,
@@ -727,7 +786,7 @@ fn draw_play_tab(
     );
 
     let play = state.prefer_play();
-    let cta = rect_wh(cta_x, hero_r.top + 28.0, cta_w, 38.0);
+    let cta = rect_wh(cta_x, hero_r.top + 20.0, cta_w, 38.0);
     if play {
         ctx.draw_gold_button(cta, "PLAY", ActionId::LaunchGame, true, true);
     } else if state.game_running {
@@ -737,7 +796,7 @@ fn draw_play_tab(
     }
     ctx.draw_text(
         &state.prepare_status(),
-        rect_wh(hero_r.left + 22.0, hero_r.top + 122.0, w - 44.0, 20.0),
+        rect_wh(hero_r.left + 22.0, hero_r.top + 112.0, w - 44.0, 20.0),
         &ctx.text.body_semi,
         match state.prepare.outcome {
             _ if play => theme::EMERALD,
@@ -749,12 +808,12 @@ fn draw_play_tab(
     if state.prepare.active()
         && let Some(fraction) = state.prepare.progress.and_then(|p| p.fraction())
     {
-        ctx.draw_progress_bar(rect_wh(cta_x, hero_r.top + 108.0, cta_w, 6.0), fraction);
+        ctx.draw_progress_bar(rect_wh(cta_x, hero_r.top + 94.0, cta_w, 6.0), fraction);
     }
     let qs = &state.quick_settings;
     let summary_sub = format!(
         "{} · {} · FG {} {}{}",
-        qs.console_profile.label(),
+        qs.console_profile.short_label(),
         qs.upscaler.label(),
         generator_request.label(),
         qs.frame_gen.label(),
@@ -766,12 +825,12 @@ fn draw_play_tab(
     );
     ctx.draw_text(
         &summary_sub,
-        rect_wh(cta_x, hero_r.top + 84.0, cta_w, 18.0),
+        rect_wh(cta_x, hero_r.top + 68.0, cta_w, 18.0),
         &ctx.text.caption_center,
         theme::TEXT_SECONDARY,
     );
 
-    y += hero_h + 18.0;
+    y += hero_h + PLAY_SECTION_GAP;
 
     // Two-column layout below hero
     let col_gap = 18.0;
@@ -786,54 +845,102 @@ fn draw_play_tab(
 
     ctx.draw_text(
         "PRE-LAUNCH QUICK SETTINGS",
-        rect_wh(qs_r.left + 20.0, qs_r.top + 16.0, left_col_w - 170.0, 16.0),
+        rect_wh(qs_r.left + 20.0, qs_r.top + 13.0, left_col_w - 170.0, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
     ctx.draw_pill(
-        rect_wh(qs_r.right - 148.0, qs_r.top + 13.0, 128.0, 22.0),
+        rect_wh(qs_r.right - 144.0, qs_r.top + 10.0, 128.0, 22.0),
         "LOSSLESS INI SYNC",
         theme::EMERALD_BG,
         theme::EMERALD_BORDER,
         theme::EMERALD,
     );
 
-    let mut ry = qs_r.top + 48.0;
+    let mut ry = qs_r.top + 40.0;
     let ctrl_w = (left_col_w - 40.0).max(200.0);
 
-    // 1. Console Profile
-    let profile = state.quick_settings.console_profile;
-    let (label, selector) = console_profile_layout(qs_r, ry);
+    // 1. First-Class 1:1 Console Preset Switcher (Xbox Series S | Xbox Series X | PS5 Pro)
+    let profile = qs.console_profile;
+    let override_count = qs.fidelity_override_count();
+    let preset = console_preset_layout(qs_r, ry, override_count > 0);
+    ctx.fill_rounded(preset.panel, 8.0, theme::CARD_ELEVATED);
+    ctx.stroke_rounded(
+        preset.panel,
+        8.0,
+        if override_count > 0 {
+            theme::AMBER_BORDER
+        } else {
+            theme::GOLD_DIM
+        },
+        1.0,
+    );
+    let title_text = if preset.title.right - preset.title.left >= 190.0 {
+        format!("Console Preset · {}", profile.preset_hash())
+    } else {
+        "Console Preset".to_owned()
+    };
     ctx.draw_text(
-        "Console Profile",
-        label,
+        &title_text,
+        preset.title,
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
-    ctx.draw_text(
-        if profile == ConsoleProfile::Ps5Pro {
-            "Pro uses Series X memory"
+    if let Some(restore_rect) = preset.restore {
+        let pill_text = if override_count == 1 {
+            "CUSTOM (+1 OVERRIDE)".to_owned()
         } else {
-            "Memory & graphics preset"
-        },
-        rect(label.left, ry + 18.0, label.right, ry + 34.0),
-        &ctx.text.caption,
-        theme::TEXT_MUTED,
+            format!("CUSTOM (+{override_count} OVERRIDES)")
+        };
+        ctx.draw_pill(
+            preset.pill,
+            &pill_text,
+            theme::AMBER_BG,
+            theme::AMBER_BORDER,
+            theme::AMBER,
+        );
+        ctx.draw_button(
+            restore_rect,
+            "Restore 1:1",
+            ActionId::RestoreConsoleParity,
+            true,
+            false,
+        );
+    } else {
+        ctx.draw_pill(
+            preset.pill,
+            "1:1 CONSOLE PARITY",
+            theme::EMERALD_BG,
+            theme::EMERALD_BORDER,
+            theme::EMERALD,
+        );
+    }
+    ctx.draw_segmented(preset.selector, &console_profile_items(profile));
+    ctx.draw_text(
+        profile.spec_summary(),
+        preset.spec,
+        &ctx.text.caption_wrap,
+        theme::TEXT_SECONDARY,
     );
-    ctx.draw_segmented(selector, &console_profile_items(profile));
-    ry += 54.0;
-    ctx.line(
-        qs_r.left + 20.0,
-        ry,
-        qs_r.right - 20.0,
-        ry,
-        theme::BORDER_SUBTLE,
-        1.0,
-    );
-    ry += 14.0;
+    if override_count > 0 {
+        ctx.draw_text(
+            &format!("Overrides: {}", qs.parity.overrides_summary(4)),
+            preset.detail,
+            &ctx.text.caption,
+            theme::AMBER,
+        );
+    } else {
+        ctx.draw_text(
+            "1:1 stock console visuals · Upscaler, frame gen, HUD & HDR preserved on switch",
+            preset.detail,
+            &ctx.text.caption,
+            theme::TEXT_MUTED,
+        );
+    }
+    ry = preset.panel.bottom + 10.0;
 
     draw_provider_rows(ctx, state, generator_request, qs_r.left + 20.0, ry, ctrl_w);
-    ry += 2.0 * PROVIDER_HEIGHT;
+    ry += 2.0 * PROVIDER_HEIGHT - 4.0;
     ctx.line(
         qs_r.left + 20.0,
         ry,
@@ -842,13 +949,13 @@ fn draw_play_tab(
         theme::BORDER_SUBTLE,
         1.0,
     );
-    ry += 14.0;
+    ry += 10.0;
 
     // 4. High-VRAM Resident Mode (24 GB+) — locked with padlock on < 20 GiB GPUs
     let resident_allowed = state.hardware.vram_tier.allows_high_vram_resident();
     ctx.draw_text(
         "High-VRAM Resident Mode (24 GB+)",
-        rect_wh(qs_r.left + 20.0, ry, ctrl_w - 86.0, 20.0),
+        rect_wh(qs_r.left + 20.0, ry, ctrl_w - 86.0, 19.0),
         &ctx.text.body_semi,
         if resident_allowed {
             theme::TEXT_PRIMARY
@@ -863,7 +970,7 @@ fn draw_play_tab(
     };
     ctx.draw_text(
         res_sub,
-        rect_wh(qs_r.left + 20.0, ry + 19.0, ctrl_w - 86.0, 16.0),
+        rect_wh(qs_r.left + 20.0, ry + 18.0, ctrl_w - 86.0, 16.0),
         &ctx.text.caption,
         if resident_allowed {
             theme::TEXT_MUTED
@@ -878,7 +985,7 @@ fn draw_play_tab(
         ActionId::ToggleHighVramResident,
         resident_allowed,
     );
-    ry += 50.0;
+    ry += 43.0;
     ctx.line(
         qs_r.left + 20.0,
         ry,
@@ -887,7 +994,7 @@ fn draw_play_tab(
         theme::BORDER_SUBTLE,
         1.0,
     );
-    ry += 14.0;
+    ry += 10.0;
 
     // 5. F2 Performance HUD Mode
     ctx.draw_text(
@@ -896,7 +1003,7 @@ fn draw_play_tab(
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
-    ry += 24.0;
+    ry += 22.0;
     let hud_items: Vec<(&str, ActionId, bool)> = HudMode::ALL
         .iter()
         .map(|&m| {
@@ -2630,9 +2737,12 @@ mod tests {
         let inner = width - PRESET_LABEL_WIDTH - 6.0;
         assert!(inner / SCALE_PRESETS.len() as f32 >= 56.0);
         assert!(inner / FrameGenPreset::ALL.len() as f32 >= 56.0);
-        assert!(116.0 + 2.0 * PROVIDER_HEIGHT + 134.0 <= QUICK_HEIGHT);
+        // Header (40) + preset card (124) + gap (10) + 2 providers (188 + 10) + resident (53) + HUD (54) <= QUICK_HEIGHT.
+        let quick_used =
+            40.0 + CONSOLE_PRESET_BOX_H + 10.0 + (2.0 * PROVIDER_HEIGHT - 4.0) + 10.0 + 53.0 + 54.0;
+        assert!(quick_used + 16.0 <= QUICK_HEIGHT);
         let viewport = theme::DEFAULT_HEIGHT - theme::TOPBAR_H - theme::TOAST_H;
-        assert!(36.0 + PLAY_HERO_HEIGHT + 18.0 + QUICK_HEIGHT <= viewport);
+        assert!(36.0 + PLAY_HERO_HEIGHT + PLAY_SECTION_GAP + QUICK_HEIGHT <= viewport);
         assert!(36.0 + 88.0 + 54.0 + 7.0 * 74.0 <= viewport);
     }
 
@@ -2640,11 +2750,11 @@ mod tests {
     fn console_pills_match_labels_actions_and_selection() {
         use ConsoleProfile::*;
         let expected = [
-            ("Series X", SeriesX),
+            ("Xbox Series S", SeriesS),
+            ("Xbox Series X", SeriesX),
             ("PS5 Pro", Ps5Pro),
-            ("Series S", SeriesS),
         ];
-        for selected in [SeriesX, Ps5Pro, SeriesS] {
+        for selected in [SeriesS, SeriesX, Ps5Pro] {
             let items = console_profile_items(selected);
             for ((label, action, active), (name, profile)) in items.into_iter().zip(expected) {
                 assert_eq!(label, name);
@@ -2657,24 +2767,39 @@ mod tests {
     #[test]
     fn console_profile_fits_three_pills_at_supported_widths() {
         let x = theme::SIDEBAR_W + theme::CONTENT_PAD;
-        for (window, label_w, pill_w) in [
-            (theme::MIN_WIDTH as f32, 177.0, 74.0),
-            (theme::DEFAULT_WIDTH, 247.0, 90.0),
-            (1920.0, 624.0, 90.0),
+        for window in [
+            theme::MIN_WIDTH as f32,
+            theme::DEFAULT_WIDTH,
+            1360.0,
+            1920.0,
         ] {
             let content = window - theme::SIDEBAR_W - 2.0 * theme::CONTENT_PAD;
             let card = rect_wh(x, 100.0, ((content - 18.0) * 0.59).round(), QUICK_HEIGHT);
-            let y = card.top + 48.0;
-            let (label, selector) = console_profile_layout(card, y);
-            assert_eq!(label.left, card.left + 20.0);
-            assert_eq!(label.right - label.left, label_w);
-            assert_eq!(selector.left - label.right, 12.0);
-            assert_eq!(card.right - selector.right, 20.0);
-            assert_eq!(selector.top, y + 2.0);
-            assert!(selector.bottom < y + 54.0);
-            // draw_segmented insets both sides by 3 DIPs before splitting the hit areas.
-            let count = ConsoleProfile::ALL.len() as f32;
-            assert_eq!((selector.right - selector.left - 6.0) / count, pill_w);
+            let y = card.top + 40.0;
+            for has_overrides in [false, true] {
+                let layout = console_preset_layout(card, y, has_overrides);
+                assert!(layout.panel.left >= card.left + 16.0);
+                assert!(layout.panel.right <= card.right - 16.0);
+                assert!(layout.title.right <= layout.pill.left - 8.0);
+                assert!(layout.title.right - layout.title.left >= 140.0);
+                if let Some(btn) = layout.restore {
+                    assert!(layout.pill.right <= btn.left - 6.0);
+                    assert!(btn.right <= layout.panel.right - 10.0);
+                } else {
+                    assert!(layout.pill.right <= layout.panel.right - 10.0);
+                }
+                assert!(layout.title.bottom < layout.selector.top);
+                assert!(layout.selector.bottom < layout.spec.top);
+                assert!(layout.spec.bottom < layout.detail.top);
+                assert!(layout.detail.bottom <= layout.panel.bottom);
+                // draw_segmented insets both sides by 3 DIPs before splitting the hit areas.
+                let count = ConsoleProfile::ALL.len() as f32;
+                let pill_w = (layout.selector.right - layout.selector.left - 6.0) / count;
+                assert!(
+                    pill_w >= 130.0,
+                    "window={window} pill_w={pill_w} too narrow for Xbox Series S"
+                );
+            }
         }
     }
 }

@@ -27,8 +27,11 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 use crate::hostmem::{self, HostPool, MemoryPlace};
 
 const CARD_SLAB_BYTES: u64 = 128 << 20;
+const CARD_SLAB_BYTES_LOW_VRAM: u64 = 64 << 20;
 const BAR_SLAB_BYTES: u64 = 64 << 20;
+const BAR_SLAB_BYTES_LOW_VRAM: u64 = 32 << 20;
 const UPLOAD_SLAB_BYTES: u64 = 32 << 20;
+const UPLOAD_SLAB_BYTES_LOW_VRAM: u64 = 16 << 20;
 const SYSTEM_SLAB_BYTES: u64 = 16 << 20;
 const TILE_ALIGN: u64 = 64 << 10;
 const TIGHT_ALIGN_MIN: u64 = 256;
@@ -45,23 +48,37 @@ pub(crate) enum HeapKind {
 }
 
 impl HeapKind {
-    /// Backing slab size tuned per memory pool.
+    /// Backing slab size tuned per memory pool for normal (`>= 10 GiB`) GPUs.
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn backing_bytes(self) -> u64 {
-        match self {
-            Self::CardMemory => CARD_SLAB_BYTES,
-            Self::BarUpload => BAR_SLAB_BYTES,
-            Self::UploadMemory => UPLOAD_SLAB_BYTES,
-            Self::ReadBackMemory | Self::Shared => SYSTEM_SLAB_BYTES,
+        self.backing_bytes_for(false)
+    }
+
+    /// Backing slab size tuned per memory pool, halving oversized VRAM/WDDM-commit
+    /// slabs on `< 10 GiB` GPUs to reduce idle heap slack and private commit bloat.
+    #[inline]
+    pub(crate) const fn backing_bytes_for(self, low_vram: bool) -> u64 {
+        match (self, low_vram) {
+            (Self::CardMemory, false) => CARD_SLAB_BYTES,
+            (Self::CardMemory, true) => CARD_SLAB_BYTES_LOW_VRAM,
+            (Self::BarUpload, false) => BAR_SLAB_BYTES,
+            (Self::BarUpload, true) => BAR_SLAB_BYTES_LOW_VRAM,
+            (Self::UploadMemory, false) => UPLOAD_SLAB_BYTES,
+            (Self::UploadMemory, true) => UPLOAD_SLAB_BYTES_LOW_VRAM,
+            (Self::ReadBackMemory | Self::Shared, _) => SYSTEM_SLAB_BYTES,
         }
     }
 
     #[inline]
-    const fn max_piece_bytes(self) -> u64 {
-        match self {
-            Self::CardMemory | Self::BarUpload => 32 << 20,
-            Self::UploadMemory => 16 << 20,
-            Self::ReadBackMemory | Self::Shared => 8 << 20,
+    const fn max_piece_bytes_for(self, low_vram: bool) -> u64 {
+        match (self, low_vram) {
+            (Self::CardMemory, _) => 32 << 20,
+            (Self::BarUpload, false) => 32 << 20,
+            (Self::BarUpload, true) => 16 << 20,
+            (Self::UploadMemory, false) => 16 << 20,
+            (Self::UploadMemory, true) => 8 << 20,
+            (Self::ReadBackMemory | Self::Shared, _) => 8 << 20,
         }
     }
 
@@ -86,13 +103,15 @@ impl HeapKind {
     }
 
     fn properties(self) -> D3D12_HEAP_PROPERTIES {
-        let mut p = D3D12_HEAP_PROPERTIES::default();
-        p.Type = match self {
-            Self::CardMemory => D3D12_HEAP_TYPE_DEFAULT,
-            Self::UploadMemory => D3D12_HEAP_TYPE_UPLOAD,
-            Self::ReadBackMemory => D3D12_HEAP_TYPE_READBACK,
-            Self::Shared => D3D12_HEAP_TYPE_CUSTOM,
-            Self::BarUpload => D3D12_HEAP_TYPE_GPU_UPLOAD,
+        let mut p = D3D12_HEAP_PROPERTIES {
+            Type: match self {
+                Self::CardMemory => D3D12_HEAP_TYPE_DEFAULT,
+                Self::UploadMemory => D3D12_HEAP_TYPE_UPLOAD,
+                Self::ReadBackMemory => D3D12_HEAP_TYPE_READBACK,
+                Self::Shared => D3D12_HEAP_TYPE_CUSTOM,
+                Self::BarUpload => D3D12_HEAP_TYPE_GPU_UPLOAD,
+            },
+            ..Default::default()
         };
         if self == Self::Shared {
             p.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
@@ -301,7 +320,10 @@ fn acquire_extent(
         }
     }
 
-    let slab_size = kind.backing_bytes();
+    let slab_size = kind.backing_bytes_for(crate::low_vram::is_active());
+    if len > slab_size {
+        return None;
+    }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: slab_size,
         Properties: kind.properties(),
@@ -347,20 +369,26 @@ fn acquire_extent(
 }
 
 fn spare_cap_for(kind: HeapKind) -> usize {
+    let low_vram = crate::low_vram::is_active();
+    let host_tight =
+        crate::resident::host_memory_pressure() >= crate::resident::Pressure::SoftCapped;
     match kind {
         HeapKind::CardMemory => {
-            if crate::low_vram::is_active() {
+            if low_vram {
                 crate::low_vram::card_spare_heaps()
             } else {
                 crate::resident::card_spare_heaps()
             }
         }
         HeapKind::BarUpload => {
+            if low_vram || host_tight {
+                return 0;
+            }
             let bonus = crate::resident::is_active()
                 && crate::resident::vram_pressure() == crate::resident::Pressure::Normal;
             1 + usize::from(bonus)
         }
-        _ => 1,
+        _ => usize::from(!(low_vram || host_tight)),
     }
 }
 
@@ -371,7 +399,7 @@ fn recycle_extent(kind: HeapKind, idx: usize, offset: u64, len: u64, is_buffer: 
         METRICS.returned.fetch_add(1, Ordering::Relaxed);
     }
     if let Some(slab) = dropped_slab {
-        hostmem::heap_of_pieces_gone(kind.residency_place(), kind.backing_bytes());
+        hostmem::heap_of_pieces_gone(kind.residency_place(), slab.book.total_bytes);
         METRICS.slabs_freed.fetch_add(1, Ordering::Relaxed);
         drop(slab);
     }
@@ -398,8 +426,39 @@ pub(crate) fn trim_card_spares(keep_empty: usize) {
     for slab in to_drop {
         hostmem::heap_of_pieces_gone(
             HeapKind::CardMemory.residency_place(),
-            HeapKind::CardMemory.backing_bytes(),
+            slab.book.total_bytes,
         );
+        METRICS.slabs_freed.fetch_add(1, Ordering::Relaxed);
+        drop(slab);
+    }
+}
+
+/// Evicts all empty host-backed / BAR upload slabs (`UploadMemory`, `ReadBackMemory`,
+/// `Shared`, `BarUpload`) outside the arena lock when host RAM or commit tightens.
+pub(crate) fn trim_host_spares() {
+    const KINDS: [HeapKind; 4] = [
+        HeapKind::UploadMemory,
+        HeapKind::ReadBackMemory,
+        HeapKind::Shared,
+        HeapKind::BarUpload,
+    ];
+    let to_drop: Vec<(HeapKind, Slab)> = {
+        let mut table = lock_table();
+        let mut evicted = Vec::new();
+        for kind in KINDS {
+            let arena = &mut table[kind as usize];
+            for entry in &mut arena.slabs {
+                if entry.as_ref().is_some_and(|s| s.book.is_empty_slab())
+                    && let Some(slab) = entry.take()
+                {
+                    evicted.push((kind, slab));
+                }
+            }
+        }
+        evicted
+    };
+    for (kind, slab) in to_drop {
+        hostmem::heap_of_pieces_gone(kind.residency_place(), slab.book.total_bytes);
         METRICS.slabs_freed.fetch_add(1, Ordering::Relaxed);
         drop(slab);
     }
@@ -517,19 +576,20 @@ fn compute_tight_layout(
 }
 
 fn buffer_desc_for(width: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
-    let mut d = D3D12_RESOURCE_DESC::default();
-    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    d.Width = width;
-    d.Height = 1;
-    d.DepthOrArraySize = 1;
-    d.MipLevels = 1;
-    d.SampleDesc = DXGI_SAMPLE_DESC {
-        Count: 1,
-        Quality: 0,
-    };
-    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    d.Flags = flags;
-    d
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    }
 }
 
 /// Sub-allocates a placed D3D12 buffer from a shared backing slab of `heap_kind`,
@@ -573,7 +633,7 @@ pub(crate) fn placed_buffer(
         }
     };
 
-    if layout.size > heap_kind.max_piece_bytes() {
+    if layout.size > heap_kind.max_piece_bytes_for(crate::low_vram::is_active()) {
         return None;
     }
 
@@ -656,7 +716,7 @@ pub(crate) fn tiles(
 ) -> Option<TileRun> {
     if byte_len == 0
         || !byte_len.is_multiple_of(TILE_ALIGN)
-        || byte_len > heap_kind.max_piece_bytes()
+        || byte_len > heap_kind.max_piece_bytes_for(crate::low_vram::is_active())
     {
         return None;
     }
@@ -779,6 +839,24 @@ mod unit_tests {
         assert_eq!(HeapKind::UploadMemory.backing_bytes(), 32 << 20);
         assert_eq!(HeapKind::ReadBackMemory.backing_bytes(), 16 << 20);
         assert_eq!(HeapKind::Shared.backing_bytes(), 16 << 20);
+
+        // `< 10 GiB` low-VRAM slab sizing halves oversized VRAM/WDDM slabs while keeping
+        // every `max_piece_bytes_for(true)` strictly within its backing slab.
+        assert_eq!(HeapKind::CardMemory.backing_bytes_for(true), 64 << 20);
+        assert_eq!(HeapKind::BarUpload.backing_bytes_for(true), 32 << 20);
+        assert_eq!(HeapKind::UploadMemory.backing_bytes_for(true), 16 << 20);
+        assert_eq!(HeapKind::ReadBackMemory.backing_bytes_for(true), 16 << 20);
+        assert_eq!(HeapKind::Shared.backing_bytes_for(true), 16 << 20);
+        for kind in [
+            HeapKind::CardMemory,
+            HeapKind::BarUpload,
+            HeapKind::UploadMemory,
+            HeapKind::ReadBackMemory,
+            HeapKind::Shared,
+        ] {
+            assert!(kind.max_piece_bytes_for(false) <= kind.backing_bytes_for(false));
+            assert!(kind.max_piece_bytes_for(true) <= kind.backing_bytes_for(true));
+        }
 
         let not_zeroed = windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0;
         assert_ne!(HeapKind::BarUpload.heap_flags().0 & not_zeroed, 0);

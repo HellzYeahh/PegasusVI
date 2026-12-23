@@ -797,4 +797,64 @@ pub(super) mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn console_preset_and_restore_parity_hit_boxes_stay_clear_across_viewports() {
+        use crate::settings_io::ConsoleProfile;
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus_launcher_console_preset_geom-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let rt_dir = dir.join("runtime");
+        let ini = crate::runtime::settings_ini_path(&rt_dir);
+        fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        fs::write(rt_dir.join("game_scarlett_master.exe"), b"fixture").unwrap();
+        fs::write(
+            &ini,
+            "[display]\nupscaler = dlss\nupscaler_mode = performance\n\
+             [graphics]\nconsole_profile = ps5-pro\nlod_scale = 2\n\
+             [advanced]\nbvh_quality = extreme\n",
+        )
+        .unwrap();
+
+        let mut state = sample(rt_dir);
+        assert_eq!(state.quick_settings.console_profile, ConsoleProfile::Ps5Pro);
+        assert_eq!(state.quick_settings.fidelity_override_count(), 3);
+
+        for (w, h, dpi) in [
+            (1056, 648, 96),
+            (1080, 700, 120),
+            (1280, 800, 96),
+            (1360, 860, 96),
+        ] {
+            let mut frame = Frame::new();
+            render_tabs(
+                &dir.join(format!("{w}x{h}")),
+                &mut state,
+                w,
+                h,
+                dpi as f32,
+                &[Tab::Play],
+                Some(&mut frame),
+            )
+            .unwrap();
+            assert!(
+                frame
+                    .hits
+                    .iter()
+                    .any(|hit| hit.enabled && hit.action == ActionId::RestoreConsoleParity),
+                "missing RestoreConsoleParity hit at {w}x{h}"
+            );
+            for profile in ConsoleProfile::ALL {
+                assert!(
+                    frame.hits.iter().any(|hit| {
+                        hit.enabled && hit.action == ActionId::SetConsoleProfile(profile)
+                    }),
+                    "missing SetConsoleProfile({profile:?}) hit at {w}x{h}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

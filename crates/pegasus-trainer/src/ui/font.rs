@@ -35,7 +35,8 @@ struct GdiFontCache {
     dib_w: i32,
     dib_h: i32,
     fonts: HashMap<(FontFace, u32), HFONT>,
-    runs: HashMap<(FontFace, u32, String), GlyphRun>,
+    runs: HashMap<(FontFace, u32), HashMap<String, GlyphRun>>,
+    run_count: usize,
 }
 
 // SAFETY: Access is serialized through a process-wide Mutex; Win32 GDI handles are owned exclusively.
@@ -52,6 +53,7 @@ impl GdiFontCache {
             dib_h: 0,
             fonts: HashMap::new(),
             runs: HashMap::new(),
+            run_count: 0,
         };
         s.ensure_surface(1024, 96);
         s
@@ -142,12 +144,16 @@ impl GdiFontCache {
                 alpha: Arc::from([]),
             };
         }
-        let key = (face, px, text.to_owned());
-        if let Some(cached) = self.runs.get(&key) {
+        if let Some(cached) = self
+            .runs
+            .get(&(face, px))
+            .and_then(|bucket| bucket.get(text))
+        {
             return cached.clone();
         }
-        if self.runs.len() > 2048 {
+        if self.run_count > 2048 {
             self.runs.clear();
+            self.run_count = 0;
         }
 
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -187,9 +193,9 @@ impl GdiFontCache {
             let src = unsafe { std::slice::from_raw_parts(self.bits.add(y * stride), w as usize) };
             let dst = &mut alpha[y * w as usize..(y + 1) * w as usize];
             for (d, &px_val) in dst.iter_mut().zip(src.iter()) {
-                let b = (px_val & 0xFF) as u32;
-                let g = ((px_val >> 8) & 0xFF) as u32;
-                let r = ((px_val >> 16) & 0xFF) as u32;
+                let b = px_val & 0xFF;
+                let g = (px_val >> 8) & 0xFF;
+                let r = (px_val >> 16) & 0xFF;
                 *d = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
             }
         }
@@ -198,7 +204,11 @@ impl GdiFontCache {
             height: h as u32,
             alpha: Arc::from(alpha),
         };
-        self.runs.insert(key, run.clone());
+        self.runs
+            .entry((face, px))
+            .or_default()
+            .insert(text.to_owned(), run.clone());
+        self.run_count += 1;
         run
     }
 }

@@ -319,14 +319,13 @@ pub(super) fn save_queue(
         let written = known.write(dir, &mut batch, write_store)?;
         Ok((written, known.list.keys.len()))
     });
-    if outcome.is_err() {
-        if let Some(waiting) = queue
+    if outcome.is_err()
+        && let Some(waiting) = queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_mut()
-        {
-            waiting.give_back(batch);
-        }
+    {
+        waiting.give_back(batch);
     }
     Some(outcome)
 }

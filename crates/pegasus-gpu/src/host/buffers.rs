@@ -63,14 +63,17 @@ fn linear(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 fn linear_enhanced(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC1 {
     let plain = linear(bytes, flags);
     // Alignment and format stay at their defaults, as in the plain one.
-    let mut wide = D3D12_RESOURCE_DESC1::default();
-    wide.Dimension = plain.Dimension;
-    wide.Layout = plain.Layout;
-    wide.Flags = plain.Flags;
-    wide.SampleDesc = plain.SampleDesc;
-    (wide.Width, wide.Height) = (plain.Width, plain.Height);
-    (wide.DepthOrArraySize, wide.MipLevels) = (plain.DepthOrArraySize, plain.MipLevels);
-    wide
+    D3D12_RESOURCE_DESC1 {
+        Dimension: plain.Dimension,
+        Layout: plain.Layout,
+        Flags: plain.Flags,
+        SampleDesc: plain.SampleDesc,
+        Width: plain.Width,
+        Height: plain.Height,
+        DepthOrArraySize: plain.DepthOrArraySize,
+        MipLevels: plain.MipLevels,
+        ..Default::default()
+    }
 }
 
 /// Maps the whole of `buffer` for the CPU.

@@ -51,20 +51,20 @@ pub(super) fn answers(key: u64, generation: u32) -> bool {
 pub(super) struct Entry {
     /// What the entry answers ([`pack_key`]).
     pub(super) key: AtomicU64,
-    /// Frame of the last use plus one, written at most once a frame; 0 when
-    /// the entry holds no view.
-    pub(super) used: AtomicU64,
-    /// The kept view; made and let go only with this lock held.
-    pub(super) kept: Mutex<Option<Arc<Kept>>>,
     /// Lock-free mirror of `kept` for binds: stored before the key naming
     /// its slot, cleared or replaced before the view is retired.
     pub(super) view: AtomicPtr<Kept>,
+    /// Frame of the last use plus one, written at most once a frame; 0 when
+    /// the entry holds no view.
+    pub(super) used: AtomicU64,
     /// Placed entries only: the generation handed out (0 never), moved on
     /// when the entry ends ([`left`]).
     pub(super) generation: AtomicU32,
+    /// The kept view; made and let go only with this lock held.
+    pub(super) kept: Mutex<Option<Arc<Kept>>>,
 }
 
-pub(super) struct EntryPages(pub(super) [OnceLock<Box<[Entry]>>; PAGE_COUNT]);
+pub(super) struct EntryPages(pub(super) [OnceLock<Box<[Entry; PAGE_LEN]>>; PAGE_COUNT]);
 
 impl EntryPages {
     const fn new() -> Self {
@@ -72,21 +72,28 @@ impl EntryPages {
     }
 
     /// Entry `i`, making its page if needed; `None` past the table.
+    #[inline]
     pub(super) fn entry(&self, i: u32) -> Option<&Entry> {
         let i = i as usize;
         let page = self.0.get(i / PAGE_LEN)?;
         let page = page.get_or_init(|| {
-            std::iter::repeat_with(Entry::default)
+            let boxed: Box<[Entry]> = std::iter::repeat_with(Entry::default)
                 .take(PAGE_LEN)
-                .collect()
+                .collect();
+            boxed
+                .try_into()
+                .ok()
+                .expect("EntryPages page length matches PAGE_LEN")
         });
-        page.get(i % PAGE_LEN)
+        Some(&page[i & (PAGE_LEN - 1)])
     }
 
     /// Entry `i` if its page exists.
+    #[inline(always)]
     pub(super) fn made(&self, i: u32) -> Option<&Entry> {
         let i = i as usize;
-        self.0.get(i / PAGE_LEN)?.get()?.get(i % PAGE_LEN)
+        let page = self.0.get(i / PAGE_LEN)?.get()?;
+        Some(&page[i & (PAGE_LEN - 1)])
     }
 
     /// Every made page with its first entry number.

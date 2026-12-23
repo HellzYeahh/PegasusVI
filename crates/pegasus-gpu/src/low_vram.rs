@@ -27,7 +27,7 @@ pub const LOW_VRAM_SURVIVAL_ENV: &str = "PEGASUS_LOW_VRAM_SURVIVAL";
 /// Dedicated VRAM upper bound for automatic activation (`< 10 GiB`).
 pub const LOW_VRAM_THRESHOLD_BYTES: u64 = 10 * GIB;
 /// Headroom preserved below DXGI local budget (`Budget - 1.0 GiB`).
-pub const SURVIVAL_HEADROOM_BYTES: u64 = 1 * GIB;
+pub const SURVIVAL_HEADROOM_BYTES: u64 = GIB;
 /// Tighter headroom triggering level-2 mip-drop back-off (`Budget - 512 MiB`).
 pub const SURVIVAL_SEVERE_HEADROOM_BYTES: u64 = 512 * MIB;
 /// Maximum kept-mip cache size while below ceiling on `< 10 GiB` GPUs (`64 MiB`).

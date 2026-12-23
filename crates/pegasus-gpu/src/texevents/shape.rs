@@ -146,6 +146,7 @@ pub(super) fn copy_ranges(mips: u32, slices: u32, volume: bool, first: u32) -> V
     let slices = if volume { 1 } else { slices.max(1) };
     let count = mips * slices;
     if slices == 1 || first == 0 {
+        #[allow(clippy::single_range_in_vec_init)]
         return vec![first.min(count - 1)..count];
     }
     let from = first.min(mips - 1);
@@ -305,7 +306,7 @@ fn device_takes_partial_blocks() -> bool {
 /// number of compression blocks wide or high.
 fn partial_blocks_at(console: &Layout, level: u32) -> bool {
     let edge = console.desc.block.max(1);
-    let side = |n: u32| (n >> level).max(1) % edge != 0;
+    let side = |n: u32| !(n >> level).max(1).is_multiple_of(edge);
     edge > 1 && (side(console.desc.width) || side(console.desc.height))
 }
 

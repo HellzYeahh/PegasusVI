@@ -113,7 +113,7 @@ fn wide_text(metadata: u32, data: *const c_void, size: u32) -> Result<String, St
         ));
     }
     let no_pointer = data.is_null();
-    if no_pointer || size < 2 || size % 2 != 0 {
+    if no_pointer || size < 2 || !size.is_multiple_of(2) {
         return Err(format!(
             "a bad text argument: null {no_pointer}, {size} bytes"
         ));

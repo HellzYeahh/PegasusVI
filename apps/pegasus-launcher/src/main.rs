@@ -53,6 +53,20 @@ fn acquire_single_instance() -> Option<MutexGuard> {
     }
 }
 
+fn suppress_system_error_dialogs() {
+    const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+    const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    // SAFETY: Process-wide Win32 error mode prevents modal OS error dialogs from blocking
+    // headless CLI/preview commands or startup probes on missing/corrupt DLLs.
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    }
+}
+
 fn attach_parent_console_if_available() {
     // SAFETY: Harmless no-op if not launched from a console host.
     unsafe {
@@ -75,6 +89,7 @@ fn print_usage() {
 }
 
 fn main() -> Result<()> {
+    suppress_system_error_dialogs();
     // SAFETY: Called before any window creation to opt into crisp PerMonitorV2 DPI scaling.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

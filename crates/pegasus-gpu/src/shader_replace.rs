@@ -1140,7 +1140,7 @@ pub(crate) fn apply_full_rt_variant(
                 file_path = %pair.heap_1m.source_path.display(),
                 probed_limit = limit,
                 reason = %reason,
-                "Frame-Graph RT plugin: refused full-rt variant for host heap layout; keeping stock"
+                "framegraph rt plugin: refused full-rt variant for host heap layout; keeping stock"
             );
             return None;
         }
@@ -1152,7 +1152,7 @@ pub(crate) fn apply_full_rt_variant(
             stage = stage_tag,
             file_path = %binary.source_path.display(),
             reason = %reason,
-            "Frame-Graph RT plugin: refused full-rt variant; keeping stock"
+            "framegraph rt plugin: refused full-rt variant; keeping stock"
         );
         return None;
     }
@@ -1163,7 +1163,7 @@ pub(crate) fn apply_full_rt_variant(
         file_path = %binary.source_path.display(),
         heap_variant = heap_tag,
         bytes = binary.container_bytes.len(),
-        "Frame-Graph RT plugin: bound live full-rt dual-heap variant"
+        "framegraph rt plugin: bound live full-rt dual-heap variant"
     );
     Some(binary.source_path.as_path())
 }
@@ -1178,13 +1178,19 @@ pub(crate) fn has_candidate(hash_hex: &str, stage_tag: &str) -> bool {
 pub fn apply(hash_hex: &str, stage_tag: &str, shader: &mut HostShader) -> Option<&'static Path> {
     let entry = find_override(hash_hex, stage_tag)?;
 
-    let mode_pair = if crate::fullrt::replacements() && entry.full_rt.is_some() {
+    let mode_pair = if crate::fullrt::replacements()
+        && let Some(pair) = entry.full_rt.as_ref()
+    {
         crate::fullrt::twinned();
-        entry.full_rt.as_ref().expect("checked")
-    } else if rt_counts_on() && entry.rt_counts.is_some() {
-        entry.rt_counts.as_ref().expect("checked")
-    } else if crate::agility12::var_lds_cs_on() && entry.var_lds.is_some() {
-        entry.var_lds.as_ref().expect("checked")
+        pair
+    } else if rt_counts_on()
+        && let Some(pair) = entry.rt_counts.as_ref()
+    {
+        pair
+    } else if crate::agility12::var_lds_cs_on()
+        && let Some(pair) = entry.var_lds.as_ref()
+    {
+        pair
     } else {
         &entry.primary
     };
@@ -1931,11 +1937,15 @@ mod shader_replace_unit_tests {
         if built_dir.join("002e93a6cc2aa355.compute.dxil").is_file() {
             mirror_dir(&built_dir, root);
         } else {
-            const V300_BUNDLES: [(&str, &str, bool); 17] = [
+            const V300_BUNDLES: [(&str, &str, bool); 21] = [
                 ("002e93a6cc2aa355", "compute", true),
+                ("02384a60fda6f2d0", "compute", false),
                 ("07c93bfb77fecebb", "compute", true),
                 ("0e64f14fae060d04", "compute", true),
                 ("1f1fbd86759b3da2", "compute", false),
+                ("240cb516c1af0bc3", "compute", false),
+                ("2620618869072a85", "compute", false),
+                ("31d703207b51549a", "compute", false),
                 ("34fb51b8a0312e82", "compute", false),
                 ("4e9b58cc637d9272", "compute", false),
                 ("65de113e23fa4fdd", "compute", false),
@@ -1995,7 +2005,7 @@ mod shader_replace_unit_tests {
         assert_eq!(hash_replacement_tree(root, false), baseline_fp);
 
         let clean = scan_catalog_dir(root, false).unwrap();
-        assert_eq!(clean.entries.len(), 17);
+        assert_eq!(clean.entries.len(), 21);
         assert_eq!(clean.refused, 0);
         assert_eq!(clean.retired_ignored, retired_files.len() as u64);
         assert_eq!(
@@ -2004,7 +2014,7 @@ mod shader_replace_unit_tests {
                 .values()
                 .filter(|e| e.primary.heap_2m.is_some())
                 .count(),
-            17
+            21
         );
         assert_eq!(
             clean
@@ -2033,7 +2043,7 @@ mod shader_replace_unit_tests {
         std::fs::write(root.join("deadbeefcafebabe.compute.dxil"), &cs_dxil).unwrap();
         std::fs::write(heap_2m.join("deadbeefcafebabe.compute.dxil"), &cs_dxil).unwrap();
         let with_mod = scan_catalog_dir(root, false).unwrap();
-        assert_eq!(with_mod.entries.len(), 18);
+        assert_eq!(with_mod.entries.len(), 22);
         assert_eq!(with_mod.refused, 0);
         assert_eq!(with_mod.retired_ignored, retired_files.len() as u64);
         assert!(
@@ -2041,5 +2051,92 @@ mod shader_replace_unit_tests {
                 .entries
                 .contains_key(&(ShaderKeyHash(0xdead_beef_cafe_babe), "compute"))
         );
+    }
+
+    #[test]
+    fn tiled_directional_shadow_replacements_keep_uint_loads_and_output_modifiers() {
+        let replace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let shaders = [
+            ("65de113e23fa4fdd.compute.hlsl", "e_0_320", "e_0_6e0"),
+            ("31d703207b51549a.compute.hlsl", "s_0_320", "s_0_6e0"),
+            ("240cb516c1af0bc3.compute.hlsl", "s_0_320", "s_0_6e0"),
+        ];
+        for (file, stencil_slot, rt_shadow_slot) in shaders {
+            let src = std::fs::read_to_string(replace_root.join(file))
+                .unwrap_or_else(|e| panic!("failed to read {file}: {e}"));
+            assert!(
+                src.contains("Texture2D<uint4> tex_u("),
+                "{file}: must declare Texture2D<uint4> tex_u() for integer-format texture loads"
+            );
+            assert!(
+                !src.contains(&format!("tex({stencil_slot})")),
+                "{file}: X24_TYPELESS_G8_UINT stencil view ({stencil_slot}) must not be loaded via Texture2D<float4>"
+            );
+            assert!(
+                !src.contains(&format!("tex({rt_shadow_slot})")),
+                "{file}: R16_UINT denoised RT shadow view ({rt_shadow_slot}) must not be loaded via Texture2D<float4>"
+            );
+            assert_eq!(
+                src.matches(&format!("tex_u({stencil_slot})")).count(),
+                1,
+                "{file}: expected 1 unsigned integer stencil load"
+            );
+            assert_eq!(
+                src.matches(&format!("tex_u({rt_shadow_slot})")).count(),
+                12,
+                "{file}: expected 12 unsigned integer RT shadow loads"
+            );
+        }
+
+        // Guard against dropped RDNA2 mul:2 / div:2 output modifiers in Pass 24A tiled misc variants.
+        let alpha_src = std::fs::read_to_string(replace_root.join("31d703207b51549a.compute.hlsl"))
+            .expect("read 31d703207b51549a.compute.hlsl");
+        for (pc, expected_scale) in [
+            ("// 00060c", "2.0f)"),
+            ("// 000684", "2.0f)"),
+            ("// 00068c", "2.0f)"),
+            ("// 0006dc", "2.0f)"),
+            ("// 0013f0", "0.5f)"),
+            ("// 001cf8", "2.0f)"),
+            ("// 00310c", "0.5f)"),
+            ("// 003114", "0.5f)"),
+            ("// 004bc8", "0.5f)"),
+            ("// 0054d0", "2.0f)"),
+            ("// 0068e4", "0.5f)"),
+            ("// 0068ec", "0.5f)"),
+        ] {
+            let line = alpha_src
+                .lines()
+                .find(|l| l.trim_end().ends_with(pc))
+                .unwrap_or_else(|| panic!("31d70320: missing instruction {pc}"));
+            assert!(
+                line.contains(expected_scale),
+                "31d70320 {pc} missing output modifier {expected_scale}: {line}"
+            );
+        }
+
+        let hair_src = std::fs::read_to_string(replace_root.join("240cb516c1af0bc3.compute.hlsl"))
+            .expect("read 240cb516c1af0bc3.compute.hlsl");
+        for (pc, expected_scale) in [
+            ("// 000624", "2.0f)"),
+            ("// 00069c", "2.0f)"),
+            ("// 0006a4", "2.0f)"),
+            ("// 0006f4", "2.0f)"),
+            ("// 0013e4", "0.5f)"),
+            ("// 0031d0", "0.5f)"),
+            ("// 0031d8", "0.5f)"),
+            ("// 004c58", "0.5f)"),
+            ("// 006a38", "0.5f)"),
+            ("// 006a40", "0.5f)"),
+        ] {
+            let line = hair_src
+                .lines()
+                .find(|l| l.trim_end().ends_with(pc))
+                .unwrap_or_else(|| panic!("240cb516: missing instruction {pc}"));
+            assert!(
+                line.contains(expected_scale),
+                "240cb516 {pc} missing output modifier {expected_scale}: {line}"
+            );
+        }
     }
 }

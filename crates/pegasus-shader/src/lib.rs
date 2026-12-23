@@ -103,12 +103,13 @@ pub fn sources() -> &'static [&'static str] {
 
 /// Environment variables consulted during shader translation and folded into
 /// the persistent translation cache fingerprint.
-pub const SWITCHES: &'static [&'static str] = &[
+pub const SWITCHES: &[&str] = &[
     "PEGASUS_BIND_SKIP",
     "PEGASUS_LOOP_REPORT",
     "PEGASUS_MESH_EDGE_FLAGS",
     "PEGASUS_MS_DYNAMIC_COUNTS",
     "PEGASUS_OPT_VGPR_DIET",
+    "PEGASUS_P24_OPT",
     "PEGASUS_SHADER_LOOP_LIMIT",
     "PEGASUS_SHADER_OPT",
     "PEGASUS_SPACE2",

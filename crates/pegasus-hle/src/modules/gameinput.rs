@@ -30,17 +30,17 @@ use xasync_err::{E_INVALIDARG, E_NOTIMPL};
 use xgr_abi::{HRESULT, S_OK};
 
 // Input backend & feature submodules
-pub(self) mod haptics;
+mod haptics;
 pub mod mouse;
-pub(self) mod playstation;
-pub(self) mod ps5_trigger;
+mod playstation;
+mod ps5_trigger;
 pub(crate) mod raw_mouse;
-pub(self) mod script;
-pub(self) mod sdl;
-pub(self) mod stats;
-pub(self) mod taps;
+mod script;
+mod sdl;
+mod stats;
+mod taps;
 #[cfg(any(test, windows))]
-pub(self) mod touchpad;
+mod touchpad;
 
 /// Reports whether any native Sony HID controller (DualSense / DualShock 4) is attached.
 pub fn playstation_pad_present() -> bool {
@@ -290,7 +290,7 @@ impl SlotActivityLease {
 
 static PAD_LEASE: SlotActivityLease = SlotActivityLease::empty();
 
-pub(self) fn maps_keys() -> bool {
+fn maps_keys() -> bool {
     let mode = mouse::controls_mode();
     let seen = HOST_PAD_SEEN.load(Ordering::Relaxed);
     PAD_LEASE.allows_kbm(mode, seen, now())
@@ -581,6 +581,7 @@ fn pad_to_menu_actions(pad: &PadState) -> u32 {
     const STICK_NAV_THRESHOLD: f32 = 0.5;
 
     let mut mask = 0u32;
+    #[allow(clippy::manual_contains)]
     if MENU_CHORDS
         .iter()
         .any(|&chord| (pad.buttons & chord) == chord)
@@ -2360,7 +2361,7 @@ mod host {
 
         #[test]
         fn encode_key_states_retains_vk_sequence_and_zero_chars() {
-            let encoded = encode_key_states(&[b'A', b'B', b'Z']);
+            let encoded = encode_key_states(b"ABZ");
             let vks: Vec<u8> = encoded.iter().map(|entry| entry.virtual_key).collect();
             assert_eq!(vks, vec![b'A', b'B', b'Z']);
             assert!(
@@ -2828,7 +2829,8 @@ pub mod mod_bridge {
         if pegasus_core::env::var_os("PEGASUS_HIDDEN_WINDOW").is_some_and(|v| v == "1") {
             flags |= 1 << 2;
         }
-        let snapshot = ModInputSnapshot {
+
+        ModInputSnapshot {
             key_count,
             keys,
             pad_buttons: PAD_BUTTONS.load(Ordering::Acquire),
@@ -2841,8 +2843,7 @@ pub mod mod_bridge {
             mouse_rclick_seq: MOUSE_RCLICK_SEQ.load(Ordering::Relaxed),
             mouse_wheel_accum: MOUSE_WHEEL_ACCUM.load(Ordering::Relaxed),
             flags,
-        };
-        snapshot
+        }
     }
 }
 
@@ -3329,7 +3330,7 @@ mod gameinput_unit_tests {
         assert!(!step_close_hold(
             &mut hold,
             super::A,
-            &[b'W'],
+            b"W",
             false,
             t0 + Duration::from_millis(120),
         ));

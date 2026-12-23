@@ -51,7 +51,7 @@ pub(crate) use self::omm::{
     active_policy as omm_policy_snapshot, telemetry as omm_telemetry,
     telemetry as omm_telemetry_snapshot, trim_to_pressure as trim_omm,
 };
-pub(crate) use self::records::{released, size_copied, structure};
+pub(crate) use self::records::{attach_live_top_keeps, released, size_copied, structure};
 #[cfg(feature = "diagnostics")]
 pub(crate) use self::report::report;
 pub(crate) use self::slots::{heap_structures, show};
@@ -64,6 +64,27 @@ pub(crate) use self::superbatch::{
 pub(crate) use self::tallies::{walks_bound, walks_unbuilt};
 pub(crate) use self::vault::{telemetry as vault_telemetry, trim_to_pressure as trim_vault};
 
+/// Runtime toggle for Pass 23B `phase_78` (`DL_BUILD_BVH`) RT/BVH CPU acceleration
+/// (`PEGASUS_PHASE78_OPT=1` default ON; `0`/`off`/`false` restores legacy paths for A/B).
+#[inline]
+pub(crate) fn phase78_opt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_phase78_opt_env(pegasus_core::env::var_os("PEGASUS_PHASE78_OPT").as_deref())
+    })
+}
+
+fn parse_phase78_opt_env(raw: Option<&std::ffi::OsStr>) -> bool {
+    match raw {
+        None => true,
+        Some(v) => {
+            let s = v.to_string_lossy();
+            let t = s.trim();
+            !(t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod flag_and_shader_tests {
     use super::compute::{TRIANGLES, compile};
@@ -71,6 +92,17 @@ mod flag_and_shader_tests {
         HOST_BOTTOMS_TRACE, HOST_NO_MINIMIZE, HOST_TOPS_FAST, HOST_TOPS_TRACE, MINIMIZE_MEMORY,
         PREFER_FAST_BUILD, PREFER_FAST_TRACE, build_words, flags_as,
     };
+
+    #[test]
+    fn phase78_opt_env_defaults_on_and_honors_kill_switch() {
+        use std::ffi::OsStr;
+        assert!(super::parse_phase78_opt_env(None));
+        assert!(super::parse_phase78_opt_env(Some(OsStr::new("1"))));
+        assert!(super::parse_phase78_opt_env(Some(OsStr::new("true"))));
+        assert!(!super::parse_phase78_opt_env(Some(OsStr::new("0"))));
+        assert!(!super::parse_phase78_opt_env(Some(OsStr::new("off"))));
+        assert!(!super::parse_phase78_opt_env(Some(OsStr::new("FALSE"))));
+    }
 
     #[test]
     fn build_flag_overrides_preserve_defaults_and_update_bit() {
@@ -147,13 +179,17 @@ mod unit_tests {
         idx_fmt: DXGI_FORMAT,
         idx_count: u32,
     ) -> D3D12_RAYTRACING_GEOMETRY_DESC {
-        let mut tris = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC::default();
-        tris.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
-        tris.VertexCount = v_count;
-        tris.VertexBuffer.StartAddress = v_addr;
-        tris.VertexBuffer.StrideInBytes = 12;
-        tris.IndexFormat = idx_fmt;
-        tris.IndexCount = idx_count;
+        let tris = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+            VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+            VertexCount: v_count,
+            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                StartAddress: v_addr,
+                StrideInBytes: 12,
+            },
+            IndexFormat: idx_fmt,
+            IndexCount: idx_count,
+            ..Default::default()
+        };
         D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE(0),
             Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(0),

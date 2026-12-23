@@ -172,7 +172,7 @@ unsafe fn install_detour_in_pool(
     orig_slot: &AtomicUsize,
 ) -> Result<(), PatchError> {
     let pro_len = expected_prologue.len();
-    if pro_len < 5 || pro_len > MAX_PROLOGUE_BYTES {
+    if !(5..=MAX_PROLOGUE_BYTES).contains(&pro_len) {
         return Err(PatchError::Length(pro_len));
     }
     if let Some(&bad_off) = rel_offsets.iter().find(|&&off| off + 4 > pro_len) {
@@ -278,7 +278,7 @@ pub unsafe fn replace(
     hook_va: usize,
 ) -> Result<(), PatchError> {
     let pro_len = expected_entry.len();
-    if pro_len < 5 || pro_len > MAX_PROLOGUE_BYTES {
+    if !(5..=MAX_PROLOGUE_BYTES).contains(&pro_len) {
         return Err(PatchError::Length(pro_len));
     }
     // SAFETY: site_va points to mapped code of at least `pro_len` bytes.

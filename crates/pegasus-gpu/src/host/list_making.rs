@@ -188,8 +188,13 @@ impl Host {
     /// `number` has finished, so it is never sent again while the card may
     /// still run it. `None` where no list could be had, or where the wait
     /// was not recorded or the list did not close.
-    pub(super) fn sync_list(&self, number: u64, compute: bool) -> Option<ID3D12CommandList> {
+    pub(super) fn sync_list(
+        &self,
+        number: u64,
+        compute: bool,
+    ) -> Option<(ID3D12CommandList, usize)> {
         let small = self.small_list_for(compute)?;
+        let alloc_raw = small.0.allocator_raw();
         let recorder = &small.1;
         crate::cardzones::layer(
             recorder,
@@ -211,6 +216,6 @@ impl Host {
             None
         };
         keep_small_for(compute, number, small, Vec::new());
-        sendable
+        sendable.map(|cmd| (cmd, alloc_raw))
     }
 }

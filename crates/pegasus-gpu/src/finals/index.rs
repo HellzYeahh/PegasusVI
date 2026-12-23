@@ -176,7 +176,7 @@ impl Published {
     /// holds the write lock.
     fn open(&self) -> u64 {
         let even = self.sequence.load(Relaxed);
-        debug_assert!(even % 2 == 0);
+        debug_assert!(even.is_multiple_of(2));
         self.sequence.store(even.wrapping_add(1), Relaxed);
         atomic::fence(Release);
         even

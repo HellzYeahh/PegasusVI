@@ -141,6 +141,7 @@ fn buffer_bytes(shown: &View) -> Option<(u64, u64, Host)> {
 
 /// Which kind of root view a draw's stage reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 enum RootKind {
     ConstantView,
     ShaderView,

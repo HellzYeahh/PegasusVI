@@ -242,6 +242,53 @@ pub(super) fn keep_span(list: &HostList, mapping: &Option<Arc<ChunkHold>>) {
     }
 }
 
+/// `list` keeps a top level's bottom-copy vector until its reset, once however often it is asked.
+pub(super) fn keep_bottom_copies(list: &HostList, copies: &Arc<Vec<Arc<Slice>>>) {
+    if list.first(Arc::as_ptr(copies) as usize) {
+        list.hold(Box::new(Arc::clone(copies)));
+    }
+}
+
+/// `list` keeps a structure's pool slice (instance array / positions copy) until its reset, once.
+pub(super) fn keep_positions(list: &HostList, slice: &Arc<Slice>) {
+    if list.first(Arc::as_ptr(slice) as usize) {
+        list.hold(Box::new(Arc::clone(slice)));
+    }
+}
+
+/// Attaches every currently live top-level acceleration structure's backing buffer, sparse
+/// mapping, `BottomKeep` (BLAS buffers, slab leases, sparse mappings, OMMs), `bottom_copies`,
+/// and instance-array `positions` onto `bind_list` idempotently.
+///
+/// Invoked in strict submission order during `Host::gather` for every command list with
+/// `HostList::reads_rt()`, ensuring Frame `N`'s live TLAS dependencies remain pinned through
+/// `bind_list`'s GPU flight even when parallel subrender workers (e.g. `lighting` or
+/// `scene, water` under `PEGASUS_LPT_DISPATCH=1`) finished CPU recording before `phase_78`
+/// (`DL_BUILD_BVH`) published Frame `N`'s in-place TLAS rebuild.
+pub(crate) fn attach_live_top_keeps(bind_list: &HostList) {
+    let records = map_read();
+    let Some(map) = records.as_ref() else {
+        return;
+    };
+    attach_live_tops_from_map(bind_list, map);
+}
+
+fn attach_live_tops_from_map(bind_list: &HostList, records: &Records) {
+    for top in records.values().filter(|s| s.is_top) {
+        bind_list.keep(&top.buffer);
+        keep_span(bind_list, &top.mapping);
+        if let Some(keep) = &top.keep {
+            keep_holds(bind_list, keep);
+        }
+        if let Some(copies) = &top.bottom_copies {
+            keep_bottom_copies(bind_list, copies);
+        }
+        if let Some(array) = &top.positions {
+            keep_positions(bind_list, array);
+        }
+    }
+}
+
 /// The live bottom levels as a top level's instance pass reads them: (name, card address)
 /// pairs in name order (equal for title-allocated structures; the pass swaps a prebuilt one's
 /// title address for its card address), the pool offset of each one's copy, and what a top level
@@ -272,48 +319,127 @@ static LIVE: Mutex<Option<(u64, Arc<LiveBottoms>)>> = Mutex::new(None);
 /// The live bottom levels: the cached table while no bottom level changed since, else a new
 /// one (the records are locked only while their entries are read).
 pub(super) fn live() -> Arc<LiveBottoms> {
-    struct Entry {
-        name: u64,
-        address: u64,
-        buffer: ID3D12Resource,
-        positions: Option<Arc<Slice>>,
-        slab_range: Option<Arc<SlabLease>>,
-        mapping: Option<Arc<ChunkHold>>,
-        omm: Option<Arc<super::omm::OmmBundle>>,
-    }
     let mut cache = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (generation, entries) = {
-        let records = map_read();
-        let generation = BOTTOM_GENERATION.load(Relaxed);
-        if let Some((made_at, table)) = cache.as_ref()
-            && *made_at == generation
-        {
-            return Arc::clone(table);
-        }
-        let entries: Vec<Entry> = records
-            .iter()
-            .flat_map(|r| r.iter())
-            .filter(|(_, s)| !s.is_top)
-            .map(|(&name, s)| Entry {
-                name,
-                address: s.address,
-                buffer: s.buffer.clone(),
-                positions: s.positions.clone(),
-                slab_range: s.slab_range.clone(),
-                mapping: s.mapping.clone(),
-                omm: s.omm.clone(),
-            })
-            .collect();
-        (generation, entries)
-    };
-    let mut buffers: Vec<ID3D12Resource> = entries.iter().map(|e| e.buffer.clone()).collect();
-    buffers.sort_unstable_by_key(|b| b.as_raw() as usize);
-    buffers.dedup_by_key(|b| b.as_raw() as usize);
-    let pairs: Vec<u64> = entries.iter().flat_map(|e| [e.name, e.address]).collect();
-    let copy_offsets: Vec<u32> = entries
-        .iter()
-        .map(|e| e.positions.as_ref().map_or(NONE, |p| p.at as u32))
-        .collect();
+    let (generation, buffers, slab_ranges, mappings, omms, copies, pairs, copy_offsets) =
+        if super::phase78_opt_enabled() {
+            let records = map_read();
+            let generation = BOTTOM_GENERATION.load(Relaxed);
+            if let Some((made_at, table)) = cache.as_ref()
+                && *made_at == generation
+            {
+                return Arc::clone(table);
+            }
+            let est = records.as_ref().map_or(0, |r| r.len());
+            let mut seen_buf_ptrs: Vec<usize> = Vec::with_capacity(32);
+            let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
+            let mut slab_ranges: Vec<Arc<SlabLease>> = Vec::with_capacity(est);
+            let mut mappings: Vec<Arc<ChunkHold>> = Vec::with_capacity(est / 4);
+            let mut omms: Vec<Arc<super::omm::OmmBundle>> = Vec::with_capacity(est / 4);
+            let mut copies: Vec<Arc<Slice>> = Vec::with_capacity(est);
+            let mut pairs: Vec<u64> = Vec::with_capacity(est * 2);
+            let mut copy_offsets: Vec<u32> = Vec::with_capacity(est);
+            if let Some(map) = records.as_ref() {
+                for (&name, s) in map.iter() {
+                    if s.is_top {
+                        continue;
+                    }
+                    // Deduplicate backing `ID3D12Resource` COM pointers BEFORE cloning so ~4,000
+                    // bottom levels across ~10 slabs perform ~10 COM AddRef calls instead of ~8,000.
+                    let raw = s.buffer.as_raw() as usize;
+                    if !seen_buf_ptrs.contains(&raw) {
+                        seen_buf_ptrs.push(raw);
+                        buffers.push(s.buffer.clone());
+                    }
+                    pairs.push(name);
+                    pairs.push(s.address);
+                    if let Some(pos) = &s.positions {
+                        copy_offsets.push(pos.at as u32);
+                        copies.push(Arc::clone(pos));
+                    } else {
+                        copy_offsets.push(NONE);
+                    }
+                    if let Some(slab) = &s.slab_range {
+                        slab_ranges.push(Arc::clone(slab));
+                    }
+                    if let Some(mapping) = &s.mapping {
+                        mappings.push(Arc::clone(mapping));
+                    }
+                    if let Some(omm) = &s.omm {
+                        omms.push(Arc::clone(omm));
+                    }
+                }
+            }
+            (
+                generation,
+                buffers,
+                slab_ranges,
+                mappings,
+                omms,
+                copies,
+                pairs,
+                copy_offsets,
+            )
+        } else {
+            struct Entry {
+                name: u64,
+                address: u64,
+                buffer: ID3D12Resource,
+                positions: Option<Arc<Slice>>,
+                slab_range: Option<Arc<SlabLease>>,
+                mapping: Option<Arc<ChunkHold>>,
+                omm: Option<Arc<super::omm::OmmBundle>>,
+            }
+            let (generation, entries) = {
+                let records = map_read();
+                let generation = BOTTOM_GENERATION.load(Relaxed);
+                if let Some((made_at, table)) = cache.as_ref()
+                    && *made_at == generation
+                {
+                    return Arc::clone(table);
+                }
+                let entries: Vec<Entry> = records
+                    .iter()
+                    .flat_map(|r| r.iter())
+                    .filter(|(_, s)| !s.is_top)
+                    .map(|(&name, s)| Entry {
+                        name,
+                        address: s.address,
+                        buffer: s.buffer.clone(),
+                        positions: s.positions.clone(),
+                        slab_range: s.slab_range.clone(),
+                        mapping: s.mapping.clone(),
+                        omm: s.omm.clone(),
+                    })
+                    .collect();
+                (generation, entries)
+            };
+            let mut buffers: Vec<ID3D12Resource> =
+                entries.iter().map(|e| e.buffer.clone()).collect();
+            buffers.sort_unstable_by_key(|b| b.as_raw() as usize);
+            buffers.dedup_by_key(|b| b.as_raw() as usize);
+            let pairs: Vec<u64> = entries.iter().flat_map(|e| [e.name, e.address]).collect();
+            let copy_offsets: Vec<u32> = entries
+                .iter()
+                .map(|e| e.positions.as_ref().map_or(NONE, |p| p.at as u32))
+                .collect();
+            let slab_ranges = entries
+                .iter()
+                .filter_map(|e| e.slab_range.clone())
+                .collect();
+            let mappings = entries.iter().filter_map(|e| e.mapping.clone()).collect();
+            let omms = entries.iter().filter_map(|e| e.omm.clone()).collect();
+            let copies = entries.iter().filter_map(|e| e.positions.clone()).collect();
+            (
+                generation,
+                buffers,
+                slab_ranges,
+                mappings,
+                omms,
+                copies,
+                pairs,
+                copy_offsets,
+            )
+        };
     let (hash_slots, hash_mask) = super::vault::build_instance_hash_table(&pairs, &copy_offsets);
     let uploaded =
         crate::host::host().and_then(|host| upload_table(host, &pairs, &copy_offsets, &hash_slots));
@@ -323,14 +449,11 @@ pub(super) fn live() -> Arc<LiveBottoms> {
         hash_mask,
         keep: Arc::new(BottomKeep {
             _buffers: buffers,
-            _slab_ranges: entries
-                .iter()
-                .filter_map(|e| e.slab_range.clone())
-                .collect(),
-            _mappings: entries.iter().filter_map(|e| e.mapping.clone()).collect(),
-            _omms: entries.iter().filter_map(|e| e.omm.clone()).collect(),
+            _slab_ranges: slab_ranges,
+            _mappings: mappings,
+            _omms: omms,
         }),
-        copies: Arc::new(entries.iter().filter_map(|e| e.positions.clone()).collect()),
+        copies: Arc::new(copies),
         pairs,
         copy_offsets,
     });
@@ -510,10 +633,10 @@ pub(crate) fn structure(
         keep_holds(bind_list, keep);
     }
     if let Some(copies) = &top.bottom_copies {
-        bind_list.hold(Box::new(Arc::clone(copies)));
+        keep_bottom_copies(bind_list, copies);
     }
     let array = top.positions.as_ref().map_or(pool_start, |array| {
-        bind_list.hold(Box::new(Arc::clone(array)));
+        keep_positions(bind_list, array);
         pool_start + array.at
     });
     Bound::Host.note(program_hash);
@@ -554,4 +677,130 @@ pub(crate) fn size_copied(title_copy_list: &HostList, to: usize, from: usize, by
     title_copy_list.hold(Box::new(post));
     Counted::SizeGiven.note();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::fake_resource::stand_in;
+    use crate::host::pix_test_support::mock_host_list;
+
+    fn make_slice(at: u64, array: bool) -> Arc<Slice> {
+        Arc::new(Slice {
+            at,
+            len: 64,
+            triangles: 0,
+            array,
+            span: None,
+        })
+    }
+
+    fn make_structure(
+        buf: ID3D12Resource,
+        is_top: bool,
+        keep: Option<Arc<BottomKeep>>,
+        bottom_copies: Option<Arc<Vec<Arc<Slice>>>>,
+        positions: Option<Arc<Slice>>,
+    ) -> HostStructure {
+        HostStructure {
+            buffer: buf,
+            address: 0x1000,
+            bytes: 256,
+            slab_range: None,
+            mapping: None,
+            is_top,
+            takes_updates: false,
+            keep,
+            positions,
+            bottom_copies,
+            compaction: Compaction::default(),
+            vault_key: None,
+            vault_compacted: false,
+            omm: None,
+        }
+    }
+
+    #[test]
+    fn attach_live_top_keeps_pins_all_live_tops_idempotently_and_skips_bottoms() {
+        let (list, _log) = mock_host_list();
+        let top1_buf = stand_in(0x11_0000);
+        let top2_buf = stand_in(0x22_0000);
+        let bot_buf = stand_in(0x33_0000);
+
+        let keep1 = Arc::new(BottomKeep {
+            _buffers: vec![bot_buf.clone()],
+            _slab_ranges: Vec::new(),
+            _mappings: Vec::new(),
+            _omms: Vec::new(),
+        });
+        let keep2 = Arc::new(BottomKeep {
+            _buffers: Vec::new(),
+            _slab_ranges: Vec::new(),
+            _mappings: Vec::new(),
+            _omms: Vec::new(),
+        });
+        let copies1 = Arc::new(vec![make_slice(0, false)]);
+        let pos1 = make_slice(64, true);
+        let pos2 = make_slice(128, true);
+
+        let mut records = Records::new();
+        records.insert(
+            1,
+            make_structure(
+                top1_buf.clone(),
+                true,
+                Some(Arc::clone(&keep1)),
+                Some(Arc::clone(&copies1)),
+                Some(Arc::clone(&pos1)),
+            ),
+        );
+        records.insert(
+            2,
+            make_structure(
+                bot_buf.clone(),
+                false,
+                None,
+                None,
+                Some(make_slice(192, false)),
+            ),
+        );
+        records.insert(
+            3,
+            make_structure(
+                top2_buf.clone(),
+                true,
+                Some(Arc::clone(&keep2)),
+                None,
+                Some(Arc::clone(&pos2)),
+            ),
+        );
+
+        attach_live_tops_from_map(&list, &records);
+
+        assert!(list.kept_for_test(&top1_buf));
+        assert!(list.kept_for_test(&top2_buf));
+        assert!(!list.kept_for_test(&bot_buf));
+        // Strong counts incremented by exactly 1 hold each (plus records + local binding = 3).
+        assert_eq!(Arc::strong_count(&keep1), 3);
+        assert_eq!(Arc::strong_count(&keep2), 3);
+        assert_eq!(Arc::strong_count(&copies1), 3);
+        assert_eq!(Arc::strong_count(&pos1), 3);
+        assert_eq!(Arc::strong_count(&pos2), 3);
+
+        // Calling again (e.g. after record-time bind + submit-time attach) MUST be idempotent.
+        attach_live_tops_from_map(&list, &records);
+        assert_eq!(Arc::strong_count(&keep1), 3);
+        assert_eq!(Arc::strong_count(&keep2), 3);
+        assert_eq!(Arc::strong_count(&copies1), 3);
+        assert_eq!(Arc::strong_count(&pos1), 3);
+        assert_eq!(Arc::strong_count(&pos2), 3);
+
+        // Dropping records leaves all Frame N TLAS resources pinned by `list`.
+        drop(records);
+        assert_eq!(Arc::strong_count(&keep1), 2);
+        assert_eq!(Arc::strong_count(&keep2), 2);
+        assert_eq!(Arc::strong_count(&copies1), 2);
+        assert_eq!(Arc::strong_count(&pos1), 2);
+        assert_eq!(Arc::strong_count(&pos2), 2);
+    }
 }

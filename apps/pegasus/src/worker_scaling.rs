@@ -421,10 +421,10 @@ extern "system" fn hook_run_phases(list: usize, arg_b: usize, arg_c: usize, arg_
                         for &fix_off in tbl.fix {
                             let ptr_field = (dst_addr + fix_off) as *mut usize;
                             let target = ptr_field.read();
-                            if let Some(rel) = target.checked_sub(src_last) {
-                                if rel < tbl.stride {
-                                    ptr_field.write(dst_addr + rel);
-                                }
+                            if let Some(rel) = target.checked_sub(src_last)
+                                && rel < tbl.stride
+                            {
+                                ptr_field.write(dst_addr + rel);
                             }
                         }
                     }
@@ -720,8 +720,14 @@ fn resolve_requested_workers(
 }
 
 /// Expands the title's command-recording workers before any other hooks or detours
-/// are installed (array relocation rewrites RIP-relative loads across the image).
+/// are installed (array relocation rewrites RIP-relative loads across the image),
+/// then installs the deadlock-free LPT Subrender phase scheduler (`PEGASUS_LPT_DISPATCH`).
 pub fn expand_recording_workers(build_hash: &str, img: TitleImage) {
+    expand_recording_workers_inner(build_hash, img);
+    crate::title_hooks::subrender_sched::install(build_hash, img);
+}
+
+fn expand_recording_workers_inner(build_hash: &str, img: TitleImage) {
     let Some(table_spec) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.subrender) else {
         tracing::warn!("worker_scaling: no build table available; keeping {STOCK_WORKERS} workers");
         return;

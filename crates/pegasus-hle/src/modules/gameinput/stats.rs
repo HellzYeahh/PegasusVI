@@ -297,7 +297,7 @@ impl EchoDetector {
                 .iter()
                 .rev()
                 .take_while(|&&(_, ts)| at_us.saturating_sub(ts) <= ECHO_WINDOW_US)
-                .find(|&&(ref prev, _)| Self::states_match(prev, state))
+                .find(|(prev, _)| Self::states_match(prev, state))
             {
                 self.lag_matrix[pad_slot][other_slot].push(at_us.saturating_sub(earlier_us));
             }

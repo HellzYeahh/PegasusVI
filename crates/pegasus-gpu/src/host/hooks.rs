@@ -157,7 +157,7 @@ fn asks_for_fault_report(config: &str) -> bool {
         "breadcrumbs_sync",
         "breadcrumbs_trace",
     ];
-    let mut options = config.split(|c: char| matches!(c, ',' | ';'));
+    let mut options = config.split([',', ';']);
     options.any(|option| REPORTING.contains(&option))
 }
 

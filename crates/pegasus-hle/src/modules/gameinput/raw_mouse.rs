@@ -231,7 +231,7 @@ mod win {
         }
         // SAFETY: `GetRawInputData` populated `raw` on success.
         let raw = unsafe { raw.assume_init() };
-        if raw.header.dwType != RIM_TYPEMOUSE as u32 {
+        if raw.header.dwType != RIM_TYPEMOUSE {
             return;
         }
         // SAFETY: `dwType == RIM_TYPEMOUSE` guarantees the `mouse` union arm is active.

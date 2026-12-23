@@ -251,7 +251,7 @@ fn late_helper() {
             held.poke = false;
         }
         let _zone = pegasus_tracy::zone!("relay: queues after a landing");
-        release_held(false, PassReleaser::Helper);
+        release_held(PassReleaser::Helper);
     }
 }
 

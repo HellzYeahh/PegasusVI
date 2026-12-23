@@ -9,6 +9,7 @@ use super::{VIEWS_KIND, View, increment, stage, write_words};
 use crate::object::This;
 
 /// The description of `N` words at `desc`, when the title passes one.
+#[inline(always)]
 fn given<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     if desc.is_null() {
         return None;
@@ -57,6 +58,7 @@ pub(crate) extern "system" fn create_uav(
 
 /// The resource and view descriptions of a placed view, made alike so that
 /// identical views compare equal.
+#[inline]
 fn placed_parts(
     unordered: bool,
     resource: *const [u32; 14],
@@ -85,6 +87,13 @@ pub(crate) extern "system" fn create_placed_srv(
     // (`crate::mips`; the title's view writers call it directly).
     if crate::mips::is_handle(u64::from(desc[11]) << 32 | u64::from(desc[10])) {
         crate::mips::view_of(&resource, &desc, at, true);
+        return;
+    }
+    // Placed buffer SRVs (`resource[0] == 1`) are never tracked by `texevents`
+    // (`Placement::shader_texture` rejects buffers unconditionally); fast-path them
+    // directly into `write_placed_record` under `PEGASUS_BIND_OPT=1`.
+    if resource[0] == 1 && crate::draw::bind_opt_enabled() {
+        write_placed_record(at, View::Placed(false, resource, desc));
         return;
     }
     let placed = View::Placed(false, resource, desc);
@@ -160,7 +169,7 @@ fn write_placed_record(at: u64, view: View) {
         return;
     }
     let [index, generation_word] = words_for_placed_normalized(&view);
-    let carried = stage::carry(&view, index, generation_word);
+    let carried = stage::carry_owned(view, index, generation_word);
     write_words(at, index, generation_word, Some(carried));
     mirror(at, MirrorCause::Write);
 }
