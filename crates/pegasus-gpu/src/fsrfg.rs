@@ -116,6 +116,21 @@ const _ABI_CHECK: () = {
     assert!(std::mem::size_of::<FgDispatchDesc>() == 312);
 };
 
+/// Latches `true` if `amd_fidelityfx_framegeneration_dx12.dll` raises an SEH fault
+/// (e.g. incompatible DLL on RDNA 2 / Proton) so FSR-FG degrades cleanly after one fault
+/// instead of re-entering a faulting DLL across multiple frames.
+static RUNTIME_FAULTED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+
+/// Returns `true` if the FidelityFX frame-generation runtime previously raised a hardware SEH fault.
+#[inline]
+pub(crate) fn runtime_faulted() -> bool {
+    RUNTIME_FAULTED.load(Ordering::Acquire)
+}
+
+fn mark_runtime_faulted() {
+    RUNTIME_FAULTED.store(true, Ordering::Release);
+}
+
 fn is_scrgb_hdr(fmt: dxgi::DXGI_FORMAT) -> bool {
     fmt == dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT
 }
@@ -133,7 +148,11 @@ fn transfer_config(
     if is_scrgb_hdr(fmt) {
         (TRANSFER_FN_SCRGB, [0.0, 80.0], true)
     } else if is_pq_hdr(fmt, pq_color) {
-        let lum = hdr_bounds.map_or([0.001, 1_000.0], |[min, max, _]| [min, max]);
+        let lum = hdr_bounds
+            .filter(|[min, max, _]| {
+                min.is_finite() && max.is_finite() && *min >= 0.0 && *max > *min && *max >= 100.0
+            })
+            .map_or([0.001, 1_000.0], |[min, max, _]| [min, max]);
         (TRANSFER_FN_PQ, lum, true)
     } else {
         (TRANSFER_FN_SRGB, [0.0, 0.0], false)
@@ -179,17 +198,25 @@ unsafe impl Sync for FsrFgContext {}
 
 impl Drop for FsrFgContext {
     fn drop(&mut self) {
-        let Some(table) = ffx::table() else { return };
+        if self.raw.is_null() {
+            return;
+        }
+        let Some(table) = ffx::table() else {
+            self.raw = std::ptr::null_mut();
+            return;
+        };
+        let mut raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
         let rc = ffx::call_guarded("ffxDestroyContext(FG)", || {
             // SAFETY: valid handle whose referencing command lists have retired on GPU.
-            unsafe { (table.destroy)(&mut self.raw, std::ptr::null()) }
-        })
-        .unwrap_or(ffx::ERROR);
-        if rc != ffx::OK {
-            tracing::warn!(
-                rc,
+            unsafe { (table.destroy)(&mut raw, std::ptr::null()) }
+        });
+        match rc {
+            Ok(ffx::OK) => {}
+            Ok(code) => tracing::warn!(
+                rc = code,
                 "pegasus fsrfg: failed to destroy FidelityFX frame-gen context"
-            );
+            ),
+            Err(_) => mark_runtime_faulted(),
         }
     }
 }
@@ -230,6 +257,16 @@ fn sanitize_delta_ms(frame_ms: f32) -> f32 {
     }
 }
 
+#[inline]
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|s| if s.is_finite() && s != 0.0 { s } else { 1.0 })
+}
+
+#[inline]
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|j| if j.is_finite() { j } else { 0.0 })
+}
+
 impl FsrFgContext {
     /// Creates an AMD FidelityFX frame-generation context for the given display & render bounds.
     pub(crate) fn make(
@@ -238,6 +275,11 @@ impl FsrFgContext {
         render_cap: [u32; 2],
         create_flags: u32,
     ) -> Result<Self, String> {
+        if runtime_faulted() {
+            return Err(String::from(
+                "FidelityFX frame-gen disabled after prior hardware SEH fault",
+            ));
+        }
         let table = ffx::table().ok_or_else(|| String::from("FidelityFX runtime unavailable"))?;
         let mut backend =
             ffx::dx12_backend().ok_or_else(|| String::from("host D3D12 device unavailable"))?;
@@ -263,7 +305,10 @@ impl FsrFgContext {
             // SAFETY: stack-pinned descriptor chain remains live across `ffxCreateContext`.
             unsafe { (table.create)(&mut raw_ctx, &mut create_desc.header, std::ptr::null()) }
         })
-        .map_err(|fault| format!("ffxCreateContext(FG) SEH fault: {fault}"))?;
+        .map_err(|fault| {
+            mark_runtime_faulted();
+            format!("ffxCreateContext(FG) SEH fault: {fault}")
+        })?;
         if rc != ffx::OK || raw_ctx.is_null() {
             // Older FidelityFX 3.1.x runtimes (common on RDNA 2 installs) can reject the 4.0.2
             // `CREATE_FRAMEGENERATION_VERSION` header; retry linked directly to the DX12 backend.
@@ -273,7 +318,10 @@ impl FsrFgContext {
                 // SAFETY: `create_desc` and `backend` remain pinned on this stack frame.
                 unsafe { (table.create)(&mut raw_ctx, &mut create_desc.header, std::ptr::null()) }
             })
-            .map_err(|fault| format!("ffxCreateContext(FG fallback) SEH fault: {fault}"))?;
+            .map_err(|fault| {
+                mark_runtime_faulted();
+                format!("ffxCreateContext(FG fallback) SEH fault: {fault}")
+            })?;
             if retry == ffx::OK && !raw_ctx.is_null() {
                 tracing::info!(
                     first_rc = rc,
@@ -314,6 +362,11 @@ impl FsrFgContext {
         cmd_list: &d3d12::ID3D12GraphicsCommandList,
         params: &Frame,
     ) -> Result<(), String> {
+        if runtime_faulted() {
+            return Err(String::from(
+                "FidelityFX frame-gen disabled after prior hardware SEH fault",
+            ));
+        }
         let table = ffx::table().ok_or_else(|| String::from("FidelityFX runtime unavailable"))?;
         let frame_id = self.frame_counter.fetch_add(1, Ordering::Relaxed);
         let rect = [0i32, 0, params.size[0] as i32, params.size[1] as i32];
@@ -327,6 +380,8 @@ impl FsrFgContext {
             gen_cb: std::ptr::null(),
             gen_cb_ctx: std::ptr::null_mut(),
             is_enabled: true,
+            // Synchronous on the graphics command list: safe across RDNA 2 (`rdna2_rt_safe`),
+            // RDNA 3/4, NVIDIA, Intel, and Linux/Proton RADV without async-compute queue hazards.
             async_compute: false,
             hudless: params.hudless.map_or(ffx::FfxResource::NONE, |tex| {
                 ffx::resource(tex, ffx::STATE_COMPUTE_READ)
@@ -340,7 +395,10 @@ impl FsrFgContext {
             // SAFETY: valid context and stack-live configure descriptor.
             unsafe { (table.configure)(&mut ctx_handle, &cfg.header) }
         })
-        .map_err(|fault| format!("ffxConfigure(FG) SEH fault: {fault}"))?;
+        .map_err(|fault| {
+            mark_runtime_faulted();
+            format!("ffxConfigure(FG) SEH fault: {fault}")
+        })?;
         if rc != ffx::OK {
             return Err(format!("ffxConfigure(FG) failed with code {rc}"));
         }
@@ -351,8 +409,8 @@ impl FsrFgContext {
             dispatch_flags: FLAG_NO_SWAPCHAIN_NOTIFY,
             cmd_list: cmd_list.as_raw(),
             render_dims: params.render,
-            jitter_px: params.jitter,
-            mv_scale: params.vectors_scale.map(|s| if s == 0.0 { 1.0 } else { s }),
+            jitter_px: sanitize_jitter(params.jitter),
+            mv_scale: sanitize_mv_scale(params.vectors_scale),
             delta_ms: sanitize_delta_ms(params.frame_ms),
             reset: params.reset,
             clip_near: params.planes[0],
@@ -370,7 +428,10 @@ impl FsrFgContext {
             // SAFETY: valid open command list, context, and live depth/MV textures.
             unsafe { (table.dispatch)(&mut ctx_handle, &prep.header) }
         })
-        .map_err(|fault| format!("ffxDispatch(FG PrepareV2) SEH fault: {fault}"))?;
+        .map_err(|fault| {
+            mark_runtime_faulted();
+            format!("ffxDispatch(FG PrepareV2) SEH fault: {fault}")
+        })?;
         if rc != ffx::OK {
             return Err(format!("ffxDispatch(FG PrepareV2) failed with code {rc}"));
         }
@@ -395,7 +456,10 @@ impl FsrFgContext {
             // SAFETY: valid open command list, context, and live color/output surfaces.
             unsafe { (table.dispatch)(&mut ctx_handle, &gen_desc.header) }
         })
-        .map_err(|fault| format!("ffxDispatch(FG Generate) SEH fault: {fault}"))?;
+        .map_err(|fault| {
+            mark_runtime_faulted();
+            format!("ffxDispatch(FG Generate) SEH fault: {fault}")
+        })?;
         if rc != ffx::OK {
             return Err(format!("ffxDispatch(FG Generate) failed with code {rc}"));
         }
@@ -477,5 +541,24 @@ mod tests {
         assert!((sanitize_delta_ms(f32::INFINITY) - 16.666_666).abs() < 1e-4);
         assert_eq!(sanitize_delta_ms(0.01), 0.1);
         assert_eq!(sanitize_delta_ms(5000.0), 1000.0);
+        assert_eq!(sanitize_mv_scale([0.0, f32::NAN]), [1.0, 1.0]);
+        assert_eq!(sanitize_jitter([f32::NAN, -0.25]), [0.0, -0.25]);
+    }
+
+    #[test]
+    fn pq_transfer_config_rejects_malformed_edid_bounds() {
+        for bad in [
+            [f32::NAN, 1000.0, 400.0],
+            [0.001, f32::INFINITY, 400.0],
+            [-1.0, 1000.0, 400.0],
+            [500.0, 400.0, 300.0],
+            [0.0, 50.0, 50.0],
+        ] {
+            assert_eq!(
+                transfer_config(dxgi::DXGI_FORMAT_R10G10B10A2_UNORM, true, Some(bad)),
+                (TRANSFER_FN_PQ, [0.001, 1_000.0], true),
+                "bad EDID {bad:?} must fall back to 0.001..1000 nits"
+            );
+        }
     }
 }

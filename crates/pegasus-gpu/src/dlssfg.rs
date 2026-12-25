@@ -24,7 +24,156 @@ use crate::dlss::{self, NgxParameter, ParamTable};
 use crate::host::{self, Host, HostList};
 use crate::object::This;
 
+#[allow(unused_imports)]
+pub(crate) use crate::dlss::{CameraFrameParams, latest_camera_params};
+
 pub(crate) mod xess;
+
+/// Optional pre-present Frame Warp callback registered by native Frame Warp (`latewarp.rs`)
+/// and invoked on `Host::present_queue` for every paced real & generated frame's HUD-less
+/// world texture (`D3D12_RESOURCE_STATE_COMMON`, `ALLOW_UNORDERED_ACCESS`) right before
+/// back-buffer copy/blit, UI overlay compositing, and `Present()`.
+///
+/// Arguments: `(cmd, world_tex, width, height, format, is_generated, slot_index, total_slots)`.
+/// Contract: `world_tex` enters in `D3D12_RESOURCE_STATE_COMMON` and must be returned in
+/// `D3D12_RESOURCE_STATE_COMMON`. Returns `true` if warp work was recorded.
+#[allow(dead_code)]
+pub(crate) type PrePresentWarpFn = fn(
+    &d3d12::ID3D12GraphicsCommandList,
+    &d3d12::ID3D12Resource,
+    u32,
+    u32,
+    dxgi::DXGI_FORMAT,
+    bool,
+    u32,
+    u32,
+) -> bool;
+
+static PRE_PRESENT_WARP_HOOK: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+
+/// Registers (or clears with `None`) the pre-present Frame Warp hook for paced FG frames.
+#[allow(dead_code)]
+pub(crate) fn set_pre_present_warp_hook(hook: Option<PrePresentWarpFn>) {
+    let raw = hook.map_or(0, |f| f as usize);
+    PRE_PRESENT_WARP_HOOK.store(raw, Ordering::Release);
+}
+
+#[inline]
+fn pre_present_warp_hook() -> Option<PrePresentWarpFn> {
+    let raw = PRE_PRESENT_WARP_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: `PRE_PRESENT_WARP_HOOK` is only populated with valid `PrePresentWarpFn` pointers.
+        Some(unsafe { std::mem::transmute::<usize, PrePresentWarpFn>(raw) })
+    }
+}
+
+/// Zero-allocation stack-backed batch of legacy D3D12 transition barriers.
+/// Skips no-op `before == after` transitions and flushes cleanly if capacity fills.
+struct BarrierBatch<const N: usize> {
+    buf: [d3d12::D3D12_RESOURCE_BARRIER; N],
+    len: usize,
+}
+
+impl<const N: usize> BarrierBatch<N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: std::array::from_fn(|_| d3d12::D3D12_RESOURCE_BARRIER::default()),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    unsafe fn push_transition(
+        &mut self,
+        cmd: &d3d12::ID3D12GraphicsCommandList,
+        res: &d3d12::ID3D12Resource,
+        before: d3d12::D3D12_RESOURCE_STATES,
+        after: d3d12::D3D12_RESOURCE_STATES,
+    ) {
+        if before == after {
+            return;
+        }
+        if self.len == N {
+            // SAFETY: caller guarantees `cmd` is open and queued resources stay alive.
+            unsafe { self.flush(cmd) };
+        }
+        self.buf[self.len] = host::transition(res, before, after);
+        self.len += 1;
+    }
+
+    #[inline]
+    unsafe fn flush(&mut self, cmd: &d3d12::ID3D12GraphicsCommandList) {
+        if self.len > 0 {
+            // SAFETY: caller guarantees `cmd` is open and queued resources stay alive.
+            unsafe { cmd.ResourceBarrier(&self.buf[..self.len]) };
+            self.len = 0;
+        }
+    }
+}
+
+/// Presentation pacing policy for Multi-FG (`PEGASUS_FG_PACING=spaced|burst`, default `spaced`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FgPacingMode {
+    /// Evenly spaces synthesized + native frames across the damped EMA base GPU interval.
+    Spaced,
+    /// Presents synthesized + native frames back-to-back immediately on `eval_fence` completion.
+    Burst,
+}
+
+impl FgPacingMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Spaced => "spaced",
+            Self::Burst => "burst",
+        }
+    }
+
+    fn parse_env(raw: Option<&str>) -> (Self, bool) {
+        let Some(val) = raw else {
+            return (Self::Spaced, true);
+        };
+        let t = val.trim();
+        if t.is_empty()
+            || t.eq_ignore_ascii_case("spaced")
+            || t.eq_ignore_ascii_case("even")
+            || t.eq_ignore_ascii_case("smooth")
+            || t.eq_ignore_ascii_case("default")
+        {
+            (Self::Spaced, true)
+        } else if t.eq_ignore_ascii_case("burst")
+            || t.eq_ignore_ascii_case("immediate")
+            || t.eq_ignore_ascii_case("unpaced")
+        {
+            (Self::Burst, true)
+        } else {
+            (Self::Spaced, false)
+        }
+    }
+}
+
+fn fg_pacing_mode() -> FgPacingMode {
+    static MODE: OnceLock<FgPacingMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_FG_PACING").ok();
+        let (mode, recognized) = FgPacingMode::parse_env(raw.as_deref());
+        if !recognized && let Some(val) = raw.as_deref() {
+            tracing::warn!(
+                raw = val,
+                fallback = mode.label(),
+                "pegasus FG: unrecognized PEGASUS_FG_PACING value (expected spaced|burst), defaulting to spaced"
+            );
+        }
+        mode
+    })
+}
+
+/// Returns the active FG present-pacing mode label (`"spaced"` or `"burst"`).
+pub(crate) fn pacing_mode_label() -> &'static str {
+    fg_pacing_mode().label()
+}
 
 /// Explicit generator selection only. Auto continues to choose DLSS or FSR.
 pub const XESS: u32 = 3;
@@ -1078,20 +1227,22 @@ pub(crate) fn dispatched(cmd_list: &HostList, title_list: This, pkt: &FgHandoff)
     cmd_list.uses(pkt.vectors, mv, STATE_COPY_SRC);
 
     let raw_cmd = cmd_list.d3d_list();
+    let mut barriers: BarrierBatch<2> = BarrierBatch::new();
     // SAFETY: open command list; guest inputs are readable for copy and our snapshots rest in `STATE_INPUT_IDLE`.
     unsafe {
-        raw_cmd.ResourceBarrier(&[
-            host::transition(
-                &surfaces.depth,
-                STATE_INPUT_IDLE,
-                d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-            ),
-            host::transition(
-                &surfaces.vectors,
-                STATE_INPUT_IDLE,
-                d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-            ),
-        ]);
+        barriers.push_transition(
+            raw_cmd,
+            &surfaces.depth,
+            STATE_INPUT_IDLE,
+            d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        barriers.push_transition(
+            raw_cmd,
+            &surfaces.vectors,
+            STATE_INPUT_IDLE,
+            d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        barriers.flush(raw_cmd);
         if dep.extent() != [1; 3] || mv.extent() != [1; 3] {
             // Only subresource zero was validated. No box, conversion or
             // stencil copy. Both ends name the entire same-format mip.
@@ -1115,18 +1266,19 @@ pub(crate) fn dispatched(cmd_list: &HostList, title_list: This, pkt: &FgHandoff)
             raw_cmd.CopyResource(&surfaces.depth, dep_res);
             raw_cmd.CopyResource(&surfaces.vectors, mv_res);
         }
-        raw_cmd.ResourceBarrier(&[
-            host::transition(
-                &surfaces.depth,
-                d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-                STATE_INPUT_IDLE,
-            ),
-            host::transition(
-                &surfaces.vectors,
-                d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-                STATE_INPUT_IDLE,
-            ),
-        ]);
+        barriers.push_transition(
+            raw_cmd,
+            &surfaces.depth,
+            d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+            STATE_INPUT_IDLE,
+        );
+        barriers.push_transition(
+            raw_cmd,
+            &surfaces.vectors,
+            d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+            STATE_INPUT_IDLE,
+        );
+        barriers.flush(raw_cmd);
     }
     cmd_list.hold(Box::new(Arc::clone(&surfaces)));
     STAT_COPIED_IN.fetch_add(1, Ordering::Relaxed);
@@ -1356,12 +1508,13 @@ impl CameraTransform {
     }
 }
 
-/// Flattened row-major view/projection matrices & world camera basis for `crate::rr`.
+/// Flattened row-major view/projection matrices & world camera basis for `crate::rr` and `crate::dlss`.
 pub(crate) struct ViewMatrices {
     pub(crate) world_to_view: [f32; 16],
     pub(crate) view_to_clip: [f32; 16],
     pub(crate) axes: [[f32; 3]; 3],
     pub(crate) tangents: [f32; 2],
+    pub(crate) aspect: f32,
 }
 
 /// Reads and validates the active guest camera matrices for an upscaler dispatch.
@@ -1380,6 +1533,7 @@ pub(crate) fn view_matrices(
         view_to_clip: flatten(&xform.cam_to_clip),
         axes: [axis(0), axis(1), axis(2)],
         tangents: [(tan_v * f64::from(xform.aspect_ratio)) as f32, tan_v as f32],
+        aspect: xform.aspect_ratio,
     })
 }
 
@@ -1460,9 +1614,13 @@ struct FramePacket {
     slot_idx: usize,
     eval_fence: u64,
     gen_cnt: u32,
+    reflex_frame_id: u64,
     interval: Duration,
     win_spec: ([u32; 2], dxgi::DXGI_FORMAT),
     swap: win_dxgi::IDXGISwapChain3,
+    /// Anchored `(prev_frame_accum, curr_frame_accum)` mouse pose pair for this rendered frame
+    /// so every Multi-FG slot interpolates `M_slot = prev + alpha * (curr - prev)` without tremor.
+    pose_anchor: pegasus_core::warp_input::FramePoseAnchor,
 }
 
 // SAFETY: D3D12/DXGI COM interfaces held by `FramePacket` are free-threaded and owned exclusively
@@ -1470,26 +1628,27 @@ struct FramePacket {
 unsafe impl Send for FramePacket {}
 
 struct PacerSession {
-    swap: win_dxgi::IDXGISwapChain3,
-    win_spec: ([u32; 2], dxgi::DXGI_FORMAT),
-    /// Signalled on `queues[MAIN]` after each Copy + DLSS-G/FSR-FG evaluation.
-    eval_fence: d3d12::ID3D12Fence,
-    eval_seq: u64,
-    eval_cmd_pool: Vec<CmdSlot>,
-    eval_retire_queue: Vec<(u64, Box<dyn std::any::Any + Send>)>,
-    eval_pacer: EvalFencePacer,
-    /// Signalled on `Host::present_queue` after each blit + overlay presentation list.
-    present_fence: d3d12::ID3D12Fence,
-    present_seq: u64,
-    present_cmd_pool: Vec<CmdSlot>,
-    present_retire_queue: Vec<(u64, Box<dyn std::any::Any + Send>)>,
-    /// Ping-pong FG output surface slots (2 on > 10 GiB VRAM, 1 on low-VRAM).
-    surface_slots: Vec<SurfaceSlot>,
-    next_surface_slot: usize,
+    // Field drop order matters: release SDK feature contexts (`active_feat`), command lists/allocators,
+    // surface slots, and pending frame packets BEFORE releasing `swap` (`IDXGISwapChain3`).
     active_feat: Option<Arc<FgFeature>>,
     rejected_key: Option<FeatureKey>,
     /// Strictly ordered FIFO of GPU-evaluated frames awaiting paced presentation on `present_queue`.
     pending_frames: VecDeque<FramePacket>,
+    eval_retire_queue: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    present_retire_queue: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// Ping-pong FG output surface slots (2 default, 1 with `PEGASUS_FG_SINGLE_SLOT=1`).
+    surface_slots: Vec<SurfaceSlot>,
+    next_surface_slot: usize,
+    eval_cmd_pool: Vec<CmdSlot>,
+    present_cmd_pool: Vec<CmdSlot>,
+    /// Signalled on `queues[MAIN]` after each Copy + DLSS-G/FSR-FG evaluation.
+    eval_fence: d3d12::ID3D12Fence,
+    eval_seq: u64,
+    eval_pacer: EvalFencePacer,
+    /// Signalled on `Host::present_queue` after each blit + overlay presentation list.
+    present_fence: d3d12::ID3D12Fence,
+    present_seq: u64,
+    win_spec: ([u32; 2], dxgi::DXGI_FORMAT),
     pacer_active: bool,
     draining: bool,
     prev_present_at: Option<Instant>,
@@ -1499,6 +1658,7 @@ struct PacerSession {
     last_raw_step: Duration,
     consecutive_fails: u32,
     bypass_streak: BypassStreakTracker,
+    swap: win_dxgi::IDXGISwapChain3,
 }
 
 // SAFETY: D3D12 COM objects and synchronized session state are accessed exclusively under `SESSION_LOCK`.
@@ -1565,14 +1725,16 @@ pub(crate) fn wait_for_frame_pacing(max_in_flight: usize, event: Option<HANDLE>)
     t0.elapsed().as_micros() as u64
 }
 
+/// Waits for `pacer_thread_main` to finish its in-flight packet (and drop its `IDXGISwapChain3`
+/// clone) while cancelling any queued packets. Returns `true` when the pacer is confirmed idle.
 fn drain_pacer_under_lock(
     mut guard: sync::MutexGuard<'_, Option<PacerSession>>,
-) -> sync::MutexGuard<'_, Option<PacerSession>> {
+) -> (sync::MutexGuard<'_, Option<PacerSession>>, bool) {
     let has_work = guard
         .as_ref()
         .is_some_and(|s| s.pacer_active || !s.pending_frames.is_empty());
     if !has_work {
-        return guard;
+        return (guard, true);
     }
     DRAINING_FLAG.store(true, Ordering::Release);
     NEXT_EVAL_READY_TARGET.store(0, Ordering::Release);
@@ -1585,22 +1747,35 @@ fn drain_pacer_under_lock(
             STAT_DROPPED_GEN.fetch_add(u64::from(pkt.gen_cnt), Ordering::Relaxed);
             sess.present_retire_queue
                 .push((sess.present_seq, Box::new(pkt.surfs)));
+            // Explicitly drop `pkt.swap` (`IDXGISwapChain3`) immediately.
+            drop(pkt.swap);
         }
     }
     PACER_WAKE.notify_all();
-    let deadline = Instant::now() + Duration::from_millis(u64::from(FG_FENCE_WAIT_MS));
+    // Generous deadline (at least 5s) so a slow DWM `Present()` or `eval_fence` wait on the
+    // pacer thread always finishes and drops `pkt.swap` before swap-chain teardown proceeds.
+    let wait_ms = u64::from(FG_FENCE_WAIT_MS).max(5_000);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
     while guard.as_ref().is_some_and(|s| s.pacer_active) && Instant::now() < deadline {
+        PACER_WAKE.notify_all();
         guard = PACER_IDLE
-            .wait_timeout(guard, Duration::from_millis(50))
+            .wait_timeout(guard, Duration::from_millis(25))
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
+    }
+    let idle = !guard.as_ref().is_some_and(|s| s.pacer_active);
+    if !idle {
+        tracing::warn!(
+            wait_ms,
+            "pegasus FG: pacer thread did not reach idle within drain timeout; swap-chain ref may still be in flight"
+        );
     }
     DRAINING_FLAG.store(false, Ordering::Release);
     if let Some(sess) = guard.as_mut() {
         sess.draining = false;
         sess.eval_pacer.clear();
     }
-    guard
+    (guard, idle)
 }
 
 impl PacerSession {
@@ -1825,88 +2000,239 @@ impl PacerSession {
         let copy_permitted = crate::planes::world_copy_ok();
         let full_viewport = crate::planes::aspect_viewport(win_dims).is_none();
         let direct_copy = dims_match && exposure_off && copy_permitted && full_viewport;
+        let (is_generated, slot_index) = match which {
+            FrameSlot::Synth(i) => (true, i as u32),
+            FrameSlot::Native => (false, pkt.gen_cnt),
+        };
+        let total_slots = pkt.gen_cnt + 1;
+        let warp_hook = pre_present_warp_hook();
 
+        let mut warped_surface: Option<crate::latewarp::WarpedSurface> = None;
         let mut overlay_hold = None;
+        let mut overlay_hold_sentinel = None;
         let pfv = self.execute_present(host, pkt.eval_fence, |cmd| {
             let mut cur_state = d3d12::D3D12_RESOURCE_STATE_PRESENT;
-            let switch_back = |st: &mut d3d12::D3D12_RESOURCE_STATES,
-                               next: d3d12::D3D12_RESOURCE_STATES| {
-                if *st != next {
-                    // SAFETY: open command list and swap-chain back buffer.
-                    unsafe { cmd.ResourceBarrier(&[host::transition(&back, *st, next)]) };
-                    *st = next;
-                }
+            let mut barriers: BarrierBatch<16> = BarrierBatch::new();
+            let has_overlays = !surfs.overlay_planes.is_empty();
+            let menu_visible = crate::overlay::menu_visible();
+
+            // Pre-UI native Frame Warp on the HUD-less world surface right before
+            // back-buffer blit, UI overlays, and Present. When no external hook is
+            // registered, invoke WarpForge directly and blit its `STATE_WARP_IDLE`
+            // output texture without an extra full-frame `CopyResource`.
+            if let Some(warp_fn) = warp_hook {
+                let _ = warp_fn(
+                    cmd,
+                    src_tex,
+                    surfs.color_sig.0,
+                    surfs.color_sig.1,
+                    dxgi::DXGI_FORMAT(surfs.color_sig.2),
+                    is_generated,
+                    slot_index,
+                    total_slots,
+                );
+            } else {
+                warped_surface = crate::latewarp::record_warp_pass_for_slot(
+                    host,
+                    cmd,
+                    src_tex,
+                    dxgi::DXGI_FORMAT(surfs.color_sig.2),
+                    Some(STATE_PICTURE_IDLE),
+                    None,
+                    crate::latewarp::STATE_WARP_IDLE,
+                    is_generated,
+                    pkt.pose_anchor,
+                    slot_index,
+                    total_slots,
+                );
+            }
+
+            let (blit_tex, blit_fmt, blit_is_warped) = match &warped_surface {
+                Some(w) => (&w.texture, w.format, true),
+                None => (src_tex, dxgi::DXGI_FORMAT(surfs.color_sig.2), false),
             };
-            // SAFETY: open command list, live back buffer and FG surface textures resting in
-            // `COMMON` (`STATE_PICTURE_IDLE` / `STATE_OVERLAY_IDLE`) for clean cross-queue handoff.
-            unsafe {
-                if direct_copy {
-                    cmd.ResourceBarrier(&[host::transition(
-                        src_tex,
-                        STATE_PICTURE_IDLE,
-                        d3d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    )]);
-                    switch_back(&mut cur_state, d3d12::D3D12_RESOURCE_STATE_COPY_DEST);
-                    cmd.CopyResource(&back, src_tex);
-                    cmd.ResourceBarrier(&[host::transition(
-                        src_tex,
-                        d3d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        STATE_PICTURE_IDLE,
-                    )]);
+            if !is_generated && crate::sentinel::is_enabled() {
+                let src_st = if blit_is_warped {
+                    None
+                } else {
+                    Some(STATE_PICTURE_IDLE)
+                };
+                if let Some((s_uav, s_rb)) =
+                    crate::sentinel::tap_post_upscale_world(host, cmd, blit_tex, blit_fmt, src_st)
+                {
+                    overlay_hold_sentinel = Some((s_uav, s_rb));
                 }
-                if !direct_copy || !surfs.overlay_planes.is_empty() {
-                    switch_back(&mut cur_state, d3d12::D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    if !direct_copy {
-                        cmd.ResourceBarrier(&[host::transition(
-                            src_tex,
+            }
+            let direct_copy_now = direct_copy && blit_fmt == win_fmt;
+
+            // SAFETY: open command list, live back buffer and FG surface textures resting in
+            // `COMMON` (`STATE_PICTURE_IDLE` / `STATE_OVERLAY_IDLE`), or a WarpForge output
+            // already resting in `STATE_WARP_IDLE` (`COPY_SOURCE | PSR | NPSR`).
+            unsafe {
+                if direct_copy_now {
+                    // Batch 1 (Pre-Copy): src_tex -> COPY_SOURCE (if unwarped) + back -> COPY_DEST in 1 call.
+                    if !blit_is_warped {
+                        barriers.push_transition(
+                            cmd,
+                            blit_tex,
                             STATE_PICTURE_IDLE,
-                            d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                        )]);
-                        crate::planes::record(
-                            host,
+                            d3d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        );
+                    }
+                    barriers.push_transition(
+                        cmd,
+                        &back,
+                        cur_state,
+                        d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    );
+                    cur_state = d3d12::D3D12_RESOURCE_STATE_COPY_DEST;
+                    barriers.flush(cmd);
+
+                    cmd.CopyResource(&back, blit_tex);
+
+                    if has_overlays {
+                        // Batch 2 (Post-Copy + Pre-Overlay): restore unwarped src_tex, move back -> RTV,
+                        // and move all overlay planes -> PIXEL_SHADER_RESOURCE in 1 single call.
+                        if !blit_is_warped {
+                            barriers.push_transition(
+                                cmd,
+                                blit_tex,
+                                d3d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                STATE_PICTURE_IDLE,
+                            );
+                        }
+                        barriers.push_transition(
                             cmd,
                             &back,
-                            win_dims,
-                            win_fmt,
-                            src_tex,
-                            dxgi::DXGI_FORMAT(surfs.color_sig.2),
-                            false,
+                            cur_state,
+                            d3d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
                         );
-                        cmd.ResourceBarrier(&[host::transition(
-                            src_tex,
-                            d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        cur_state = d3d12::D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        for (ov_tex, _) in &surfs.overlay_planes {
+                            barriers.push_transition(
+                                cmd,
+                                ov_tex,
+                                STATE_OVERLAY_IDLE,
+                                d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            );
+                        }
+                        barriers.flush(cmd);
+
+                        for (ov_tex, ov_fmt) in &surfs.overlay_planes {
+                            crate::planes::record(
+                                host, cmd, &back, win_dims, win_fmt, ov_tex, *ov_fmt, true,
+                            );
+                        }
+                        for (ov_tex, _) in &surfs.overlay_planes {
+                            barriers.push_transition(
+                                cmd,
+                                ov_tex,
+                                d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                STATE_OVERLAY_IDLE,
+                            );
+                        }
+                    } else if !blit_is_warped {
+                        // Queue src_tex restore to ride in the final batch alongside back -> PRESENT.
+                        barriers.push_transition(
+                            cmd,
+                            blit_tex,
+                            d3d12::D3D12_RESOURCE_STATE_COPY_SOURCE,
                             STATE_PICTURE_IDLE,
-                        )]);
+                        );
                     }
-                    for (ov_tex, ov_fmt) in &surfs.overlay_planes {
-                        cmd.ResourceBarrier(&[host::transition(
+                } else {
+                    // Batch 1 (Pre-Draw): back -> RTV, unwarped src_tex -> PSR, all overlays -> PSR in 1 call.
+                    barriers.push_transition(
+                        cmd,
+                        &back,
+                        cur_state,
+                        d3d12::D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    );
+                    cur_state = d3d12::D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    if !blit_is_warped {
+                        barriers.push_transition(
+                            cmd,
+                            blit_tex,
+                            STATE_PICTURE_IDLE,
+                            d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        );
+                    }
+                    for (ov_tex, _) in &surfs.overlay_planes {
+                        barriers.push_transition(
+                            cmd,
                             ov_tex,
                             STATE_OVERLAY_IDLE,
                             d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                        )]);
+                        );
+                    }
+                    barriers.flush(cmd);
+
+                    crate::planes::record(
+                        host, cmd, &back, win_dims, win_fmt, blit_tex, blit_fmt, false,
+                    );
+                    for (ov_tex, ov_fmt) in &surfs.overlay_planes {
                         crate::planes::record(
                             host, cmd, &back, win_dims, win_fmt, ov_tex, *ov_fmt, true,
                         );
-                        cmd.ResourceBarrier(&[host::transition(
+                    }
+
+                    // Queue unwarped src_tex + overlay restores to combine with back -> COPY_DEST / PRESENT.
+                    if !blit_is_warped {
+                        barriers.push_transition(
+                            cmd,
+                            blit_tex,
+                            d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            STATE_PICTURE_IDLE,
+                        );
+                    }
+                    for (ov_tex, _) in &surfs.overlay_planes {
+                        barriers.push_transition(
+                            cmd,
                             ov_tex,
                             d3d12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                             STATE_OVERLAY_IDLE,
-                        )]);
+                        );
                     }
                 }
+
                 crate::overlay::note_output_size(win_dims[0], win_dims[1]);
-                if crate::overlay::menu_visible() {
-                    // composite Espresso & Gold HUD/menu
-                    switch_back(&mut cur_state, d3d12::D3D12_RESOURCE_STATE_COPY_DEST);
+                if menu_visible {
+                    // Composite Espresso & Gold HUD/menu. When `cur_state` is already COPY_DEST
+                    // (direct_copy with no overlays), skip an intermediate flush so `src_tex`
+                    // restores in the single closing PRESENT batch.
+                    if cur_state != d3d12::D3D12_RESOURCE_STATE_COPY_DEST {
+                        barriers.push_transition(
+                            cmd,
+                            &back,
+                            cur_state,
+                            d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                        );
+                        cur_state = d3d12::D3D12_RESOURCE_STATE_COPY_DEST;
+                        barriers.flush(cmd);
+                    }
                     overlay_hold =
                         crate::overlay::record(host, cmd, &back, win_fmt, win_dims[0], win_dims[1]);
                 }
-                switch_back(&mut cur_state, d3d12::D3D12_RESOURCE_STATE_PRESENT);
+
+                // Final batch: flush all remaining surface restores + back -> PRESENT in 1 call.
+                barriers.push_transition(
+                    cmd,
+                    &back,
+                    cur_state,
+                    d3d12::D3D12_RESOURCE_STATE_PRESENT,
+                );
+                barriers.flush(cmd);
             }
         });
 
+        if let Some(warped) = warped_surface {
+            self.defer_present_drop(Box::new(warped.texture));
+        }
         if let Some(hold) = overlay_hold {
             self.defer_present_drop(Box::new(hold));
+        }
+        if let Some(s_hold) = overlay_hold_sentinel {
+            self.defer_present_drop(Box::new(s_hold));
         }
         pfv
     }
@@ -2156,7 +2482,8 @@ fn eval_dlss_g(
     let [right, up, forward, pos] = cam.world_basis();
     let rw = inputs.render_dims[0].max(1) as f32;
     let rh = inputs.render_dims[1].max(1) as f32;
-    let nz = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let nz = |v: f32| if v.is_finite() && v != 0.0 { v } else { 1.0 };
+    let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
 
     let _ngx_guard = dlss::ngx_guard();
     let null_res = std::ptr::null_mut();
@@ -2192,8 +2519,8 @@ fn eval_dlss_g(
     }
 
     let f32_params: [(&CStr, f32); 22] = [
-        (c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter_px[0] / rw),
-        (c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter_px[1] / rh),
+        (c"DLSSG.JitterOffsetX", 2.0 * fin(inputs.jitter_px[0]) / rw),
+        (c"DLSSG.JitterOffsetY", -2.0 * fin(inputs.jitter_px[1]) / rh),
         (c"DLSSG.MvecScaleX", nz(inputs.mv_scale[0])),
         (c"DLSSG.MvecScaleY", nz(inputs.mv_scale[1])),
         (c"DLSSG.CameraPinholeOffsetX", 0.0),
@@ -2251,14 +2578,26 @@ fn eval_dlss_g(
     }
 
     // SAFETY: open command list, live NGX handle, and stack-live camera matrices through call return.
-    unsafe {
+    let rc = unsafe {
         (runtime.evaluate)(
             cmd.as_raw(),
             ep.ngx_fg.handle_raw as *const c_void,
             map.params,
             std::ptr::null(),
         )
+    };
+    // Clear stack-borrowed matrix pointers immediately after evaluate returns so the
+    // persistent `NgxParameter` table never holds dangling stack addresses.
+    for k in [
+        c"DLSSG.CameraViewToClip",
+        c"DLSSG.ClipToCameraView",
+        c"DLSSG.ClipToLensClip",
+        c"DLSSG.ClipToPrevClip",
+        c"DLSSG.PrevClipToClip",
+    ] {
+        map.set_pointer(k, std::ptr::null());
     }
+    rc
 }
 
 /// NGX numbers outputs from one. Stop on the first error and leave restoration
@@ -2351,10 +2690,14 @@ fn reconcile_session<'a>(
         return (guard, cur_n);
     }
     if target_n == 0 {
-        guard = drain_pacer_under_lock(guard);
-        if let Some(sess) = guard.take() {
+        let (mut next_guard, _) = drain_pacer_under_lock(guard);
+        if let Some(sess) = next_guard.take() {
             sess.drain_gpu();
+            if let Some(gpu) = host::host_if_made() {
+                gpu.drain_present_queue();
+            }
         }
+        guard = next_guard;
         clear_cached_inputs();
         LIVE_COUNT.store(0, Ordering::Relaxed);
         LIVE_GEN.store(0, Ordering::Relaxed);
@@ -2367,6 +2710,7 @@ fn reconcile_session<'a>(
             sess.need_reset = true;
             sess.prev_cam = None;
             sess.consecutive_fails = 0;
+            sess.rejected_key = None;
         }
         None => {
             clear_cached_inputs();
@@ -2404,7 +2748,8 @@ fn finish_bypass(
         .as_ref()
         .is_some_and(|s| s.pacer_active || !s.pending_frames.is_empty());
     if had_active_pacer {
-        guard = drain_pacer_under_lock(guard);
+        let (next_guard, _) = drain_pacer_under_lock(guard);
+        guard = next_guard;
     }
     if let Some(sess) = guard.as_mut() {
         if had_active_pacer {
@@ -2633,25 +2978,28 @@ pub(crate) fn present(
                     crate::barriers::record_textures(cmd, &pre_b);
                 }
             }
-            cmd.ResourceBarrier(&[host::transition(
+            let mut barriers: BarrierBatch<16> = BarrierBatch::new();
+            // Batch 1 (Pre-Copy): native_copy + all overlay staging planes -> COPY_DEST in 1 call.
+            barriers.push_transition(
+                cmd,
                 &surfs.native_copy,
                 STATE_PICTURE_IDLE,
                 d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
+            );
+            for (dst_ov, _) in &surfs.overlay_planes {
+                barriers.push_transition(
+                    cmd,
+                    dst_ov,
+                    STATE_OVERLAY_IDLE,
+                    d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+            }
+            barriers.flush(cmd);
+
             let world_src = world_override.unwrap_or(&shown_tex.texture);
             cmd.CopyResource(&surfs.native_copy, world_src);
             for ((dst_ov, _), src_ov) in surfs.overlay_planes.iter().zip(overlays) {
-                cmd.ResourceBarrier(&[host::transition(
-                    dst_ov,
-                    STATE_OVERLAY_IDLE,
-                    d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-                )]);
                 cmd.CopyResource(dst_ov, &src_ov.0.texture);
-                cmd.ResourceBarrier(&[host::transition(
-                    dst_ov,
-                    d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-                    STATE_OVERLAY_IDLE,
-                )]);
             }
             if !post_b.is_empty() {
                 if let Some(v7) = cmd_v7 {
@@ -2660,32 +3008,38 @@ pub(crate) fn present(
                     crate::barriers::record_textures(cmd, &post_b);
                 }
             }
-            cmd.ResourceBarrier(&[host::transition(
-                &surfs.native_copy,
-                d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-                d3d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
 
             if let Some(feat) = &active_feat {
                 let uav = d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                // Stack-backed barrier array (up to MAX_GENERATED_FRAMES = 5): zero heap allocs.
                 let synth_n = surfs.synth_frames.len().min(MAX_GENERATED_FRAMES as usize);
-                let mut batch: [d3d12::D3D12_RESOURCE_BARRIER; MAX_GENERATED_FRAMES as usize] =
-                    std::array::from_fn(|_| d3d12::D3D12_RESOURCE_BARRIER::default());
-                let mut transition_frames = |before, after| {
-                    for (dst, tex) in batch[..synth_n].iter_mut().zip(&surfs.synth_frames) {
-                        *dst = host::transition(tex, before, after);
-                    }
-                    cmd.ResourceBarrier(&batch[..synth_n]);
-                };
-                transition_frames(STATE_PICTURE_IDLE, uav);
+                // Batch 2 (Pre-Eval): restore overlay planes -> IDLE, native_copy -> NON_PIXEL_SRV,
+                // synth frames -> UAV, and optional HUD-less -> NON_PIXEL_SRV in 1 single call.
+                for (dst_ov, _) in &surfs.overlay_planes {
+                    barriers.push_transition(
+                        cmd,
+                        dst_ov,
+                        d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                        STATE_OVERLAY_IDLE,
+                    );
+                }
+                barriers.push_transition(
+                    cmd,
+                    &surfs.native_copy,
+                    d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    d3d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                );
+                for tex in &surfs.synth_frames[..synth_n] {
+                    barriers.push_transition(cmd, tex, STATE_PICTURE_IDLE, uav);
+                }
                 if let Some(hl) = &effective_hudless {
-                    cmd.ResourceBarrier(&[host::transition(
+                    barriers.push_transition(
+                        cmd,
                         hl,
                         d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
                         d3d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+                    );
                 }
+                barriers.flush(cmd);
 
                 match &feat.backend {
                     ActiveBackend::DlssG(ngx_fg) => {
@@ -2730,21 +3084,44 @@ pub(crate) fn present(
                     }
                 }
 
-                transition_frames(uav, STATE_PICTURE_IDLE);
+                // Batch 3 (Post-Eval): restore synth frames -> IDLE, optional HUD-less -> COPY_DEST,
+                // and native_copy -> IDLE in 1 single call.
+                for tex in &surfs.synth_frames[..synth_n] {
+                    barriers.push_transition(cmd, tex, uav, STATE_PICTURE_IDLE);
+                }
                 if let Some(hl) = &effective_hudless {
-                    cmd.ResourceBarrier(&[host::transition(
+                    barriers.push_transition(
+                        cmd,
                         hl,
                         d3d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
+                    );
                 }
+                barriers.push_transition(
+                    cmd,
+                    &surfs.native_copy,
+                    d3d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    STATE_PICTURE_IDLE,
+                );
+                barriers.flush(cmd);
+            } else {
+                // No active FG feature: transition copied surfaces directly back to IDLE in 1 call.
+                for (dst_ov, _) in &surfs.overlay_planes {
+                    barriers.push_transition(
+                        cmd,
+                        dst_ov,
+                        d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                        STATE_OVERLAY_IDLE,
+                    );
+                }
+                barriers.push_transition(
+                    cmd,
+                    &surfs.native_copy,
+                    d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    STATE_PICTURE_IDLE,
+                );
+                barriers.flush(cmd);
             }
-
-            cmd.ResourceBarrier(&[host::transition(
-                &surfs.native_copy,
-                d3d12::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                STATE_PICTURE_IDLE,
-            )]);
         }
     });
 
@@ -2790,11 +3167,15 @@ pub(crate) fn present(
                 tracing::error!(provider = provider_kind.label(), error = %err_str, "pegasus FG evaluation failed (logged once)");
             }
             sess.consecutive_fails += 1;
-            if sess.consecutive_fails >= CONSECUTIVE_FAIL_LIMIT {
-                disable_provider(
-                    provider_kind,
-                    format!("{CONSECUTIVE_FAIL_LIMIT} consecutive failures; last: {err_str}"),
-                );
+            let hard_seh_fault =
+                provider_kind == FgProvider::Fsr && crate::fsrfg::runtime_faulted();
+            if hard_seh_fault || sess.consecutive_fails >= CONSECUTIVE_FAIL_LIMIT {
+                let msg = if hard_seh_fault {
+                    format!("hardware SEH fault: {err_str}")
+                } else {
+                    format!("{CONSECUTIVE_FAIL_LIMIT} consecutive failures; last: {err_str}")
+                };
+                disable_provider(provider_kind, msg);
             }
         }
         sess.need_reset = true;
@@ -2810,6 +3191,8 @@ pub(crate) fn present(
         gen_cnt
     };
 
+    let reflex_frame_id = crate::reflex::current_present_frame_id();
+    let pose_anchor = pegasus_core::warp_input::latest_frame_anchor();
     sess.surface_slots[slot_idx].in_pacer_queue = true;
     sess.next_surface_slot = (slot_idx + 1) % sess.surface_slots.len();
     sess.pending_frames.push_back(FramePacket {
@@ -2817,9 +3200,11 @@ pub(crate) fn present(
         slot_idx,
         eval_fence: eval_fv,
         gen_cnt: packet_gen_cnt,
+        reflex_frame_id,
         interval: sess.smoothed_interval,
         win_spec: sess.win_spec,
         swap: sess.swap.clone(),
+        pose_anchor,
     });
     if sess.pending_frames.len() == 1 {
         NEXT_EVAL_READY_TARGET.store(eval_fv, Ordering::Release);
@@ -2830,38 +3215,64 @@ pub(crate) fn present(
 }
 
 /// Flushes pending synthetic presents and drains both FG fences before a swap-chain resize.
-/// Resets `present_cmd_pool` allocators so zero swap-chain back-buffer COM references linger
-/// during `IDXGISwapChain::ResizeBuffers`.
+/// Resets `present_cmd_pool` allocators and frees old-resolution staging surfaces so zero
+/// swap-chain back-buffer COM references or stale VRAM linger during `ResizeBuffers`.
 pub(crate) fn release_before_resize() {
     crate::reflex::set_fg_active(false);
     let mut guard = lock_unpoison(&SESSION_LOCK);
-    guard = drain_pacer_under_lock(guard);
-    let Some(sess) = guard.as_mut() else { return };
-    sess.need_reset = true;
-    sess.prev_cam = None;
-    sess.drain_gpu();
-    for slot in &mut sess.present_cmd_pool {
-        // SAFETY: `drain_gpu()` waited for all work on `present_fence`.
-        let _ = unsafe { slot.alloc.Reset() };
-        slot.fence_val = 0;
+    let (next_guard, _) = drain_pacer_under_lock(guard);
+    guard = next_guard;
+    if let Some(sess) = guard.as_mut() {
+        sess.need_reset = true;
+        sess.prev_cam = None;
+        sess.rejected_key = None;
+        sess.drain_gpu();
+        // `present_fence` is signalled before `swap.Present()`; also drain `present_queue`
+        // so the final flip itself completes before resetting `present_cmd_pool` allocators.
+        if let Some(gpu) = host::host_if_made() {
+            gpu.drain_present_queue();
+        }
+        for slot in &mut sess.present_cmd_pool {
+            // SAFETY: `drain_gpu()` + `drain_present_queue()` completed all `present_queue` work.
+            let _ = unsafe { slot.alloc.Reset() };
+            slot.fence_val = 0;
+        }
+        for slot in &mut sess.surface_slots {
+            slot.surfaces = None;
+            slot.last_present_fence = 0;
+            slot.in_pacer_queue = false;
+        }
+        sess.eval_retire_queue.clear();
+        sess.present_retire_queue.clear();
     }
-    sess.eval_retire_queue.clear();
-    sess.present_retire_queue.clear();
+    drop(guard);
+    *lock_unpoison(&INPUT_CACHE) = None;
+    crate::latewarp::release_before_resize();
 }
 
 /// Completely tears down any active [`PacerSession`] before destroying and recreating the
 /// host swap chain on the same `HWND` (e.g. live Frame Generation ON <-> OFF toggle or
 /// oversize tearing transition). Ensures `PacerSession.swap` (`IDXGISwapChain3`), all
 /// `present_cmd_pool` allocators, and any FG SDK feature references are 100% released
-/// before `IDXGIFactory2::CreateSwapChainForHwnd` runs.
+/// and `present_queue` is drained both before and after dropping `PacerSession` before
+/// `IDXGIFactory2::CreateSwapChainForHwnd` runs.
 pub(crate) fn release_for_swap_chain_recreate() {
     crate::reflex::set_fg_active(false);
     let mut guard = lock_unpoison(&SESSION_LOCK);
-    guard = drain_pacer_under_lock(guard);
+    let (next_guard, _pacer_idle) = drain_pacer_under_lock(guard);
+    guard = next_guard;
     if let Some(mut sess) = guard.take() {
+        // Drain both FG fences AND `Host::present_queue` (covering any trailing `swap.Present()`
+        // submitted after `present_fence`) BEFORE resetting command allocators or dropping `swap`.
         sess.drain_gpu();
+        if let Some(gpu) = host::host_if_made() {
+            gpu.drain_present_queue();
+        }
+        // Release SDK feature handles, staging surfaces, and command allocators BEFORE `sess.swap` drops.
+        sess.active_feat = None;
+        sess.surface_slots.clear();
         for slot in &mut sess.present_cmd_pool {
-            // SAFETY: `drain_gpu()` completed all work on `present_fence`.
+            // SAFETY: `drain_gpu()` and `drain_present_queue()` completed all work on `present_queue`.
             let _ = unsafe { slot.alloc.Reset() };
             slot.fence_val = 0;
         }
@@ -2870,10 +3281,22 @@ pub(crate) fn release_for_swap_chain_recreate() {
             let _ = unsafe { slot.alloc.Reset() };
             slot.fence_val = 0;
         }
+        sess.present_cmd_pool.clear();
+        sess.eval_cmd_pool.clear();
         sess.eval_retire_queue.clear();
         sess.present_retire_queue.clear();
         drop(sess);
+        // Drain `present_queue` again AFTER `sess.swap` drops so any deferred D3D12/DXGI
+        // queue-side cleanup completes immediately.
+        if let Some(gpu) = host::host_if_made() {
+            gpu.drain_present_queue();
+        }
     }
+    drop(guard);
+    LIVE_COUNT.store(0, Ordering::Relaxed);
+    LIVE_GEN.store(0, Ordering::Relaxed);
+    clear_cached_inputs();
+    crate::latewarp::release_before_resize();
 }
 
 fn clamp_frame_step(raw: Duration) -> Duration {
@@ -2891,30 +3314,40 @@ fn smooth_frame_interval(prev: Duration, raw: Duration) -> Duration {
     Duration::from_nanos(blended_ns.min(u128::from(u64::MAX)) as u64)
 }
 
-/// Builds the exact post-GPU-completion presentation schedule for one evaluated frame packet.
-///
-/// Once `eval_fence` completes at `ready_at`, every output (`Synth(0..gen_cnt)` and `Native`)
-/// is already materialized in VRAM. Presenting `Synth(0)` immediately at `ready_at` and spacing
-/// each subsequent slot by `interval / (gen_cnt + 1)` aligns displayed frame intervals uniformly
-/// (`Synth(0) @ 0`, `Native @ T/2`, next `Synth(0) @ T` for 2x; `0, T/3, 2T/3` for 3x;
-/// `0, T/4, 2T/4, 3T/4` for 4x; `0..5T/6` for 6x) with a full slot of headroom before `N+1`.
-fn schedule_post_gpu_presents(
+/// Builds the exact post-GPU-completion presentation schedule for one evaluated frame packet
+/// under the selected [`FgPacingMode`] (`Spaced` = evenly spaced across `interval`, `Burst` =
+/// immediate back-to-back flips as soon as `eval_fence` completes).
+fn schedule_post_gpu_presents_with_mode(
     ready_at: Instant,
     interval: Duration,
     gen_cnt: u32,
+    mode: FgPacingMode,
 ) -> Vec<(Instant, FrameSlot)> {
     let clamped = clamp_frame_step(interval);
     if gen_cnt == 0 {
         return vec![(ready_at, FrameSlot::Native)];
     }
     let count = gen_cnt.min(MAX_GENERATED_FRAMES);
-    let step = clamped / (count + 1);
+    let step = match mode {
+        FgPacingMode::Spaced => clamped / (count + 1),
+        FgPacingMode::Burst => Duration::ZERO,
+    };
     let mut out = Vec::with_capacity(count as usize + 1);
     for k in 0..count {
         out.push((ready_at + step * k, FrameSlot::Synth(k as usize)));
     }
     out.push((ready_at + step * count, FrameSlot::Native));
     out
+}
+
+/// Builds the default (`Spaced`) post-GPU-completion presentation schedule for one frame packet.
+#[cfg(test)]
+fn schedule_post_gpu_presents(
+    ready_at: Instant,
+    interval: Duration,
+    gen_cnt: u32,
+) -> Vec<(Instant, FrameSlot)> {
+    schedule_post_gpu_presents_with_mode(ready_at, interval, gen_cnt, FgPacingMode::Spaced)
 }
 
 struct OwnedEvent(HANDLE);
@@ -2947,8 +3380,10 @@ fn pacer_thread_main() {
     // so paced FG flips hit their target timestamps cleanly on saturated CPUs.
     // SAFETY: current thread handle is always valid for `SetThreadPriority`.
     let prio_ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) }.is_ok();
+    let pacing_mode = fg_pacing_mode();
     tracing::info!(
         elevated = prio_ok,
+        pacing = pacing_mode.label(),
         "pegasus FG: async present-queue pacer thread active (THREAD_PRIORITY_HIGHEST)"
     );
     let Some(gpu_host) = host::host() else { return };
@@ -3002,7 +3437,12 @@ fn pacer_thread_main() {
                 gpu_interval = pkt.interval;
             }
 
-            let schedule = schedule_post_gpu_presents(ready_at, gpu_interval, pkt.gen_cnt);
+            let schedule = schedule_post_gpu_presents_with_mode(
+                ready_at,
+                gpu_interval,
+                pkt.gen_cnt,
+                pacing_mode,
+            );
             let total_slots = schedule.len();
             for (idx, (due_at, slot)) in schedule.into_iter().enumerate() {
                 if DRAINING_FLAG.load(Ordering::Acquire) {
@@ -3051,6 +3491,7 @@ fn pacer_thread_main() {
                     }
                 }
 
+                crate::reflex::out_of_band_render_submit_begin(pkt.reflex_frame_id);
                 let pfv = {
                     let _zone = pegasus_tracy::zone!("pegasus FG blit present_queue");
                     let mut guard = lock_unpoison(&SESSION_LOCK);
@@ -3062,11 +3503,14 @@ fn pacer_thread_main() {
                         Some(fv)
                     })
                 };
+                crate::reflex::out_of_band_render_submit_end(pkt.reflex_frame_id);
                 if let Some(fv) = pfv {
                     last_pfv = fv;
                     // Call `swap.Present()` OUTSIDE `SESSION_LOCK` so DWM/DXGI scanout latency
                     // can NEVER block `rage-render-main` from submitting Frame `N+1`!
+                    crate::reflex::out_of_band_present_begin(pkt.reflex_frame_id);
                     present_swap_chain(&pkt.swap);
+                    crate::reflex::out_of_band_present_end(pkt.reflex_frame_id);
                 }
             }
         }
@@ -3500,9 +3944,292 @@ mod movie_gate_tests {
 #[cfg(test)]
 mod frame_pacer_tests {
     use super::{
-        Duration, EvalFencePacer, FrameSlot, Instant, clamp_frame_step, fg_surface_slot_count,
-        schedule_post_gpu_presents, smooth_frame_interval,
+        Duration, EvalFencePacer, FgPacingMode, FrameSlot, Instant, PrePresentWarpFn,
+        clamp_frame_step, fg_surface_slot_count, pre_present_warp_hook, schedule_post_gpu_presents,
+        schedule_post_gpu_presents_with_mode, set_pre_present_warp_hook, smooth_frame_interval,
     };
+
+    #[test]
+    fn fg_pacing_mode_env_parsing_defaults_to_spaced_and_supports_burst() {
+        for spaced in [
+            None,
+            Some(""),
+            Some("spaced"),
+            Some("EVEN"),
+            Some(" smooth "),
+        ] {
+            assert_eq!(
+                FgPacingMode::parse_env(spaced),
+                (FgPacingMode::Spaced, true)
+            );
+        }
+        for burst in [Some("burst"), Some(" IMMEDIATE "), Some("unpaced")] {
+            assert_eq!(FgPacingMode::parse_env(burst), (FgPacingMode::Burst, true));
+        }
+        assert_eq!(
+            FgPacingMode::parse_env(Some("invalid")),
+            (FgPacingMode::Spaced, false)
+        );
+    }
+
+    #[test]
+    fn burst_and_spaced_pacing_cover_2x_through_6x_multipliers() {
+        let t0 = Instant::now();
+        let period = Duration::from_millis(24);
+        for gen_cnt in 1..=5u32 {
+            let burst =
+                schedule_post_gpu_presents_with_mode(t0, period, gen_cnt, FgPacingMode::Burst);
+            assert_eq!(burst.len(), gen_cnt as usize + 1);
+            assert!(burst.iter().all(|(due, _)| *due == t0));
+            assert_eq!(burst.last().unwrap().1, FrameSlot::Native);
+
+            let spaced =
+                schedule_post_gpu_presents_with_mode(t0, period, gen_cnt, FgPacingMode::Spaced);
+            assert_eq!(spaced.len(), gen_cnt as usize + 1);
+            let step = period / (gen_cnt + 1);
+            for (k, (due, slot)) in spaced.iter().enumerate() {
+                assert_eq!(*due, t0 + step * k as u32);
+                if k < gen_cnt as usize {
+                    assert_eq!(*slot, FrameSlot::Synth(k));
+                } else {
+                    assert_eq!(*slot, FrameSlot::Native);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pre_present_warp_hook_registers_and_clears_atomically() {
+        #[allow(clippy::too_many_arguments)]
+        fn dummy_warp(
+            _cmd: &super::d3d12::ID3D12GraphicsCommandList,
+            _tex: &super::d3d12::ID3D12Resource,
+            _w: u32,
+            _h: u32,
+            _fmt: super::dxgi::DXGI_FORMAT,
+            _gen: bool,
+            _idx: u32,
+            _total: u32,
+        ) -> bool {
+            true
+        }
+        let saved = pre_present_warp_hook();
+        set_pre_present_warp_hook(None);
+        assert!(pre_present_warp_hook().is_none());
+        let expected: PrePresentWarpFn = dummy_warp;
+        set_pre_present_warp_hook(Some(expected));
+        assert_eq!(
+            pre_present_warp_hook().map(|f| f as usize),
+            Some(expected as usize)
+        );
+        set_pre_present_warp_hook(saved);
+    }
+
+    #[test]
+    fn latewarp_ring_covers_max_multi_fg_in_flight_slots() {
+        const {
+            assert!(crate::latewarp::WARP_RING_LEN >= (super::MAX_GENERATED_FRAMES as usize) + 3);
+        }
+    }
+
+    #[test]
+    fn batched_barrier_plan_skips_noops_and_preserves_exact_blit_and_eval_state_invariants() {
+        // Pure state-machine verification mirroring `blit_slot_on_present_queue` and `present`
+        // eval batching: zero no-op `before == after` barriers, exact start/end resting states,
+        // and bounded legacy `ResourceBarrier` call counts.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum St {
+            Present,
+            Common,
+            CopySrc,
+            CopyDst,
+            Rtv,
+            Psr,
+            NonPsSrv,
+            Uav,
+        }
+        struct MockBatch {
+            pending: Vec<(&'static str, St, St)>,
+            calls: usize,
+            total_transitions: usize,
+        }
+        impl MockBatch {
+            fn new() -> Self {
+                Self {
+                    pending: Vec::new(),
+                    calls: 0,
+                    total_transitions: 0,
+                }
+            }
+            fn push(&mut self, name: &'static str, before: St, after: St) {
+                if before == after {
+                    return;
+                }
+                self.pending.push((name, before, after));
+            }
+            fn flush(&mut self) {
+                if !self.pending.is_empty() {
+                    self.calls += 1;
+                    self.total_transitions += self.pending.len();
+                    for &(_, b, a) in &self.pending {
+                        assert_ne!(b, a, "no-op transition leaked into batch");
+                    }
+                    self.pending.clear();
+                }
+            }
+        }
+
+        // Verify all 6 blit combinations: direct_copy x overlays x menu_visible.
+        for direct_copy in [true, false] {
+            for overlays in [0usize, 1, 2] {
+                for menu in [false, true] {
+                    let mut b = MockBatch::new();
+                    let mut back = St::Present;
+                    let mut src = St::Common;
+                    let mut ovs = vec![St::Common; overlays];
+
+                    if direct_copy {
+                        b.push("src", src, St::CopySrc);
+                        src = St::CopySrc;
+                        b.push("back", back, St::CopyDst);
+                        back = St::CopyDst;
+                        b.flush();
+
+                        if overlays > 0 {
+                            b.push("src", src, St::Common);
+                            src = St::Common;
+                            b.push("back", back, St::Rtv);
+                            back = St::Rtv;
+                            for ov in &mut ovs {
+                                b.push("ov", *ov, St::Psr);
+                                *ov = St::Psr;
+                            }
+                            b.flush();
+                            for ov in &mut ovs {
+                                b.push("ov", *ov, St::Common);
+                                *ov = St::Common;
+                            }
+                        } else {
+                            b.push("src", src, St::Common);
+                            src = St::Common;
+                        }
+                    } else {
+                        b.push("back", back, St::Rtv);
+                        back = St::Rtv;
+                        b.push("src", src, St::Psr);
+                        src = St::Psr;
+                        for ov in &mut ovs {
+                            b.push("ov", *ov, St::Psr);
+                            *ov = St::Psr;
+                        }
+                        b.flush();
+                        b.push("src", src, St::Common);
+                        src = St::Common;
+                        for ov in &mut ovs {
+                            b.push("ov", *ov, St::Common);
+                            *ov = St::Common;
+                        }
+                    }
+
+                    if menu && back != St::CopyDst {
+                        b.push("back", back, St::CopyDst);
+                        back = St::CopyDst;
+                        b.flush();
+                    }
+                    b.push("back", back, St::Present);
+                    back = St::Present;
+                    b.flush();
+
+                    assert_eq!(back, St::Present);
+                    assert_eq!(src, St::Common);
+                    assert!(ovs.iter().all(|&s| s == St::Common));
+                    let expected_calls = match (direct_copy, overlays > 0, menu) {
+                        (true, true, false) => 3,
+                        (true, true, true) => 4,
+                        (true, false, _) => 2,
+                        (false, _, false) => 2,
+                        (false, _, true) => 3,
+                    };
+                    assert_eq!(
+                        b.calls, expected_calls,
+                        "direct={direct_copy} ov={overlays} menu={menu}"
+                    );
+                }
+            }
+        }
+
+        // Verify eval command list batching: active_feat x overlays x hudless x synth_n (1..=5).
+        for active in [false, true] {
+            for overlays in [0usize, 1, 2] {
+                for hudless in [false, true] {
+                    for synth_n in 1..=5usize {
+                        let mut b = MockBatch::new();
+                        let mut native = St::Common;
+                        let mut ovs = vec![St::Common; overlays];
+                        let mut synths = vec![St::Common; synth_n];
+                        let mut hl = hudless.then_some(St::CopyDst);
+
+                        // Batch 1 (Pre-Copy)
+                        b.push("native", native, St::CopyDst);
+                        native = St::CopyDst;
+                        for ov in &mut ovs {
+                            b.push("ov", *ov, St::CopyDst);
+                            *ov = St::CopyDst;
+                        }
+                        b.flush();
+
+                        if active {
+                            // Batch 2 (Pre-Eval)
+                            for ov in &mut ovs {
+                                b.push("ov", *ov, St::Common);
+                                *ov = St::Common;
+                            }
+                            b.push("native", native, St::NonPsSrv);
+                            native = St::NonPsSrv;
+                            for s in &mut synths {
+                                b.push("synth", *s, St::Uav);
+                                *s = St::Uav;
+                            }
+                            if let Some(h) = &mut hl {
+                                b.push("hl", *h, St::NonPsSrv);
+                                *h = St::NonPsSrv;
+                            }
+                            b.flush();
+
+                            // Batch 3 (Post-Eval)
+                            for s in &mut synths {
+                                b.push("synth", *s, St::Common);
+                                *s = St::Common;
+                            }
+                            if let Some(h) = &mut hl {
+                                b.push("hl", *h, St::CopyDst);
+                                *h = St::CopyDst;
+                            }
+                            b.push("native", native, St::Common);
+                            native = St::Common;
+                            b.flush();
+                        } else {
+                            // Batch 2 (Post-Copy Idle)
+                            for ov in &mut ovs {
+                                b.push("ov", *ov, St::Common);
+                                *ov = St::Common;
+                            }
+                            b.push("native", native, St::Common);
+                            native = St::Common;
+                            b.flush();
+                        }
+
+                        assert_eq!(native, St::Common);
+                        assert!(ovs.iter().all(|&s| s == St::Common));
+                        assert!(synths.iter().all(|&s| s == St::Common));
+                        assert_eq!(hl, hudless.then_some(St::CopyDst));
+                        assert_eq!(b.calls, if active { 3 } else { 2 });
+                        assert!(b.total_transitions > 0);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn frame_step_clamping_handles_extremes() {

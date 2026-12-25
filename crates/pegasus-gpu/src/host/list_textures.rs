@@ -515,19 +515,24 @@ impl HostList {
     /// Ahead of a title barrier taking subresources `sub` of depth texture
     /// `depth` out of unordered access: the texture gets what shaders wrote
     /// to its twin. A depth plane's twin is then drawn into the plane by a
-    /// pass ([`record_plane_pass`]) outside the title's occlusion queries,
-    /// the whole texture taken to depth write and back around it; that
-    /// pass leaves its own state on the list, which the next draw or
-    /// dispatch replaces ([`HostList::plane_pass_state_left`]). Compute-type
-    /// lists cannot draw: the pass is skipped there, counted and warned
-    /// about once.
+    /// pass ([`record_plane_pass`]) outside the title's occlusion queries
+    /// whenever a shader actually requested a depth-plane UAV
+    /// (`twin.plane_uav_used`), the whole texture taken to depth write and
+    /// back around it; that pass leaves its own state on the list, which the
+    /// next draw or dispatch replaces ([`HostList::take_plane_pass_state_left`]).
+    /// Compute-type lists cannot draw: the pass is skipped there, counted and
+    /// warned about once.
     pub(crate) fn twin_out(&self, depth: &Arc<HostTexture>, twin: &Arc<Twin>, sub: [u32; 6]) {
         if !self.copy_with_twin(depth, twin, sub, false) {
             return;
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::tallies::add(crate::barriers::tallies::TWINS_OUT, 1);
-        let Some(plane) = twin.plane.as_ref() else {
+        let Some(plane) = twin
+            .plane
+            .as_ref()
+            .filter(|_| twin.plane_uav_used.load(Ordering::Acquire))
+        else {
             return;
         };
         if self.is_compute_type() {
@@ -546,16 +551,54 @@ impl HostList {
             self.move_own(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(self.d3d_list(), &[to_common]);
         });
-        self.plane_pass_left.store(true, Ordering::Relaxed);
+        self.plane_pass_left.store(true, Ordering::Release);
     }
 
-    /// Before a draw or dispatch sets anything: whether the list holds the
-    /// state the depth plane pass left ([`HostList::twin_out`]), which the
-    /// caller then replaces with the title's. Answers yes once per pass.
-    pub(crate) fn plane_pass_state_left(&self) -> bool {
-        if !self.plane_pass_left.load(Ordering::Relaxed) {
+    /// Non-destructive peek: whether the list still holds the internal GPU
+    /// state left by [`HostList::twin_out`] (`record_plane_pass`). Fast-path
+    /// guards (`capture_mega_draw`, `FastIndirectBindStamp`, `PendingIndirect`,
+    /// `last_indirect`) MUST call this peek so they never consume the flag
+    /// before [`crate::draw::State::bind`] runs `forget_host_state`.
+    #[inline]
+    pub(crate) fn has_plane_pass_state_left(&self) -> bool {
+        self.plane_pass_left.load(Ordering::Acquire)
+    }
+
+    /// Destructive consume — ONLY called by [`crate::draw::State::bind`]
+    /// immediately before `forget_host_state(list)` restores title heaps,
+    /// root signatures, targets, viewports, scissors, and topology.
+    #[inline]
+    pub(crate) fn take_plane_pass_state_left(&self) -> bool {
+        if !self.plane_pass_left.load(Ordering::Acquire) {
             return false;
         }
-        self.plane_pass_left.swap(false, Ordering::Relaxed)
+        self.plane_pass_left.swap(false, Ordering::AcqRel)
+    }
+}
+
+#[cfg(test)]
+mod plane_pass_flag_tests {
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn has_plane_pass_state_left_is_non_destructive_and_take_consumes_once() {
+        let (list, _journal) = super::super::pix_test_support::mock_host_list();
+        assert!(!list.has_plane_pass_state_left());
+        assert!(!list.take_plane_pass_state_left());
+
+        // Simulate `HostList::twin_out` leaving `PlaneDrawer` state on the list.
+        list.plane_pass_left.store(true, Ordering::Release);
+
+        // Multiple fast-path guards (`capture_mega_draw`, `FastIndirectBindStamp`,
+        // `PendingIndirect`, `last_indirect`) peeking must NOT clear the flag.
+        assert!(list.has_plane_pass_state_left());
+        assert!(list.has_plane_pass_state_left());
+        assert!(list.has_plane_pass_state_left());
+
+        // Sole consumer (`State::bind`) takes the flag exactly once before
+        // `forget_host_state(list)` restores title heaps and roots.
+        assert!(list.take_plane_pass_state_left());
+        assert!(!list.has_plane_pass_state_left());
+        assert!(!list.take_plane_pass_state_left());
     }
 }

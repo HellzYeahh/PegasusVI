@@ -3,9 +3,9 @@
 //! 2. Exports `D3D12SDKVersion` and `D3D12SDKPath` data symbols for the D3D12 Agility SDK.
 //! 3. Compiles HLSL replacement shaders from `shaders/replace/` into `target/shader-replace/`
 //!    in parallel using Windows Kits `dxc.exe` (or `$DXC`), producing both standard `1M` view
-//!    heap artifacts and `heap-2097152` (`2M`) variants plus `full-rt` and
-//!    `no-local-exposure` specialized builds while tracking `*.hlsli` / `*.h` include
-//!    timestamps and pruning stale artifacts whose sources were removed.
+//!    heap artifacts and `heap-2097152` (`2M`) variants plus `full-rt` specialized builds while
+//!    tracking `*.hlsli` / `*.h` include timestamps and pruning stale artifacts whose sources
+//!    were removed.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,14 +19,7 @@ const HEAP_2M_MACRO: &str = "PEGASUS_VIEW_HEAP_SIZE=2097152u";
 /// Shaders built both normally and with `FULL_RT=1` for Full Ray Tracing shadow tile sorting.
 const FULL_RT_STEMS: [&str; 2] = ["67353810417f6c19.compute", "4e9b58cc637d9272.compute"];
 
-const VARIANT_SUBDIRS: [&str; 6] = [
-    "",
-    HEAP_2M_SUBDIR,
-    "full-rt",
-    "full-rt/heap-2097152",
-    "no-local-exposure",
-    "no-local-exposure/heap-2097152",
-];
+const VARIANT_SUBDIRS: [&str; 4] = ["", HEAP_2M_SUBDIR, "full-rt", "full-rt/heap-2097152"];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -189,8 +182,8 @@ fn render_rc_script(icon_path: Option<&Path>) -> String {
     }
     script.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 3,2,0,0
-PRODUCTVERSION 3,2,0,0
+FILEVERSION 3,4,1,0
+PRODUCTVERSION 3,4,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -202,12 +195,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI v3.2.0"
-            VALUE "FileVersion", "3.2.0.0"
+            VALUE "FileDescription", "PegasusVI v3.4.1"
+            VALUE "FileVersion", "3.4.1.0"
             VALUE "InternalName", "PegasusVI"
             VALUE "OriginalFilename", "pegasus.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "3.2.0.0"
+            VALUE "ProductVersion", "3.4.1.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -293,9 +286,11 @@ fn scan_latest_header_mtime(root: &Path) -> Option<time::SystemTime> {
             } else if matches!(
                 p.extension().and_then(|ext| ext.to_str()),
                 Some("hlsli" | "h")
-            ) && let Some(ts) = file_mtime(&p)
-            {
-                latest = Some(latest.map_or(ts, |prev| prev.max(ts)));
+            ) {
+                println!("cargo:rerun-if-changed={}", p.display());
+                if let Some(ts) = file_mtime(&p) {
+                    latest = Some(latest.map_or(ts, |prev| prev.max(ts)));
+                }
             }
         }
     }
@@ -413,14 +408,6 @@ impl VariantBuildCtx<'_> {
         let mut base_builds: Vec<(PathBuf, &'static str, bool, Option<&'static str>)> =
             vec![(output_root.to_path_buf(), "-O3", false, None)];
 
-        if stem == "7c649c422f6208e4.pixel" {
-            base_builds.push((
-                output_root.join("no-local-exposure"),
-                "-O3",
-                false,
-                Some("PEGASUS_DISABLE_LOCAL_EXPOSURE=1"),
-            ));
-        }
         if FULL_RT_STEMS.contains(&stem) {
             base_builds.push((output_root.join("full-rt"), "-O3", false, Some("FULL_RT=1")));
         }
@@ -468,6 +455,8 @@ fn prune_stale_outputs(output_root: &Path, expected_outputs: &HashSet<PathBuf>) 
         "counts",
         "var-lds/heap-2097152",
         "var-lds",
+        "no-local-exposure/heap-2097152",
+        "no-local-exposure",
     ];
     for rel in VARIANT_SUBDIRS.iter().chain(legacy_dirs.iter()) {
         let dir = if rel.is_empty() {
@@ -498,12 +487,16 @@ fn prune_stale_outputs(output_root: &Path, expected_outputs: &HashSet<PathBuf>) 
 }
 
 fn build_shader_replacements() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let manifest_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR").expect("cargo provides CARGO_MANIFEST_DIR"),
+    );
+    let workspace_root = manifest_dir.join("..").join("..");
     let shaders_root = workspace_root.join("shaders");
     let replace_src_dir = shaders_root.join("replace");
     let output_root = workspace_root.join("target").join("shader-replace");
 
     println!("cargo:rerun-if-changed={}", shaders_root.display());
+    println!("cargo:rerun-if-changed={}", replace_src_dir.display());
     println!("cargo:rerun-if-changed={}", output_root.display());
     println!("cargo:rerun-if-env-changed=DXC");
 
@@ -512,6 +505,9 @@ fn build_shader_replacements() {
     };
     let mut source_files: Vec<PathBuf> = dir_iter.flatten().map(|ent| ent.path()).collect();
     source_files.sort();
+    for src_path in &source_files {
+        println!("cargo:rerun-if-changed={}", src_path.display());
+    }
 
     ensure_variant_dirs(&output_root);
 

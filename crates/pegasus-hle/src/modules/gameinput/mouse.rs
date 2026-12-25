@@ -2512,6 +2512,9 @@ pub(super) fn ingest_raw_mouse_delta(dx: i64, dy: i64, wheel: i64) {
         WHEEL_TICKS.fetch_add(wheel, Ordering::Relaxed);
     }
     if (dx | dy) != 0 {
+        if !super::raw_mouse::is_active() {
+            pegasus_core::warp_input::push_raw_mouse_delta(dx, dy);
+        }
         veh::note_mouse_motion();
         if controls_mode() != ControlsMode::Pad {
             pegasus_game::prompts::hook::set_active_input(false, false);
@@ -2528,6 +2531,7 @@ pub(super) fn flush_pending_motion() {
     WHEEL_TICKS.store(0, Ordering::Relaxed);
     AIMING_ARMED_NOW.store(false, Ordering::Relaxed);
     cam_hook::clear_motion();
+    pegasus_core::warp_input::on_sim_input_sampled();
     STICK_VELOCITY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4104,6 +4108,28 @@ pub(super) fn mnk_pad(pressed: &[gi::KeyState]) -> gi::PadState {
     let wheel_open = ui.radial_wheel;
     let in_menu = ui.menu_active || map_open;
 
+    // Publish authoritative live gameplay-camera gate to WarpForge Frame Warp so
+    // menus, map, weapon wheel, F1/F5 overlays, and uncaptured cursor auto-bypass.
+    {
+        use pegasus_core::warp_input::{self, BypassReason};
+        let settings_open = settings_overlay_open() || super::mod_bridge::is_input_captured();
+        let effective_captured = captured || super::script::synth_mouse_active();
+        let (warp_cam_ok, bypass) = if settings_open || ui.menu_active {
+            (false, BypassReason::Menu)
+        } else if map_open {
+            (false, BypassReason::Map)
+        } else if wheel_open {
+            (false, BypassReason::Wheel)
+        } else if !effective_captured {
+            (false, BypassReason::Cursor)
+        } else if controls_mode() == ControlsMode::Pad {
+            (false, BypassReason::Inactive)
+        } else {
+            (true, BypassReason::None)
+        };
+        warp_input::set_gameplay_camera_active(warp_cam_ok, bypass);
+    }
+
     let wheel_cursor_ok = wheel_open
         && !in_menu
         && !settings_overlay_open()
@@ -4304,6 +4330,10 @@ pub(super) fn mnk_pad(pressed: &[gi::KeyState]) -> gi::PadState {
     let dy = DELTA_Y.swap(0, Ordering::Relaxed) as f32;
     let active_sens = camera_look_sensitivity();
     let inv_y = INVERT_PITCH_ATOMIC.load(Ordering::Relaxed);
+    if !direct_cam || !cam_hook::camera_live() {
+        let rad = 0.0015 * active_sens;
+        pegasus_core::warp_input::on_sim_input_sampled_with_scale(rad, rad, inv_y);
+    }
 
     let (dragged_l, dragged_r) = PUZZLE_DRAG.lock().unwrap_or_else(|e| e.into_inner()).tick(
         drag_l,

@@ -4,8 +4,8 @@
 //! and every displaced prologue or byte rewrite is checked byte-for-byte before patching.
 
 use super::gameplay::{
-    AudioMixUnlockSpec, RainHeightSpec, SettingsMgrSpec, SharpenMirrorSpec, SpeechDiagSpec,
-    TimecycleHookSpec,
+    AudioMixUnlockSpec, CsmQualitySpec, GiUltraFixSpec, HairTileShadowsSpec, RainHeightSpec,
+    SettingsMgrSpec, SharpenMirrorSpec, SpeechDiagSpec, TimecycleHookSpec, TreeLodClampSpec,
 };
 use super::memory::{
     BufferPiecesCalls, BufferPiecesGlobals, BufferPiecesSpec, MemoryCapacitiesSpec,
@@ -743,5 +743,155 @@ pub(super) const RETAIL_SCARLETT_HOOKS: BuildHookCatalog = BuildHookCatalog {
         // `vmovaps xmmword ptr [rip + 0x04C608B4], xmm0` -> `0x146B4DF60`
         refl_rough_store_verify_rva: 0x01EE_D6A4,
         refl_rough_store_verify_bytes: &[0xC5, 0xF8, 0x29, 0x05, 0xB4, 0x08, 0xC6, 0x04],
+    }),
+    hair_tile_shadows: Some(HairTileShadowsSpec {
+        // Verified retail 40-byte gate at `0x1403B10A5..0x1403B10CD`:
+        // `cmp [0x148D7AAE0], 0; je +0x1a; mov cl, [0x148D59C29]; or cl, [0x148D59C28];
+        //  mov eax, [rbp-0x10]; movzx ecx, cl; and ecx, 1; shl ecx, 0x1c; jmp +5;
+        //  mov eax, [rbp-0x10]; xor ecx, ecx`
+        rva: 0x003B_10A5,
+        orig_bytes: [
+            0x80, 0x3D, 0x34, 0x9A, 0x9C, 0x08, 0x00, 0x74, 0x1A, 0x8A, 0x0D, 0x75, 0x8B, 0x9A,
+            0x08, 0x0A, 0x0D, 0x6E, 0x8B, 0x9A, 0x08, 0x8B, 0x45, 0xF0, 0x0F, 0xB6, 0xC9, 0x83,
+            0xE1, 0x01, 0xC1, 0xE1, 0x1C, 0xEB, 0x05, 0x8B, 0x45, 0xF0, 0x31, 0xC9,
+        ],
+    }),
+    tree_lod_clamp: Some(TreeLodClampSpec {
+        // `0x140DC5580`: `push rsi; sub rsp, 0x70; vmovaps [rsp+0x60], xmm9` (11B, non-RIP)
+        frame_update: fn_detour(
+            0x00DC_5580,
+            &[
+                0x56, 0x48, 0x83, 0xEC, 0x70, 0xC5, 0x78, 0x29, 0x4C, 0x24, 0x60,
+            ],
+        ),
+        // `0x140DC576F`: `vmulss xmm0, xmm0, dword ptr [rip + 0x5AF79C1]` -> `0x1468BD138`
+        scale_mul_verify_rva: 0x00DC_576F,
+        scale_mul_verify_bytes: &[0xC5, 0xFA, 0x59, 0x05, 0xC1, 0x79, 0xAF, 0x05],
+        // `0x140DC577D`: `vmovss dword ptr [rip + 0x68B0FB3], xmm0` -> `0x147676738`
+        mult_store_verify_rva: 0x00DC_577D,
+        mult_store_verify_bytes: &[0xC5, 0xFA, 0x11, 0x05, 0xB3, 0x0F, 0x8B, 0x06],
+        // `0x144E67210`: `sub rsp, 0x38; vmovaps [rsp+0x20], xmm6` (10B, non-RIP)
+        switch_dist_fn: fn_detour(
+            0x04E6_7210,
+            &[0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20],
+        ),
+        // `0x144E671E0`: `test rcx,rcx; je +0x13; cmp word [rcx+0x2e], -1; je +0x0c;
+        //  cmp byte [rcx+0x24], 0; je +6; vmovss xmm0, [rcx+0x30]; ret`
+        far_dist_verify_rva: 0x04E6_71E0,
+        far_dist_verify_bytes: &[
+            0x48, 0x85, 0xC9, 0x74, 0x13, 0x66, 0x83, 0x79, 0x2E, 0xFF, 0x74, 0x0C, 0x80, 0x79,
+            0x24, 0x00, 0x74, 0x06, 0xC5, 0xFA, 0x10, 0x41, 0x30, 0xC3,
+        ],
+        tree_lod_scale_rva: 0x068B_D138,
+        scaled_dist_mult_rva: 0x0767_6738,
+        soa_count_rva: 0x0767_66F4,
+        soa_far_ptr_rva: 0x0767_66B8,
+        soa_near_ptr_rva: 0x0767_66C8,
+        arch_has_imposter_at: 0x24,
+        arch_imposter_slot_at: 0x2E,
+        arch_imposter_far_at: 0x30,
+        arch_base_switch_at: 0x58,
+    }),
+    csm_quality: Some(CsmQualitySpec {
+        // `CSM_GetRes` (`0x141CE8BB0`): `push rsi; push rdi; push rbx; sub rsp, 0x20` (7B, non-RIP)
+        get_res_fn: fn_detour(0x01CE_8BB0, PRO_RSI_RDI_RBX_SUB20),
+        // `0x141CE8BD8`: `shr esi, 1; test r8d, r8d; je +0xe; cmp esi, 0x401; mov eax, ...`
+        halving_verify_rva: 0x01CE_8BD8,
+        halving_verify_bytes: &[
+            0xD1, 0xEE, 0x45, 0x85, 0xC0, 0x74, 0x0E, 0x81, 0xFE, 0x01, 0x04, 0x00, 0x00, 0xB8,
+        ],
+        // `.rdata` LUT `[1536, 1280, 2048, 4096]` at `0x1463DEFF8`
+        res_lut_rva: 0x063D_EFF8,
+        res_lut_expected_bytes: &[
+            0x00, 0x06, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x10,
+            0x00, 0x00,
+        ],
+        // `0x145AD0AAE`: `call 0x141CE8BB0` inside `CSM_ApplySettings`
+        texel_scale_call_rva: 0x05AD_0AAE,
+        texel_scale_call_bytes: &[0xE8, 0xFD, 0x80, 0x21, 0xFC],
+        // `ApplyPssmSplitLambda` (`0x140CC1690`): `push r14; push rsi; push rdi; push rbx; sub rsp, 0x1c8` (12B)
+        pssm_split_fn: fn_detour(
+            0x00CC_1690,
+            &[
+                0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC8, 0x01, 0x00, 0x00,
+            ],
+        ),
+        // `0x14146E065`: `call 0x140CC1690` inside per-frame CSM cascade update
+        pssm_call_verify_rva: 0x0146_E065,
+        pssm_call_verify_bytes: &[0xE8, 0x26, 0x36, 0x85, 0xFF],
+    }),
+    gi_ultra_fix: Some(GiUltraFixSpec {
+        q3_config_rva: 0x06B4_DA60,
+        q2_config_rva: 0x06B4_D960,
+        sr_upscale_rva: 0x06B4_DF58,
+        sr_temporal_enable_rva: 0x06B4_DF28,
+        sr_spatial_alpha_rva: 0x06B4_E020,
+        // `SR_CREATE` (`0x141EEA9E0`): 12B non-RIP push prologue
+        sr_create: fn_detour(
+            0x01EE_A9E0,
+            &[
+                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+            ],
+        ),
+        // `SR_DESTROY` (`0x14358D170`): 12B non-RIP push prologue
+        sr_destroy: fn_detour(
+            0x0358_D170,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            ],
+        ),
+        // `SR_UPSCALE_UPDATE` (`0x1415EB440`): 11B non-RIP prologue
+        sr_upscale_update: fn_detour(
+            0x015E_B440,
+            &[
+                0x56, 0x48, 0x83, 0xEC, 0x70, 0xC5, 0x78, 0x29, 0x44, 0x24, 0x60,
+            ],
+        ),
+        // `SR_UPSCALE_GET` (`0x144F942D0`): `mov al, [rip + 0x01BB9C82]; ret` -> `0x146B4DF58`
+        sr_upscale_get_verify_rva: 0x04F9_42D0,
+        sr_upscale_get_verify_bytes: &[0x8A, 0x05, 0x82, 0x9C, 0xBB, 0x01, 0xC3],
+        // `SR_CREATE` Q3 full-res aliasing copy (`0x141EECE80`): copies E680->E640 & E6A0->E660
+        sr_alias_copy_verify_rva: 0x01EE_CE80,
+        sr_alias_copy_verify_bytes: &[
+            0x49, 0x8B, 0x44, 0x05, 0x00, 0x49, 0x89, 0x44, 0x0D, 0x00, 0x48, 0x8D, 0x05, 0x0F,
+            0x18, 0x88, 0x06, 0x49, 0x8B, 0x44, 0x05, 0x00, 0x49, 0x89, 0x44, 0x35, 0x00,
+        ],
+        // `SR_CREATE` flag stores (`0x141EED72C`): writes `0x146B4E020` and `0x146B4DF28`
+        sr_create_flags_verify_rva: 0x01EE_D72C,
+        sr_create_flags_verify_bytes: &[
+            0x88, 0x15, 0xEE, 0x08, 0xC6, 0x04, 0x88, 0x1D, 0xF0, 0x07, 0xC6, 0x04, 0x89, 0x05,
+        ],
+        // Verified pointer slot arrays released in `SR_DESTROY` (`0x14358D170`), ordered with
+        // primary Q3-aliased resource/view pairs first (`E640`/`E680`, `E660`/`E6A0`).
+        sr_destroy_slot_arrays: &[
+            (0x0876_E640, 4),
+            (0x0876_E680, 4),
+            (0x0876_E660, 4),
+            (0x0876_E6A0, 4),
+            (0x0876_E6C0, 4),
+            (0x0876_E6E0, 4),
+            (0x0876_E7A0, 4),
+            (0x0876_E7C0, 4),
+            (0x0876_E3E0, 4),
+            (0x0876_E400, 4),
+            (0x0876_E210, 4),
+            (0x0876_E230, 4),
+            (0x0876_E250, 4),
+            (0x0876_E270, 4),
+            (0x0876_E290, 4),
+            (0x0876_E2B0, 4),
+            (0x0876_E2D0, 4),
+            (0x0876_E2F0, 4),
+            (0x0876_E310, 4),
+            (0x0876_E330, 4),
+            (0x0876_E3A0, 4),
+            (0x0876_E3C0, 4),
+            (0x0876_E420, 4),
+            (0x0876_E440, 4),
+            (0x0876_E7E0, 6),
+            (0x0876_E810, 6),
+            (0x0876_E840, 4),
+            (0x0876_E860, 4),
+        ],
     }),
 };

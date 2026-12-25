@@ -7,6 +7,7 @@
 //! falls back to the title's own path.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -156,6 +157,88 @@ unsafe impl Send for Setup {}
 unsafe impl Sync for Setup {}
 
 static SETUP: OnceLock<Option<Setup>> = OnceLock::new();
+static USER_DISABLED: AtomicBool = AtomicBool::new(false);
+
+fn parse_bool_token(raw: &str) -> Option<bool> {
+    let t = raw.trim();
+    if t == "1"
+        || t.eq_ignore_ascii_case("on")
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if t == "0"
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Pure env evaluation for opt-in ray-tracing disable (`PEGASUS_DISABLE_RT` / `PEGASUS_RAY_TRACING`).
+/// Returns `Some(true)` to disable RT, `Some(false)` to keep RT enabled, or `None` to defer to `settings.ini`.
+pub(super) fn parse_disable_rt_env(
+    disable_rt_raw: Option<&str>,
+    ray_tracing_raw: Option<&str>,
+) -> Option<bool> {
+    if let Some(val) = disable_rt_raw.and_then(parse_bool_token) {
+        return Some(val);
+    }
+    if let Some(val) = ray_tracing_raw.and_then(parse_bool_token) {
+        return Some(!val);
+    }
+    None
+}
+
+/// Records the user's `ray_tracing = off` preference from `settings.ini` / F1 Settings Menu.
+/// Takes effect before the first BVH/RT device setup (relaunch required once initialized).
+pub fn set_user_disabled(disabled: bool) {
+    USER_DISABLED.store(disabled, Ordering::Relaxed);
+}
+
+/// Returns `true` when host ray tracing has been explicitly disabled by `PEGASUS_DISABLE_RT=1`,
+/// `PEGASUS_RAY_TRACING=off`, or `settings.ini` (`ray_tracing = off`). Defaults to `false`.
+pub fn is_user_disabled() -> bool {
+    let disable_env = pegasus_core::env::var("PEGASUS_DISABLE_RT").ok();
+    let enable_env = pegasus_core::env::var("PEGASUS_RAY_TRACING").ok();
+    if let Some(override_disabled) =
+        parse_disable_rt_env(disable_env.as_deref(), enable_env.as_deref())
+    {
+        return override_disabled;
+    }
+    USER_DISABLED.load(Ordering::Relaxed)
+}
+
+/// Human-readable status summary for the F1 Settings Menu `ray_tracing` toggle.
+pub fn user_status_text() -> String {
+    let (active, tier) = status_info();
+    let user_off = is_user_disabled();
+    if active {
+        let tier_label = if tier >= 10 {
+            format!("DXR {}.{}", tier / 10, tier % 10)
+        } else {
+            "DXR".to_owned()
+        };
+        if user_off {
+            format!("Active ({tier_label}); relaunch to disable.")
+        } else {
+            format!("Active ({tier_label}).")
+        }
+    } else if user_off {
+        "Disabled by user (relaunch to re-enable).".to_owned()
+    } else if SETUP.get().is_some() {
+        if tier < D3D12_RAYTRACING_TIER_1_1.0 as u64 {
+            "Unavailable (GPU below DXR Tier 1.1).".to_owned()
+        } else {
+            "Off for this session (relaunch to enable).".to_owned()
+        }
+    } else {
+        "Armed (console default: on).".to_owned()
+    }
+}
 
 /// [`Setup`], making it on the first call; `None` without the builder hooks or below tier 1.1.
 pub(super) fn ready() -> Option<&'static Setup> {
@@ -223,6 +306,13 @@ fn set_up() -> Option<Setup> {
     if tier < NEEDED_TIER {
         tracing::warn!(
             "host ray tracing: needs tier 1.1 (inline ray queries and the tier 1.1 vertex formats)"
+        );
+        return None;
+    }
+    if is_user_disabled() {
+        tracing::info!(
+            "host ray tracing: disabled by user setting (ray_tracing=off / PEGASUS_DISABLE_RT=1); \
+             skipping DXR structure builds and ray-query dispatches"
         );
         return None;
     }

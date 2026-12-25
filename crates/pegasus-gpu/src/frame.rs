@@ -376,6 +376,7 @@ pub fn frame_index() -> u64 {
 fn emit_origin_frame(token_out: *mut u64) {
     let seq = ORIGIN_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     pegasus_tracy::frame_mark_named!("pegasus origin frame");
+    crate::hud_telemetry::note_origin_frame();
     crate::host::tick();
     crate::stall::start();
     crate::reflex::submit_begin();

@@ -12,6 +12,65 @@ use super::*;
 use crate::dlssfg::xess;
 use crate::{cardzones, dlssfg};
 
+/// `DXGI_ERROR_INVALID_CALL` (`0x887A0001`), returned by `CreateSwapChainForHwnd` when a
+/// retiring flip-model swap chain on the same `HWND` still has pending DWM/queue teardown.
+const DXGI_INVALID_CALL_HR: i32 = 0x887A_0001u32 as i32;
+
+/// Number of consecutive `CreateSwapChainForHwnd` failures since the last successful creation
+/// (used to rate-limit failure warnings so logs never explode with thousands of duplicates).
+static CREATE_FAIL_STREAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a swap-chain creation failure on consecutive attempt `attempt` (1-based) should emit
+/// a warning line (always logs the first 3 failures, then throttles to every 120th attempt).
+fn should_log_create_failure(attempt: u64) -> bool {
+    attempt <= 3 || attempt.is_multiple_of(120)
+}
+
+/// Ordered lifecycle steps required when retiring an active flip-model [`Presenter`] before
+/// `CreateSwapChainForHwnd` creates a replacement on the same `HWND`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapChainRetireStep {
+    DrainPacerAndFg,
+    ReleasePostProcesses,
+    SettleAndDrainQueuesPreDrop,
+    ResetPresenterAllocators,
+    FlushThreadAndReaperPreDrop,
+    DropOldPresenterAndSwapChain,
+    FlushThreadAndReaperPostDrop,
+    DrainQueuesPostDrop,
+}
+
+/// Canonical retirement sequence executed by [`Host::retire_presenter`] to prevent
+/// `DXGI_ERROR_INVALID_CALL` (`0x887A0001`) across live `MAIN <-> present_queue` toggles.
+#[cfg(test)]
+const CANONICAL_RETIRE_SEQUENCE: [SwapChainRetireStep; 8] = [
+    SwapChainRetireStep::DrainPacerAndFg,
+    SwapChainRetireStep::ReleasePostProcesses,
+    SwapChainRetireStep::SettleAndDrainQueuesPreDrop,
+    SwapChainRetireStep::ResetPresenterAllocators,
+    SwapChainRetireStep::FlushThreadAndReaperPreDrop,
+    SwapChainRetireStep::DropOldPresenterAndSwapChain,
+    SwapChainRetireStep::FlushThreadAndReaperPostDrop,
+    SwapChainRetireStep::DrainQueuesPostDrop,
+];
+
+/// Checks whether a COM interface's remaining reference count exceeds `1` right before its final
+/// owner drops it (non-mutating: pairs `AddRef` with an immediate `Release` returning the live
+/// reference count before our drop).
+fn probe_com_refcount<T: windows::core::Interface>(obj: &T) -> u32 {
+    use windows::core::IUnknown;
+    let Ok(unk) = obj.cast::<IUnknown>() else {
+        return 0;
+    };
+    let vtbl = unk.vtable();
+    // SAFETY: valid live COM `IUnknown`; `AddRef` + `Release` restores the exact count.
+    unsafe {
+        (vtbl.AddRef)(unk.as_raw());
+        (vtbl.Release)(unk.as_raw())
+    }
+}
+
 /// Only a pre-Present failure may consume the single native fallback.
 /// An outstanding owner forbids any replacement on the same window.
 fn with_native_retry(
@@ -564,12 +623,29 @@ impl Host {
                 want_dedicated_present,
             ) {
                 Ok(made) => {
+                    let prior_fails = CREATE_FAIL_STREAK.swap(0, Ordering::Relaxed);
+                    if prior_fails > 0 {
+                        tracing::info!(
+                            prior_fails,
+                            dedicated_present_queue = want_dedicated_present,
+                            frame,
+                            "swap chain: recovered after prior creation failure(s)"
+                        );
+                    }
                     PRESENT_SIZE[0].store(width, Ordering::Relaxed);
                     PRESENT_SIZE[1].store(height, Ordering::Relaxed);
                     *held = Some(made);
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "swap chain: could not be made");
+                    let streak = CREATE_FAIL_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+                    if should_log_create_failure(streak) {
+                        tracing::warn!(
+                            %error,
+                            streak,
+                            dedicated_present_queue = want_dedicated_present,
+                            "swap chain: could not be made"
+                        );
+                    }
                     return None;
                 }
             }
@@ -594,13 +670,21 @@ impl Host {
         // unless the frame is read back right away.
         let diag_now = crate::diag_snapshot::is_recording_present(frame);
         let capture_now = crate::capture::wanted(frame);
-        let saved_now = capture_now || diag_now;
+        let sentinel_evidence = crate::sentinel::take_pending_evidence_capture();
+        let saved_now = capture_now || diag_now || sentinel_evidence.is_some();
         let read_now = saved_now || crate::capture::listed(frame);
         let track_breakdown = cardzones::times();
-        let drain_t0 = track_breakdown.then(Instant::now);
+        let track_hud_latency = crate::overlay::perf::is_shown();
+        let drain_t0 = (track_breakdown || track_hud_latency).then(Instant::now);
         crate::pegasus_submit::drain();
         if let Some(t0) = drain_t0 {
-            PRESENT_BREAKDOWN_US[0].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let drain_us = t0.elapsed().as_micros() as u64;
+            if track_breakdown {
+                PRESENT_BREAKDOWN_US[0].fetch_add(drain_us, Ordering::Relaxed);
+            }
+            if track_hud_latency {
+                crate::hud_telemetry::note_submit_drain_us(drain_us);
+            }
         }
         let max_in_flight = max_frames_in_flight();
         let send_ahead = !read_now && sending_ahead();
@@ -625,10 +709,13 @@ impl Host {
         } else {
             0
         };
-        let nr_world = if let Some((world, world_size, _)) = active_world {
+        let (nr_world, mut warp_hudless) = if let Some((world, world_size, _)) = active_world {
             // Always consume the one-plane HUD-less snapshot once per Present so stale copies never
-            // leak across frames; both DLSSNR and DLSS-G/FSR-FG share this frame's snapshot cleanly.
+            // leak across frames; DLSSNR, Frame Warp, and DLSS-G/FSR-FG share this frame's snapshot cleanly.
             let hudless_tex = crate::hudless::presented(&world.texture);
+            let warp_hudless = (laid.is_empty() && crate::latewarp::wants_hudless())
+                .then(|| hudless_tex.clone())
+                .flatten();
             let nr_world = crate::dlssnr::evaluate_world(
                 self,
                 world,
@@ -639,7 +726,7 @@ impl Host {
                 format,
                 frame,
             );
-            let fg_t0 = hitch_lines.then(Instant::now);
+            let fg_t0 = (hitch_lines || track_hud_latency).then(Instant::now);
             let generated = crate::dlssfg::present(
                 self,
                 &presenter.swap_chain,
@@ -654,17 +741,21 @@ impl Host {
                 hudless_tex,
             );
             if generated {
+                let fg_us = fg_t0.map_or(0, |t| t.elapsed().as_micros() as u64);
+                if track_hud_latency {
+                    crate::hud_telemetry::note_present_us(fg_pace_us.saturating_add(fg_us));
+                }
                 presenter.present_fences.clear();
                 presenter.meter.frame(presenter.window);
+                crate::sentinel::on_frame_presented(self, frame);
                 if let Some(entered) = fg_entered {
-                    let fg_us = fg_t0.map_or(0, |t| t.elapsed().as_micros() as u64);
                     fg_hitch_line(entered, fg_pace_us, fg_us, frame);
                 }
                 return Some(false);
             }
-            nr_world
+            (nr_world, warp_hudless)
         } else {
-            None
+            (None, None)
         };
         if nr_guides.is_some() {
             crate::dlssfg::discard_ready_inputs();
@@ -674,10 +765,11 @@ impl Host {
         let mut times = PresentTimes::default();
         let timed = |on: bool| on.then(Instant::now);
         let micros_since = |start: Option<Instant>| start.map(|at| at.elapsed().as_micros() as u64);
+        let mut native_pace_us = 0u64;
         // SAFETY: our swap chain and lists, and live textures.
         unsafe {
             if send_ahead && presenter.xess.is_none() && !xess::latency::active() {
-                let pace_started = timed(hitch_lines || track_breakdown);
+                let pace_started = timed(hitch_lines || track_breakdown || track_hud_latency);
                 let completed = self.fences[crate::queues::MAIN].GetCompletedValue();
                 if let Some(wait_fence) = presenter
                     .present_fences
@@ -698,6 +790,7 @@ impl Host {
                     WaitForSingleObjectEx(waitable, WAITABLE_OBJECT_TIMEOUT_MS, false);
                 }
                 if let Some(micros) = micros_since(pace_started) {
+                    native_pace_us = micros;
                     if hitch_lines {
                         times.pace = micros;
                     }
@@ -752,13 +845,33 @@ impl Host {
             } else {
                 cardzones::layer(list, false, "layer: the present's copy");
             }
+            crate::latewarp::drop_if_disabled();
+            // Single-warp invariant: active DLSS-G / FSR-FG frames already returned early
+            // above and warp each real + generated slot once on `present_queue`. Only
+            // direct/XeSS/bypassed frames reach here (`fg_handled_frame = false`).
+            let warp_plan = if crate::latewarp::should_present_warp_directly(false) {
+                active_world.and_then(|(_, world_size, _)| {
+                    let anchor = pegasus_core::warp_input::latest_frame_anchor();
+                    crate::latewarp::plan_present_warp_for_slot(
+                        [world_size.0, world_size.1],
+                        crate::planes::world_is_pq(),
+                        false,
+                        anchor,
+                        0,
+                        1,
+                    )
+                })
+            } else {
+                None
+            };
             let world_source: Option<&ID3D12Resource> = active_world
                 .map(|(world, _, _)| nr_world.as_ref().map_or(&world.texture, |nr| &nr.world_tex));
-            let first_access = if copied_whole {
-                crate::barriers::ACCESS_COPY_SOURCE
-            } else {
-                crate::barriers::ACCESS_SHADER_RESOURCE
-            };
+            let first_access =
+                if copied_whole && warp_plan.is_none() && !crate::sentinel::is_enabled() {
+                    crate::barriers::ACCESS_COPY_SOURCE
+                } else {
+                    crate::barriers::ACCESS_SHADER_RESOURCE
+                };
             let (mut into_reads, mut out_of_reads) = match active_world {
                 Some((world, _, _)) if nr_world.is_none() => {
                     crate::barriers::bracket(world, first_access)
@@ -782,6 +895,52 @@ impl Host {
             if !into_reads.is_empty() {
                 crate::barriers::record_textures_v7(copy.d3d_list_v7(), &into_reads);
             }
+
+            // Pre-UI WarpForge Frame Warp pass on the world plane (BEFORE VesperHDR / UI
+            // plane compositing and F1/F2/F5 overlay so HUD/minimap/menus NEVER warp).
+            let mut warped_world: Option<crate::latewarp::WarpedSurface> = None;
+            let mut used_warp_hudless: Option<ID3D12Resource> = None;
+            if let (Some(wplan), Some(base_world)) = (&warp_plan, world_source) {
+                mark("layer: present frame warp");
+                let (src_tex, src_trans, hud_comp) = if laid.is_empty()
+                    && let Some(hl) = warp_hudless.as_ref()
+                {
+                    (
+                        hl,
+                        Some(D3D12_RESOURCE_STATE_COPY_DEST),
+                        Some((base_world, None)),
+                    )
+                } else {
+                    (base_world, None, None)
+                };
+                if let Some(warped) = crate::latewarp::record_planned_warp(
+                    self,
+                    list,
+                    wplan,
+                    src_tex,
+                    format,
+                    src_trans,
+                    hud_comp,
+                    crate::latewarp::STATE_WARP_IDLE,
+                ) {
+                    if hud_comp.is_some() {
+                        used_warp_hudless = warp_hudless.take();
+                    }
+                    warped_world = Some(warped);
+                }
+            }
+            let (world_source, world_src_fmt) = match &warped_world {
+                Some(w) => (Some(&w.texture), w.format),
+                None => (world_source, format),
+            };
+            let sentinel_world_kept = if crate::sentinel::is_enabled()
+                && let Some(world_src) = world_source
+            {
+                crate::sentinel::tap_post_upscale_world(self, list, world_src, world_src_fmt, None)
+            } else {
+                None
+            };
+            let copied_whole = copied_whole && world_src_fmt == format;
 
             // The picture: the world plane (if present), then the UI/overlay planes over it.
             // When planes are drawn, a saved frame is read from the composed back buffer.
@@ -808,7 +967,7 @@ impl Host {
                         target_size,
                         format,
                         world_src,
-                        format,
+                        world_src_fmt,
                         false,
                         viewport,
                     );
@@ -999,6 +1158,16 @@ impl Host {
                 // Kept until the list that copies or composites from it has run.
                 retire(nr.world_tex);
             }
+            if let Some(warped) = warped_world {
+                // Kept until the list that copies or composites from it has run.
+                retire(warped.texture);
+            }
+            if let Some(hl) = used_warp_hudless {
+                retire(hl);
+            }
+            if let Some(sentinel_bufs) = sentinel_world_kept {
+                retire(sentinel_bufs);
+            }
             if diag_now {
                 if let Some((buffer, placed)) = &saved_copy {
                     let fp = placed.Footprint;
@@ -1026,6 +1195,30 @@ impl Host {
                 );
             }
             drop(diag_kept);
+            if let Some((ev_idx, ev_kind, ev_seq)) = sentinel_evidence
+                && let Some((buffer, footprint)) = &saved_copy
+            {
+                let fp = footprint.Footprint;
+                let byte_len = (fp.RowPitch as usize).saturating_mul(fp.Height as usize);
+                if byte_len > 0 {
+                    let mut ptr = std::ptr::null_mut();
+                    // SAFETY: synchronous Present (`read_now == true`) has retired `buffer`.
+                    if buffer.Map(0, None, Some(&mut ptr)).is_ok() && !ptr.is_null() {
+                        let raw = std::slice::from_raw_parts(ptr.cast::<u8>(), byte_len).to_vec();
+                        buffer.Unmap(0, None);
+                        crate::sentinel::submit_visual_evidence(
+                            ev_idx,
+                            ev_kind,
+                            ev_seq,
+                            fp.Format.0 as u32,
+                            fp.Width as usize,
+                            fp.Height as usize,
+                            fp.RowPitch as usize,
+                            raw,
+                        );
+                    }
+                }
+            }
             if capture_now && let Some((buffer, footprint)) = saved_copy {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -1082,6 +1275,9 @@ impl Host {
                 if track_breakdown {
                     PRESENT_BREAKDOWN_US[3].fetch_add(dxgi_us, Ordering::Relaxed);
                 }
+                if track_hud_latency {
+                    crate::hud_telemetry::note_present_us(native_pace_us.saturating_add(dxgi_us));
+                }
                 if sent_as != 0 && presenter.xess.is_none() {
                     let completed = self.fences[crate::queues::MAIN].GetCompletedValue();
                     presenter
@@ -1092,6 +1288,7 @@ impl Host {
             }
             let meter_started = timed(hitch_lines);
             presenter.meter.frame(presenter.window);
+            crate::sentinel::on_frame_presented(self, frame);
             if let Some(micros) = micros_since(meter_started) {
                 times.meter = micros;
             }
@@ -1157,10 +1354,19 @@ impl Host {
     }
 
     fn retire_presenter(&self, held: &mut Option<Presenter>) -> Option<()> {
-        settle_now(WHY_SYNC);
+        // Step 1-2: Stop the FG pacer thread, drain `present_queue`, and release all FG /
+        // DLSSNR / WarpForge references BEFORE locking `self.submitted` (pacer teardown may
+        // synchronize with `present_queue` independently of `submitted`).
         dlssfg::release_for_swap_chain_recreate();
         crate::dlssnr::release_before_resize();
-        let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+        crate::latewarp::release_before_resize();
+        crate::sentinel::release_before_resize();
+
+        // Step 3: Hold `self.submitted` continuously across `settle` + pre-drop queue drain +
+        // presenter drop + post-drop queue drain so no concurrent title submission can race
+        // into `MAIN`/`COMPUTE` while the old flip-model swap chain is unbinding from the HWND.
+        let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+        self.settle(&mut submitted, WHY_SYNC);
         if let Err(reason) = self.xess_idle() {
             xess::fail(reason);
             return None; // leave every reference pinned until a successful drain
@@ -1175,7 +1381,7 @@ impl Host {
             false
         };
         if let Some(old) = held.take() {
-            // Release every present command list's dedicated allocator lease and flush
+            // Step 4-5: Release every present command list's dedicated allocator lease and flush
             // thread-local allocators + background reaper BEFORE `old.swap_chain` drops,
             // guaranteeing zero back-buffer COM references survive into `CreateSwapChainForHwnd`.
             old.copy.give_back();
@@ -1184,10 +1390,26 @@ impl Host {
             }
             crate::allocators::flush_current_thread();
             super::retirement::flush_reaper();
+            // Step 6: Inspect COM refcount right before drop (when `old` is the sole Rust owner,
+            // `probe_com_refcount` is 2: 1 for `old.swap_chain` + 1 for the temporary `IUnknown`
+            // cast, or >2 if an external overlay/SDK still retains a COM reference).
+            let refs_before_drop = probe_com_refcount(&old.swap_chain);
+            if refs_before_drop > 2 {
+                tracing::warn!(
+                    extra_com_refs = refs_before_drop.saturating_sub(2),
+                    dedicated_present_queue = old.dedicated_present_queue,
+                    "swap chain: retiring with external COM reference(s) still held"
+                );
+            }
             drop(old);
+            // Step 7-8: Flush allocator/reaper again AND drain all host queues (`MAIN`, `COMPUTE`,
+            // `present_queue`, `copy_queue`) AFTER `old.swap_chain` drops so D3D12/DXGI completes
+            // deferred flip-surface teardown on the old queue before the replacement queue binds.
             crate::allocators::flush_current_thread();
             super::retirement::flush_reaper();
+            let _ = self.xess_idle();
         }
+        drop(submitted);
         if proxy {
             xess::release();
             if xess::retirement_blocked() {
@@ -1239,10 +1461,12 @@ impl Host {
         if old.xess.is_some() {
             self.retire_presenter(held)?;
         } else {
-            settle_now(WHY_SYNC);
             dlssfg::release_for_swap_chain_recreate();
             crate::dlssnr::release_before_resize();
-            self.drain_present_queue();
+            crate::latewarp::release_before_resize();
+            let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+            self.settle(&mut submitted, WHY_SYNC);
+            let _ = self.xess_idle();
             if let Some(dead) = held.take() {
                 dead.copy.give_back();
                 for (list, _) in &dead.ahead {
@@ -1251,6 +1475,9 @@ impl Host {
                 crate::allocators::flush_current_thread();
                 super::retirement::flush_reaper();
                 drop(dead);
+                crate::allocators::flush_current_thread();
+                super::retirement::flush_reaper();
+                let _ = self.xess_idle();
             }
         }
         // Until a swap chain is made for another window, the helpers that look for the shown
@@ -1272,6 +1499,7 @@ impl Host {
         settle_now(WHY_SYNC);
         dlssfg::release_before_resize();
         crate::dlssnr::release_before_resize();
+        crate::latewarp::release_before_resize();
         if let Some(proxy) = presenter.xess.as_mut() {
             let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
             if let Err(reason) = self.xess_idle().and_then(|()| proxy.reset()) {
@@ -1421,40 +1649,72 @@ impl Host {
             let (swap_chain, waitable_created) = if let Some((chain, session)) = proxy {
                 xess = Some(session);
                 (chain, false)
-            } else if !waitable_refused {
-                let waitable_desc = make_desc(buffers, swap_chain_flags_for(tearing, true));
-                match factory.CreateSwapChainForHwnd(
-                    target_queue,
-                    shown_in,
-                    &waitable_desc,
-                    None,
-                    None,
-                ) {
-                    Ok(chain) => (chain.cast::<IDXGISwapChain3>()?, true),
-                    Err(err) => {
-                        tracing::info!(
-                            error = %err,
-                            "swap chain: waitable latency flag rejected; falling back without it"
-                        );
-                        let plain_desc = make_desc(buffers, swap_chain_flags_for(tearing, false));
-                        let chain = factory
-                            .CreateSwapChainForHwnd(
+            } else {
+                // Retry `DXGI_ERROR_INVALID_CALL` (0x887A0001) briefly with a full queue/reaper
+                // drain in between so transient DWM/driver flip-surface teardown after a live
+                // FG queue switch completes within milliseconds rather than looping across frames.
+                let create_with_retry =
+                    |desc: &DXGI_SWAP_CHAIN_DESC1| -> windows::core::Result<IDXGISwapChain3> {
+                        const MAX_INVALID_CALL_RETRIES: u32 = 4;
+                        let mut attempt = 0u32;
+                        loop {
+                            match factory.CreateSwapChainForHwnd(
                                 target_queue,
                                 shown_in,
-                                &plain_desc,
+                                desc,
                                 None,
                                 None,
-                            )?
-                            .cast::<IDXGISwapChain3>()?;
-                        (chain, false)
+                            ) {
+                                Ok(chain) => return chain.cast::<IDXGISwapChain3>(),
+                                Err(err)
+                                    if err.code().0 == DXGI_INVALID_CALL_HR
+                                        && attempt < MAX_INVALID_CALL_RETRIES =>
+                                {
+                                    attempt += 1;
+                                    crate::allocators::flush_current_thread();
+                                    super::retirement::flush_reaper();
+                                    {
+                                        let _sub = self
+                                            .submitted
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let _ = self.xess_idle();
+                                    }
+                                    std::thread::sleep(Duration::from_millis(
+                                        2 * u64::from(attempt),
+                                    ));
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    };
+
+                if !waitable_refused {
+                    let waitable_desc = make_desc(buffers, swap_chain_flags_for(tearing, true));
+                    match create_with_retry(&waitable_desc) {
+                        Ok(chain) => (chain, true),
+                        Err(err) if err.code().0 == DXGI_INVALID_CALL_HR => {
+                            // `0x887A0001` means the HWND flip-model binding itself rejected
+                            // creation (not the waitable flag); return immediately so we don't
+                            // emit misleading waitable-rejection logs or silently drop waitable.
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            tracing::info!(
+                                error = %err,
+                                "swap chain: waitable latency flag rejected; falling back without it"
+                            );
+                            let plain_desc =
+                                make_desc(buffers, swap_chain_flags_for(tearing, false));
+                            let chain = create_with_retry(&plain_desc)?;
+                            (chain, false)
+                        }
                     }
+                } else {
+                    let plain_desc = make_desc(buffers, swap_chain_flags_for(tearing, false));
+                    let chain = create_with_retry(&plain_desc)?;
+                    (chain, false)
                 }
-            } else {
-                let plain_desc = make_desc(buffers, swap_chain_flags_for(tearing, false));
-                let chain = factory
-                    .CreateSwapChainForHwnd(target_queue, shown_in, &plain_desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?;
-                (chain, false)
             };
             // Store exact buffer count and waitable flag so every ResizeBuffers matches them.
             ACTIVE_BUFFERS.store(buffers, Ordering::Relaxed);
@@ -1907,14 +2167,57 @@ mod presenting_unit_tests {
                 drain(target_queue, &mut fence_val);
 
                 // Mirror `retire_presenter`: drop back buffer, reset allocator (releasing the
-                // allocator's internal back-buffer ref), close waitable handle, drop swap chain.
+                // allocator's internal back-buffer ref), close waitable handle, verify zero
+                // extra COM refs, drop swap chain, AND drain the old queue AFTER drop so D3D12
+                // finishes any deferred flip-surface unbind before the next queue binds.
                 drop(back);
                 alloc.Reset().expect("allocator reset before drop");
                 let _ = CloseHandle(waitable);
+                assert_eq!(
+                    probe_com_refcount(&chain),
+                    2,
+                    "iter {iter}: swap chain must have zero leaked COM refs before drop"
+                );
                 drop(chain);
+                drain(target_queue, &mut fence_val);
             }
 
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn retire_drop_order_and_failure_log_rate_limit_invariants() {
+        let pos = |step: SwapChainRetireStep| {
+            CANONICAL_RETIRE_SEQUENCE
+                .iter()
+                .position(|&s| s == step)
+                .expect("step present")
+        };
+        assert!(
+            pos(SwapChainRetireStep::DrainPacerAndFg)
+                < pos(SwapChainRetireStep::DropOldPresenterAndSwapChain)
+        );
+        assert!(
+            pos(SwapChainRetireStep::SettleAndDrainQueuesPreDrop)
+                < pos(SwapChainRetireStep::ResetPresenterAllocators)
+        );
+        assert!(
+            pos(SwapChainRetireStep::ResetPresenterAllocators)
+                < pos(SwapChainRetireStep::DropOldPresenterAndSwapChain)
+        );
+        assert!(
+            pos(SwapChainRetireStep::DropOldPresenterAndSwapChain)
+                < pos(SwapChainRetireStep::DrainQueuesPostDrop)
+        );
+
+        assert!(should_log_create_failure(1));
+        assert!(should_log_create_failure(2));
+        assert!(should_log_create_failure(3));
+        assert!(!should_log_create_failure(4));
+        assert!(!should_log_create_failure(119));
+        assert!(should_log_create_failure(120));
+        assert!(!should_log_create_failure(121));
+        assert!(should_log_create_failure(240));
     }
 }

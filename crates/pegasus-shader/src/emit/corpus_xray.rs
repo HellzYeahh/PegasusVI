@@ -1345,3 +1345,880 @@ fn p24b_ablation_top13() {
         );
     }
 }
+
+#[test]
+#[ignore = "Compiler 4.0 deep forensic survey on Top-13 + sampled full corpus"]
+fn c4_forensic_survey() {
+    use std::collections::{BTreeMap, HashSet};
+    set_host_nvidia(true);
+    set_host_max_wave(32);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(999_999);
+    crate::emit::set_view_title_limit(1_000_000 - (131_072 + 262_144 + 2));
+
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .expect("set PEGASUS_CORPUS_BIN to path of created-shaders.bin");
+    let bytes = std::fs::read(&bin_path).expect("read corpus");
+    assert!(bytes.starts_with(b"VICPSHD1"));
+
+    let mut slices: Vec<(String, &[u8])> = Vec::new();
+    let mut rest = &bytes[8..];
+    while let Some((hdr, after)) = rest.split_at_checked(4) {
+        let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        let Some((slice, tail)) = after.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        let h = blake3::hash(slice).to_hex()[..16].to_owned();
+        slices.push((h, slice));
+    }
+    println!("Total containers in corpus: {}", slices.len());
+
+    let want: HashSet<&str> = P24B_TOP13.iter().map(|&(h, _, _)| h).collect();
+    let mut top_map = HashMap::new();
+    for &(ref h, s) in &slices {
+        if want.contains(h.as_str()) {
+            top_map.insert(h.clone(), s);
+        }
+    }
+
+    println!("\n=== C4 FORENSICS ON TOP-13 HOT SHADERS ===");
+    let mut agg_seli1: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sum_tramp = 0usize;
+    let mut sum_merge = 0usize;
+    let mut sum_same_br = 0usize;
+    let mut sum_cb_inv = 0usize;
+    let mut sum_cb_dup = 0usize;
+    let mut sum_cb_xty = 0usize;
+    let mut sum_raw_inv = 0usize;
+    let mut sum_raw_dup = 0usize;
+    let mut sum_raw_xty = 0usize;
+    let mut sum_hnd_inv = 0usize;
+    let mut sum_hnd_dup = 0usize;
+    let mut sum_fmad = 0usize;
+    let mut sum_fsub = 0usize;
+    let mut sum_fpid = 0usize;
+    let mut sum_dext = 0usize;
+    let mut sum_mlcb = 0usize;
+    let mut sum_mlcb_sink = 0usize;
+    let mut sum_dphi = 0usize;
+    let mut sum_f16_nar = 0usize;
+    let mut sum_f16_sel = 0usize;
+
+    for &(hash, stg, name) in P24B_TOP13 {
+        let slice = top_map[hash];
+        let (_, f) = shader::capturing_c4_forensics(|| translate(slice));
+        sum_tramp += f.empty_trampolines;
+        sum_merge += f.single_pred_merges;
+        sum_same_br += f.same_target_condbr;
+        sum_cb_inv += f.cbuf_in_loop_inv;
+        sum_cb_dup += f.cbuf_dup_same_type;
+        sum_cb_xty += f.cbuf_dup_xtype;
+        sum_raw_inv += f.raw_ro_in_loop_inv;
+        sum_raw_dup += f.raw_ro_dup_same_type;
+        sum_raw_xty += f.raw_ro_dup_xtype;
+        sum_hnd_inv += f.hnd_in_loop_inv;
+        sum_hnd_dup += f.hnd_dup_sib;
+        sum_fmad += f.mul_add_fmad;
+        sum_fsub += f.mul_sub_fmad;
+        sum_fpid += f.fp_identities;
+        sum_dext += f.dup_extracts;
+        sum_mlcb += f.multi_lane_cbuf_count;
+        sum_mlcb_sink += f.multi_lane_cbuf_sinkable;
+        sum_dphi += f.dead_phi_cycles;
+        sum_f16_nar += f.f16_narrowable_f32_ops;
+        sum_f16_sel += f.f16_i32_select_phi;
+        for (k, v) in f.select_i1_patterns {
+            *agg_seli1.entry(k).or_insert(0) += v;
+        }
+        println!(
+            "{hash} {stg:<2} blks={:>3}/{:<3} trmp={:>2} mrg={:>3} eqBr={:>2} | cb(inv={:>2},dup={:>3},xty={:>2}) raw(inv={:>2},dup={:>3},xty={:>2}) hnd(inv={:>2},dup={:>2}) | fmad={:>3}/{} fpid={:>2} mlCb={:>3}/{} seli1={:>4} atm={}/{} | {name}",
+            f.blocks_reached,
+            f.blocks_total,
+            f.empty_trampolines,
+            f.single_pred_merges,
+            f.same_target_condbr,
+            f.cbuf_in_loop_inv,
+            f.cbuf_dup_same_type,
+            f.cbuf_dup_xtype,
+            f.raw_ro_in_loop_inv,
+            f.raw_ro_dup_same_type,
+            f.raw_ro_dup_xtype,
+            f.hnd_in_loop_inv,
+            f.hnd_dup_sib,
+            f.mul_add_fmad,
+            f.mul_sub_fmad,
+            f.fp_identities,
+            f.multi_lane_cbuf_sinkable,
+            f.multi_lane_cbuf_count,
+            f.select_i1_total,
+            f.atomic_add_unif_addr,
+            f.atomic_total,
+        );
+    }
+    println!(
+        "TOP13 SUM: trmp={sum_tramp} mrg={sum_merge} eqBr={sum_same_br} | cb(inv={sum_cb_inv},dup={sum_cb_dup},xty={sum_cb_xty}) raw(inv={sum_raw_inv},dup={sum_raw_dup},xty={sum_raw_xty}) hnd(inv={sum_hnd_inv},dup={sum_hnd_dup}) | fmad={sum_fmad} fsub={sum_fsub} fpid={sum_fpid} dext={sum_dext} mlCb={sum_mlcb_sink}/{sum_mlcb} dphi={sum_dphi} f16(nar={sum_f16_nar},sel={sum_f16_sel})"
+    );
+    let mut sel_v: Vec<_> = agg_seli1.into_iter().collect();
+    sel_v.sort_by_key(|&(_, c)| std::cmp::Reverse(c));
+    println!("Top select.i1 patterns (Top-13):");
+    for (k, c) in sel_v.into_iter().take(12) {
+        println!("  {c:5}  {k}");
+    }
+
+    // Parallel scan across ALL containers in corpus for atomics, f16, CFG, CBV/raw dups!
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let ok = AtomicUsize::new(0);
+    let atm_shaders = AtomicUsize::new(0);
+    let atm_total = AtomicUsize::new(0);
+    let atm_add = AtomicUsize::new(0);
+    let atm_add_u = AtomicUsize::new(0);
+    let atm_add_k1 = AtomicUsize::new(0);
+    let atm_add_ret = AtomicUsize::new(0);
+    let atm_oth_u = AtomicUsize::new(0);
+    let f16_lf16 = AtomicUsize::new(0);
+    let f16_ext = AtomicUsize::new(0);
+    let f16_trn = AtomicUsize::new(0);
+    let f16_nar = AtomicUsize::new(0);
+    let f16_sel = AtomicUsize::new(0);
+    let c_trmp = AtomicUsize::new(0);
+    let c_mrg = AtomicUsize::new(0);
+    let c_eqbr = AtomicUsize::new(0);
+    let c_fmad = AtomicUsize::new(0);
+    let c_cbinv = AtomicUsize::new(0);
+    let c_cbdup = AtomicUsize::new(0);
+    let c_cbxty = AtomicUsize::new(0);
+    let c_rawinv = AtomicUsize::new(0);
+    let c_rawdup = AtomicUsize::new(0);
+    let c_rawxty = AtomicUsize::new(0);
+    let c_hndinv = AtomicUsize::new(0);
+    let c_hnddup = AtomicUsize::new(0);
+    let c_insts = AtomicUsize::new(0);
+    let atomic_samples = std::sync::Mutex::new(Vec::<String>::new());
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(12))
+        .unwrap_or(8);
+    std::thread::scope(|sc| {
+        for _ in 0..n_threads {
+            let slices_ref = &slices;
+            let next_ref = &next;
+            let ok = &ok;
+            let atm_shaders = &atm_shaders;
+            let atm_total = &atm_total;
+            let atm_add = &atm_add;
+            let atm_add_u = &atm_add_u;
+            let atm_add_k1 = &atm_add_k1;
+            let atm_add_ret = &atm_add_ret;
+            let atm_oth_u = &atm_oth_u;
+            let f16_lf16 = &f16_lf16;
+            let f16_ext = &f16_ext;
+            let f16_trn = &f16_trn;
+            let f16_nar = &f16_nar;
+            let f16_sel = &f16_sel;
+            let c_trmp = &c_trmp;
+            let c_mrg = &c_mrg;
+            let c_eqbr = &c_eqbr;
+            let c_fmad = &c_fmad;
+            let c_cbinv = &c_cbinv;
+            let c_cbdup = &c_cbdup;
+            let c_cbxty = &c_cbxty;
+            let c_rawinv = &c_rawinv;
+            let c_rawdup = &c_rawdup;
+            let c_rawxty = &c_rawxty;
+            let c_hndinv = &c_hndinv;
+            let c_hnddup = &c_hnddup;
+            let c_insts = &c_insts;
+            let atomic_samples = &atomic_samples;
+            sc.spawn(move || {
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= slices_ref.len() {
+                        break;
+                    }
+                    let (ref hash, slice) = slices_ref[i];
+                    let (res, f) = shader::capturing_c4_forensics(|| translate(slice));
+                    let Ok(host) = res else { continue };
+                    ok.fetch_add(1, Ordering::Relaxed);
+                    c_insts.fetch_add(f.total_insts, Ordering::Relaxed);
+                    c_trmp.fetch_add(f.empty_trampolines, Ordering::Relaxed);
+                    c_mrg.fetch_add(f.single_pred_merges, Ordering::Relaxed);
+                    c_eqbr.fetch_add(f.same_target_condbr, Ordering::Relaxed);
+                    c_fmad.fetch_add(f.mul_add_fmad + f.mul_sub_fmad, Ordering::Relaxed);
+                    c_cbinv.fetch_add(f.cbuf_in_loop_inv, Ordering::Relaxed);
+                    c_cbdup.fetch_add(f.cbuf_dup_same_type, Ordering::Relaxed);
+                    c_cbxty.fetch_add(f.cbuf_dup_xtype, Ordering::Relaxed);
+                    c_rawinv.fetch_add(f.raw_ro_in_loop_inv, Ordering::Relaxed);
+                    c_rawdup.fetch_add(f.raw_ro_dup_same_type, Ordering::Relaxed);
+                    c_rawxty.fetch_add(f.raw_ro_dup_xtype, Ordering::Relaxed);
+                    c_hndinv.fetch_add(f.hnd_in_loop_inv, Ordering::Relaxed);
+                    c_hnddup.fetch_add(f.hnd_dup_sib, Ordering::Relaxed);
+                    f16_lf16.fetch_add(f.f16_legacy_to_f32, Ordering::Relaxed);
+                    f16_ext.fetch_add(f.f16_fpext_count, Ordering::Relaxed);
+                    f16_trn.fetch_add(f.f16_fptrunc_count, Ordering::Relaxed);
+                    f16_nar.fetch_add(f.f16_narrowable_f32_ops, Ordering::Relaxed);
+                    f16_sel.fetch_add(f.f16_i32_select_phi, Ordering::Relaxed);
+                    if f.atomic_total > 0 {
+                        atm_shaders.fetch_add(1, Ordering::Relaxed);
+                        atm_total.fetch_add(f.atomic_total, Ordering::Relaxed);
+                        atm_add.fetch_add(f.atomic_add_total, Ordering::Relaxed);
+                        atm_add_u.fetch_add(f.atomic_add_unif_addr, Ordering::Relaxed);
+                        atm_add_k1.fetch_add(f.atomic_add_unif_k1, Ordering::Relaxed);
+                        atm_add_ret.fetch_add(f.atomic_add_unif_ret_used, Ordering::Relaxed);
+                        atm_oth_u.fetch_add(f.atomic_other_unif_addr, Ordering::Relaxed);
+                        if f.atomic_add_unif_addr > 0 {
+                            let mut g = atomic_samples.lock().unwrap();
+                            if g.len() < 20 {
+                                g.push(format!(
+                                    "{hash} {:?} tot={} add={} unif={} k1={} ret_used={}",
+                                    host.stage,
+                                    f.atomic_total,
+                                    f.atomic_add_total,
+                                    f.atomic_add_unif_addr,
+                                    f.atomic_add_unif_k1,
+                                    f.atomic_add_unif_ret_used,
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    println!(
+        "\n=== FULL CORPUS C4 FORENSIC SURVEY ({} translated shaders) ===",
+        ok.load(Ordering::Relaxed)
+    );
+    println!("Total DXIL insts : {}", c_insts.load(Ordering::Relaxed));
+    println!(
+        "CFG              : trampolines={} single_pred_merges={} same_target_condbr={}",
+        c_trmp.load(Ordering::Relaxed),
+        c_mrg.load(Ordering::Relaxed),
+        c_eqbr.load(Ordering::Relaxed)
+    );
+    println!(
+        "C4-1 CBV         : loop_inv={} dup_same_ty={} dup_xtype={}",
+        c_cbinv.load(Ordering::Relaxed),
+        c_cbdup.load(Ordering::Relaxed),
+        c_cbxty.load(Ordering::Relaxed)
+    );
+    println!(
+        "C4-1 RO RawLoad  : loop_inv={} dup_same_ty={} dup_xtype={}",
+        c_rawinv.load(Ordering::Relaxed),
+        c_rawdup.load(Ordering::Relaxed),
+        c_rawxty.load(Ordering::Relaxed)
+    );
+    println!(
+        "C4-1 HeapHandle  : loop_inv={} dup_sib={}",
+        c_hndinv.load(Ordering::Relaxed),
+        c_hnddup.load(Ordering::Relaxed)
+    );
+    println!("C4-3 FMad cands  : {}", c_fmad.load(Ordering::Relaxed));
+    println!(
+        "C4-4 f16         : legacyF16ToF32={} FpExt={} FpTrunc={} narrowable_f32={} i32_sel_phi={}",
+        f16_lf16.load(Ordering::Relaxed),
+        f16_ext.load(Ordering::Relaxed),
+        f16_trn.load(Ordering::Relaxed),
+        f16_nar.load(Ordering::Relaxed),
+        f16_sel.load(Ordering::Relaxed)
+    );
+    println!(
+        "C4-4 Atomics     : shaders={} total={} add={} add_unif_addr={} add_unif_k1={} add_unif_ret_used={} other_unif_addr={}",
+        atm_shaders.load(Ordering::Relaxed),
+        atm_total.load(Ordering::Relaxed),
+        atm_add.load(Ordering::Relaxed),
+        atm_add_u.load(Ordering::Relaxed),
+        atm_add_k1.load(Ordering::Relaxed),
+        atm_add_ret.load(Ordering::Relaxed),
+        atm_oth_u.load(Ordering::Relaxed),
+    );
+    for s in atomic_samples.into_inner().unwrap() {
+        println!("  [ATOMIC_UNIF] {s}");
+    }
+}
+
+#[test]
+#[ignore = "Compiler 4.0 per-bit ablation on Top-13 + deep IR pattern dump + atomic validation"]
+fn c4_ablation_and_xray() {
+    use std::collections::HashSet;
+    set_host_nvidia(true);
+    set_host_max_wave(32);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(999_999);
+    crate::emit::set_view_title_limit(1_000_000 - (131_072 + 262_144 + 2));
+
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .expect("set PEGASUS_CORPUS_BIN to path of created-shaders.bin");
+    let bytes = std::fs::read(&bin_path).expect("read corpus");
+    let want: HashSet<&str> = P24B_TOP13.iter().map(|&(h, _, _)| h).collect();
+    let atomic_hashes: HashSet<&str> = [
+        "53c21e950d143cc7",
+        "445c61b3089eb8f0",
+        "2cfa4a6ad9ef005a",
+        "a1f6cdf8874960a9",
+        "cf0742ec8079a6eb",
+        "45f0c5430e25b956",
+        "9baa8cce3a8ad332",
+        "8dbbdc8470b9ab03",
+        "caf96a3229145fa6",
+        "0bf394f8aa729a58",
+        "fd6e1cbec58e93a9",
+        "c6a4ca484a40cc64",
+        "92c12c7a7d607a9a",
+        "2809db6c31de483d",
+        "3b471c122be79b3e",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut map = HashMap::new();
+    let mut amap = HashMap::new();
+    let mut rest = &bytes[8..];
+    while let Some((hdr, after)) = rest.split_at_checked(4) {
+        let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        let Some((slice, tail)) = after.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        let h = blake3::hash(slice).to_hex()[..16].to_owned();
+        if want.contains(h.as_str()) {
+            map.insert(h.clone(), slice.to_vec());
+        }
+        if atomic_hashes.contains(h.as_str()) {
+            amap.insert(h, slice.to_vec());
+        }
+    }
+
+    let configs: &[(&str, u32)] = &[
+        ("0x00 BASE (P24)", 0x00),
+        ("0x01 GVN_LICM", super::C4_GVN_LICM),
+        ("0x02 LIVE_CMP", super::C4_LIVE_COMPRESS),
+        ("0x04 CFG_ICACHE", super::C4_CFG_ICACHE),
+        ("0x08 F16_WATM", super::C4_F16_WAVE_ATOMIC),
+        ("0x0F C4_ALL", super::C4_ALL),
+    ];
+
+    println!(
+        "{:<16} {:>7} {:>5} {:>5} {:>5} {:>5} {:>6} {:>5} {:>5} {:>5} {:>5} {:>5} | #1pk #8pk #19pk",
+        "config",
+        "insts",
+        "blks",
+        "raw",
+        "cbuf",
+        "hnd",
+        "sel",
+        "bc",
+        "umin",
+        "pkLv",
+        "pkLp",
+        "pkMm"
+    );
+    for &(label, mask) in configs {
+        let (
+            mut insts,
+            mut blks,
+            mut raw,
+            mut cbuf,
+            mut hnd,
+            mut sel,
+            mut bc,
+            mut umin,
+            mut pklv,
+            mut pklp,
+            mut pkmm,
+        ) = (0usize, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        let mut pks = [0usize; 13];
+        super::with_c4_opt(mask, || {
+            for (idx, &(hash, _, _)) in P24B_TOP13.iter().enumerate() {
+                let slice = &map[hash];
+                let (_, d) = shader::capturing_p24_diag(|| translate(slice));
+                insts += d.total_insts;
+                blks += d.blocks;
+                raw += d.raw_total;
+                cbuf += d.cbuf_total;
+                hnd += d.heap_handles;
+                sel += d.selects_total;
+                bc += d.bitcasts_total;
+                umin += d.umin_total;
+                pklv += d.peak_live_all;
+                pklp += d.peak_live_loop;
+                pkmm += d.peak_live_mem;
+                pks[idx] = d.peak_live_all;
+            }
+        });
+        println!(
+            "{label:<16} {insts:>7} {blks:>5} {raw:>5} {cbuf:>5} {hnd:>5} {sel:>6} {bc:>5} {umin:>5} {pklv:>5} {pklp:>5} {pkmm:>5} | {:>4} {:>4} {:>5}",
+            pks[0], pks[8], pks[12]
+        );
+    }
+
+    // Validate real uniform-atomic shaders in BOTH Wave32 (1M) and Wave64 (2M)!
+    let val_path = Validator::default_path().expect("dxil.dll");
+    let mut val = Validator::load(Some(&val_path)).expect("load dxil.dll");
+    println!("\n=== Real Uniform-Atomic Shaders Validation (W32-1M + W64-2M) ===");
+    for (mode_name, nv, wave, heap) in [
+        ("NV_W32_1M", true, 32u32, 1_000_000u32),
+        ("AMD_W64_2M", false, 64u32, 2_097_152u32),
+    ] {
+        set_host_nvidia(nv);
+        set_host_max_wave(wave);
+        crate::emit::set_view_heap_limit(heap - 1);
+        crate::emit::set_view_title_limit(heap - (131_072 + 262_144 + 2));
+        let mut pass = 0usize;
+        let mut fail = 0usize;
+        let mut converted = 0usize;
+        for (h, slice) in &amap {
+            let (_, (_, ops_before), _) =
+                super::with_c4_opt(0, || shader::capturing_op_stats(|| translate(slice)));
+            let (res, (_, ops_after), _) = super::with_c4_opt(super::C4_ALL, || {
+                shader::capturing_op_stats(|| translate(slice))
+            });
+            let wfirst_b = ops_before
+                .get("call:dx.op.waveIsFirstLane#110")
+                .copied()
+                .unwrap_or(0);
+            let wfirst_a = ops_after
+                .get("call:dx.op.waveIsFirstLane#110")
+                .copied()
+                .unwrap_or(0);
+            if wfirst_a > wfirst_b {
+                converted += wfirst_a - wfirst_b;
+            }
+            match res {
+                Ok(mut host) => match val.validate(&mut host.dxil) {
+                    Ok(()) => pass += 1,
+                    Err(e) => {
+                        fail += 1;
+                        println!("  [{mode_name} VAL FAIL] {h}: {e}");
+                    }
+                },
+                Err(e) => {
+                    fail += 1;
+                    println!("  [{mode_name} TRANS ERR] {h}: {e}");
+                }
+            }
+        }
+        println!("  {mode_name}: PASS={pass} FAIL={fail} wave_atomics_converted={converted}");
+        assert_eq!(fail, 0, "{mode_name} atomic validation failed");
+    }
+}
+
+#[test]
+#[ignore = "Compiler 4.0 full-corpus benchmark (19K shaders) + dual-mode dxil.dll validation (W32-1M & W64-2M)"]
+fn c4_corpus_benchmark_and_validate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .expect("set PEGASUS_CORPUS_BIN to path of created-shaders.bin");
+    let bytes = std::fs::read(&bin_path).expect("read corpus");
+    assert!(bytes.starts_with(b"VICPSHD1"));
+
+    let mut slices: Vec<(String, &[u8])> = Vec::new();
+    let mut rest = &bytes[8..];
+    while let Some((hdr, after)) = rest.split_at_checked(4) {
+        let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        let Some((slice, tail)) = after.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        let h = blake3::hash(slice).to_hex()[..16].to_owned();
+        slices.push((h, slice));
+    }
+    let total_containers = slices.len();
+    println!(
+        "=== COMPILER 4.0 FULL-CORPUS BENCHMARK & DUAL-MODE VALIDATION ({total_containers} containers) ==="
+    );
+
+    let val_path = Validator::default_path().expect("dxil.dll required for validation");
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(12))
+        .unwrap_or(8);
+
+    // -------------------------------------------------------------------------
+    // PHASE 1: NVIDIA Wave32 (1M heap) — Full-Corpus BEFORE (0x00) vs AFTER (0x0F)
+    //          IR Metrics + 100% Full-Corpus dxil.dll Validation
+    // -------------------------------------------------------------------------
+    set_host_nvidia(true);
+    set_host_max_wave(32);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(999_999);
+    crate::emit::set_view_title_limit(1_000_000 - (131_072 + 262_144 + 2));
+
+    let hot_set: std::collections::HashSet<&str> = HOT_SHADERS.iter().map(|&(h, _, _)| h).collect();
+    let top13_set: std::collections::HashSet<&str> =
+        P24B_TOP13.iter().map(|&(h, _, _)| h).collect();
+    let tray60_set: std::collections::HashSet<&str> = TRAY12_TOP60.iter().copied().collect();
+
+    #[derive(Default)]
+    struct AggMetrics {
+        shaders: AtomicUsize,
+        insts_b: AtomicUsize,
+        insts_a: AtomicUsize,
+        blks_b: AtomicUsize,
+        blks_a: AtomicUsize,
+        raw_b: AtomicUsize,
+        raw_a: AtomicUsize,
+        cbuf_b: AtomicUsize,
+        cbuf_a: AtomicUsize,
+        hnd_b: AtomicUsize,
+        hnd_a: AtomicUsize,
+        sel_b: AtomicUsize,
+        sel_a: AtomicUsize,
+        bc_b: AtomicUsize,
+        bc_a: AtomicUsize,
+        umin_b: AtomicUsize,
+        umin_a: AtomicUsize,
+        pklv_b: AtomicUsize,
+        pklv_a: AtomicUsize,
+        pklp_b: AtomicUsize,
+        pklp_a: AtomicUsize,
+        pkmm_b: AtomicUsize,
+        pkmm_a: AtomicUsize,
+        wave_atomics: AtomicUsize,
+        atomic_shaders_converted: AtomicUsize,
+        lf16_b: AtomicUsize,
+        lf16_a: AtomicUsize,
+        half_ops_b: AtomicUsize,
+        half_ops_a: AtomicUsize,
+    }
+    impl AggMetrics {
+        #[allow(clippy::too_many_arguments)]
+        fn add(
+            &self,
+            b: &crate::emit::bitcode::P24DiagStats,
+            a: &crate::emit::bitcode::P24DiagStats,
+            wave_atm: usize,
+            lf16_b: usize,
+            lf16_a: usize,
+            half_b: usize,
+            half_a: usize,
+        ) {
+            self.shaders.fetch_add(1, Ordering::Relaxed);
+            self.insts_b.fetch_add(b.total_insts, Ordering::Relaxed);
+            self.insts_a.fetch_add(a.total_insts, Ordering::Relaxed);
+            self.blks_b.fetch_add(b.blocks, Ordering::Relaxed);
+            self.blks_a.fetch_add(a.blocks, Ordering::Relaxed);
+            self.raw_b.fetch_add(b.raw_total, Ordering::Relaxed);
+            self.raw_a.fetch_add(a.raw_total, Ordering::Relaxed);
+            self.cbuf_b.fetch_add(b.cbuf_total, Ordering::Relaxed);
+            self.cbuf_a.fetch_add(a.cbuf_total, Ordering::Relaxed);
+            self.hnd_b.fetch_add(b.heap_handles, Ordering::Relaxed);
+            self.hnd_a.fetch_add(a.heap_handles, Ordering::Relaxed);
+            self.sel_b.fetch_add(b.selects_total, Ordering::Relaxed);
+            self.sel_a.fetch_add(a.selects_total, Ordering::Relaxed);
+            self.bc_b.fetch_add(b.bitcasts_total, Ordering::Relaxed);
+            self.bc_a.fetch_add(a.bitcasts_total, Ordering::Relaxed);
+            self.umin_b.fetch_add(b.umin_total, Ordering::Relaxed);
+            self.umin_a.fetch_add(a.umin_total, Ordering::Relaxed);
+            self.pklv_b.fetch_add(b.peak_live_all, Ordering::Relaxed);
+            self.pklv_a.fetch_add(a.peak_live_all, Ordering::Relaxed);
+            self.pklp_b.fetch_add(b.peak_live_loop, Ordering::Relaxed);
+            self.pklp_a.fetch_add(a.peak_live_loop, Ordering::Relaxed);
+            self.pkmm_b.fetch_add(b.peak_live_mem, Ordering::Relaxed);
+            self.pkmm_a.fetch_add(a.peak_live_mem, Ordering::Relaxed);
+            self.wave_atomics.fetch_add(wave_atm, Ordering::Relaxed);
+            if wave_atm > 0 {
+                self.atomic_shaders_converted
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            self.lf16_b.fetch_add(lf16_b, Ordering::Relaxed);
+            self.lf16_a.fetch_add(lf16_a, Ordering::Relaxed);
+            self.half_ops_b.fetch_add(half_b, Ordering::Relaxed);
+            self.half_ops_a.fetch_add(half_a, Ordering::Relaxed);
+        }
+
+        fn print(&self, title: &str) {
+            let n = self.shaders.load(Ordering::Relaxed);
+            let row = |name: &str, b: &AtomicUsize, a: &AtomicUsize| {
+                let bv = b.load(Ordering::Relaxed);
+                let av = a.load(Ordering::Relaxed);
+                let diff = av as isize - bv as isize;
+                let pct = if bv > 0 {
+                    100.0 * diff as f64 / bv as f64
+                } else {
+                    0.0
+                };
+                println!("  {name:<22} {bv:>10} -> {av:<10} ({diff:+10}, {pct:+6.2}%)");
+            };
+            println!("\n--- {title} ({n} shaders) ---");
+            row("Total DXIL Insts", &self.insts_b, &self.insts_a);
+            row("Basic Blocks", &self.blks_b, &self.blks_a);
+            row("cbufferLoadLegacy", &self.cbuf_b, &self.cbuf_a);
+            row("rawBufferLoad", &self.raw_b, &self.raw_a);
+            row("createHandleFromHeap", &self.hnd_b, &self.hnd_a);
+            row("Select", &self.sel_b, &self.sel_a);
+            row("Bitcast", &self.bc_b, &self.bc_a);
+            row("UMin", &self.umin_b, &self.umin_a);
+            row("Peak Live (All)", &self.pklv_b, &self.pklv_a);
+            row("Peak Live (Loop)", &self.pklp_b, &self.pklp_a);
+            row("Peak Live (MemStall)", &self.pkmm_b, &self.pkmm_a);
+            row("legacyF16ToF32", &self.lf16_b, &self.lf16_a);
+            row("Native half (.f16) ops", &self.half_ops_b, &self.half_ops_a);
+            println!(
+                "  Wave-Uniform Atomics   {} conversions across {} shaders",
+                self.wave_atomics.load(Ordering::Relaxed),
+                self.atomic_shaders_converted.load(Ordering::Relaxed)
+            );
+        }
+    }
+
+    let agg_all = AggMetrics::default();
+    let agg_hot42 = AggMetrics::default();
+    let agg_top13 = AggMetrics::default();
+    let w32_ok = AtomicUsize::new(0);
+    let w32_fail = AtomicUsize::new(0);
+    let w32_fail_new = AtomicUsize::new(0);
+    let w32_tray60_fail = AtomicUsize::new(0);
+    let w32_hot42_fail = AtomicUsize::new(0);
+    let w32_fails = std::sync::Mutex::new(Vec::<String>::new());
+    let next = AtomicUsize::new(0);
+
+    std::thread::scope(|sc| {
+        for _ in 0..n_threads {
+            let slices_ref = &slices;
+            let next_ref = &next;
+            let val_path_ref = &val_path;
+            let agg_all = &agg_all;
+            let agg_hot42 = &agg_hot42;
+            let agg_top13 = &agg_top13;
+            let hot_set = &hot_set;
+            let top13_set = &top13_set;
+            let tray60_set = &tray60_set;
+            let w32_ok = &w32_ok;
+            let w32_fail = &w32_fail;
+            let w32_fail_new = &w32_fail_new;
+            let w32_tray60_fail = &w32_tray60_fail;
+            let w32_hot42_fail = &w32_hot42_fail;
+            let w32_fails = &w32_fails;
+
+            sc.spawn(move || {
+                let mut validator = Validator::load(Some(val_path_ref)).expect("load dxil.dll");
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= slices_ref.len() {
+                        break;
+                    }
+                    let (ref hash, slice) = slices_ref[i];
+                    let ((res_b, (_, ops_b), _), diag_b) = super::with_c4_opt(0, || {
+                        shader::capturing_p24_diag(|| {
+                            shader::capturing_op_stats(|| translate(slice))
+                        })
+                    });
+                    if res_b.is_err() {
+                        continue;
+                    }
+                    let ((res_a, (_, ops_a), _), diag_a) =
+                        super::with_c4_opt(super::C4_ALL, || {
+                            shader::capturing_p24_diag(|| {
+                                shader::capturing_op_stats(|| translate(slice))
+                            })
+                        });
+                    let mut host_a = match res_a {
+                        Ok(h) => h,
+                        Err(e) => {
+                            w32_fail.fetch_add(1, Ordering::Relaxed);
+                            w32_fail_new.fetch_add(1, Ordering::Relaxed);
+                            let mut g = w32_fails.lock().unwrap();
+                            if g.len() < 20 {
+                                g.push(format!("[W32 TRANS ERR] {hash}: {e}"));
+                            }
+                            continue;
+                        }
+                    };
+                    match validator.validate(&mut host_a.dxil) {
+                        Ok(()) => {
+                            w32_ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            w32_fail.fetch_add(1, Ordering::Relaxed);
+                            let mut host_b = res_b.unwrap();
+                            let base_ok = validator.validate(&mut host_b.dxil).is_ok();
+                            if base_ok {
+                                w32_fail_new.fetch_add(1, Ordering::Relaxed);
+                                let mut g = w32_fails.lock().unwrap();
+                                if g.len() < 20 {
+                                    g.push(format!("[W32 NEW VAL FAIL] {hash}: {e}"));
+                                }
+                            }
+                            if tray60_set.contains(hash.as_str()) {
+                                w32_tray60_fail.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if hot_set.contains(hash.as_str()) {
+                                w32_hot42_fail.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+
+                    let wf_b = ops_b
+                        .get("call:dx.op.waveIsFirstLane#110")
+                        .copied()
+                        .unwrap_or(0);
+                    let wf_a = ops_a
+                        .get("call:dx.op.waveIsFirstLane#110")
+                        .copied()
+                        .unwrap_or(0);
+                    let wave_atm = wf_a.saturating_sub(wf_b);
+                    let lf16_b = ops_b
+                        .get("call:dx.op.legacyF16ToF32#131")
+                        .copied()
+                        .unwrap_or(0);
+                    let lf16_a = ops_a
+                        .get("call:dx.op.legacyF16ToF32#131")
+                        .copied()
+                        .unwrap_or(0);
+                    let count_half = |m: &HashMap<String, usize>| -> usize {
+                        m.iter()
+                            .filter(|(k, _)| k.contains(".f16"))
+                            .map(|(_, &v)| v)
+                            .sum()
+                    };
+                    let half_b = count_half(&ops_b);
+                    let half_a = count_half(&ops_a);
+
+                    agg_all.add(&diag_b, &diag_a, wave_atm, lf16_b, lf16_a, half_b, half_a);
+                    if hot_set.contains(hash.as_str()) {
+                        agg_hot42.add(&diag_b, &diag_a, wave_atm, lf16_b, lf16_a, half_b, half_a);
+                    }
+                    if top13_set.contains(hash.as_str()) {
+                        agg_top13.add(&diag_b, &diag_a, wave_atm, lf16_b, lf16_a, half_b, half_a);
+                    }
+                }
+            });
+        }
+    });
+
+    agg_top13.print("P24B TOP-13 HOT SHADERS");
+    agg_hot42.print("42 GPU-WEIGHTED HOT SHADERS");
+    agg_all.print("FULL GTA VI CORPUS (ALL TRANSLATED SHADERS)");
+
+    let w32_ok_n = w32_ok.load(Ordering::Relaxed);
+    let w32_fail_n = w32_fail.load(Ordering::Relaxed);
+    let w32_fail_new_n = w32_fail_new.load(Ordering::Relaxed);
+    println!(
+        "\n[NV Wave32 1M Full-Corpus dxil.dll] PASS={w32_ok_n} FAIL_TOTAL={w32_fail_n} FAIL_NEW={w32_fail_new_n} tray60_fail={} hot42_fail={}",
+        w32_tray60_fail.load(Ordering::Relaxed),
+        w32_hot42_fail.load(Ordering::Relaxed),
+    );
+    for msg in w32_fails.into_inner().unwrap() {
+        println!("  {msg}");
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE 2: AMD Wave64 (2M `heap-2097152`) — 100% Full-Corpus dxil.dll Validation
+    // -------------------------------------------------------------------------
+    set_host_nvidia(false);
+    set_host_max_wave(64);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(2_097_151);
+    crate::emit::set_view_title_limit(2_097_152 - (131_072 + 262_144 + 2));
+
+    let w64_ok = AtomicUsize::new(0);
+    let w64_fail = AtomicUsize::new(0);
+    let w64_fail_new = AtomicUsize::new(0);
+    let w64_tray60_fail = AtomicUsize::new(0);
+    let w64_hot42_fail = AtomicUsize::new(0);
+    let w64_wave_atm = AtomicUsize::new(0);
+    let w64_fails = std::sync::Mutex::new(Vec::<String>::new());
+    let next64 = AtomicUsize::new(0);
+
+    std::thread::scope(|sc| {
+        for _ in 0..n_threads {
+            let slices_ref = &slices;
+            let next_ref = &next64;
+            let val_path_ref = &val_path;
+            let hot_set = &hot_set;
+            let tray60_set = &tray60_set;
+            let w64_ok = &w64_ok;
+            let w64_fail = &w64_fail;
+            let w64_fail_new = &w64_fail_new;
+            let w64_tray60_fail = &w64_tray60_fail;
+            let w64_hot42_fail = &w64_hot42_fail;
+            let w64_wave_atm = &w64_wave_atm;
+            let w64_fails = &w64_fails;
+
+            sc.spawn(move || {
+                let mut validator = Validator::load(Some(val_path_ref)).expect("load dxil.dll");
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= slices_ref.len() {
+                        break;
+                    }
+                    let (ref hash, slice) = slices_ref[i];
+                    let (res_a, (_, ops_a), _) = super::with_c4_opt(super::C4_ALL, || {
+                        shader::capturing_op_stats(|| translate(slice))
+                    });
+                    let mut host_a = match res_a {
+                        Ok(h) => h,
+                        Err(_) => continue,
+                    };
+                    let wf_a = ops_a
+                        .get("call:dx.op.waveIsFirstLane#110")
+                        .copied()
+                        .unwrap_or(0);
+                    if wf_a > 0 {
+                        let (_, (_, ops_b), _) = super::with_c4_opt(0, || {
+                            shader::capturing_op_stats(|| translate(slice))
+                        });
+                        let wf_b = ops_b
+                            .get("call:dx.op.waveIsFirstLane#110")
+                            .copied()
+                            .unwrap_or(0);
+                        w64_wave_atm.fetch_add(wf_a.saturating_sub(wf_b), Ordering::Relaxed);
+                    }
+                    match validator.validate(&mut host_a.dxil) {
+                        Ok(()) => {
+                            w64_ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            w64_fail.fetch_add(1, Ordering::Relaxed);
+                            let base_ok = super::with_c4_opt(0, || translate(slice))
+                                .ok()
+                                .is_some_and(|mut hb| validator.validate(&mut hb.dxil).is_ok());
+                            if base_ok {
+                                w64_fail_new.fetch_add(1, Ordering::Relaxed);
+                                let mut g = w64_fails.lock().unwrap();
+                                if g.len() < 20 {
+                                    g.push(format!("[W64 NEW VAL FAIL] {hash}: {e}"));
+                                }
+                            }
+                            if tray60_set.contains(hash.as_str()) {
+                                w64_tray60_fail.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if hot_set.contains(hash.as_str()) {
+                                w64_hot42_fail.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let w64_ok_n = w64_ok.load(Ordering::Relaxed);
+    let w64_fail_n = w64_fail.load(Ordering::Relaxed);
+    let w64_fail_new_n = w64_fail_new.load(Ordering::Relaxed);
+    println!(
+        "[AMD Wave64 2M Full-Corpus dxil.dll] PASS={w64_ok_n} FAIL_TOTAL={w64_fail_n} FAIL_NEW={w64_fail_new_n} tray60_fail={} hot42_fail={} wave_atomics_converted={}",
+        w64_tray60_fail.load(Ordering::Relaxed),
+        w64_hot42_fail.load(Ordering::Relaxed),
+        w64_wave_atm.load(Ordering::Relaxed),
+    );
+    for msg in w64_fails.into_inner().unwrap() {
+        println!("  {msg}");
+    }
+
+    assert_eq!(
+        w32_fail_new_n, 0,
+        "NV Wave32 1M had NEW dxil.dll validation failures!"
+    );
+    assert_eq!(
+        w64_fail_new_n, 0,
+        "AMD Wave64 2M had NEW dxil.dll validation failures!"
+    );
+    assert_eq!(w32_tray60_fail.load(Ordering::Relaxed), 0);
+    assert_eq!(w64_tray60_fail.load(Ordering::Relaxed), 0);
+    assert_eq!(w32_hot42_fail.load(Ordering::Relaxed), 0);
+    assert_eq!(w64_hot42_fail.load(Ordering::Relaxed), 0);
+}

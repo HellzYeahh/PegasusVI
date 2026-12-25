@@ -271,7 +271,7 @@ impl PlaneDrawer {
 ///
 /// The pass sets the list's descriptor heap, graphics root signature, pipeline, depth target,
 /// viewport, scissor and topology and restores none of them: after it the list either records
-/// nothing more of the title's or sets the title's state again (`HostList::plane_pass_state_left`).
+/// nothing more of the title's or sets the title's state again (`HostList::take_plane_pass_state_left`).
 pub(super) fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,

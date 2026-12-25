@@ -13835,9 +13835,52 @@ impl<'a> Lower<'a> {
             "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_log_f16" | "v_exp_f16"
             | "v_fract_f16" | "v_trunc_f16" | "v_floor_f16" | "v_ceil_f16" | "v_rndne_f16"
             | "v_sin_f16" | "v_cos_f16" => {
-                let src = self.half_fsrc(inst, 0)?;
-                let value = self.float_unary(name, src);
-                self.half_result(value, v.omod, v.clamp)
+                let native_unary = (super::c4_opt() & super::C4_F16_WAVE_ATOMIC != 0)
+                    && host_native_16bit()
+                    && (host_float_bits() & 0x200 != 0)
+                    && self.mode16 != Some(3)
+                    && !matches!(name, "v_sin_f16" | "v_cos_f16" | "v_fract_f16");
+                if native_unary {
+                    let raw = self.half_src(inst, 0)?;
+                    let h = super::pegasus_lower::half_from_i32(
+                        &mut self.s,
+                        c,
+                        raw,
+                        v.abs & 1 != 0,
+                        v.neg & 1 != 0,
+                    );
+                    let half_ty = self.s.m.half();
+                    let res_h = match name {
+                        "v_rcp_f16" => {
+                            let one = self.s.m.f16(0x3C00);
+                            self.s.m.bin(c, Bin::SDiv, one, h)
+                        }
+                        "v_exp_f16" => self.s.op(c, "unary.f16", Attr::ReadNone, half_ty, 21, &[h]),
+                        "v_log_f16" => self.s.op(c, "unary.f16", Attr::ReadNone, half_ty, 23, &[h]),
+                        "v_sqrt_f16" => {
+                            self.s.op(c, "unary.f16", Attr::ReadNone, half_ty, 24, &[h])
+                        }
+                        "v_rsq_f16" => self.s.op(c, "unary.f16", Attr::ReadNone, half_ty, 25, &[h]),
+                        "v_rndne_f16" => {
+                            self.s.op(c, "unary.f16", Attr::ReadNone, half_ty, 26, &[h])
+                        }
+                        "v_floor_f16" => {
+                            self.s.op(c, "unary.f16", Attr::ReadNone, half_ty, 27, &[h])
+                        }
+                        "v_ceil_f16" => {
+                            self.s.op(c, "unary.f16", Attr::ReadNone, half_ty, 28, &[h])
+                        }
+                        "v_trunc_f16" => {
+                            self.s.op(c, "unary.f16", Attr::ReadNone, half_ty, 29, &[h])
+                        }
+                        _ => unreachable!(),
+                    };
+                    super::pegasus_lower::half_to_i32(&mut self.s, c, res_h, v.omod, v.clamp)
+                } else {
+                    let src = self.half_fsrc(inst, 0)?;
+                    let value = self.float_unary(name, src);
+                    self.half_result(value, v.omod, v.clamp)
+                }
             }
             "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_max_f16"
             | "v_min_f16" => self.half_arithmetic(inst, name, false)?,

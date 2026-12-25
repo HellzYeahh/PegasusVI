@@ -19,6 +19,7 @@ mod opcodes;
 mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
+pub use opcodes::IsaFlags;
 
 use std::num::NonZeroU32;
 
@@ -60,8 +61,15 @@ pub struct Instruction {
 
 impl Instruction {
     /// AMD's name for the opcode, if it is in our table.
+    #[inline]
     pub fn name(&self) -> Option<&'static str> {
         name(self.encoding, self.opcode)
+    }
+
+    /// Compile-time classification bitflags for this instruction.
+    #[inline]
+    pub fn isa_flags(&self) -> IsaFlags {
+        isa_flags(self.encoding, self.opcode)
     }
 }
 
@@ -345,108 +353,16 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
     })
 }
 
-/// Compile-time O(1) opcode mnemonic tables partitioned by GFX10 encoding class.
-struct OpcodeTables {
-    sop2: [Option<&'static str>; 64],
-    sopk: [Option<&'static str>; 32],
-    sop1: [Option<&'static str>; 80],
-    sopc: [Option<&'static str>; 24],
-    sopp: [Option<&'static str>; 48],
-    smem: [Option<&'static str>; 176],
-    vop2: [Option<&'static str>; 64],
-    vop1: [Option<&'static str>; 112],
-    vopc: [Option<&'static str>; 256],
-    vop3: [Option<&'static str>; 900],
-    vop3p: [Option<&'static str>; 40],
-    vintrp: [Option<&'static str>; 4],
-    ds: [Option<&'static str>; 256],
-    mubuf: [Option<&'static str>; 144],
-    mtbuf: [Option<&'static str>; 16],
-    mimg: [Option<&'static str>; 240],
-    flat: [Option<&'static str>; 104],
-    global: [Option<&'static str>; 104],
-    scratch: [Option<&'static str>; 40],
-}
-
-impl OpcodeTables {
-    const fn pack<const CAP: usize>(pairs: &[(u16, &'static str)]) -> [Option<&'static str>; CAP] {
-        let mut table = [None; CAP];
-        let mut slot = 0usize;
-        while slot < pairs.len() {
-            let entry = pairs[slot];
-            assert!(
-                (entry.0 as usize) < CAP,
-                "opcode exceeds dense table capacity"
-            );
-            table[entry.0 as usize] = Some(entry.1);
-            slot += 1;
-        }
-        table
-    }
-
-    const fn build() -> Self {
-        Self {
-            sop2: Self::pack(opcodes::SOP2),
-            sopk: Self::pack(opcodes::SOPK),
-            sop1: Self::pack(opcodes::SOP1),
-            sopc: Self::pack(opcodes::SOPC),
-            sopp: Self::pack(opcodes::SOPP),
-            smem: Self::pack(opcodes::SMEM),
-            vop2: Self::pack(opcodes::VOP2),
-            vop1: Self::pack(opcodes::VOP1),
-            vopc: Self::pack(opcodes::VOPC),
-            vop3: Self::pack(opcodes::VOP3),
-            vop3p: Self::pack(opcodes::VOP3P),
-            vintrp: Self::pack(opcodes::VINTRP),
-            ds: Self::pack(opcodes::DS),
-            mubuf: Self::pack(opcodes::MUBUF),
-            mtbuf: Self::pack(opcodes::MTBUF),
-            mimg: Self::pack(opcodes::MIMG),
-            flat: Self::pack(opcodes::FLAT),
-            global: Self::pack(opcodes::GLOBAL),
-            scratch: Self::pack(opcodes::SCRATCH),
-        }
-    }
-
-    #[inline]
-    fn resolve(&self, enc: Encoding, op: u16) -> Option<&'static str> {
-        let (slice, idx): (&[Option<&'static str>], usize) = match enc {
-            Encoding::Sop2 => (&self.sop2, op as usize),
-            Encoding::Sopk => (&self.sopk, op as usize),
-            Encoding::Sop1 => (&self.sop1, op as usize),
-            Encoding::Sopc => (&self.sopc, op as usize),
-            Encoding::Sopp => (&self.sopp, op as usize),
-            Encoding::Smem => (&self.smem, op as usize),
-            Encoding::Vop2 => (&self.vop2, op as usize),
-            Encoding::Vop1 => (&self.vop1, op as usize),
-            Encoding::Vopc => (&self.vopc, op as usize),
-            // VOP3 aliases VOPC (0x000..0x100), VOP2 (0x100..0x140), and VOP1 (0x180..0x200).
-            Encoding::Vop3 => match op {
-                0x000..=0x0FF => (&self.vopc, op as usize),
-                0x100..=0x13F => (&self.vop2, (op - 0x100) as usize),
-                0x180..=0x1FF => (&self.vop1, (op - 0x180) as usize),
-                _ => (&self.vop3, op as usize),
-            },
-            Encoding::Vop3p => (&self.vop3p, op as usize),
-            Encoding::Vintrp => (&self.vintrp, op as usize),
-            Encoding::Ds => (&self.ds, op as usize),
-            Encoding::Mubuf => (&self.mubuf, op as usize),
-            Encoding::Mtbuf => (&self.mtbuf, op as usize),
-            Encoding::Mimg => (&self.mimg, op as usize),
-            Encoding::Exp => return Some("exp"),
-            Encoding::Flat => (&self.flat, op as usize),
-            Encoding::Global => (&self.global, op as usize),
-            Encoding::Scratch => (&self.scratch, op as usize),
-        };
-        slice.get(idx).copied().flatten()
-    }
-}
-
-const OPCODE_TABLES: OpcodeTables = OpcodeTables::build();
-
+/// Resolves the AMD RDNA 2 / GFX10 mnemonic for `(encoding, opcode)` in O(1).
 #[inline]
-fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
-    OPCODE_TABLES.resolve(encoding, opcode)
+pub fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
+    opcodes::lookup_name(encoding, opcode)
+}
+
+/// Returns compile-time [`IsaFlags`] for `(encoding, opcode)` in O(1).
+#[inline]
+pub fn isa_flags(encoding: Encoding, opcode: u16) -> IsaFlags {
+    opcodes::lookup_flags(encoding, opcode)
 }
 
 fn isa(offset: usize, reason: &'static str) -> ShaderError {
@@ -457,74 +373,164 @@ fn isa(offset: usize, reason: &'static str) -> ShaderError {
 mod tests {
     use super::*;
 
-    fn bsearch_mnemonic(entries: &[(u16, &'static str)], key: u16) -> Option<&'static str> {
-        entries
-            .binary_search_by_key(&key, |&(op, _)| op)
-            .ok()
-            .map(|pos| entries[pos].1)
+    const ALL_ENCODINGS: [Encoding; 20] = [
+        Encoding::Sop2,
+        Encoding::Sopk,
+        Encoding::Sop1,
+        Encoding::Sopc,
+        Encoding::Sopp,
+        Encoding::Smem,
+        Encoding::Vop2,
+        Encoding::Vop1,
+        Encoding::Vopc,
+        Encoding::Vop3,
+        Encoding::Vop3p,
+        Encoding::Vintrp,
+        Encoding::Ds,
+        Encoding::Mubuf,
+        Encoding::Mtbuf,
+        Encoding::Mimg,
+        Encoding::Exp,
+        Encoding::Flat,
+        Encoding::Global,
+        Encoding::Scratch,
+    ];
+
+    /// Exhaustive golden parity proof across all 20 encodings and opcodes `0..=0x3FF`.
+    #[test]
+    fn opcode_catalog_matches_golden_baseline_digest() {
+        const GOLDEN_HITS: usize = 2_577;
+        const GOLDEN_FNV1A64: u64 = 0x7088_C6F8_0DCA_9608;
+
+        let mut fnv = 0xcbf2_9ce4_8422_2325u64;
+        let mut hits = 0usize;
+        for (eid, &enc) in ALL_ENCODINGS.iter().enumerate() {
+            for opcode in 0..=0x3FFu16 {
+                if let Some(mnemonic) = name(enc, opcode) {
+                    hits += 1;
+                    let rec = format!("{eid}:{opcode:03x}:{mnemonic}\n");
+                    for byte in rec.as_bytes() {
+                        fnv ^= u64::from(*byte);
+                        fnv = fnv.wrapping_mul(0x0100_0000_01b3);
+                    }
+                    assert!(
+                        !isa_flags(enc, opcode).is_empty(),
+                        "mapped opcode {enc:?} {opcode:#x} ({mnemonic}) must have non-empty IsaFlags"
+                    );
+                } else {
+                    assert_eq!(
+                        isa_flags(enc, opcode),
+                        IsaFlags::NONE,
+                        "unmapped opcode {enc:?} {opcode:#x} must have IsaFlags::NONE"
+                    );
+                }
+            }
+        }
+        assert_eq!(hits, GOLDEN_HITS, "mapped opcode count drifted");
+        assert_eq!(fnv, GOLDEN_FNV1A64, "golden opcode FNV-1a digest mismatch");
+        assert_eq!(opcodes::POOL_LEN, 18_241);
+        assert_eq!(opcodes::CATALOG_SLOTS, 1_911);
+
+        // Verify VOP3 aliasing mirrors VOPC/VOP2/VOP1 identically for names and flags.
+        for op in 0..=0x0FFu16 {
+            assert_eq!(name(Encoding::Vop3, op), name(Encoding::Vopc, op));
+            assert_eq!(isa_flags(Encoding::Vop3, op), isa_flags(Encoding::Vopc, op));
+        }
+        for op in 0..0x40u16 {
+            assert_eq!(name(Encoding::Vop3, 0x100 + op), name(Encoding::Vop2, op));
+            assert_eq!(
+                isa_flags(Encoding::Vop3, 0x100 + op),
+                isa_flags(Encoding::Vop2, op)
+            );
+        }
+        for op in 0..0x80u16 {
+            assert_eq!(name(Encoding::Vop3, 0x180 + op), name(Encoding::Vop1, op));
+            assert_eq!(
+                isa_flags(Encoding::Vop3, 0x180 + op),
+                isa_flags(Encoding::Vop1, op)
+            );
+        }
     }
 
     #[test]
-    fn opcode_table_agrees_with_a_sorted_search() {
-        let suites: &[(Encoding, &[(u16, &'static str)], u16)] = &[
-            (Encoding::Sop2, opcodes::SOP2, 0x40),
-            (Encoding::Sopk, opcodes::SOPK, 0x20),
-            (Encoding::Sop1, opcodes::SOP1, 0x50),
-            (Encoding::Sopc, opcodes::SOPC, 0x18),
-            (Encoding::Sopp, opcodes::SOPP, 0x30),
-            (Encoding::Smem, opcodes::SMEM, 0xb0),
-            (Encoding::Vop2, opcodes::VOP2, 0x40),
-            (Encoding::Vop1, opcodes::VOP1, 0x70),
-            (Encoding::Vopc, opcodes::VOPC, 0x100),
-            (Encoding::Vop3p, opcodes::VOP3P, 0x28),
-            (Encoding::Vintrp, opcodes::VINTRP, 0x04),
-            (Encoding::Ds, opcodes::DS, 0x100),
-            (Encoding::Mubuf, opcodes::MUBUF, 0x90),
-            (Encoding::Mtbuf, opcodes::MTBUF, 0x10),
-            (Encoding::Mimg, opcodes::MIMG, 0xf0),
-            (Encoding::Flat, opcodes::FLAT, 0x68),
-            (Encoding::Global, opcodes::GLOBAL, 0x68),
-            (Encoding::Scratch, opcodes::SCRATCH, 0x28),
-        ];
-        for &(enc, entries, upper) in suites {
-            for opcode in 0..=upper {
-                let oracle = bsearch_mnemonic(entries, opcode);
-                assert_eq!(
-                    name(enc, opcode),
-                    oracle,
-                    "table mismatch {enc:?} @ {opcode:#x}"
-                );
-            }
-        }
-        for opcode in 0..=0x390u16 {
-            let oracle = match opcode {
-                0x000..=0x0FF => bsearch_mnemonic(opcodes::VOPC, opcode),
-                0x100..=0x13F => bsearch_mnemonic(opcodes::VOP2, opcode - 0x100),
-                0x180..=0x1FF => bsearch_mnemonic(opcodes::VOP1, opcode - 0x180),
-                _ => bsearch_mnemonic(opcodes::VOP3, opcode),
-            };
-            assert_eq!(
-                name(Encoding::Vop3, opcode),
-                oracle,
-                "VOP3 mismatch @ {opcode:#x}"
-            );
-        }
-        for exp_op in [0u16, 7] {
-            assert_eq!(name(Encoding::Exp, exp_op), Some("exp"));
-        }
+    fn isa_flags_classify_key_rdna2_instructions() {
+        // Ray-tracing BVH intersection (MIMG 0x0e6, 0x0e7)
+        assert_eq!(name(Encoding::Mimg, 0x0e6), Some("image_bvh_intersect_ray"));
+        assert_eq!(
+            isa_flags(Encoding::Mimg, 0x0e6),
+            IsaFlags::MEMORY | IsaFlags::RT_BVH
+        );
+        assert_eq!(
+            isa_flags(Encoding::Mimg, 0x0e7),
+            IsaFlags::MEMORY | IsaFlags::RT_BVH
+        );
+
+        // LDS & wave-lane cross-lane ops
+        assert_eq!(name(Encoding::Ds, 0x036), Some("ds_read_b32"));
+        assert_eq!(isa_flags(Encoding::Ds, 0x036), IsaFlags::LDS);
+        assert_eq!(name(Encoding::Ds, 0x035), Some("ds_swizzle_b32"));
+        assert_eq!(
+            isa_flags(Encoding::Ds, 0x035),
+            IsaFlags::LDS | IsaFlags::WAVE_LANE
+        );
+        assert_eq!(name(Encoding::Ds, 0x01d), Some("ds_gws_barrier"));
+        assert_eq!(
+            isa_flags(Encoding::Ds, 0x01d),
+            IsaFlags::LDS | IsaFlags::WAIT_SYNC
+        );
+
+        // Sync & control flow
+        assert_eq!(name(Encoding::Sopp, 0x00c), Some("s_waitcnt"));
+        assert_eq!(isa_flags(Encoding::Sopp, 0x00c), IsaFlags::WAIT_SYNC);
+        assert_eq!(name(Encoding::Sopk, 0x017), Some("s_waitcnt_vscnt"));
+        assert_eq!(isa_flags(Encoding::Sopk, 0x017), IsaFlags::WAIT_SYNC);
+        assert_eq!(name(Encoding::Sopp, 0x004), Some("s_cbranch_scc0"));
+        assert_eq!(isa_flags(Encoding::Sopp, 0x004), IsaFlags::CONTROL_FLOW);
+        assert_eq!(name(Encoding::Sopp, 0x001), Some("s_endpgm"));
+        assert_eq!(isa_flags(Encoding::Sopp, 0x001), IsaFlags::CONTROL_FLOW);
+        assert_eq!(name(Encoding::Sop1, 0x020), Some("s_setpc_b64"));
+        assert_eq!(isa_flags(Encoding::Sop1, 0x020), IsaFlags::CONTROL_FLOW);
+
+        // Scalar ALU, wave-mask ops, FP16 / packed vector ops
+        assert_eq!(name(Encoding::Sop2, 0x000), Some("s_add_u32"));
+        assert_eq!(isa_flags(Encoding::Sop2, 0x000), IsaFlags::SCALAR_ALU);
+        assert_eq!(name(Encoding::Sop1, 0x024), Some("s_and_saveexec_b64"));
+        assert_eq!(
+            isa_flags(Encoding::Sop1, 0x024),
+            IsaFlags::SCALAR_ALU | IsaFlags::WAVE_LANE
+        );
+        assert_eq!(name(Encoding::Vop3, 0x34b), Some("v_fma_f16"));
+        assert_eq!(
+            isa_flags(Encoding::Vop3, 0x34b),
+            IsaFlags::VECTOR_ALU | IsaFlags::FP16_PACKED
+        );
+        assert_eq!(name(Encoding::Vop3p, 0x00e), Some("v_pk_fma_f16"));
+        assert_eq!(
+            isa_flags(Encoding::Vop3p, 0x00e),
+            IsaFlags::VECTOR_ALU | IsaFlags::FP16_PACKED
+        );
+        assert_eq!(name(Encoding::Vop3, 0x377), Some("v_permlane16_b32"));
+        assert_eq!(
+            isa_flags(Encoding::Vop3, 0x377),
+            IsaFlags::VECTOR_ALU | IsaFlags::WAVE_LANE
+        );
+        assert_eq!(name(Encoding::Exp, 0), Some("exp"));
+        assert_eq!(isa_flags(Encoding::Exp, 0), IsaFlags::MEMORY);
     }
 
     #[test]
     fn valu_sizes_agree_with_the_split_tables() {
-        let valu_tables: &[&[(u16, &'static str)]] = &[
-            opcodes::VOP1,
-            opcodes::VOP2,
-            opcodes::VOPC,
-            opcodes::VOP3,
-            opcodes::VOP3P,
-        ];
-        for table in valu_tables {
-            for &(_, mnemonic) in *table {
+        for enc in [
+            Encoding::Vop1,
+            Encoding::Vop2,
+            Encoding::Vopc,
+            Encoding::Vop3,
+            Encoding::Vop3p,
+        ] {
+            for opcode in 0..=0x3FFu16 {
+                let Some(mnemonic) = name(enc, opcode) else {
+                    continue;
+                };
                 let actual = fields::valu_dwords(mnemonic);
                 let tokens: Vec<&str> = mnemonic.split('_').collect();
                 let oracle = match mnemonic {

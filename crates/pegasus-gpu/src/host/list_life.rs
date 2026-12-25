@@ -47,12 +47,41 @@ impl HostList {
         }
     }
 
-    /// Invalidates the lock-free native zero-work global barrier subsumption tracker.
-    /// Must run before any native D3D12 command that may execute GPU work.
+    /// Flushes any pending native zero-work barriers onto `self.list_v7` and immediately
+    /// resets the zero-work global subsumption tracker. Must run strictly before any native
+    /// D3D12 command that may execute GPU work.
     #[inline]
     pub(crate) fn invalidate_native_global_barrier(&self) {
-        if self.native_global_active.load(Ordering::Relaxed) {
-            self.native_global_active.store(false, Ordering::Relaxed);
+        if self.native_barriers_active.load(Ordering::Acquire) {
+            let mut batcher = seize(&self.native_barrier_batcher);
+            batcher.on_gpu_work(|gs, bs, ts| {
+                crate::barriers::record_all_raw(&self.list_v7, gs, bs, ts);
+            });
+            self.native_barriers_active.store(false, Ordering::Release);
+        }
+    }
+
+    /// Flushes any pending native zero-work barriers onto `self.list_v7` without clearing
+    /// subsumption state (used before `EndEvent`, `cardzones::close`, and `Close()` so
+    /// trailing inter-list barriers are never lost).
+    #[inline]
+    pub(crate) fn flush_native_barriers_pending(&self) {
+        if self.native_barriers_active.load(Ordering::Acquire) {
+            let mut batcher = seize(&self.native_barrier_batcher);
+            batcher.flush_pending(|gs, bs, ts| {
+                crate::barriers::record_all_raw(&self.list_v7, gs, bs, ts);
+            });
+            self.native_barriers_active
+                .store(batcher.has_active_state(), Ordering::Release);
+        }
+    }
+
+    /// Discards any unsubmitted pending native barriers and resets subsumption state
+    /// (used when discarding/resetting a list without executing it).
+    #[inline]
+    fn clear_native_barriers(&self) {
+        if self.native_barriers_active.swap(false, Ordering::AcqRel) {
+            seize(&self.native_barrier_batcher).clear();
         }
     }
 
@@ -76,10 +105,11 @@ impl HostList {
         &self.list_v7
     }
 
-    /// Emits enhanced barriers directly onto `self.list_v7` on the native (non-stream-captured)
-    /// recording path, eliding any consecutive pure-global barrier strictly subsumed by the
-    /// immediately preceding native global barrier when ZERO commands occurred in between
-    /// (`PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`).
+    /// Emits enhanced barriers onto `self.list_v7` on the native (non-stream-captured)
+    /// recording path. When `PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`, batches consecutive
+    /// zero-work globals, scoped buffers, and disjoint textures into ONE parallel
+    /// `ID3D12GraphicsCommandList7::Barrier()` call while dropping strict/pure-RAR no-ops
+    /// and strictly upholding `#1328`/`#1331`/`#1334`/placed-aliasing/discard ordering.
     pub(crate) fn record_native_barriers(
         &self,
         globals: &[crate::barriers::GlobalBarrier],
@@ -92,75 +122,21 @@ impl HostList {
             crate::barriers::record_all_raw(&self.list_v7, globals, buffers, textures);
             return;
         }
-        if buffers.is_empty() && textures.is_empty() {
-            if globals.is_empty() {
-                return;
-            }
-            let prev = if self.native_global_active.load(Ordering::Acquire) {
-                let s = self.native_global_syncs.load(Ordering::Relaxed);
-                let a = self.native_global_accesses.load(Ordering::Relaxed);
-                Some(crate::barriers::GlobalBarrier::from_parts(
-                    [s as u32, (s >> 32) as u32],
-                    [a as u32, (a >> 32) as u32],
-                ))
-            } else {
-                None
-            };
-            let mut kept_buf = [crate::barriers::FULL; 8];
-            let mut kept_len = 0usize;
-            let mut pruned = 0u64;
-            let mut spilled = false;
-            for &g in globals {
-                if let Some(p) = prev
-                    && p.strictly_subsumes(g)
-                {
-                    pruned += 1;
-                    continue;
-                }
-                if kept_len < kept_buf.len() {
-                    kept_buf[kept_len] = g;
-                    kept_len += 1;
-                } else {
-                    spilled = true;
-                    break;
-                }
-            }
-            if spilled {
-                // Rare >8-global native call: emit full slice conservatively and clear tracker.
-                self.invalidate_native_global_barrier();
-                crate::barriers::record_all_raw(&self.list_v7, globals, &[], &[]);
-                return;
-            }
-            if pruned > 0 {
-                crate::barriers::record_pruned_globals(pruned);
-            }
-            if kept_len == 0 {
-                return;
-            }
-            crate::barriers::record_all_raw(&self.list_v7, &kept_buf[..kept_len], &[], &[]);
-            // Update tracked dominating native global if the emitted barrier is eligible.
-            let candidate = if kept_len == 1 && kept_buf[0].is_eligible_for_zero_work_merge() {
-                Some(kept_buf[0])
-            } else {
-                kept_buf[..kept_len].iter().copied().find(|g| {
-                    *g == crate::barriers::FULL || *g == crate::barriers::FULL.for_compute()
-                })
-            };
-            if let Some(track) = candidate {
-                let replace = prev.is_none_or(|p| !p.strictly_subsumes(track));
-                if replace {
-                    let ([sb, sa], [ab, aa]) = track.parts();
-                    self.native_global_syncs
-                        .store(u64::from(sb) | (u64::from(sa) << 32), Ordering::Relaxed);
-                    self.native_global_accesses
-                        .store(u64::from(ab) | (u64::from(aa) << 32), Ordering::Relaxed);
-                    self.native_global_active.store(true, Ordering::Release);
-                }
-            }
+        if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
             return;
         }
-        self.invalidate_native_global_barrier();
-        crate::barriers::record_all_raw(&self.list_v7, globals, buffers, textures);
+        let compute = self.is_compute_type();
+        let (pruned_g, pruned_r) = {
+            let mut batcher = seize(&self.native_barrier_batcher);
+            let counts = batcher.push_all(globals, buffers, textures, compute, |gs, bs, ts| {
+                crate::barriers::record_all_raw(&self.list_v7, gs, bs, ts);
+            });
+            self.native_barriers_active
+                .store(batcher.has_active_state(), Ordering::Release);
+            counts
+        };
+        crate::barriers::record_pruned_globals(pruned_g);
+        crate::barriers::record_pruned_noop_resource_barriers(pruned_r);
     }
 
     /// Raw underlying `ID3D12GraphicsCommandList` without triggering materialization
@@ -235,6 +211,7 @@ impl HostList {
         let unbalanced = self.open_events.swap(0, Ordering::Relaxed);
         if unbalanced > 0 {
             self.materialize_stream();
+            self.flush_native_barriers_pending();
             for _ in 0..unbalanced {
                 // SAFETY: the list is open; each call ends one event it began.
                 unsafe { self.list.EndEvent() };
@@ -293,6 +270,7 @@ impl HostList {
         if !self.coalesce.claim_close() {
             return;
         }
+        self.flush_native_barriers_pending();
         crate::cardzones::close(self);
         #[cfg(feature = "diagnostics")]
         self.stamps_end();
@@ -310,6 +288,7 @@ impl HostList {
     /// without recording closing timestamps (used for skipped, folded, or unsubmitted lists).
     pub(crate) fn finish_close_discard(&self) {
         self.coalesce.set_deferred_close(false);
+        self.clear_native_barriers();
         crate::cardzones::discard(self);
         if !self.coalesce.claim_close() {
             return;
@@ -490,14 +469,10 @@ impl HostList {
         }
         seize(&self.entries).clear();
         seize(&self.away).clear();
-        for flag in [
-            &self.any_moved,
-            &self.has_barrier,
-            &self.native_global_active,
-            &self.recorded_into,
-        ] {
+        for flag in [&self.any_moved, &self.has_barrier, &self.recorded_into] {
             flag.store(false, Ordering::Relaxed);
         }
+        self.clear_native_barriers();
         self.coalesce.clear_recording();
         self.has_pending_indirect.store(false, Ordering::Relaxed);
         self.has_pending_blas.store(false, Ordering::Relaxed);

@@ -103,6 +103,7 @@ pub(crate) use device::host_if_made;
 use device::resolve_d3d_bg_opt;
 pub(crate) use device::{host, host_slot, initialized};
 mod adapter;
+pub(crate) use adapter::GpuFamily;
 mod buffers;
 mod list_pools;
 use list_pools::{COPY_LISTS, SMALL_LISTS, Small, keep_copy, keep_small, keep_small_for};

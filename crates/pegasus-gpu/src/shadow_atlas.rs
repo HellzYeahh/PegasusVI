@@ -40,47 +40,83 @@ use crate::resource::{self, HostTexture};
 // The title's passes involved
 // ---------------------------------------------------------------------------------------------
 
-/// What a dispatched shader does with the atlas.
+/// What a dispatched shader does with the local-shadow `R8_UINT` atlas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
-    /// `CS_DenoiseShadowMaskPoissonDisc`: writes this frame's packed atlas through a UAV.
-    Denoise,
-    /// A `CS_TraceShadowRays_*` variant: reads last frame's packed atlas through an SRV.
+    /// `CS_DenoiseShadowMaskPoissonDisc` (`b1eb5db361c10621`, full-width 8x8) and
+    /// `CS_DenoiseShadowMaskPoissonDiscPacked` (`c07823591d4c66c0`, half-width 4x8):
+    /// reads `SRV dword 32`, writes this frame's `2:6`-packed atlas through `UAV dword 72`.
+    Denoise { half_width: bool },
+    /// Temporal RT shadow tracers (`CS_TraceShadowRays_{Eighth,Quarter,Half,FullAdaptive,Full}`):
+    /// reads last frame's packed history through `SRV dword 56`, writes `2:6`-packed atlases
+    /// through `UAV dword 144` and `dword 152`.
     Tracer,
+    /// Screen-space packed tracers (`CS_TraceShadowRays_ScreenSpaceOnly*`:
+    /// `eb9a057a81d18c42` and `e6ac855a4cddb16d`): no history SRV, writes `2:6`-packed
+    /// `(class << 6) | round(63 * sqrt(shadow))` atlases through `UAV dword 80` and `dword 88`.
+    ScreenSpaceTracer,
+    /// `CS_DenoiseShadowMaskLDSPacked` (`a7ea75e2653e54d1`): runs 2 passes after
+    /// `b1eb5db3`/`c0782359`; reads `UAV dword 8` and writes `UAV dword 16`.
+    LdsPacked,
 }
 
 impl Role {
     fn of(shader_hash: &str) -> Option<Role> {
         match shader_hash {
-            "b1eb5db361c10621" | "c07823591d4c66c0" => Some(Role::Denoise),
+            "b1eb5db361c10621" => Some(Role::Denoise { half_width: false }),
+            "c07823591d4c66c0" => Some(Role::Denoise { half_width: true }),
             "96ccb14ef981fd85" // Eighth
             | "0e64f14fae060d04" // Quarter
             | "002e93a6cc2aa355" // Half
             | "dbdbf36298727135" // FullAdaptive
             | "07c93bfb77fecebb" // Full
             => Some(Role::Tracer),
+            "eb9a057a81d18c42" // ScreenSpaceOnly
+            | "e6ac855a4cddb16d" // ScreenSpaceOnlyCheckerboard
+            => Some(Role::ScreenSpaceTracer),
+            "a7ea75e2653e54d1" // CS_DenoiseShadowMaskLDSPacked
+            => Some(Role::LdsPacked),
             _ => None,
         }
     }
 
-    /// Dword offset of the atlas view in the shader's compute descriptor table 1.
+    /// Dword offset of the primary atlas view in the shader's compute descriptor table 1.
     fn atlas_dword(self) -> u64 {
         match self {
-            Role::Denoise => 72,
+            Role::Denoise { .. } => 72,
             Role::Tracer => 56,
+            Role::ScreenSpaceTracer => 80,
+            Role::LdsPacked => 8,
         }
     }
 
-    /// The layout the atlas is in when this shader's dispatch is recorded.
+    /// Dword offsets of the `2:6`-packed `R8_UINT` UAV atlases written by a packed tracer.
+    fn packed_write_uav_dwords(self) -> &'static [u64] {
+        match self {
+            Role::Tracer => &[144, 152],
+            Role::ScreenSpaceTracer => &[80, 88],
+            Role::Denoise { .. } => &[72],
+            Role::LdsPacked => &[16],
+        }
+    }
+
+    /// The layout the primary atlas is in when this shader's dispatch is recorded.
     fn atlas_layout(self) -> u32 {
         match self {
-            Role::Denoise => LAYOUT_UNORDERED_ACCESS,
+            Role::Denoise { .. } | Role::ScreenSpaceTracer | Role::LdsPacked => {
+                LAYOUT_UNORDERED_ACCESS
+            }
             Role::Tracer => LAYOUT_GENERIC_READ,
         }
     }
 }
 
-/// Returns `true` when `shader_hash` triggers shadow-atlas restore/unpack hooks.
+/// Dword offsets in compute table 1 for `Denoise` input SRV and `LdsPacked` input/output UAVs.
+const DENOISE_SRC_SRV_DWORD: u64 = 32;
+const LDS_PACKED_IN_UAV_DWORD: u64 = 8;
+const LDS_PACKED_OUT_UAV_DWORD: u64 = 16;
+
+/// Returns `true` when `shader_hash` triggers shadow-atlas restore/unpack/ordering hooks.
 #[inline]
 pub(crate) fn touches_shader(shader_hash: &str) -> bool {
     Role::of(shader_hash).is_some()
@@ -93,18 +129,19 @@ pub(crate) fn any_compute_hook(shader_hash: &str) -> bool {
     Role::of(shader_hash).is_some() || rr_bypass_kind(true, true, shader_hash).is_some()
 }
 
-/// The host texture behind the atlas view `role`'s shader is bound to, with its description.
-/// None unless it is a single-sample, single-slice 2D `R8_UINT` texture.
-fn bound_atlas(
+/// Returns the single-sample, single-slice 2D `R8_UINT` host texture bound at
+/// `table1 + dword_offset * 4`, checking either UAV (`expect_uav = true`) or SRV (`false`).
+fn bound_r8_atlas(
     state: &crate::draw::State,
-    which: Role,
+    dword_offset: u64,
+    expect_uav: bool,
 ) -> Option<(Arc<HostTexture>, D3D12_RESOURCE_DESC)> {
     let table = state.compute_table(1)?;
     let title_resource = match (
-        which,
-        crate::descriptor::view(table + which.atlas_dword() * 4)?,
+        expect_uav,
+        crate::descriptor::view(table + dword_offset * 4)?,
     ) {
-        (Role::Denoise, View::Unordered(r, _, _)) | (Role::Tracer, View::Shader(r, _)) => r,
+        (true, View::Unordered(r, _, _)) | (false, View::Shader(r, _)) => r,
         _ => return None,
     };
     let texture = resource::host_copy_made(title_resource as This)?;
@@ -116,6 +153,15 @@ fn bound_atlas(
         && desc.Format == DXGI_FORMAT_R8_UINT
         && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     packed_r8.then_some((texture, desc))
+}
+
+/// The host texture behind the primary atlas view `role`'s shader is bound to, with its description.
+/// None unless it is a single-sample, single-slice 2D `R8_UINT` texture.
+fn bound_atlas(
+    state: &crate::draw::State,
+    which: Role,
+) -> Option<(Arc<HostTexture>, D3D12_RESOURCE_DESC)> {
+    bound_r8_atlas(state, which.atlas_dword(), !matches!(which, Role::Tracer))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -165,9 +211,21 @@ const SUBRESOURCE_0: [u32; 6] = [0; 6];
 
 /// Set once, with the reason, when something fails; nothing more is done for the run.
 static DISABLED: OnceLock<String> = OnceLock::new();
+static BACKUPS_CREATED: AtomicU64 = AtomicU64::new(0);
 static UNPACKS: AtomicU64 = AtomicU64::new(0);
 static RESTORES: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_NO_TRACER: AtomicU64 = AtomicU64::new(0);
+static LDS_PACKED_GUARDED: AtomicU64 = AtomicU64::new(0);
 static RR_BYPASS_POISSON: AtomicU64 = AtomicU64::new(0);
+
+/// Returns cumulative `(backups_created, unpacks, restores)` counters for Sentinel & F10 `state.json`.
+pub(crate) fn counters_snapshot() -> (u64, u64, u64) {
+    (
+        BACKUPS_CREATED.load(Relaxed),
+        UNPACKS.load(Relaxed),
+        RESTORES.load(Relaxed),
+    )
+}
 static RR_BYPASS_LDS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,14 +326,99 @@ impl From<&D3D12_RESOURCE_DESC> for Shape {
     }
 }
 
-/// The packed copy of one atlas.
+/// Logical per-atlas format tracking shared by the runtime [`Backup`] table and unit tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AtlasTrackState {
+    /// Atlas currently holds unpacked linear `0..255` and owes a `2:6` backup restore.
+    restore_owed: bool,
+    /// Last frame a tracked packed writer (`Tracer` or `ScreenSpaceTracer`) wrote `2:6` data.
+    packed_written_frame: Option<u64>,
+    /// Last frame this atlas was unpacked in place to linear `0..255`.
+    unpacked_frame: Option<u64>,
+    /// Last frame `c0782359` (half-width 4x8) unpacked this atlas to linear `0..255`.
+    half_width_unpacked_frame: Option<u64>,
+}
+
+/// Pre-dispatch action required for `a7ea75e2653e54d1` (`CS_DenoiseShadowMaskLDSPacked`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LdsPackedAction {
+    /// Input is already linear `0..255` (or frame has zero packed writers): run untouched.
+    Allow,
+    /// Input UAV still holds `2:6`-packed data from this frame's tracers: back up and unpack
+    /// the input atlas to linear `0..255` first so `a7ea75e2` reads clean linear values.
+    UnpackPackedInput,
+    /// Atlas was unpacked from a half-width (`c0782359`) pass on this frame: running stock
+    /// `a7ea75e2` would apply `val & 0x0F` (`linear % 16`), so skip / copy cleanly instead.
+    BypassHalfWidthIncompatible,
+}
+
+impl AtlasTrackState {
+    /// Marks that a tracked `2:6`-packed writer (`Tracer` / `ScreenSpaceTracer`) is writing
+    /// to this atlas on `frame`.
+    fn note_packed_write(&mut self, frame: u64) {
+        self.packed_written_frame = Some(frame);
+        if self.unpacked_frame == Some(frame) {
+            self.unpacked_frame = None;
+        }
+        if self.half_width_unpacked_frame == Some(frame) {
+            self.half_width_unpacked_frame = None;
+        }
+    }
+
+    /// Marks that this atlas has been backed up (`2:6`) and unpacked in place to linear `0..255`.
+    fn note_unpacked(&mut self, frame: u64, half_width: bool) {
+        self.restore_owed = true;
+        self.unpacked_frame = Some(frame);
+        self.half_width_unpacked_frame = half_width.then_some(frame);
+    }
+
+    /// Returns `true` when this atlas received `2:6`-packed writes on `frame` and has not
+    /// been unpacked yet on `frame`.
+    fn is_live_packed_on(&self, frame: u64) -> bool {
+        self.packed_written_frame == Some(frame) && self.unpacked_frame != Some(frame)
+    }
+}
+
+/// Decides whether `Role::Denoise` (`b1eb5db3`/`c0782359`) or RR `PoissonAtlas` bypass may
+/// unpack the atlas on `frame`. Returns `false` when ZERO tracked packed writers ran on
+/// `frame` for either the denoiser's source or destination atlas (preventing PS5 Pro /
+/// daytime linear-atlas corruption).
+fn should_unpack_on_frame(
+    frame: u64,
+    src_state: Option<AtlasTrackState>,
+    dst_state: Option<AtlasTrackState>,
+) -> bool {
+    let src_packed = src_state.is_some_and(|s| s.packed_written_frame == Some(frame));
+    let dst_packed = dst_state.is_some_and(|s| s.packed_written_frame == Some(frame));
+    src_packed || dst_packed
+}
+
+/// Decides the safe pre-dispatch action for `a7ea75e2653e54d1` (`CS_DenoiseShadowMaskLDSPacked`)
+/// given the tracked states of its input (`UAV dword 8`) and output (`UAV dword 16`) atlases.
+fn decide_lds_packed_action(
+    frame: u64,
+    in_state: Option<AtlasTrackState>,
+    out_state: Option<AtlasTrackState>,
+) -> LdsPackedAction {
+    if in_state.is_some_and(|s| s.half_width_unpacked_frame == Some(frame))
+        || out_state.is_some_and(|s| s.half_width_unpacked_frame == Some(frame))
+    {
+        return LdsPackedAction::BypassHalfWidthIncompatible;
+    }
+    if in_state.is_some_and(|s| s.is_live_packed_on(frame)) {
+        return LdsPackedAction::UnpackPackedInput;
+    }
+    LdsPackedAction::Allow
+}
+
+/// The packed copy and per-frame format state of one atlas.
 struct Backup {
     atlas: Weak<HostTexture>,
     shape: Shape,
-    packed: ID3D12Resource,
-    /// The atlas holds linear values and this backup is waiting to be copied back.
-    restore_owed: bool,
-    /// Frame of the last unpack or restore, to pick a backup to drop.
+    /// Present once a `2:6` backup texture has been allocated for an unpack/restore cycle.
+    packed: Option<ID3D12Resource>,
+    track: AtlasTrackState,
+    /// Frame of the last touch, to pick a stale entry to drop.
     used: u64,
 }
 
@@ -390,6 +533,7 @@ impl Unpacker {
         device: &ID3D12Device,
         atlas: &Arc<HostTexture>,
         desc: &D3D12_RESOURCE_DESC,
+        half_width: bool,
     ) -> Option<ID3D12Resource> {
         let wanted = Shape::from(desc);
         let this_frame = crate::frame::frame_index();
@@ -397,10 +541,26 @@ impl Unpacker {
         backups.retain(|b| b.atlas.strong_count() > 0);
         if let Some(at) = backups.iter().position(|b| b.is_for(atlas)) {
             if backups[at].shape == wanted {
+                if let Some(existing) = backups[at].packed.clone() {
+                    let b = &mut backups[at];
+                    b.track.note_unpacked(this_frame, half_width);
+                    b.used = this_frame;
+                    return Some(existing);
+                }
+                let texture = make_backup(device, desc)?;
+                BACKUPS_CREATED.fetch_add(1, Relaxed);
+                tracing::info!(
+                    width = desc.Width,
+                    height = desc.Height,
+                    format = desc.Format.0,
+                    backups = backups.len(),
+                    "shadow atlas: made a backup of the packed atlas"
+                );
                 let b = &mut backups[at];
-                b.restore_owed = true;
+                b.packed = Some(texture.clone());
+                b.track.note_unpacked(this_frame, half_width);
                 b.used = this_frame;
-                return Some(b.packed.clone());
+                return Some(texture);
             }
             backups.swap_remove(at);
         }
@@ -414,6 +574,7 @@ impl Unpacker {
         {
             backups.swap_remove(stalest);
         }
+        BACKUPS_CREATED.fetch_add(1, Relaxed);
         tracing::info!(
             width = desc.Width,
             height = desc.Height,
@@ -421,18 +582,21 @@ impl Unpacker {
             backups = backups.len() + 1,
             "shadow atlas: made a backup of the packed atlas"
         );
+        let mut track = AtlasTrackState::default();
+        track.note_unpacked(this_frame, half_width);
         backups.push(Backup {
             atlas: Arc::downgrade(atlas),
             shape: wanted,
-            packed: texture.clone(),
-            restore_owed: true,
+            packed: Some(texture.clone()),
+            track,
             used: this_frame,
         });
         Some(texture)
     }
 
-    /// The backup to copy back into `atlas` before a tracer reads it, if one is owed and still
-    /// fits. Clears the debt, so later tracers in the same frame read the restored atlas as is.
+    /// The backup to copy back into `atlas` before a packed reader/writer touches it, if one
+    /// is owed and still fits. Clears the debt so later passes in the same frame see the
+    /// restored `2:6` atlas as is.
     fn backup_for_restore(
         &self,
         atlas: &Arc<HostTexture>,
@@ -440,12 +604,63 @@ impl Unpacker {
     ) -> Option<ID3D12Resource> {
         let mut backups = self.backups.lock().unwrap_or_else(|e| e.into_inner());
         let b = backups.iter_mut().find(|b| b.is_for(atlas))?;
-        if !b.restore_owed || b.shape != Shape::from(desc) {
+        if !b.track.restore_owed || b.shape != Shape::from(desc) {
             return None;
         }
-        b.restore_owed = false;
+        let tex = b.packed.clone()?;
+        b.track.restore_owed = false;
         b.used = crate::frame::frame_index();
-        Some(b.packed.clone())
+        Some(tex)
+    }
+
+    /// Records that a tracked packed writer (`Tracer` or `ScreenSpaceTracer`) wrote `2:6`
+    /// data into `atlas` on `this_frame` without allocating a backup texture until needed.
+    fn note_packed_write(&self, atlas: &Arc<HostTexture>, desc: &D3D12_RESOURCE_DESC) {
+        let wanted = Shape::from(desc);
+        let this_frame = crate::frame::frame_index();
+        let mut backups = self.backups.lock().unwrap_or_else(|e| e.into_inner());
+        backups.retain(|b| b.atlas.strong_count() > 0);
+        if let Some(at) = backups.iter().position(|b| b.is_for(atlas)) {
+            if backups[at].shape == wanted {
+                let b = &mut backups[at];
+                b.track.note_packed_write(this_frame);
+                b.used = this_frame;
+                return;
+            }
+            backups.swap_remove(at);
+        }
+        if backups.len() >= MAX_BACKUPS
+            && let Some(stalest) = backups
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.used)
+                .map(|(i, _)| i)
+        {
+            backups.swap_remove(stalest);
+        }
+        let mut track = AtlasTrackState::default();
+        track.note_packed_write(this_frame);
+        backups.push(Backup {
+            atlas: Arc::downgrade(atlas),
+            shape: wanted,
+            packed: None,
+            track,
+            used: this_frame,
+        });
+    }
+
+    /// Returns the tracked logical state of `atlas` if present and matching `desc`.
+    fn track_state(
+        &self,
+        atlas: &Arc<HostTexture>,
+        desc: &D3D12_RESOURCE_DESC,
+    ) -> Option<AtlasTrackState> {
+        let wanted = Shape::from(desc);
+        let backups = self.backups.lock().unwrap_or_else(|e| e.into_inner());
+        backups
+            .iter()
+            .find(|b| b.is_for(atlas) && b.shape == wanted)
+            .map(|b| b.track)
     }
 
     /// CPU handle of descriptor `index` of the ring.
@@ -544,31 +759,19 @@ fn copy_texture(
     list.keep(src);
 }
 
-/// Called just before an indirect dispatch is recorded. For a shadow tracer whose atlas was
-/// unpacked for lighting, copies the packed backup back into it first.
-pub(crate) fn restore_before_trace(list: &HostList, state: &crate::draw::State, shader_hash: &str) {
-    if Role::of(shader_hash) != Some(Role::Tracer) || DISABLED.get().is_some() {
-        return;
-    }
-    let Some((atlas, desc)) = bound_atlas(state, Role::Tracer) else {
-        return;
-    };
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    let Some(unpacker) = unpacker(&host.device) else {
+/// Restores `atlas` from its saved `2:6` backup if a restore is currently owed.
+fn restore_if_owed(
+    list: &HostList,
+    unpacker: &Unpacker,
+    atlas: &Arc<HostTexture>,
+    desc: &D3D12_RESOURCE_DESC,
+    atlas_layout: u32,
+    shader_hash: &str,
+) {
+    let Some(backup) = unpacker.backup_for_restore(atlas, desc) else {
         return;
     };
-    let Some(backup) = unpacker.backup_for_restore(&atlas, &desc) else {
-        return;
-    };
-    copy_texture(
-        list,
-        &atlas.texture,
-        Role::Tracer.atlas_layout(),
-        &backup,
-        LAYOUT_COMMON,
-    );
+    copy_texture(list, &atlas.texture, atlas_layout, &backup, LAYOUT_COMMON);
     if RESTORES.fetch_add(1, Relaxed) == 0 {
         tracing::info!(
             shader = shader_hash,
@@ -576,6 +779,110 @@ pub(crate) fn restore_before_trace(list: &HostList, state: &crate::draw::State, 
             height = desc.Height,
             "shadow atlas: packed values restored before a local shadow trace"
         );
+    }
+}
+
+/// Called just before an indirect dispatch is recorded:
+/// - `Role::Tracer` (`96ccb14e..07c93bfb`): restores history SRV (`dword 56`) and any owed
+///   write UAVs (`dword 144, 152`), then marks write UAVs as `2:6`-packed on this frame.
+/// - `Role::ScreenSpaceTracer` (`eb9a057a`, `e6ac855a`): restores any owed write UAVs
+///   (`dword 80, 88`), then marks them as `2:6`-packed on this frame.
+/// - `Role::LdsPacked` (`a7ea75e2`): if its input UAV (`dword 8`) is still `2:6`-packed on
+///   this frame, backs it up and unpacks it to linear `0..255` before `a7ea75e2` reads it.
+pub(crate) fn restore_before_trace(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    shader_hash: &str,
+) {
+    let Some(role) = Role::of(shader_hash) else {
+        return;
+    };
+    if DISABLED.get().is_some() {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(unpacker) = unpacker(&host.device) else {
+        return;
+    };
+
+    match role {
+        Role::Tracer => {
+            if let Some((hist, hist_desc)) = bound_atlas(state, Role::Tracer) {
+                restore_if_owed(
+                    list,
+                    unpacker,
+                    &hist,
+                    &hist_desc,
+                    Role::Tracer.atlas_layout(),
+                    shader_hash,
+                );
+            }
+            for &uav_dword in Role::Tracer.packed_write_uav_dwords() {
+                if let Some((dst, dst_desc)) = bound_r8_atlas(state, uav_dword, true) {
+                    restore_if_owed(
+                        list,
+                        unpacker,
+                        &dst,
+                        &dst_desc,
+                        LAYOUT_UNORDERED_ACCESS,
+                        shader_hash,
+                    );
+                    unpacker.note_packed_write(&dst, &dst_desc);
+                }
+            }
+        }
+        Role::ScreenSpaceTracer => {
+            for &uav_dword in Role::ScreenSpaceTracer.packed_write_uav_dwords() {
+                if let Some((dst, dst_desc)) = bound_r8_atlas(state, uav_dword, true) {
+                    restore_if_owed(
+                        list,
+                        unpacker,
+                        &dst,
+                        &dst_desc,
+                        LAYOUT_UNORDERED_ACCESS,
+                        shader_hash,
+                    );
+                    unpacker.note_packed_write(&dst, &dst_desc);
+                }
+            }
+        }
+        Role::LdsPacked => {
+            let this_frame = crate::frame::frame_index();
+            let in_tex = bound_r8_atlas(state, LDS_PACKED_IN_UAV_DWORD, true);
+            let out_tex = bound_r8_atlas(state, LDS_PACKED_OUT_UAV_DWORD, true);
+            let in_state = in_tex
+                .as_ref()
+                .and_then(|(t, d)| unpacker.track_state(t, d));
+            let out_state = out_tex
+                .as_ref()
+                .and_then(|(t, d)| unpacker.track_state(t, d));
+            if decide_lds_packed_action(this_frame, in_state, out_state)
+                == LdsPackedAction::UnpackPackedInput
+                && let Some((in_atlas, in_desc)) = in_tex
+                && let Some(backup) =
+                    unpacker.backup_for_unpack(&host.device, &in_atlas, &in_desc, false)
+            {
+                copy_texture(
+                    list,
+                    &backup,
+                    LAYOUT_COMMON,
+                    &in_atlas.texture,
+                    LAYOUT_UNORDERED_ACCESS,
+                );
+                dispatch_linear_unpack(list, state, host, unpacker, &backup, &in_atlas, &in_desc);
+                if LDS_PACKED_GUARDED.fetch_add(1, Relaxed) == 0 {
+                    tracing::info!(
+                        shader = shader_hash,
+                        width = in_desc.Width,
+                        height = in_desc.Height,
+                        "shadow atlas: unpacked raw 2:6 input atlas before a7ea75e2 LDSPacked"
+                    );
+                }
+            }
+        }
+        Role::Denoise { .. } => {}
     }
 }
 
@@ -650,13 +957,58 @@ fn dispatch_linear_unpack(
 /// and `PEGASUS_OPT_RR_BYPASS_DENOISE` is on, bypasses redundant RAGE spatial shadow
 /// denoisers so `nvngx_dlssd.dll` denoises crisp raw traced shadows directly.
 ///
-/// Always returns `false` when RR is off (preserving Detour 7's 9-tap `/ 9.0` Poisson
-/// denoiser completely untouched).
+/// Also guards `a7ea75e2653e54d1` (`CS_DenoiseShadowMaskLDSPacked`) against running its
+/// `& 0x0F` half-width path on an atlas that `c0782359` already unpacked to linear `0..255`
+/// on this frame (which would otherwise corrupt shadows to `linear % 16`).
 pub(crate) fn bypass_denoise_for_rr(
     cmd: &HostList,
     state: &mut crate::draw::State,
     shader_hash: &str,
 ) -> bool {
+    if Role::of(shader_hash) == Some(Role::LdsPacked)
+        && DISABLED.get().is_none()
+        && let Some(host) = crate::host::host()
+        && let Some(unpacker) = unpacker(&host.device)
+    {
+        let this_frame = crate::frame::frame_index();
+        let in_tex = bound_r8_atlas(state, LDS_PACKED_IN_UAV_DWORD, true);
+        let out_tex = bound_r8_atlas(state, LDS_PACKED_OUT_UAV_DWORD, true);
+        let in_state = in_tex
+            .as_ref()
+            .and_then(|(t, d)| unpacker.track_state(t, d));
+        let out_state = out_tex
+            .as_ref()
+            .and_then(|(t, d)| unpacker.track_state(t, d));
+        if decide_lds_packed_action(this_frame, in_state, out_state)
+            == LdsPackedAction::BypassHalfWidthIncompatible
+            && let (Some((src, src_desc)), Some((dst, dst_desc))) = (in_tex, out_tex)
+        {
+            let in_place = Arc::ptr_eq(&src, &dst);
+            let dims_match = src_desc.Format == dst_desc.Format
+                && src_desc.Width == dst_desc.Width
+                && src_desc.Height == dst_desc.Height;
+            if let Some(plan) = plan_lds_bypass(in_place, true, dims_match) {
+                if let LdsBypassPlan::Copy { src_layout } = plan {
+                    copy_texture(
+                        cmd,
+                        &dst.texture,
+                        LAYOUT_UNORDERED_ACCESS,
+                        &src.texture,
+                        src_layout,
+                    );
+                }
+                if LDS_PACKED_GUARDED.fetch_add(1, Relaxed) == 0 {
+                    tracing::info!(
+                        shader = shader_hash,
+                        in_place,
+                        "shadow atlas: bypassed incompatible half-width a7ea75e2 on unpacked linear atlas"
+                    );
+                }
+                return true;
+            }
+        }
+    }
+
     let Some(kind) = rr_bypass_kind(
         crate::dlss::ray_reconstruction_active(),
         crate::perf_flags::opt_rr_bypass_denoise(),
@@ -688,7 +1040,22 @@ pub(crate) fn bypass_denoise_for_rr(
             let Some(unpacker) = unpacker(&host.device) else {
                 return false;
             };
-            let Some(backup) = unpacker.backup_for_unpack(&host.device, &dst, &dst_desc) else {
+            let this_frame = crate::frame::frame_index();
+            if !should_unpack_on_frame(
+                this_frame,
+                unpacker.track_state(&src, &src_desc),
+                unpacker.track_state(&dst, &dst_desc),
+            ) {
+                SKIPPED_NO_TRACER.fetch_add(1, Relaxed);
+                return false;
+            }
+            let half_width = matches!(
+                Role::of(shader_hash),
+                Some(Role::Denoise { half_width: true })
+            );
+            let Some(backup) =
+                unpacker.backup_for_unpack(&host.device, &dst, &dst_desc, half_width)
+            else {
                 return false;
             };
             let src_layout = if Arc::ptr_eq(&src, &dst) {
@@ -700,6 +1067,10 @@ pub(crate) fn bypass_denoise_for_rr(
             dispatch_linear_unpack(cmd, state, host, unpacker, &backup, &dst, &dst_desc);
             if crate::diag_snapshot::is_recording() {
                 crate::diag_snapshot::targets::capture_local_shadow_mask(cmd, &dst.texture);
+            }
+            if crate::sentinel::is_enabled() {
+                crate::sentinel::tap_local_shadow_mask(cmd, &dst.texture);
+                state.after_foreign(cmd);
             }
             if RR_BYPASS_POISSON.fetch_add(1, Relaxed) == 0 {
                 tracing::info!(
@@ -755,16 +1126,20 @@ pub(crate) fn bypass_denoise_for_rr(
 }
 
 /// Called just after an indirect dispatch is recorded. For the denoiser, saves the packed atlas
-/// it just wrote and rewrites the atlas as linear `0..255` for the lighting shaders.
+/// it just wrote and rewrites the atlas as linear `0..255` for the lighting shaders — strictly
+/// gated on at least one tracked packed tracer having written on this frame.
 pub(crate) fn unpack_after_denoise(
     cmd: &HostList,
     state: &mut crate::draw::State,
     shader_hash: &str,
 ) {
-    if Role::of(shader_hash) != Some(Role::Denoise) || DISABLED.get().is_some() {
+    let Some(Role::Denoise { half_width }) = Role::of(shader_hash) else {
+        return;
+    };
+    if DISABLED.get().is_some() {
         return;
     }
-    let Some((atlas, desc)) = bound_atlas(state, Role::Denoise) else {
+    let Some((atlas, desc)) = bound_atlas(state, Role::Denoise { half_width }) else {
         return;
     };
     let Some(host) = crate::host::host() else {
@@ -773,7 +1148,22 @@ pub(crate) fn unpack_after_denoise(
     let Some(unpacker) = unpacker(&host.device) else {
         return;
     };
-    let Some(backup) = unpacker.backup_for_unpack(&host.device, &atlas, &desc) else {
+    let this_frame = crate::frame::frame_index();
+    let src_state = bound_r8_atlas(state, DENOISE_SRC_SRV_DWORD, false)
+        .and_then(|(src, src_desc)| unpacker.track_state(&src, &src_desc));
+    let dst_state = unpacker.track_state(&atlas, &desc);
+    if !should_unpack_on_frame(this_frame, src_state, dst_state) {
+        if SKIPPED_NO_TRACER.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                shader = shader_hash,
+                width = desc.Width,
+                height = desc.Height,
+                "shadow atlas: skipped unpack because no packed local-shadow tracer ran on this frame"
+            );
+        }
+        return;
+    }
+    let Some(backup) = unpacker.backup_for_unpack(&host.device, &atlas, &desc, half_width) else {
         return;
     };
 
@@ -783,11 +1173,15 @@ pub(crate) fn unpack_after_denoise(
         &backup,
         LAYOUT_COMMON,
         &atlas.texture,
-        Role::Denoise.atlas_layout(),
+        Role::Denoise { half_width }.atlas_layout(),
     );
     dispatch_linear_unpack(cmd, state, host, unpacker, &backup, &atlas, &desc);
     if crate::diag_snapshot::is_recording() {
         crate::diag_snapshot::targets::capture_local_shadow_mask(cmd, &atlas.texture);
+    }
+    if crate::sentinel::is_enabled() {
+        crate::sentinel::tap_local_shadow_mask(cmd, &atlas.texture);
+        state.after_foreign(cmd);
     }
     if UNPACKS.fetch_add(1, Relaxed) == 0 {
         tracing::info!(
@@ -934,8 +1328,14 @@ mod tests {
 
     #[test]
     fn roles_views_and_layouts() {
-        assert_eq!(Role::of("b1eb5db361c10621"), Some(Role::Denoise));
-        assert_eq!(Role::of("c07823591d4c66c0"), Some(Role::Denoise));
+        assert_eq!(
+            Role::of("b1eb5db361c10621"),
+            Some(Role::Denoise { half_width: false })
+        );
+        assert_eq!(
+            Role::of("c07823591d4c66c0"),
+            Some(Role::Denoise { half_width: true })
+        );
         for tracer in [
             "96ccb14ef981fd85",
             "0e64f14fae060d04",
@@ -945,11 +1345,107 @@ mod tests {
         ] {
             assert_eq!(Role::of(tracer), Some(Role::Tracer));
         }
+        for ss_tracer in ["eb9a057a81d18c42", "e6ac855a4cddb16d"] {
+            assert_eq!(Role::of(ss_tracer), Some(Role::ScreenSpaceTracer));
+            assert!(super::touches_shader(ss_tracer));
+            assert!(super::any_compute_hook(ss_tracer));
+        }
+        assert_eq!(Role::of("a7ea75e2653e54d1"), Some(Role::LdsPacked));
+        assert!(super::touches_shader("a7ea75e2653e54d1"));
         assert_eq!(Role::of("0000000000000000"), None);
-        assert_eq!(Role::Denoise.atlas_dword(), 72);
+        assert_eq!(Role::Denoise { half_width: false }.atlas_dword(), 72);
         assert_eq!(Role::Tracer.atlas_dword(), 56);
-        assert_eq!(Role::Denoise.atlas_layout(), super::LAYOUT_UNORDERED_ACCESS);
+        assert_eq!(Role::Tracer.packed_write_uav_dwords(), &[144, 152]);
+        assert_eq!(Role::ScreenSpaceTracer.packed_write_uav_dwords(), &[80, 88]);
+        assert_eq!(Role::LdsPacked.atlas_dword(), 8);
+        assert_eq!(
+            Role::Denoise { half_width: false }.atlas_layout(),
+            super::LAYOUT_UNORDERED_ACCESS
+        );
         assert_eq!(Role::Tracer.atlas_layout(), super::LAYOUT_GENERIC_READ);
+        assert_eq!(
+            Role::ScreenSpaceTracer.atlas_layout(),
+            super::LAYOUT_UNORDERED_ACCESS
+        );
+        assert_eq!(
+            Role::LdsPacked.atlas_layout(),
+            super::LAYOUT_UNORDERED_ACCESS
+        );
+    }
+
+    #[test]
+    fn zero_tracer_frame_skips_unpack_and_screen_space_tracers_arm_unpack() {
+        use super::{
+            AtlasTrackState, LdsPackedAction, decide_lds_packed_action, should_unpack_on_frame,
+        };
+
+        // Frame 100 (PS5 Pro daytime / Series X): zero tracked tracers ran before b1eb5db3.
+        assert!(!should_unpack_on_frame(100, None, None));
+        let stale_prev_frame = AtlasTrackState {
+            restore_owed: false,
+            packed_written_frame: Some(99),
+            unpacked_frame: Some(99),
+            half_width_unpacked_frame: None,
+        };
+        assert!(!should_unpack_on_frame(100, Some(stale_prev_frame), None));
+        assert_eq!(
+            decide_lds_packed_action(100, Some(stale_prev_frame), Some(stale_prev_frame)),
+            LdsPackedAction::Allow
+        );
+
+        // Frame 101: ScreenSpaceOnly (`eb9a057a` / `e6ac855a`) writes 2:6 packed into atlas_a.
+        let mut atlas_a = stale_prev_frame;
+        let mut atlas_b = AtlasTrackState::default();
+        atlas_a.note_packed_write(101);
+        assert!(should_unpack_on_frame(101, Some(atlas_a), Some(atlas_b)));
+        // b1eb5db3 (full-width) denoises atlas_a -> atlas_b and unpacks atlas_b to linear 0..255.
+        atlas_b.note_unpacked(101, false);
+        assert!(atlas_b.restore_owed);
+        // Two passes later, a7ea75e2 reads raw packed atlas_a -> must unpack atlas_a first!
+        assert_eq!(
+            decide_lds_packed_action(101, Some(atlas_a), Some(atlas_b)),
+            LdsPackedAction::UnpackPackedInput
+        );
+        atlas_a.note_unpacked(101, false);
+        // Once atlas_a is unpacked to linear 0..255, a7ea75e2 is safe to read linear values.
+        assert_eq!(
+            decide_lds_packed_action(101, Some(atlas_a), Some(atlas_b)),
+            LdsPackedAction::Allow
+        );
+        // When a7ea75e2 reads the already-unpacked atlas_b in full-width mode, it is allowed.
+        assert_eq!(
+            decide_lds_packed_action(101, Some(atlas_b), Some(atlas_b)),
+            LdsPackedAction::Allow
+        );
+    }
+
+    #[test]
+    fn half_width_denoise_guards_a7ea75e2_from_mod16_corruption() {
+        use super::{
+            AtlasTrackState, LdsPackedAction, decide_lds_packed_action, should_unpack_on_frame,
+        };
+
+        let mut atlas_a = AtlasTrackState::default();
+        let mut atlas_b = AtlasTrackState::default();
+        // Frame 200: tracers write 2:6 packed into atlas_a; c0782359 (half-width) denoises to atlas_b.
+        atlas_a.note_packed_write(200);
+        assert!(should_unpack_on_frame(200, Some(atlas_a), Some(atlas_b)));
+        atlas_b.note_unpacked(200, true);
+        // a7ea75e2 would apply `val & 0x0F` (`linear % 16`) on half-width unpacked atlas_b -> must bypass!
+        assert_eq!(
+            decide_lds_packed_action(200, Some(atlas_b), Some(atlas_b)),
+            LdsPackedAction::BypassHalfWidthIncompatible
+        );
+        assert_eq!(
+            decide_lds_packed_action(200, Some(atlas_a), Some(atlas_b)),
+            LdsPackedAction::BypassHalfWidthIncompatible
+        );
+        // Next frame (201): tracer write clears stale frame-200 half-width unpack state.
+        atlas_b.note_packed_write(201);
+        assert_eq!(
+            decide_lds_packed_action(201, Some(atlas_b), Some(atlas_a)),
+            LdsPackedAction::UnpackPackedInput
+        );
     }
 
     #[test]

@@ -242,6 +242,19 @@ impl GlobalBarrier {
         }
     }
 
+    /// Whether this global barrier is strictly a same-domain, covered-stage Read-After-Read
+    /// no-op (non-`NONE`, non-`SPLIT` syncs, `sync_before` covers `sync_after`, and both
+    /// accesses are non-empty subsets of pure read-only bits with `access_after ⊆ access_before`).
+    #[inline]
+    pub(crate) const fn is_pure_rar_noop(self) -> bool {
+        pegasus_framegraph::hazard::is_redundant_same_domain_rar(
+            self.sync_before,
+            self.sync_after,
+            self.access_before,
+            self.access_after,
+        )
+    }
+
     /// Whether this global barrier is an ordinary, non-split, non-`NONE`, non-`NO_ACCESS`
     /// barrier eligible for zero-work consecutive subsumption and unioning.
     #[inline]
@@ -253,42 +266,9 @@ impl GlobalBarrier {
             && (self.access_after & access::NO_ACCESS) == 0
     }
 
-    /// Expands composite D3D12 sync scopes (`DRAW`, `ALL_SHADING`, `NON_PIXEL_SHADING`) into
-    /// their constituent stage bits for conservative subset checks.
-    #[inline]
-    const fn expand_sync(mut s: u32) -> u32 {
-        if s & sync::DRAW != 0 {
-            s |= sync::INDEX_INPUT
-                | sync::VERTEX_SHADING
-                | sync::PIXEL_SHADING
-                | sync::DEPTH_STENCIL
-                | sync::RENDER_TARGET;
-        }
-        if s & sync::ALL_SHADING != 0 {
-            s |= sync::VERTEX_SHADING
-                | sync::PIXEL_SHADING
-                | sync::COMPUTE_SHADING
-                | sync::RAYTRACING
-                | sync::NON_PIXEL_SHADING;
-        }
-        if s & sync::NON_PIXEL_SHADING != 0 {
-            s |= sync::VERTEX_SHADING | sync::COMPUTE_SHADING | sync::RAYTRACING;
-        }
-        s
-    }
-
     #[inline]
     const fn sync_covers(outer: u32, inner: u32) -> bool {
-        if outer == sync::NONE || inner == sync::NONE || ((outer | inner) & sync::SPLIT) != 0 {
-            return false;
-        }
-        if outer == sync::ALL {
-            return true;
-        }
-        if inner == sync::ALL {
-            return false;
-        }
-        (Self::expand_sync(inner) & !Self::expand_sync(outer)) == 0
+        pegasus_framegraph::hazard::sync_covers(outer, inner)
     }
 
     #[inline]
@@ -349,11 +329,23 @@ impl GlobalBarrier {
                 a | b
             }
         };
+        let mut sync_before = join_sync(self.sync_before, other.sync_before);
+        let mut sync_after = join_sync(self.sync_after, other.sync_after);
+        let access_before = join_access(self.access_before, other.access_before);
+        let access_after = join_access(self.access_after, other.access_after);
+        // D3D12 Debug Layer `#1331`: `CLEAR_UNORDERED_ACCESS_VIEW` is incompatible with
+        // `ACCESS_COMMON`; widen to `SYNC_ALL` so unioned barriers stay strictly legal.
+        if access_before == access::COMMON && (sync_before & sync::CLEAR_UAV) != 0 {
+            sync_before = sync::ALL;
+        }
+        if access_after == access::COMMON && (sync_after & sync::CLEAR_UAV) != 0 {
+            sync_after = sync::ALL;
+        }
         let joined = GlobalBarrier {
-            sync_before: join_sync(self.sync_before, other.sync_before),
-            sync_after: join_sync(self.sync_after, other.sync_after),
-            access_before: join_access(self.access_before, other.access_before),
-            access_after: join_access(self.access_after, other.access_after),
+            sync_before,
+            sync_after,
+            access_before,
+            access_after,
         };
         joined.d3d12_takes().then_some(joined)
     }
@@ -515,6 +507,7 @@ impl ZeroWorkGlobalCoalescer {
     /// Folds `incoming_globals` into any pending globals and hands the combined slice to
     /// `emit_combined` (used when emitting a mixed `Barrier(globals, buffers, textures)` call).
     /// Clears `emitted` immediately if `has_discard` is true.
+    #[cfg(test)]
     pub(crate) fn flush_with_combined(
         &mut self,
         incoming_globals: &[GlobalBarrier],
@@ -540,6 +533,7 @@ impl ZeroWorkGlobalCoalescer {
     /// Flushes any pending barriers strictly BEFORE a GPU operation executes, then
     /// IMMEDIATELY resets the zero-work subsumption tracker (`emitted_len = 0`) so all
     /// subsequent RAW/WAW/WAR barriers are 100% preserved.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn on_gpu_work(&mut self, emit: impl FnMut(&[GlobalBarrier])) {
         if self.pending_len != 0 {
@@ -547,15 +541,356 @@ impl ZeroWorkGlobalCoalescer {
         }
         self.emitted_len = 0;
     }
+
+    #[inline]
+    pub(crate) const fn has_pending(&self) -> bool {
+        self.pending_len != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_emitted(&self) -> bool {
+        self.emitted_len != 0
+    }
+
+    #[inline]
+    pub(crate) fn clear_emitted(&mut self) {
+        self.emitted_len = 0;
+    }
+
+    #[inline]
+    pub(crate) fn clear_all(&mut self) {
+        self.pending_len = 0;
+        self.emitted_len = 0;
+    }
+}
+
+/// Multi-group zero-work Enhanced Barrier batcher (globals + scoped buffers + textures)
+/// used across both `CmdStream` replay (`ReplayTracker`) and native materialized command-list
+/// recording (`HostList::record_native_barriers`).
+///
+/// Batches consecutive zero-work `ID3D12GraphicsCommandList7::Barrier()` calls (such as
+/// PostFX's 6-9 back-to-back texture/global transitions) into ONE single parallel `Barrier()`
+/// call while strictly enforcing every D3D12 Debug Layer invariant:
+/// - `#1328` / `#1331`: Global unions validated via [`GlobalBarrier::try_union_zero_work`].
+/// - `#1334`: At most one buffer or texture barrier per `ID3D12Resource*` per call (merges
+///   compatible duplicate buffer barriers; flushes before any colliding resource pointer).
+/// - Aliasing & discard safety: Never merges a texture release (`layout_after == UNDEFINED`
+///   or `access_after == NO_ACCESS`) with a subsequent texture acquire (`layout_before ==
+///   UNDEFINED`, `access_before == NO_ACCESS`, or `flags != 0`) into the same call, and
+///   flushes + resets global subsumption immediately across discard flags.
+/// - Pure-RAR / strict-noop pruning: Drops provably zero-effect barriers before emission.
+///
+/// # Safety
+/// Raw `ID3D12Resource*` pointers stored inside `buffers` and `textures` strictly borrow
+/// host resources kept alive by `HostList::named` / `HostList::barrier_buffers` for the
+/// lifetime of the recording/flight, and are flushed or cleared before `Close()` / reset.
+pub(crate) struct ZeroWorkBarrierBatcher {
+    globals: ZeroWorkGlobalCoalescer,
+    buffers: Vec<BufferBarrier>,
+    textures: Vec<TextureBarrier>,
+    has_tex_release: bool,
+    pending_calls: u32,
+}
+
+// SAFETY: Borrowed COM resource pointers are immutable handles kept alive by the owning
+// `HostList` for the entire recording and submission flight.
+unsafe impl Send for ZeroWorkBarrierBatcher {}
+
+impl Default for ZeroWorkBarrierBatcher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZeroWorkBarrierBatcher {
+    pub(crate) const fn new() -> Self {
+        Self {
+            globals: ZeroWorkGlobalCoalescer::new(),
+            buffers: Vec::new(),
+            textures: Vec::new(),
+            has_tex_release: false,
+            pending_calls: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.globals.has_pending() || !self.buffers.is_empty() || !self.textures.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_active_state(&self) -> bool {
+        self.has_pending() || self.globals.has_emitted()
+    }
+
+    /// Returns the widest active zero-work global barrier `(sync_before, sync_after,
+    /// access_before, access_after)` accumulated with zero intervening GPU work, used by
+    /// AegisDAG 2.0 to seed cross-segment pre-region barrier dominance across merged streams.
+    #[inline]
+    pub(crate) fn active_global_dom(&self) -> Option<(u32, u32, u32, u32)> {
+        let mut best: Option<GlobalBarrier> = None;
+        let mut consider = |g: GlobalBarrier| {
+            if !g.is_eligible_for_zero_work_merge() {
+                return;
+            }
+            best = match best {
+                None => Some(g),
+                Some(prev) => prev.try_union_zero_work(g).or(Some(prev)),
+            };
+        };
+        for &g in &self.globals.emitted[..usize::from(self.globals.emitted_len)] {
+            consider(g);
+        }
+        for &g in &self.globals.pending[..usize::from(self.globals.pending_len)] {
+            consider(g);
+        }
+        best.map(|g| (g.sync_before, g.sync_after, g.access_before, g.access_after))
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.globals.clear_all();
+        self.buffers.clear();
+        self.textures.clear();
+        self.has_tex_release = false;
+        self.pending_calls = 0;
+    }
+
+    /// Accumulates `(incoming_globals, incoming_buffers, incoming_textures)` into the
+    /// pending zero-work batch, flushing via `emit` only on `#1334` resource collision,
+    /// placed-resource release->acquire ordering, discard flags, or global-table spill.
+    /// Returns `(pruned_globals, pruned_noop_resource_barriers)`.
+    pub(crate) fn push_all(
+        &mut self,
+        incoming_globals: &[GlobalBarrier],
+        incoming_buffers: &[BufferBarrier],
+        incoming_textures: &[TextureBarrier],
+        compute: bool,
+        mut emit: impl FnMut(&[GlobalBarrier], &[BufferBarrier], &[TextureBarrier]),
+    ) -> (u64, u64) {
+        let mut pruned_g = 0u64;
+        let mut pruned_r = 0u64;
+        let mut contributed = false;
+
+        // 1. Check for texture aliasing-acquire, discard, placed-heap release ordering, or
+        //    `#1334` resource-pointer conflict against an already-pending batch before adding
+        //    any entries from this call.
+        let mut incoming_needs_preflush = false;
+        if self.has_tex_release && (!incoming_globals.is_empty() || !incoming_buffers.is_empty()) {
+            incoming_needs_preflush = true;
+        }
+        if !incoming_needs_preflush && !incoming_textures.is_empty() && self.has_pending() {
+            for &t in incoming_textures {
+                if t.is_strict_noop() || t.is_pure_rar_noop() {
+                    continue;
+                }
+                if t.has_discard() || t.is_aliasing_acquire() {
+                    incoming_needs_preflush = true;
+                    break;
+                }
+                let same_ptr = self
+                    .textures
+                    .iter()
+                    .any(|prev| prev.resource_ptr() == t.resource_ptr());
+                if same_ptr
+                    && !self
+                        .textures
+                        .iter()
+                        .any(|prev| prev.same_state_duplicate(&t))
+                {
+                    incoming_needs_preflush = true;
+                    break;
+                }
+            }
+        }
+        if incoming_needs_preflush {
+            self.flush_pending(&mut emit);
+        }
+
+        // 2. Fold incoming buffer barriers (enforcing `#1334`: at most one per resource).
+        for &b in incoming_buffers {
+            if b.is_strict_noop() || b.is_pure_rar_noop() {
+                pruned_r += 1;
+                continue;
+            }
+            let ptr = b.resource_ptr();
+            if let Some(pos) = self.buffers.iter().position(|p| p.resource_ptr() == ptr) {
+                if self.buffers[pos].same_state_duplicate(&b) {
+                    pruned_r += 1;
+                    continue;
+                }
+                let mut merged = self.buffers[pos].desc();
+                if pegasus_framegraph::hazard::merge_same_resource_barrier(
+                    &mut merged,
+                    b.desc(),
+                    compute,
+                    false,
+                ) {
+                    self.buffers[pos].set_desc(merged);
+                    pruned_r += 1;
+                    continue;
+                }
+                // Non-mergeable same-resource pair: flush prior batch strictly first.
+                self.flush_pending(&mut emit);
+            }
+            self.buffers.push(b);
+            contributed = true;
+        }
+
+        // 3. Fold incoming texture barriers (enforcing `#1334`, aliasing order, and discard).
+        let mut incoming_has_aliasing_or_discard = false;
+        for &t in incoming_textures {
+            if t.is_strict_noop() || t.is_pure_rar_noop() {
+                pruned_r += 1;
+                continue;
+            }
+            if t.has_discard() || t.is_aliasing_acquire() {
+                incoming_has_aliasing_or_discard = true;
+            }
+            if self
+                .textures
+                .iter()
+                .any(|prev| prev.same_state_duplicate(&t))
+            {
+                pruned_r += 1;
+                continue;
+            }
+            let collides = self
+                .textures
+                .iter()
+                .any(|prev| prev.resource_ptr() == t.resource_ptr());
+            if collides || (self.has_tex_release && t.is_aliasing_acquire()) {
+                self.flush_pending(&mut emit);
+            }
+            if t.is_aliasing_release() {
+                self.has_tex_release = true;
+            }
+            self.textures.push(t);
+            contributed = true;
+        }
+
+        // 4. Fold incoming global barriers (dropping pure-RAR no-ops and unioning compatible).
+        if !incoming_globals.is_empty() {
+            let mut filtered = [FULL; 8];
+            let mut filtered_len = 0usize;
+            for &g in incoming_globals {
+                if g.is_pure_rar_noop() {
+                    pruned_g += 1;
+                    continue;
+                }
+                if filtered_len == filtered.len() {
+                    let prev_pending_g = self.globals.pending_len;
+                    let b_empty = self.buffers.is_empty();
+                    let t_empty = self.textures.is_empty();
+                    let _ = (b_empty, t_empty);
+                    let chunk = &filtered[..filtered_len];
+                    let p = self.push_globals_preserving_order(chunk, &mut emit);
+                    pruned_g += p;
+                    if self.globals.pending_len != prev_pending_g || p > 0 {
+                        contributed = true;
+                    }
+                    filtered_len = 0;
+                }
+                filtered[filtered_len] = g;
+                filtered_len += 1;
+            }
+            if filtered_len > 0 {
+                let p = self.push_globals_preserving_order(&filtered[..filtered_len], &mut emit);
+                pruned_g += p;
+                contributed = true;
+            }
+        }
+
+        if contributed && self.has_pending() {
+            self.pending_calls = self.pending_calls.saturating_add(1);
+        }
+
+        // 5. Discard / aliasing-acquire transitions act as a write-side boundary: flush and
+        //    reset global subsumption now so subsequent globals are never falsely subsumed.
+        if incoming_has_aliasing_or_discard {
+            self.flush_pending(&mut emit);
+            self.globals.clear_emitted();
+        }
+
+        (pruned_g, pruned_r)
+    }
+
+    fn push_globals_preserving_order(
+        &mut self,
+        gs: &[GlobalBarrier],
+        emit: &mut impl FnMut(&[GlobalBarrier], &[BufferBarrier], &[TextureBarrier]),
+    ) -> u64 {
+        let buffers = &mut self.buffers;
+        let textures = &mut self.textures;
+        let has_tex_release = &mut self.has_tex_release;
+        let pending_calls = &mut self.pending_calls;
+        self.globals.push_globals(gs, |spill| {
+            if *pending_calls >= 2 {
+                record_merged_barrier_calls(u64::from(*pending_calls - 1));
+            }
+            *pending_calls = 0;
+            emit(spill, buffers, textures);
+            buffers.clear();
+            textures.clear();
+            *has_tex_release = false;
+        })
+    }
+
+    /// Flushes all pending globals, buffers, and textures in ONE single `Barrier()` call
+    /// while preserving `emitted` global subsumption (because zero GPU work has executed).
+    #[inline]
+    pub(crate) fn flush_pending(
+        &mut self,
+        mut emit: impl FnMut(&[GlobalBarrier], &[BufferBarrier], &[TextureBarrier]),
+    ) {
+        if !self.has_pending() {
+            return;
+        }
+        if self.pending_calls >= 2 {
+            record_merged_barrier_calls(u64::from(self.pending_calls - 1));
+        }
+        self.pending_calls = 0;
+        let buffers = &mut self.buffers;
+        let textures = &mut self.textures;
+        if self.globals.has_pending() {
+            self.globals.flush_pending(|gs| {
+                emit(gs, buffers, textures);
+            });
+        } else {
+            emit(&[], buffers, textures);
+        }
+        buffers.clear();
+        textures.clear();
+        self.has_tex_release = false;
+    }
+
+    /// Flushes pending barriers strictly BEFORE a GPU work command, then immediately resets
+    /// zero-work global subsumption so subsequent RAW/WAW/WAR barriers are 100% preserved.
+    #[inline]
+    pub(crate) fn on_gpu_work(
+        &mut self,
+        emit: impl FnMut(&[GlobalBarrier], &[BufferBarrier], &[TextureBarrier]),
+    ) {
+        if self.has_pending() {
+            self.flush_pending(emit);
+        }
+        self.globals.clear_emitted();
+    }
 }
 
 static PRUNED_REDUNDANT_GLOBALS: AtomicU64 = AtomicU64::new(0);
 static PRUNED_NOOP_RESOURCE_BARRIERS: AtomicU64 = AtomicU64::new(0);
+static MERGED_ZERO_WORK_BARRIER_CALLS: AtomicU64 = AtomicU64::new(0);
+static CUM_PRUNED_GLOBALS: AtomicU64 = AtomicU64::new(0);
+static CUM_PRUNED_NOOP: AtomicU64 = AtomicU64::new(0);
+static CUM_MERGED_CALLS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn record_pruned_globals(n: u64) {
     if n != 0 {
         PRUNED_REDUNDANT_GLOBALS.fetch_add(n, Ordering::Relaxed);
+        CUM_PRUNED_GLOBALS.fetch_add(n, Ordering::Relaxed);
     }
 }
 
@@ -563,11 +898,32 @@ pub(crate) fn record_pruned_globals(n: u64) {
 pub(crate) fn record_pruned_noop_resource_barriers(n: u64) {
     if n != 0 {
         PRUNED_NOOP_RESOURCE_BARRIERS.fetch_add(n, Ordering::Relaxed);
+        CUM_PRUNED_NOOP.fetch_add(n, Ordering::Relaxed);
     }
 }
 
+#[inline]
+pub(crate) fn record_merged_barrier_calls(n: u64) {
+    if n != 0 {
+        MERGED_ZERO_WORK_BARRIER_CALLS.fetch_add(n, Ordering::Relaxed);
+        CUM_MERGED_CALLS.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Cumulative `(pruned_globals, pruned_noop_resource, merged_calls)` counters for
+/// `ZeroWorkBarrierBatcher` telemetry in Augur Sentinel and F10 `state.json`.
+pub(crate) fn zero_work_counters() -> (u64, u64, u64) {
+    (
+        CUM_PRUNED_GLOBALS.load(Ordering::Relaxed),
+        CUM_PRUNED_NOOP.load(Ordering::Relaxed),
+        CUM_MERGED_CALLS.load(Ordering::Relaxed),
+    )
+}
+
 /// Filters `buffers` in place, dropping provably zero-effect `SYNC_NONE -> SYNC_NONE`
-/// buffer barriers and exact zero-work duplicates within the same barrier batch.
+/// buffer barriers, strictly pure Read-After-Read no-ops, and exact zero-work duplicates
+/// within the same barrier batch.
+#[cfg(test)]
 pub(crate) fn prune_redundant_buffers(buffers: &mut Vec<BufferBarrier>) -> u64 {
     if buffers.is_empty() {
         return 0;
@@ -576,7 +932,7 @@ pub(crate) fn prune_redundant_buffers(buffers: &mut Vec<BufferBarrier>) -> u64 {
     let mut out_len = 0usize;
     for i in 0..buffers.len() {
         let b = buffers[i];
-        if b.is_strict_noop() {
+        if b.is_strict_noop() || b.is_pure_rar_noop() {
             continue;
         }
         if buffers[..out_len]
@@ -593,8 +949,9 @@ pub(crate) fn prune_redundant_buffers(buffers: &mut Vec<BufferBarrier>) -> u64 {
 }
 
 /// Filters `textures` in place, dropping provably zero-effect `SYNC_NONE -> SYNC_NONE`
-/// same-layout non-discard barriers and exact same-layout non-discard duplicates within
-/// the same barrier batch. Never drops layout transitions, discards, or real sync barriers.
+/// same-layout non-discard barriers, same-layout non-discard strictly pure Read-After-Read
+/// no-ops, and exact same-layout non-discard duplicates within the same barrier batch.
+/// Never drops layout transitions, discards, aliasing endpoints, or real sync barriers.
 pub(crate) fn prune_redundant_textures(textures: &mut Vec<TextureBarrier>) -> u64 {
     if textures.is_empty() {
         return 0;
@@ -603,7 +960,7 @@ pub(crate) fn prune_redundant_textures(textures: &mut Vec<TextureBarrier>) -> u6
     let mut out_len = 0usize;
     for i in 0..textures.len() {
         let t = textures[i];
-        if t.is_strict_noop() {
+        if t.is_strict_noop() || t.is_pure_rar_noop() {
             continue;
         }
         if textures[..out_len]
@@ -642,8 +999,18 @@ impl BufferBarrier {
         accesses: [u32; 2],
         compute: bool,
     ) -> Self {
-        let g = GlobalBarrier::between(stages, accesses);
-        let g = if compute { g.for_compute() } else { g };
+        let mut g = GlobalBarrier::between(stages, accesses);
+        if compute {
+            g = g.for_compute();
+        }
+        // D3D12 Debug Layer `#1331`: `CLEAR_UNORDERED_ACCESS_VIEW` is incompatible with
+        // `ACCESS_COMMON` on buffer barriers; widen to `SYNC_ALL` if ever paired.
+        if g.access_before == access::COMMON && (g.sync_before & sync::CLEAR_UAV) != 0 {
+            g.sync_before = sync::ALL;
+        }
+        if g.access_after == access::COMMON && (g.sync_after & sync::CLEAR_UAV) != 0 {
+            g.sync_after = sync::ALL;
+        }
         Self {
             sync_before: g.sync_before,
             sync_after: g.sync_after,
@@ -718,6 +1085,19 @@ impl BufferBarrier {
     #[inline]
     pub(crate) const fn is_strict_noop(&self) -> bool {
         self.sync_before == sync::NONE && self.sync_after == sync::NONE
+    }
+
+    /// True iff this buffer barrier is strictly a same-domain, covered-stage Read-After-Read
+    /// no-op (non-`NONE`, non-`SPLIT` syncs, `sync_before` covers `sync_after`, and both
+    /// accesses are non-empty subsets of pure read-only bits with `access_after ⊆ access_before`).
+    #[inline]
+    pub(crate) const fn is_pure_rar_noop(&self) -> bool {
+        pegasus_framegraph::hazard::is_redundant_same_domain_rar(
+            self.sync_before,
+            self.sync_after,
+            self.access_before,
+            self.access_after,
+        )
     }
 
     /// True iff `other` is an exact zero-work duplicate buffer barrier on the same resource.
@@ -808,6 +1188,37 @@ impl TextureBarrier {
             && self.sync_after == sync::NONE
             && self.layout_before == self.layout_after
             && self.flags == 0
+    }
+
+    /// True iff this texture barrier keeps the exact same non-`UNDEFINED` layout with zero
+    /// discard flags and is a same-domain, covered-stage Read-After-Read no-op.
+    #[inline]
+    pub(crate) const fn is_pure_rar_noop(&self) -> bool {
+        self.flags == 0
+            && self.layout_before == self.layout_after
+            && self.layout_before != layout::UNDEFINED
+            && pegasus_framegraph::hazard::is_redundant_same_domain_rar(
+                self.sync_before,
+                self.sync_after,
+                self.access_before,
+                self.access_after,
+            )
+    }
+
+    /// True iff this texture barrier releases an aliasing/transient texture (`UNDEFINED`
+    /// target layout or `NO_ACCESS` after).
+    #[inline]
+    pub(crate) const fn is_aliasing_release(&self) -> bool {
+        self.layout_after == layout::UNDEFINED || self.access_after == access::NO_ACCESS
+    }
+
+    /// True iff this texture barrier acquires an aliasing/transient texture (`UNDEFINED`
+    /// source layout, `NO_ACCESS` before, or `DISCARD` flag).
+    #[inline]
+    pub(crate) const fn is_aliasing_acquire(&self) -> bool {
+        self.flags != 0
+            || self.layout_before == layout::UNDEFINED
+            || self.access_before == access::NO_ACCESS
     }
 
     /// True iff this texture barrier carries a discard or non-zero flag.
@@ -1038,6 +1449,9 @@ fn around_raw(
         access::COPY_DEST => (layout::COPY_DEST, sync::COPY),
         access::SHADER_RESOURCE => (layout::SHADER_RESOURCE, shading),
         access::UNORDERED_ACCESS => (layout::UNORDERED_ACCESS, shading),
+        w if (w & access::SHADER_RESOURCE) != 0 && (w & access::COPY_SOURCE) != 0 => {
+            (layout::GENERIC_READ, shading | sync::COPY)
+        }
         _ => (layout::COPY_SOURCE, sync::COPY),
     };
     // UNDEFINED holds no access and is left and entered with no sync.
@@ -1453,19 +1867,117 @@ fn emit_scoped_buffers(
     record_all(list.d3d_list_v7(), &[], &raw_barriers, &[]);
 }
 
+/// All D3D12 pipeline stages capable of reading or writing plain host buffers —
+/// intentionally excluding texture-only raster/ROP stages (`RENDER_TARGET`,
+/// `DEPTH_STENCIL`, `RESOLVE`) so scoped buffer copies never force an unnecessary
+/// full-3D ROP/depth pipeline drain (`SYNC_ALL`). Covers `[layer: host ray-tracing builds]`
+/// (`RTAS_BUILD`, `RTAS_COPY`, and `RTAS_POSTBUILD` compaction/info writes) and is
+/// automatically sanitized to compute-legal stages by [`BufferBarrier::whole`] on hardware
+/// compute lists.
+const BUFFER_COPY_SYNC_ALL_STAGES: u32 = sync::ALL_SHADING
+    | sync::COPY
+    | sync::CLEAR_UAV
+    | sync::INDEX_INPUT
+    | sync::EXECUTE_INDIRECT
+    | sync::RTAS_BUILD
+    | sync::RTAS_COPY
+    | sync::RTAS_POSTBUILD;
+
+/// All non-RTAS, non-stream-output plain host buffer accesses corresponding to
+/// [`BUFFER_COPY_SYNC_ALL_STAGES`]. Using concrete access bits rather than
+/// `ACCESS_COMMON` satisfies D3D12 Debug Layer `#1331` with `SYNC_CLEAR_UAV`
+/// and avoids unnecessary all-write cache flushes. Note: `RTAS_READ` and
+/// `RTAS_WRITE` are strictly forbidden by D3D12 `#1331` on plain buffers created
+/// without `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE` — geometry,
+/// instance, scratch, and postbuild buffers feeding `RTAS_BUILD`/`RTAS_COPY`/
+/// `RTAS_POSTBUILD` legally use `SHADER_RESOURCE`, `UNORDERED_ACCESS`,
+/// `CONSTANT_BUFFER`, `COPY_SOURCE`, and `COPY_DEST` (all included here).
+const BUFFER_COPY_ALL_ACCESS: u32 = access::VERTEX_BUFFER
+    | access::CONSTANT_BUFFER
+    | access::INDEX_BUFFER
+    | access::UNORDERED_ACCESS
+    | access::SHADER_RESOURCE
+    | access::INDIRECT_ARGUMENT
+    | access::COPY_DEST
+    | access::COPY_SOURCE;
+
+/// D3D12 pipeline stages capable of overwriting a plain host buffer (used for
+/// WAR-only post-copy protection on read-only `COPY_SOURCE` buffers so subsequent
+/// shader/indirect/vertex reads never stall on a prior copy read, while subsequent
+/// `RTAS_BUILD` scratch UAV writes, `RTAS_COPY` serialize/deserialize `COPY_DEST`
+/// writes, and `RTAS_POSTBUILD` info UAV writes are strictly ordered after the copy).
+const BUFFER_COPY_WRITE_STAGES: u32 = sync::ALL_SHADING
+    | sync::COPY
+    | sync::CLEAR_UAV
+    | sync::RTAS_BUILD
+    | sync::RTAS_COPY
+    | sync::RTAS_POSTBUILD;
+
+/// Returns whether `res` was created with `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE`
+/// (allowing `access::RTAS_READ | access::RTAS_WRITE` under D3D12 `#1331`).
+#[inline]
+fn is_rtas_flagged_buffer(res: &ID3D12Resource) -> bool {
+    // SAFETY: live D3D12 buffer resource.
+    let desc = unsafe { res.GetDesc() };
+    desc.Flags.contains(
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+    )
+}
+
+/// Computes legal `([sync_before, sync_after], [access_before, access_after])` for a
+/// pre-copy (`before`) or post-copy (`after_dst` / `after_src`) scoped buffer barrier,
+/// keeping plain buffers strictly `#1331`-compliant (no `RTAS_READ`/`RTAS_WRITE`) while
+/// adding `RTAS_READ | RTAS_WRITE` only when `is_rtas` is true.
+#[inline]
+const fn buffer_copy_before_pair(is_rtas: bool) -> ([u32; 2], [u32; 2]) {
+    let before_access = if is_rtas {
+        BUFFER_COPY_ALL_ACCESS | access::RTAS_READ | access::RTAS_WRITE
+    } else {
+        BUFFER_COPY_ALL_ACCESS
+    };
+    (
+        [BUFFER_COPY_SYNC_ALL_STAGES, sync::COPY],
+        [before_access, access::COPY_SOURCE | access::COPY_DEST],
+    )
+}
+
+#[inline]
+const fn buffer_copy_after_dst_pair(is_rtas: bool) -> ([u32; 2], [u32; 2]) {
+    let after_access = if is_rtas {
+        BUFFER_COPY_ALL_ACCESS | access::RTAS_READ | access::RTAS_WRITE
+    } else {
+        BUFFER_COPY_ALL_ACCESS
+    };
+    (
+        [sync::COPY, BUFFER_COPY_SYNC_ALL_STAGES],
+        [access::COPY_DEST, after_access],
+    )
+}
+
+#[inline]
+const fn buffer_copy_after_src_pair(is_rtas: bool) -> ([u32; 2], [u32; 2]) {
+    let after_access = if is_rtas {
+        access::UNORDERED_ACCESS | access::COPY_DEST | access::RTAS_WRITE
+    } else {
+        access::UNORDERED_ACCESS | access::COPY_DEST
+    };
+    (
+        [sync::COPY, BUFFER_COPY_WRITE_STAGES],
+        [access::COPY_SOURCE, after_access],
+    )
+}
+
 /// Scoped enhanced buffer barrier before a card-side copy touching `buffers`.
 pub(crate) fn copy_buffers_before(list: &HostList, buffers: &[&ID3D12Resource]) {
     if buffers.is_empty() {
         return;
     }
     if buffers.len() <= INLINE_SCOPED_BARRIERS {
-        let mut entries = [(
-            buffers[0],
-            [sync::ALL, sync::COPY],
-            [access::COMMON, access::COMMON],
-        ); INLINE_SCOPED_BARRIERS];
-        for (dst, &res) in entries.iter_mut().zip(buffers) {
-            dst.0 = res;
+        let first_pair = buffer_copy_before_pair(is_rtas_flagged_buffer(buffers[0]));
+        let mut entries = [(buffers[0], first_pair.0, first_pair.1); INLINE_SCOPED_BARRIERS];
+        for (idx, &res) in buffers.iter().enumerate().skip(1) {
+            let (stages, accesses) = buffer_copy_before_pair(is_rtas_flagged_buffer(res));
+            entries[idx] = (res, stages, accesses);
         }
         emit_scoped_buffers(list, OwnWait::AheadOfCopy, &entries[..buffers.len()]);
         return;
@@ -1473,11 +1985,8 @@ pub(crate) fn copy_buffers_before(list: &HostList, buffers: &[&ID3D12Resource]) 
     let entries: Vec<(&ID3D12Resource, [u32; 2], [u32; 2])> = buffers
         .iter()
         .map(|&res| {
-            (
-                res,
-                [sync::ALL, sync::COPY],
-                [access::COMMON, access::COMMON],
-            )
+            let (stages, accesses) = buffer_copy_before_pair(is_rtas_flagged_buffer(res));
+            (res, stages, accesses)
         })
         .collect();
     emit_scoped_buffers(list, OwnWait::AheadOfCopy, &entries);
@@ -1497,8 +2006,11 @@ pub(crate) fn copy_buffer_between(list: &HostList, buffer: &ID3D12Resource) {
 }
 
 /// Scoped enhanced buffer barrier after a card-side copy: synchronizes `dst_buffers`
-/// (`COPY_DEST -> ALL/COMMON`, ensuring shader SRV/UAV/indirect/4-byte counter reads see
-/// the copy) and `src_buffers` (`COPY_SOURCE -> ALL/COMMON`).
+/// (`COPY_DEST -> BUFFER_COPY_SYNC_ALL_STAGES`, ensuring shader SRV/UAV/indirect/
+/// 4-byte counter reads and cross-queue RT snapshot promotions see the copy without
+/// stalling ROP/Depth/Resolve stages) and `src_buffers` (strict WAR-only `COPY_SOURCE ->
+/// UNORDERED_ACCESS | COPY_DEST` across shader, copy, clear-UAV, and RTAS write stages
+/// so subsequent read-only consumers never stall).
 pub(crate) fn copy_buffers_after(
     list: &HostList,
     dst_buffers: &[&ID3D12Resource],
@@ -1514,23 +2026,17 @@ pub(crate) fn copy_buffers_after(
             .or_else(|| src_buffers.first())
             .copied()
             .unwrap();
-        let mut entries =
-            [(first, [sync::COPY, sync::ALL], [0u32, access::COMMON]); INLINE_SCOPED_BARRIERS];
+        let placeholder = buffer_copy_after_dst_pair(false);
+        let mut entries = [(first, placeholder.0, placeholder.1); INLINE_SCOPED_BARRIERS];
         let mut idx = 0usize;
         for &dst in dst_buffers {
-            entries[idx] = (
-                dst,
-                [sync::COPY, sync::ALL],
-                [access::COPY_DEST, access::COMMON],
-            );
+            let (stages, accesses) = buffer_copy_after_dst_pair(is_rtas_flagged_buffer(dst));
+            entries[idx] = (dst, stages, accesses);
             idx += 1;
         }
         for &src in src_buffers {
-            entries[idx] = (
-                src,
-                [sync::COPY, sync::ALL],
-                [access::COPY_SOURCE, access::COMMON],
-            );
+            let (stages, accesses) = buffer_copy_after_src_pair(is_rtas_flagged_buffer(src));
+            entries[idx] = (src, stages, accesses);
             idx += 1;
         }
         emit_scoped_buffers(list, OwnWait::BehindCopy, &entries[..total]);
@@ -1538,18 +2044,12 @@ pub(crate) fn copy_buffers_after(
     }
     let mut entries = Vec::with_capacity(total);
     for &dst in dst_buffers {
-        entries.push((
-            dst,
-            [sync::COPY, sync::ALL],
-            [access::COPY_DEST, access::COMMON],
-        ));
+        let (stages, accesses) = buffer_copy_after_dst_pair(is_rtas_flagged_buffer(dst));
+        entries.push((dst, stages, accesses));
     }
     for &src in src_buffers {
-        entries.push((
-            src,
-            [sync::COPY, sync::ALL],
-            [access::COPY_SOURCE, access::COMMON],
-        ));
+        let (stages, accesses) = buffer_copy_after_src_pair(is_rtas_flagged_buffer(src));
+        entries.push((src, stages, accesses));
     }
     emit_scoped_buffers(list, OwnWait::BehindCopy, &entries);
 }
@@ -1683,11 +2183,13 @@ pub(crate) fn report_framegraph_line(frame_count: f64) {
     }
     let pruned_globals = PRUNED_REDUNDANT_GLOBALS.swap(0, Ordering::Relaxed);
     let pruned_noop_res = PRUNED_NOOP_RESOURCE_BARRIERS.swap(0, Ordering::Relaxed);
-    if pruned_globals > 0 || pruned_noop_res > 0 {
+    let merged_calls = MERGED_ZERO_WORK_BARRIER_CALLS.swap(0, Ordering::Relaxed);
+    if pruned_globals > 0 || pruned_noop_res > 0 || merged_calls > 0 {
         tracing::info!(
-            "barriers: pass22C zero-work pruned: globals={:.1}/f, noop_resource={:.1}/f",
+            "barriers: pass26A zero-work pruned: globals={:.1}/f, noop_resource={:.1}/f, merged_calls={:.1}/f",
             pruned_globals as f64 / frame_count,
             pruned_noop_res as f64 / frame_count,
+            merged_calls as f64 / frame_count,
         );
     }
     crate::draw::report_space2_raw_srv_line(frame_count);
@@ -2086,5 +2588,807 @@ mod pass22c_tests {
                 ],
             )
         );
+    }
+
+    #[test]
+    fn zero_work_barrier_batcher_coalesces_disjoint_textures_and_preserves_aliasing_and_1334() {
+        let tex_a = 0x1000usize as *mut std::ffi::c_void;
+        let tex_b = 0x2000usize as *mut std::ffi::c_void;
+        let tex_c = 0x3000usize as *mut std::ffi::c_void;
+        let buf_a = 0x4000usize as *mut std::ffi::c_void;
+        let buf_b = 0x5000usize as *mut std::ffi::c_void;
+
+        let make_tex = |ptr, l0, l1, a0, a1, flags| TextureBarrier {
+            sync_before: sync::ALL_SHADING,
+            sync_after: sync::ALL_SHADING,
+            access_before: a0,
+            access_after: a1,
+            layout_before: l0,
+            layout_after: l1,
+            texture: ptr,
+            range: WHOLE,
+            flags,
+        };
+        let t_a1 = make_tex(
+            tex_a,
+            layout::RENDER_TARGET,
+            layout::GENERIC_READ,
+            access::RENDER_TARGET,
+            access::SHADER_RESOURCE,
+            0,
+        );
+        let t_b1 = make_tex(
+            tex_b,
+            layout::UNORDERED_ACCESS,
+            layout::GENERIC_READ,
+            access::UNORDERED_ACCESS,
+            access::SHADER_RESOURCE,
+            0,
+        );
+        let t_c_rar_noop = make_tex(
+            tex_c,
+            layout::GENERIC_READ,
+            layout::GENERIC_READ,
+            access::SHADER_RESOURCE | access::COPY_SOURCE,
+            access::SHADER_RESOURCE,
+            0,
+        );
+        let g_uav_srv = GlobalBarrier::from_parts(
+            [sync::COMPUTE_SHADING, sync::COMPUTE_SHADING],
+            [access::UNORDERED_ACCESS, access::SHADER_RESOURCE],
+        );
+        let g_rar_noop = GlobalBarrier::from_parts(
+            [sync::ALL_SHADING, sync::COMPUTE_SHADING],
+            [
+                access::SHADER_RESOURCE | access::CONSTANT_BUFFER,
+                access::SHADER_RESOURCE,
+            ],
+        );
+        let b_a1 = BufferBarrier {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::COMPUTE_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE,
+            resource: buf_a,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let b_a2 = BufferBarrier {
+            sync_before: sync::COPY,
+            sync_after: sync::EXECUTE_INDIRECT,
+            access_before: access::COPY_DEST,
+            access_after: access::INDIRECT_ARGUMENT,
+            resource: buf_a,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let b_rar = BufferBarrier {
+            sync_before: sync::ALL_SHADING | sync::COPY,
+            sync_after: sync::COPY,
+            access_before: access::SHADER_RESOURCE | access::COPY_SOURCE,
+            access_after: access::COPY_SOURCE,
+            resource: buf_b,
+            offset: 0,
+            size: u64::MAX,
+        };
+
+        // 1. Consecutive zero-work calls touching disjoint textures, same-resource mergeable
+        //    buffers, pure-RAR no-ops, and compatible globals fuse into ONE single Barrier() call!
+        let mut batcher = ZeroWorkBarrierBatcher::new();
+        let mut emitted: Vec<(usize, usize, usize)> = Vec::new();
+        let (pg1, pr1) =
+            batcher.push_all(&[g_rar_noop], &[b_a1, b_rar], &[t_a1], false, |g, b, t| {
+                emitted.push((g.len(), b.len(), t.len()));
+            });
+        assert_eq!(pg1, 1, "pure-RAR global must be pruned");
+        assert_eq!(pr1, 1, "pure-RAR buffer must be pruned");
+        let (pg2, pr2) = batcher.push_all(
+            &[g_uav_srv],
+            &[b_a2],
+            &[t_b1, t_c_rar_noop],
+            false,
+            |g, b, t| {
+                emitted.push((g.len(), b.len(), t.len()));
+            },
+        );
+        assert_eq!(pg2, 0);
+        assert_eq!(
+            pr2, 2,
+            "merged same-resource buffer + pure-RAR texture must be pruned"
+        );
+        assert!(
+            emitted.is_empty(),
+            "zero-work disjoint calls must defer until work or conflict"
+        );
+        batcher.on_gpu_work(|g, b, t| emitted.push((g.len(), b.len(), t.len())));
+        assert_eq!(
+            emitted,
+            vec![(1, 1, 2)],
+            "two zero-work calls must collapse into ONE single Barrier(1 global, 1 merged buf, 2 tex)"
+        );
+
+        // 2. Same-texture layout chain (tex_a: RT->READ then READ->UAV) MUST split strictly
+        //    into TWO ordered Barrier() calls to uphold D3D12 #1334!
+        let t_a2 = make_tex(
+            tex_a,
+            layout::GENERIC_READ,
+            layout::UNORDERED_ACCESS,
+            access::SHADER_RESOURCE,
+            access::UNORDERED_ACCESS,
+            0,
+        );
+        emitted.clear();
+        batcher.push_all(&[], &[], &[t_a1], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
+        batcher.push_all(&[], &[], &[t_a2], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
+        assert_eq!(
+            emitted,
+            vec![(0, 0, 1)],
+            "same-texture chain must flush first call"
+        );
+        batcher.flush_pending(|g, b, t| emitted.push((g.len(), b.len(), t.len())));
+        assert_eq!(emitted, vec![(0, 0, 1), (0, 0, 1)]);
+
+        // 3. Placed-resource aliasing release (tex_a -> UNDEFINED) followed by acquire on a
+        //    DIFFERENT pointer (tex_b: UNDEFINED -> RT) MUST NEVER merge into one Barrier()!
+        let t_rel = make_tex(
+            tex_a,
+            layout::RENDER_TARGET,
+            layout::UNDEFINED,
+            access::RENDER_TARGET,
+            access::NO_ACCESS,
+            0,
+        );
+        let t_acq = make_tex(
+            tex_b,
+            layout::UNDEFINED,
+            layout::RENDER_TARGET,
+            access::NO_ACCESS,
+            access::RENDER_TARGET,
+            0,
+        );
+        emitted.clear();
+        batcher.push_all(&[], &[], &[t_rel], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
+        batcher.push_all(&[], &[], &[t_acq], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
+        assert_eq!(
+            emitted,
+            vec![(0, 0, 1), (0, 0, 1)],
+            "aliasing release->acquire across distinct pointers must flush strictly between them and immediately after acquire"
+        );
+        batcher.flush_pending(|g, b, t| emitted.push((g.len(), b.len(), t.len())));
+        assert_eq!(emitted, vec![(0, 0, 1), (0, 0, 1)]);
+
+        // 3b. Pending global barrier (e.g., draining an aliased placed buffer) followed by an
+        //     aliasing texture acquire (UNDEFINED -> RT) MUST NOT merge into one Barrier(),
+        //     and the aliasing acquire itself flushes + resets global subsumption!
+        batcher.clear();
+        emitted.clear();
+        batcher.push_all(&[g_uav_srv], &[], &[], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
+        batcher.push_all(&[], &[], &[t_acq], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
+        assert_eq!(
+            emitted,
+            vec![(1, 0, 0), (0, 0, 1)],
+            "pending global must flush strictly before aliasing texture acquire, and acquire flushes immediately"
+        );
+
+        // 3c. Pending aliasing texture release followed by a global barrier MUST flush first!
+        emitted.clear();
+        batcher.push_all(&[], &[], &[t_rel], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
+        batcher.push_all(&[g_uav_srv], &[], &[], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
+        assert_eq!(
+            emitted,
+            vec![(0, 0, 1)],
+            "pending aliasing texture release must flush strictly before incoming global"
+        );
+        batcher.flush_pending(|g, b, t| emitted.push((g.len(), b.len(), t.len())));
+        assert_eq!(emitted, vec![(0, 0, 1), (1, 0, 0)]);
+
+        // 4. Scoped copy buffer masks pass D3D12 buffer validation on BOTH direct and compute
+        //    queues while excluding texture-only ROP/Depth/Resolve stages.
+        let before_desc = pegasus_framegraph::hazard::BufferBarrierDesc::new(
+            BUFFER_COPY_SYNC_ALL_STAGES,
+            sync::COPY,
+            BUFFER_COPY_ALL_ACCESS,
+            access::COPY_SOURCE | access::COPY_DEST,
+        );
+        let dst_after_desc = pegasus_framegraph::hazard::BufferBarrierDesc::new(
+            sync::COPY,
+            BUFFER_COPY_SYNC_ALL_STAGES,
+            access::COPY_DEST,
+            BUFFER_COPY_ALL_ACCESS,
+        );
+        let src_after_desc = pegasus_framegraph::hazard::BufferBarrierDesc::new(
+            sync::COPY,
+            BUFFER_COPY_WRITE_STAGES,
+            access::COPY_SOURCE,
+            access::UNORDERED_ACCESS | access::COPY_DEST,
+        );
+        for desc in [before_desc, dst_after_desc, src_after_desc] {
+            assert!(pegasus_framegraph::hazard::is_valid_buffer_barrier(
+                desc, false, false
+            ));
+            let cmp = GlobalBarrier::from_parts(
+                [desc.sync_before, desc.sync_after],
+                [desc.access_before, desc.access_after],
+            )
+            .for_compute();
+            let cmp_desc = pegasus_framegraph::hazard::BufferBarrierDesc::new(
+                cmp.sync_before,
+                cmp.sync_after,
+                cmp.access_before,
+                cmp.access_after,
+            );
+            assert!(pegasus_framegraph::hazard::is_valid_buffer_barrier(
+                cmp_desc, true, false
+            ));
+        }
+        assert_eq!(
+            BUFFER_COPY_SYNC_ALL_STAGES
+                & (sync::RENDER_TARGET | sync::DEPTH_STENCIL | sync::RESOLVE),
+            0
+        );
+        // RTAS build/copy/postbuild stages must be covered for both full-access and WAR write paths.
+        assert_ne!(BUFFER_COPY_SYNC_ALL_STAGES & sync::RTAS_BUILD, 0);
+        assert_ne!(BUFFER_COPY_SYNC_ALL_STAGES & sync::RTAS_COPY, 0);
+        assert_ne!(BUFFER_COPY_SYNC_ALL_STAGES & sync::RTAS_POSTBUILD, 0);
+        assert_ne!(BUFFER_COPY_WRITE_STAGES & sync::RTAS_BUILD, 0);
+        assert_ne!(BUFFER_COPY_WRITE_STAGES & sync::RTAS_COPY, 0);
+        assert_ne!(BUFFER_COPY_WRITE_STAGES & sync::RTAS_POSTBUILD, 0);
+        // Plain buffers must NEVER carry RTAS_READ/RTAS_WRITE (D3D12 #1331), while RTAS-flagged
+        // buffers legally receive RTAS_READ/RTAS_WRITE on both DIRECT and COMPUTE queues.
+        assert_eq!(
+            BUFFER_COPY_ALL_ACCESS & (access::RTAS_READ | access::RTAS_WRITE),
+            0
+        );
+        for is_rtas in [false, true] {
+            for (stages, accesses) in [
+                buffer_copy_before_pair(is_rtas),
+                buffer_copy_after_dst_pair(is_rtas),
+                buffer_copy_after_src_pair(is_rtas),
+            ] {
+                let desc = pegasus_framegraph::hazard::BufferBarrierDesc::new(
+                    stages[0],
+                    stages[1],
+                    accesses[0],
+                    accesses[1],
+                );
+                assert!(
+                    pegasus_framegraph::hazard::is_valid_buffer_barrier(desc, false, is_rtas),
+                    "DIRECT barrier legality failed (is_rtas={is_rtas}): {desc:?}"
+                );
+                if !is_rtas {
+                    assert_eq!(
+                        (accesses[0] | accesses[1]) & (access::RTAS_READ | access::RTAS_WRITE),
+                        0
+                    );
+                } else {
+                    assert_ne!(
+                        (accesses[0] | accesses[1]) & (access::RTAS_READ | access::RTAS_WRITE),
+                        0
+                    );
+                }
+                let cmp = GlobalBarrier::from_parts(stages, accesses).for_compute();
+                let cmp_desc = pegasus_framegraph::hazard::BufferBarrierDesc::new(
+                    cmp.sync_before,
+                    cmp.sync_after,
+                    cmp.access_before,
+                    cmp.access_after,
+                );
+                assert!(
+                    pegasus_framegraph::hazard::is_valid_buffer_barrier(cmp_desc, true, is_rtas),
+                    "COMPUTE barrier legality failed (is_rtas={is_rtas}): {cmp_desc:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn title_translation_prunes_pure_rar_globals_buffers_and_same_layout_textures_safely() {
+        let res_a = crate::host::fake_resource::stand_in(0x10_0000);
+        let res_b = crate::host::fake_resource::stand_in(0x20_0000);
+        let res_c = crate::host::fake_resource::stand_in(0x25_0000);
+        let tex_a = 0x30_0000usize as *mut std::ffi::c_void;
+        let tex_b = 0x40_0000usize as *mut std::ffi::c_void;
+        let tex_c = 0x50_0000usize as *mut std::ffi::c_void;
+
+        // Same-domain, covered-stage RAR barriers are provably zero-effect and pruned.
+        let g_rar_same = GlobalBarrier::between(
+            [sync::ALL_SHADING, sync::COMPUTE_SHADING],
+            [
+                access::SHADER_RESOURCE | access::CONSTANT_BUFFER,
+                access::SHADER_RESOURCE,
+            ],
+        );
+        // Cross-cache / cross-stage RAR (SRV -> COPY_SOURCE, ALL_SHADING -> COPY) MUST survive!
+        let g_rar_cross = GlobalBarrier::between(
+            [sync::ALL_SHADING, sync::COPY],
+            [access::SHADER_RESOURCE, access::COPY_SOURCE],
+        );
+        let g_raw = GlobalBarrier::between(
+            [sync::COMPUTE_SHADING, sync::COMPUTE_SHADING],
+            [access::UNORDERED_ACCESS, access::SHADER_RESOURCE],
+        );
+        let b_rar_same = BufferBarrier::whole(
+            &res_a,
+            [sync::ALL_SHADING, sync::COMPUTE_SHADING],
+            [access::SHADER_RESOURCE, access::SHADER_RESOURCE],
+            false,
+        );
+        // Cross-cache RAR (CBV -> SRV) MUST survive!
+        let b_rar_cross = BufferBarrier::whole(
+            &res_c,
+            [sync::ALL_SHADING, sync::COMPUTE_SHADING],
+            [access::CONSTANT_BUFFER, access::SHADER_RESOURCE],
+            false,
+        );
+        let b_war = BufferBarrier::whole(
+            &res_b,
+            [sync::ALL_SHADING, sync::COPY],
+            [access::SHADER_RESOURCE, access::COPY_DEST],
+            false,
+        );
+        let t_rar_same = TextureBarrier {
+            sync_before: sync::ALL_SHADING | sync::COPY,
+            sync_after: sync::PIXEL_SHADING | sync::COPY,
+            access_before: access::SHADER_RESOURCE | access::COPY_SOURCE,
+            access_after: access::SHADER_RESOURCE | access::COPY_SOURCE,
+            layout_before: layout::GENERIC_READ,
+            layout_after: layout::GENERIC_READ,
+            texture: tex_a,
+            range: WHOLE,
+            flags: 0,
+        };
+        // Cross-stage RAR (PIXEL_SHADING -> COMPUTE_SHADING) MUST survive!
+        let t_rar_cross_stage = TextureBarrier {
+            sync_before: sync::PIXEL_SHADING | sync::COPY,
+            sync_after: sync::COMPUTE_SHADING | sync::COPY,
+            access_before: access::SHADER_RESOURCE | access::COPY_SOURCE,
+            access_after: access::SHADER_RESOURCE | access::COPY_SOURCE,
+            layout_before: layout::GENERIC_READ,
+            layout_after: layout::GENERIC_READ,
+            texture: tex_c,
+            range: WHOLE,
+            flags: 0,
+        };
+        let t_rar_transition = TextureBarrier {
+            layout_before: layout::SHADER_RESOURCE,
+            layout_after: layout::COPY_SOURCE,
+            texture: tex_b,
+            ..t_rar_same
+        };
+
+        let mut call = title::Translation {
+            globals: vec![g_rar_same, g_rar_cross, g_raw],
+            buffers: vec![b_rar_same, b_rar_cross, b_war],
+            buffer_hosts: vec![res_a.clone(), res_c.clone(), res_b.clone()],
+            textures: vec![t_rar_same, t_rar_cross_stage, t_rar_transition],
+            tells: vec![(0, false), (1, false), (2, true)],
+            ..Default::default()
+        };
+        call.prune_zero_work_barriers();
+        assert_eq!(
+            call.globals.len(),
+            1,
+            "same-domain RAR pruned; cross-cache RAR and RAW survive and union cleanly"
+        );
+        assert_eq!(
+            call.globals[0],
+            GlobalBarrier::between(
+                [
+                    sync::ALL_SHADING | sync::COMPUTE_SHADING,
+                    sync::COMPUTE_SHADING | sync::COPY,
+                ],
+                [
+                    access::UNORDERED_ACCESS | access::SHADER_RESOURCE,
+                    access::SHADER_RESOURCE | access::COPY_SOURCE,
+                ],
+            )
+        );
+        assert_eq!(
+            call.buffers.len(),
+            2,
+            "same-domain RAR buffer pruned; cross-cache RAR and WAR kept"
+        );
+        assert_eq!(call.buffer_hosts.len(), 2, "buffer_hosts stayed aligned");
+        assert_eq!(call.buffers[0].resource_ptr(), res_c.as_raw() as usize);
+        assert_eq!(call.buffer_hosts[0].as_raw(), res_c.as_raw());
+        assert_eq!(call.buffers[1].resource_ptr(), res_b.as_raw() as usize);
+        assert_eq!(call.buffer_hosts[1].as_raw(), res_b.as_raw());
+        assert_eq!(
+            call.textures.len(),
+            2,
+            "same-domain same-layout RAR texture pruned; cross-stage RAR and layout transition kept"
+        );
+        assert_eq!(
+            call.tells,
+            vec![(1, false), (2, true)],
+            "tells MUST stay strictly 1:1 aligned with surviving textures"
+        );
+        assert_eq!(call.textures[0].resource_ptr(), tex_c as usize);
+        assert_eq!(call.textures[1].resource_ptr(), tex_b as usize);
+    }
+
+    #[test]
+    #[ignore = "run alone with PEGASUS_D3D12_DEBUG=1"]
+    fn d3d12_debug_probe_buffer_copy_and_common_syncs() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        let host = crate::host::host().expect("D3D12 host");
+        let iq: ID3D12InfoQueue = host.device.cast().expect("run with PEGASUS_D3D12_DEBUG=1");
+        let buf = host
+            .uav_buffer(crate::hostmem::HostPool::Geometry, 4096)
+            .expect("uav_buffer");
+
+        let probe_buf = |label: &str,
+                         list_type: D3D12_COMMAND_LIST_TYPE,
+                         sb: u32,
+                         sa: u32,
+                         ab: u32,
+                         aa: u32| {
+            unsafe { iq.ClearStoredMessages() };
+            let alloc: ID3D12CommandAllocator =
+                unsafe { host.device.CreateCommandAllocator(list_type).unwrap() };
+            let list: ID3D12GraphicsCommandList = unsafe {
+                host.device
+                    .CreateCommandList(0, list_type, &alloc, None)
+                    .unwrap()
+            };
+            let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+            let b = BufferBarrier::whole(
+                &buf,
+                [sb, sa],
+                [ab, aa],
+                list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            );
+            record_all_raw(&list7, &[], &[b], &[]);
+            let res = unsafe { list.Close() };
+            let n = unsafe { iq.GetNumStoredMessages() };
+            eprintln!("PROBE [{label}] close={:?} msgs={n}", res);
+            for i in 0..n {
+                let mut len = 0usize;
+                let _ = unsafe { iq.GetMessage(i, None, &mut len) };
+                let mut raw = vec![0u8; len];
+                if unsafe { iq.GetMessage(i, Some(raw.as_mut_ptr().cast()), &mut len) }.is_ok() {
+                    let msg = unsafe { &*(raw.as_ptr().cast::<D3D12_MESSAGE>()) };
+                    let text = unsafe {
+                        std::ffi::CStr::from_ptr(msg.pDescription.cast()).to_string_lossy()
+                    };
+                    eprintln!("  msg[{i}] sev={} id={}: {text}", msg.Severity.0, msg.ID.0);
+                }
+            }
+            res.is_ok()
+        };
+
+        let syncs: [(&str, u32); 14] = [
+            ("ALL", sync::ALL),
+            ("DRAW", sync::DRAW),
+            ("INDEX_INPUT", sync::INDEX_INPUT),
+            ("VERTEX_SHADING", sync::VERTEX_SHADING),
+            ("PIXEL_SHADING", sync::PIXEL_SHADING),
+            ("COMPUTE_SHADING", sync::COMPUTE_SHADING),
+            ("RAYTRACING", sync::RAYTRACING),
+            ("COPY", sync::COPY),
+            ("EXECUTE_INDIRECT", sync::EXECUTE_INDIRECT),
+            ("ALL_SHADING", sync::ALL_SHADING),
+            ("NON_PIXEL_SHADING", sync::NON_PIXEL_SHADING),
+            ("RTAS_POSTBUILD", sync::RTAS_POSTBUILD),
+            ("CLEAR_UAV", sync::CLEAR_UAV),
+            ("RTAS_BUILD", sync::RTAS_BUILD),
+        ];
+        for (name, s) in syncs {
+            assert!(
+                probe_buf(
+                    &format!("COMMON+{name}"),
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    s,
+                    sync::COPY,
+                    access::COMMON,
+                    access::COPY_DEST,
+                ),
+                "BufferBarrier::whole must sanitize COMMON+{name} cleanly"
+            );
+        }
+        assert!(probe_buf(
+            "COMMON+RTAS_COPY",
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            sync::RTAS_COPY,
+            sync::COPY,
+            access::COMMON,
+            access::COPY_DEST,
+        ));
+
+        let all_plain_access = BUFFER_COPY_ALL_ACCESS;
+        assert!(probe_buf(
+            "DIRECT copy_before concrete",
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            BUFFER_COPY_SYNC_ALL_STAGES,
+            sync::COPY,
+            all_plain_access,
+            access::COPY_SOURCE | access::COPY_DEST,
+        ));
+        assert!(probe_buf(
+            "DIRECT copy_after_dst concrete",
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            sync::COPY,
+            BUFFER_COPY_SYNC_ALL_STAGES,
+            access::COPY_DEST,
+            all_plain_access,
+        ));
+        assert!(probe_buf(
+            "DIRECT copy_after_src concrete",
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            sync::COPY,
+            BUFFER_COPY_WRITE_STAGES,
+            access::COPY_SOURCE,
+            access::UNORDERED_ACCESS | access::COPY_DEST,
+        ));
+        assert!(probe_buf(
+            "COMPUTE copy_before concrete",
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            BUFFER_COPY_SYNC_ALL_STAGES,
+            sync::COPY,
+            all_plain_access,
+            access::COPY_SOURCE | access::COPY_DEST,
+        ));
+        assert!(probe_buf(
+            "COMPUTE copy_after_dst concrete",
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            sync::COPY,
+            BUFFER_COPY_SYNC_ALL_STAGES,
+            access::COPY_DEST,
+            all_plain_access,
+        ));
+        assert!(probe_buf(
+            "COMPUTE copy_after_src concrete",
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            sync::COPY,
+            BUFFER_COPY_WRITE_STAGES,
+            access::COPY_SOURCE,
+            access::UNORDERED_ACCESS | access::COPY_DEST,
+        ));
+    }
+
+    #[test]
+    fn around_raw_shader_resource_and_generic_read_layouts_are_valid() {
+        let [into, back] = around_raw(
+            std::ptr::null_mut(),
+            [0; 6],
+            layout::UNORDERED_ACCESS,
+            access::SHADER_RESOURCE,
+            false,
+        );
+        assert_eq!(into.layout_before, layout::UNORDERED_ACCESS);
+        assert_eq!(into.layout_after, layout::SHADER_RESOURCE);
+        assert_eq!(into.access_after, access::SHADER_RESOURCE);
+        assert_eq!(back.layout_before, layout::SHADER_RESOURCE);
+        assert_eq!(back.layout_after, layout::UNORDERED_ACCESS);
+        assert_eq!(back.access_before, access::SHADER_RESOURCE);
+
+        let [g_into, g_back] = around_raw(
+            std::ptr::null_mut(),
+            [0; 6],
+            layout::UNORDERED_ACCESS,
+            access::COPY_SOURCE | access::SHADER_RESOURCE,
+            false,
+        );
+        assert_eq!(g_into.layout_after, layout::GENERIC_READ);
+        assert_eq!(g_back.layout_before, layout::GENERIC_READ);
+    }
+
+    #[test]
+    #[ignore = "run alone with PEGASUS_D3D12_DEBUG=1"]
+    fn d3d12_debug_probe_aegisdag_v2_disjoint_uav_wavepack() {
+        use pegasus_framegraph::dag::{FgGraph, FgNodeKind, FgPlanOp, FgResAccess};
+        use pegasus_framegraph::hazard::{access as fg_a, sync as fg_s};
+        use pegasus_framegraph::tags::FgPassTag;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        let host = crate::host::host().expect("D3D12 host");
+        let iq: ID3D12InfoQueue = host.device.cast().expect("run with PEGASUS_D3D12_DEBUG=1");
+        let buf_a = host
+            .uav_buffer(crate::hostmem::HostPool::Geometry, 4096)
+            .expect("uav_buffer A");
+        let buf_b = host
+            .uav_buffer(crate::hostmem::HostPool::Geometry, 4096)
+            .expect("uav_buffer B");
+        let buf_c = host
+            .uav_buffer(crate::hostmem::HostPool::Geometry, 4096)
+            .expect("uav_buffer C");
+        let id_a = buf_a.as_raw() as u64;
+        let id_b = buf_b.as_raw() as u64;
+        let id_c = buf_c.as_raw() as u64;
+
+        let mut g = FgGraph::new();
+        g.push_barrier(
+            true,
+            fg_s::ALL,
+            fg_s::ALL,
+            fg_a::COMMON,
+            fg_a::COMMON,
+            false,
+            0,
+            1,
+            &[],
+        );
+        g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            1,
+            1,
+            &[FgResAccess::buffer(
+                id_a,
+                true,
+                fg_s::COMPUTE_SHADING,
+                fg_a::UNORDERED_ACCESS,
+            )],
+        );
+        g.push_barrier(
+            true,
+            fg_s::COMPUTE_SHADING,
+            fg_s::COMPUTE_SHADING,
+            fg_a::UNORDERED_ACCESS,
+            fg_a::UNORDERED_ACCESS | fg_a::SHADER_RESOURCE,
+            false,
+            2,
+            1,
+            &[],
+        );
+        g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            3,
+            1,
+            &[FgResAccess::buffer(
+                id_b,
+                true,
+                fg_s::COMPUTE_SHADING,
+                fg_a::UNORDERED_ACCESS,
+            )],
+        );
+        g.push_barrier(
+            true,
+            fg_s::COMPUTE_SHADING,
+            fg_s::COMPUTE_SHADING,
+            fg_a::UNORDERED_ACCESS,
+            fg_a::UNORDERED_ACCESS | fg_a::SHADER_RESOURCE,
+            false,
+            4,
+            1,
+            &[],
+        );
+        g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            5,
+            1,
+            &[
+                FgResAccess::buffer(id_a, false, fg_s::COMPUTE_SHADING, fg_a::SHADER_RESOURCE),
+                FgResAccess::buffer(id_b, false, fg_s::COMPUTE_SHADING, fg_a::SHADER_RESOURCE),
+                FgResAccess::buffer(id_c, true, fg_s::COMPUTE_SHADING, fg_a::UNORDERED_ACCESS),
+            ],
+        );
+
+        for (label, list_type, compute, prefer_global) in [
+            ("DIRECT global", D3D12_COMMAND_LIST_TYPE_DIRECT, false, true),
+            (
+                "DIRECT scoped",
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                false,
+                false,
+            ),
+            (
+                "COMPUTE global",
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                true,
+                true,
+            ),
+            (
+                "COMPUTE scoped",
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                true,
+                false,
+            ),
+        ] {
+            let plan = g.compile_in_order_aegis_v2(compute, true, prefer_global, None);
+            assert_eq!(
+                plan.stats.waves_packed, 2,
+                "{label}: D1+D2 wave 0, D3 wave 1"
+            );
+            assert_eq!(
+                plan.stats.uav_barriers_elided, 1,
+                "{label}: 1 UAV drain elided"
+            );
+
+            unsafe { iq.ClearStoredMessages() };
+            let alloc: ID3D12CommandAllocator =
+                unsafe { host.device.CreateCommandAllocator(list_type).unwrap() };
+            let list: ID3D12GraphicsCommandList = unsafe {
+                host.device
+                    .CreateCommandList(0, list_type, &alloc, None)
+                    .unwrap()
+            };
+            let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+            for op in plan.ops {
+                match *op {
+                    FgPlanOp::Node(ni) => {
+                        let node = plan.nodes[ni as usize];
+                        if node.kind == FgNodeKind::BarrierOnly {
+                            let gb = GlobalBarrier::from_parts(
+                                [node.barrier_sync_before, node.barrier_sync_after],
+                                [node.barrier_access_before, node.barrier_access_after],
+                            );
+                            let gb = if compute { gb.for_compute() } else { gb };
+                            record_all_raw(&list7, &[gb], &[], &[]);
+                        }
+                    }
+                    FgPlanOp::WaveBarrier { start, len } => {
+                        let mut globals = Vec::new();
+                        let mut bufs = Vec::new();
+                        for eb in &plan.barriers[start as usize..(start + len) as usize] {
+                            if eb.res_id == 0 {
+                                let gb = GlobalBarrier::from_parts(
+                                    [eb.sync_before, eb.sync_after],
+                                    [eb.access_before, eb.access_after],
+                                );
+                                globals.push(if compute { gb.for_compute() } else { gb });
+                            } else {
+                                let res = if eb.res_id == id_a {
+                                    &buf_a
+                                } else if eb.res_id == id_b {
+                                    &buf_b
+                                } else {
+                                    &buf_c
+                                };
+                                bufs.push(BufferBarrier::whole(
+                                    res,
+                                    [eb.sync_before, eb.sync_after],
+                                    [eb.access_before, eb.access_after],
+                                    compute,
+                                ));
+                            }
+                        }
+                        record_all_raw(&list7, &globals, &bufs, &[]);
+                    }
+                    FgPlanOp::CustomDispatch(_) => {}
+                }
+            }
+            let close_res = unsafe { list.Close() };
+            let n_msgs = unsafe { iq.GetNumStoredMessages() };
+            eprintln!(
+                "PROBE [AegisDAG2 {label}] waves={} uav_elided={} close={close_res:?} msgs={n_msgs}",
+                plan.stats.waves_packed, plan.stats.uav_barriers_elided
+            );
+            assert!(close_res.is_ok(), "{label}: Close() failed: {close_res:?}");
+            assert_eq!(
+                n_msgs, 0,
+                "{label}: expected 0 D3D12 Debug Layer messages, got {n_msgs}"
+            );
+        }
     }
 }

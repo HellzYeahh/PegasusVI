@@ -8,6 +8,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
+use pegasus_core::warp_input::{self, BypassReason};
+
 use super::mouse::ControlsMode;
 
 /// Environment switch controlling the dedicated raw-mouse thread (`default: on`).
@@ -60,6 +62,21 @@ pub fn should_accept_raw_packet(gate: RawPacketGate) -> bool {
         && !gate.absolute_coords
         && gate.target_hwnd != 0
         && gate.foreground_hwnd == gate.target_hwnd
+}
+
+/// Classifies why a raw mouse packet was gated out for WarpForge auto-bypass telemetry.
+pub fn bypass_reason_for_gate(gate: RawPacketGate) -> BypassReason {
+    if gate.settings_open {
+        BypassReason::Menu
+    } else if gate.map_open {
+        BypassReason::Map
+    } else if !gate.captured {
+        BypassReason::Cursor
+    } else if gate.target_hwnd == 0 || gate.foreground_hwnd != gate.target_hwnd {
+        BypassReason::Unfocused
+    } else {
+        BypassReason::Inactive
+    }
 }
 
 /// Lock-free high-rate telemetry & delta accumulators owned by the raw-mouse thread.
@@ -143,8 +160,9 @@ mod win {
     };
 
     use super::{
-        ACTIVE, RAW_PACKETS_DROPPED, RawPacketGate, TARGET_GAME_HWND, is_enabled, is_hidden_window,
-        record_accumulated_delta, set_target_hwnd, should_accept_raw_packet, signed_wheel_delta,
+        ACTIVE, RAW_PACKETS_DROPPED, RawPacketGate, TARGET_GAME_HWND, bypass_reason_for_gate,
+        is_enabled, is_hidden_window, record_accumulated_delta, set_target_hwnd,
+        should_accept_raw_packet, signed_wheel_delta, warp_input,
     };
     use crate::modules::gameinput::mouse;
 
@@ -249,6 +267,7 @@ mod win {
         };
         if !should_accept_raw_packet(gate) {
             RAW_PACKETS_DROPPED.fetch_add(1, Ordering::Relaxed);
+            warp_input::set_gameplay_camera_active(false, bypass_reason_for_gate(gate));
             return;
         }
 
@@ -270,6 +289,10 @@ mod win {
             return;
         }
         record_accumulated_delta(dx, dy, wheel);
+        // Feed the lock-free 8 kHz monotonic accumulator & lookback ring for WarpForge.
+        if (dx | dy) != 0 {
+            warp_input::push_raw_mouse_delta(dx, dy);
+        }
         mouse::ingest_raw_mouse_delta(dx, dy, wheel);
     }
 
@@ -574,5 +597,47 @@ mod tests {
         assert_eq!(signed_wheel_delta((-120i16) as u16, false), -120);
         assert_eq!(signed_wheel_delta(120u16, true), -120);
         assert_eq!(signed_wheel_delta((-120i16) as u16, true), 120);
+    }
+
+    #[test]
+    fn bypass_reason_classifies_menu_map_cursor_and_focus_gates() {
+        let base = RawPacketGate {
+            hidden_window: false,
+            controls_mode: ControlsMode::Auto,
+            captured: true,
+            settings_open: false,
+            map_open: false,
+            absolute_coords: false,
+            target_hwnd: 0x1234,
+            foreground_hwnd: 0x1234,
+        };
+        assert_eq!(
+            bypass_reason_for_gate(RawPacketGate {
+                settings_open: true,
+                ..base
+            }),
+            BypassReason::Menu
+        );
+        assert_eq!(
+            bypass_reason_for_gate(RawPacketGate {
+                map_open: true,
+                ..base
+            }),
+            BypassReason::Map
+        );
+        assert_eq!(
+            bypass_reason_for_gate(RawPacketGate {
+                captured: false,
+                ..base
+            }),
+            BypassReason::Cursor
+        );
+        assert_eq!(
+            bypass_reason_for_gate(RawPacketGate {
+                foreground_hwnd: 0x9999,
+                ..base
+            }),
+            BypassReason::Unfocused
+        );
     }
 }

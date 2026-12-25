@@ -122,6 +122,18 @@ pub(crate) fn function(dll: &str, export_name: &str) -> Option<usize> {
     system_libraries().resolve_symbol(dll, &sym)
 }
 
+/// Applies the clean-room CPU topology placement for `role` to the calling thread.
+///
+/// Honors `PEGASUS_TOPOLOGY=0` and `PEGASUS_CORES=free`, steering latency-critical
+/// roles onto distinct physical cores inside the V-Cache / P-core cluster and
+/// background host workers onto secondary CCDs, E-cores, or lower-contention cores.
+#[inline]
+pub(crate) fn apply_thread_topology(
+    role: pegasus_core::topology::ThreadRole,
+) -> pegasus_core::topology::AppliedPlacement {
+    pegasus_core::topology::apply_current_thread(role)
+}
+
 /// Thread-safe cache of `HMODULE` handles loaded strictly from `%SystemRoot%\System32`.
 struct SystemLibraryBank {
     loaded: RwLock<HashMap<String, usize>>,

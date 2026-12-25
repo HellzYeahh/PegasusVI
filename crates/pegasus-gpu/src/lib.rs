@@ -110,15 +110,21 @@ pub mod fullrt;
 pub mod hdr;
 mod hdr_color;
 mod hudless;
+pub mod latewarp;
 pub mod overlay;
 pub mod reflex;
 pub mod rr;
 mod rt;
 pub mod rt_plugins;
+pub mod sentinel;
 pub mod sharpen;
 
 pub mod rt_omm {
     pub use crate::rt::{pair_bvh_geometry, record_hit_record_tls, register_hit_record_table};
+}
+
+pub mod rt_control {
+    pub use crate::rt::{is_user_disabled, set_user_disabled, user_status_text};
 }
 
 // --- Diagnostics & Telemetry ---
@@ -130,6 +136,7 @@ mod constcheck;
 #[cfg(feature = "diagnostics")]
 mod copystat;
 pub mod diag_snapshot;
+pub(crate) mod hud_telemetry;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 #[cfg(feature = "diagnostics")]

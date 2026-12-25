@@ -138,27 +138,39 @@ pub fn surface_format(fmt: dxgi::DXGI_FORMAT) -> u32 {
     }
 }
 
-/// Wraps a host `ID3D12Resource` into an `FfxApiResource` with its current `state`.
-pub fn resource(tex: &d3d12::ID3D12Resource, state: u32) -> FfxResource {
-    const USAGE_UAV: u32 = 1 << 1;
-    const USAGE_DEPTH: u32 = 1 << 2;
-    const USAGE_STENCIL: u32 = 1 << 5;
+const USAGE_UAV: u32 = 1 << 1;
+const USAGE_DEPTH: u32 = 1 << 2;
+const USAGE_STENCIL: u32 = 1 << 5;
 
-    // SAFETY: live D3D12 resource reference.
-    let d3d = unsafe { tex.GetDesc() };
-    let mut usage = match d3d.Format {
+/// Computes `FfxApiResourceUsage` bitmask from a D3D12 resource format and flags,
+/// ensuring typeless depth/stencil targets (`R32_TYPELESS`, `R32G8X24_TYPELESS`, etc.)
+/// created with `ALLOW_DEPTH_STENCIL` advertise `DEPTHTARGET` (+ `STENCILTARGET`) to
+/// FidelityFX 4.1.2 SR and 4.0.2 FG.
+fn resource_usage(fmt: dxgi::DXGI_FORMAT, flags: d3d12::D3D12_RESOURCE_FLAGS) -> u32 {
+    let mut usage = match fmt {
         dxgi::DXGI_FORMAT_D16_UNORM | dxgi::DXGI_FORMAT_D32_FLOAT => USAGE_DEPTH,
         dxgi::DXGI_FORMAT_D24_UNORM_S8_UINT | dxgi::DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
             USAGE_DEPTH | USAGE_STENCIL
         }
+        dxgi::DXGI_FORMAT_R24G8_TYPELESS | dxgi::DXGI_FORMAT_R32G8X24_TYPELESS
+            if flags.contains(d3d12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) =>
+        {
+            USAGE_DEPTH | USAGE_STENCIL
+        }
+        _ if flags.contains(d3d12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) => USAGE_DEPTH,
         _ => 0,
     };
-    if d3d
-        .Flags
-        .contains(d3d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-    {
+    if flags.contains(d3d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
         usage |= USAGE_UAV;
     }
+    usage
+}
+
+/// Wraps a host `ID3D12Resource` into an `FfxApiResource` with its current `state`.
+pub fn resource(tex: &d3d12::ID3D12Resource, state: u32) -> FfxResource {
+    // SAFETY: live D3D12 resource reference.
+    let d3d = unsafe { tex.GetDesc() };
+    let usage = resource_usage(d3d.Format, d3d.Flags);
 
     let kind = match (d3d.Dimension, d3d.DepthOrArraySize) {
         (d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE1D, _) => 1,
@@ -335,6 +347,7 @@ fn query_versions(
     };
     match run(&mut query) {
         OK if num_versions == 0 => return Ok(Vec::new()),
+        OK if num_versions > 1024 => return Err(VersionError::Count(ERROR)),
         OK => {}
         status => return Err(VersionError::Count(status)),
     }
@@ -390,6 +403,40 @@ fn version_query_separates_empty_and_failed_stages() {
     assert_eq!(
         probe(2, OK, OK),
         Ok(vec![(7, "sample".into()), (9, "?".into())])
+    );
+    assert_eq!(probe(4096, OK, OK), Err(VersionError::Count(ERROR)));
+}
+
+#[test]
+fn resource_usage_flags_cover_typeless_depth_stencil_and_uav() {
+    let none = d3d12::D3D12_RESOURCE_FLAG_NONE;
+    let dsv = d3d12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    let uav = d3d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    assert_eq!(
+        resource_usage(dxgi::DXGI_FORMAT_D32_FLOAT, none),
+        USAGE_DEPTH
+    );
+    assert_eq!(
+        resource_usage(dxgi::DXGI_FORMAT_D32_FLOAT_S8X24_UINT, none),
+        USAGE_DEPTH | USAGE_STENCIL
+    );
+    assert_eq!(
+        resource_usage(dxgi::DXGI_FORMAT_R32_TYPELESS, dsv),
+        USAGE_DEPTH
+    );
+    assert_eq!(
+        resource_usage(dxgi::DXGI_FORMAT_R32G8X24_TYPELESS, dsv),
+        USAGE_DEPTH | USAGE_STENCIL
+    );
+    assert_eq!(
+        resource_usage(dxgi::DXGI_FORMAT_R24G8_TYPELESS, dsv),
+        USAGE_DEPTH | USAGE_STENCIL
+    );
+    assert_eq!(resource_usage(dxgi::DXGI_FORMAT_R32_TYPELESS, none), 0);
+    assert_eq!(
+        resource_usage(dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT, uav),
+        USAGE_UAV
     );
 }
 

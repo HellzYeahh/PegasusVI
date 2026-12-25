@@ -57,8 +57,8 @@ const fn nvapi_struct_ver<T>() -> u32 {
     (std::mem::size_of::<T>() as u32) | (1u32 << 16)
 }
 
-#[derive(Clone, Copy)]
-#[repr(u32)] // NV_LATENCY_MARKER_TYPE
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)] // NV_LATENCY_MARKER_TYPE (nvapi.h)
 enum LatencyMarker {
     SimStart = 0,
     SimEnd = 1,
@@ -66,6 +66,11 @@ enum LatencyMarker {
     RenderSubmitEnd = 3,
     FramePresentStart = 4,
     FramePresentEnd = 5,
+    // 6 = INPUT_SAMPLE, 7 = TRIGGER_FLASH, 8 = PC_LATENCY_PING
+    OutOfBandRenderSubmitStart = 9,
+    OutOfBandRenderSubmitEnd = 10,
+    OutOfBandPresentStart = 11,
+    OutOfBandPresentEnd = 12,
 }
 
 type FnNvInit = unsafe extern "C" fn() -> i32;
@@ -170,6 +175,7 @@ fn reset_marker_pipeline() {
     ACTIVE_TICK_FRAME.store(0, Ordering::Relaxed);
     LAST_FLIPPED_FRAME.store(0, Ordering::Relaxed);
     STAGED_BUILT_FRAME.store(0, Ordering::Relaxed);
+    LAST_PRESENT_FRAME.store(0, Ordering::Relaxed);
     let mut q = lock_queue();
     q.queued.clear();
     q.in_flight = None;
@@ -423,6 +429,7 @@ static FRAME_SEQ: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static ACTIVE_TICK_FRAME: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static LAST_FLIPPED_FRAME: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static STAGED_BUILT_FRAME: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static LAST_PRESENT_FRAME: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 
 #[inline]
 fn next_frame_id() -> u64 {
@@ -475,28 +482,35 @@ fn emit_marker(nv: &NvapiReflex, frame_id: u64, kind: LatencyMarker) {
 pub fn sim_tick_begin() {
     if xell::active() {
         xell::sim_begin();
+        crate::hud_telemetry::note_sim_begin();
         return;
     }
-    let Some(nv) = active_sleep_api() else { return };
-    {
-        let _zone = pegasus_tracy::zone!("pegasus reflex sleep");
-        let t0 = Instant::now();
-        // SAFETY: live D3D12 device pointer.
-        if unsafe { (nv.sleep)(nv.device_raw as *mut c_void) } != 0 {
-            STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
+    if let Some(nv) = active_sleep_api() {
+        {
+            let _zone = pegasus_tracy::zone!("pegasus reflex sleep");
+            let t0 = Instant::now();
+            // SAFETY: live D3D12 device pointer.
+            if unsafe { (nv.sleep)(nv.device_raw as *mut c_void) } != 0 {
+                STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
+            }
+            let us = t0.elapsed().as_micros() as u64;
+            STAT_SLEEPS.fetch_add(1, Ordering::Relaxed);
+            STAT_SLEEP_US.fetch_add(us, Ordering::Relaxed);
+            STAT_MAX_SLEEP_US.fetch_max(us, Ordering::Relaxed);
         }
-        let us = t0.elapsed().as_micros() as u64;
-        STAT_SLEEPS.fetch_add(1, Ordering::Relaxed);
-        STAT_SLEEP_US.fetch_add(us, Ordering::Relaxed);
-        STAT_MAX_SLEEP_US.fetch_max(us, Ordering::Relaxed);
+        let fid = next_frame_id();
+        let prev = ACTIVE_TICK_FRAME.swap(fid, Ordering::Relaxed);
+        if prev != 0 {
+            emit_marker(nv, prev, LatencyMarker::SimEnd);
+        }
+        emit_marker(nv, fid, LatencyMarker::SimStart);
     }
-    let fid = next_frame_id();
-    ACTIVE_TICK_FRAME.store(fid, Ordering::Relaxed);
-    emit_marker(nv, fid, LatencyMarker::SimStart);
+    crate::hud_telemetry::note_sim_begin();
 }
 
 /// Invoked when a RAGE update tick completes: marks `SIMULATION_END`.
 pub fn sim_tick_end() {
+    crate::hud_telemetry::note_sim_end();
     if xell::active() {
         xell::sim_end();
         return;
@@ -562,15 +576,18 @@ pub(crate) fn on_submit_start() {
         return;
     }
     let Some(nv) = active_sleep_api() else { return };
-    let fid = {
+    let (prev_fid, fid) = {
         let mut q = lock_queue();
         let item = q
             .queued
             .pop_front()
             .unwrap_or_else(|| (next_frame_id(), false));
-        q.in_flight = Some(item);
-        item.0
+        let displaced = q.in_flight.replace(item).map(|(id, _)| id);
+        (displaced, item.0)
     };
+    if let Some(prev) = prev_fid {
+        emit_marker(nv, prev, LatencyMarker::RenderSubmitEnd);
+    }
     emit_marker(nv, fid, LatencyMarker::RenderSubmitStart);
 }
 
@@ -590,6 +607,7 @@ pub(crate) fn on_present_start() -> u64 {
     } else {
         STAT_SYNTH_PRESENTS.fetch_add(1, Ordering::Relaxed);
     }
+    LAST_PRESENT_FRAME.store(fid, Ordering::Relaxed);
     emit_marker(nv, fid, LatencyMarker::RenderSubmitEnd);
     emit_marker(nv, fid, LatencyMarker::FramePresentStart);
     fid
@@ -602,6 +620,51 @@ pub(crate) fn present_end(frame_id: u64) {
     {
         emit_marker(nv, frame_id, LatencyMarker::FramePresentEnd);
     }
+}
+
+/// Returns the active Reflex frame ID for the current real Present (`0` when Reflex
+/// tick-sleep markers are inactive), used by Multi-FG's async pacer thread to tag
+/// out-of-band render submits and presents cleanly without Reflex stalls.
+#[inline]
+pub(crate) fn current_present_frame_id() -> u64 {
+    if !TICK_SLEEP_ENABLED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    LAST_PRESENT_FRAME.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn emit_oob_marker(frame_id: u64, kind: LatencyMarker) {
+    if frame_id == 0 || !TICK_SLEEP_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(nv) = active_sleep_api() {
+        emit_marker(nv, frame_id, kind);
+    }
+}
+
+/// Marks `OUT_OF_BAND_RENDERSUBMIT_START` for an async Multi-FG pacer blit submission.
+#[inline]
+pub(crate) fn out_of_band_render_submit_begin(frame_id: u64) {
+    emit_oob_marker(frame_id, LatencyMarker::OutOfBandRenderSubmitStart);
+}
+
+/// Marks `OUT_OF_BAND_RENDERSUBMIT_END` for an async Multi-FG pacer blit submission.
+#[inline]
+pub(crate) fn out_of_band_render_submit_end(frame_id: u64) {
+    emit_oob_marker(frame_id, LatencyMarker::OutOfBandRenderSubmitEnd);
+}
+
+/// Marks `OUT_OF_BAND_PRESENT_START` immediately before an async Multi-FG pacer `Present()`.
+#[inline]
+pub(crate) fn out_of_band_present_begin(frame_id: u64) {
+    emit_oob_marker(frame_id, LatencyMarker::OutOfBandPresentStart);
+}
+
+/// Marks `OUT_OF_BAND_PRESENT_END` immediately after an async Multi-FG pacer `Present()`.
+#[inline]
+pub(crate) fn out_of_band_present_end(frame_id: u64) {
+    emit_oob_marker(frame_id, LatencyMarker::OutOfBandPresentEnd);
 }
 
 /// Emits periodic Reflex sleep and marker telemetry when tick sleep is active.
@@ -688,8 +751,10 @@ fn sleep_policy_retries_only_boost_without_low_latency() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIVE_TICK_FRAME, LAST_FLIPPED_FRAME, Ordering, ReflexMode, ReflexSleepPolicy,
-        STAGED_BUILT_FRAME, lock_queue, reset_marker_pipeline, select_sleep_policy,
+        ACTIVE_TICK_FRAME, LAST_FLIPPED_FRAME, LAST_PRESENT_FRAME, LatencyMarker, Ordering,
+        ReflexMode, ReflexSleepPolicy, STAGED_BUILT_FRAME, current_present_frame_id, lock_queue,
+        out_of_band_present_begin, out_of_band_present_end, out_of_band_render_submit_begin,
+        out_of_band_render_submit_end, reset_marker_pipeline, select_sleep_policy,
     };
 
     #[test]
@@ -787,6 +852,7 @@ mod tests {
         ACTIVE_TICK_FRAME.store(42, Ordering::Relaxed);
         LAST_FLIPPED_FRAME.store(41, Ordering::Relaxed);
         STAGED_BUILT_FRAME.store(40, Ordering::Relaxed);
+        LAST_PRESENT_FRAME.store(37, Ordering::Relaxed);
         {
             let mut q = lock_queue();
             q.queued.push_back((39, true));
@@ -796,8 +862,35 @@ mod tests {
         assert_eq!(ACTIVE_TICK_FRAME.load(Ordering::Relaxed), 0);
         assert_eq!(LAST_FLIPPED_FRAME.load(Ordering::Relaxed), 0);
         assert_eq!(STAGED_BUILT_FRAME.load(Ordering::Relaxed), 0);
+        assert_eq!(LAST_PRESENT_FRAME.load(Ordering::Relaxed), 0);
         let q = lock_queue();
         assert!(q.queued.is_empty());
         assert!(q.in_flight.is_none());
+    }
+
+    #[test]
+    fn out_of_band_markers_match_nvapi_abi_and_noop_when_sleep_disabled() {
+        // Exact NV_LATENCY_MARKER_TYPE enum values from nvapi.h:
+        assert_eq!(LatencyMarker::SimStart as u32, 0);
+        assert_eq!(LatencyMarker::SimEnd as u32, 1);
+        assert_eq!(LatencyMarker::RenderSubmitStart as u32, 2);
+        assert_eq!(LatencyMarker::RenderSubmitEnd as u32, 3);
+        assert_eq!(LatencyMarker::FramePresentStart as u32, 4);
+        assert_eq!(LatencyMarker::FramePresentEnd as u32, 5);
+        assert_eq!(LatencyMarker::OutOfBandRenderSubmitStart as u32, 9);
+        assert_eq!(LatencyMarker::OutOfBandRenderSubmitEnd as u32, 10);
+        assert_eq!(LatencyMarker::OutOfBandPresentStart as u32, 11);
+        assert_eq!(LatencyMarker::OutOfBandPresentEnd as u32, 12);
+
+        // When tick sleep is inactive (default no-starve), OOB helpers are pure no-ops.
+        assert_eq!(current_present_frame_id(), 0);
+        out_of_band_render_submit_begin(0);
+        out_of_band_render_submit_end(0);
+        out_of_band_present_begin(0);
+        out_of_band_present_end(0);
+        out_of_band_render_submit_begin(99);
+        out_of_band_render_submit_end(99);
+        out_of_band_present_begin(99);
+        out_of_band_present_end(99);
     }
 }

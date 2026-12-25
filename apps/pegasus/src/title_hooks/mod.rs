@@ -35,8 +35,9 @@ pub use memory::{
 pub(crate) use memory::{read_buffer_desc, read_lock_desc};
 pub use platform::{audio_mix_unlock, rage_accel, rage_hooks_on, settings, ui_pool_for_resolution};
 pub use rendering::{
-    descriptor_tables, global_tables, rain_height_range, reflex, render_phases,
-    render_phases_create, stream_band_choice, video_planes,
+    csm_quality, descriptor_tables, gi_ultra_and_sr_control, global_tables, hair_tile_shadows,
+    rain_height_range, reflex, render_phases, render_phases_create, stream_band_choice,
+    tree_lod_clamp, video_planes,
 };
 pub use timecycle::timecycle;
 pub use upscaling::{camera_source, upscaler_mode};

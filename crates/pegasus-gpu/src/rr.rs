@@ -1,11 +1,21 @@
-//! PegasusVI DLSS Ray Reconstruction G-buffer guide extractor.
+//! PegasusVI DLSS Ray Reconstruction G-buffer guide extractor and
+//! clean-room Raw Reflections controller.
 //!
 //! Unpacks the title's deferred opaque render targets (diffuse albedo, packed
 //! smoothness + 24-bit octahedral world normal, encoded specular F0) plus the
-//! full-resolution Opaque `CS_SpatialFilter` specular hit-distance snapshot into
-//! the four textures required by NGX Ray Reconstruction (`diffuse`, `specular`,
-//! `normal+roughness` with packed roughness in `.w`, and `specular_hit_distance`),
-//! plus an optional debug inspector (`PEGASUS_RR_SHOW`).
+//! raw pre-denoiser RT reflection hit distance (when Raw Reflections is active)
+//! or full-resolution Opaque `CS_SpatialFilter` specular hit-distance snapshot
+//! into the guide textures required by NGX Ray Reconstruction (`diffuse`,
+//! `specular`, `normal+roughness` with packed roughness in `.w`,
+//! `specular_hit_distance`, plus virtual-hit-point `specular_motion_vectors`
+//! and sanitized `raw_specular_radiance`), plus an optional debug inspector
+//! (`PEGASUS_RR_SHOW`).
+
+pub(crate) mod raw_refl;
+
+pub use raw_refl::{
+    raw_reflections_active, raw_reflections_requested, raw_reflections_status, set_raw_reflections,
+};
 
 use std::ffi::c_void;
 use std::sync::atomic::{self, Ordering};
@@ -106,6 +116,7 @@ pub(crate) fn is_temporal_resolve_opaque(shader_hash: &str) -> bool {
 #[inline]
 pub(crate) fn touches_shader(shader_hash: &str) -> bool {
     is_spatial_filter(shader_hash)
+        || (raw_reflections_active() && is_temporal_resolve_opaque(shader_hash))
 }
 
 /// Returns `true` when `shader_hash` matches any compute-dispatch RR hook
@@ -433,6 +444,7 @@ fn snapshot_spatial_f10(
         compute,
     );
     let raw_list = cmd_list.d3d_list();
+    let v7 = cmd_list.d3d_list_v7();
     crate::cardzones::own(cmd_list, "layer: RR spatial hit-distance snapshot");
     // SAFETY: open command list, live textures kept alive on `cmd_list` below,
     // `src_box` verified `<= tex_dims` and `== snap.dims`.
@@ -445,7 +457,7 @@ fn snapshot_spatial_f10(
                 ACCESS_COPY_SOURCE,
                 compute,
             );
-            crate::barriers::record_textures(raw_list, &[dst_in, src_in]);
+            crate::barriers::record_textures_v7(v7, &[dst_in, src_in]);
             raw_list.CopyTextureRegion(
                 &subresource_0(&snap.resource),
                 0,
@@ -454,11 +466,11 @@ fn snapshot_spatial_f10(
                 &subresource_0(&src_copy.texture),
                 Some(&src_box),
             );
-            crate::barriers::record_textures(raw_list, &[dst_out, src_out]);
+            crate::barriers::record_textures_v7(v7, &[dst_out, src_out]);
         } else {
             // `CS_TemporalResolve*` reads `f10` in `LAYOUT_GENERIC_READ` with `COPY_SOURCE`
             // and `SYNC_COPY` already granted by `barriers/tables.rs`.
-            crate::barriers::record_textures(raw_list, &[dst_in]);
+            crate::barriers::record_textures_v7(v7, &[dst_in]);
             raw_list.CopyTextureRegion(
                 &subresource_0(&snap.resource),
                 0,
@@ -467,7 +479,7 @@ fn snapshot_spatial_f10(
                 &subresource_0(&src_copy.texture),
                 Some(&src_box),
             );
-            crate::barriers::record_textures(raw_list, &[dst_out]);
+            crate::barriers::record_textures_v7(v7, &[dst_out]);
         }
     }
     cmd_list.keep(&src_copy.texture);
@@ -501,6 +513,10 @@ pub(crate) fn before_compute(
         return;
     }
     if is_spatial_filter(shader_hash) {
+        // Raw Reflections: capture raw pre-denoiser RT reflection radiance (+0x100), linear
+        // hit distance (+0x40), and ray direction (+0x60) before CS_SpatialFilter runs.
+        raw_refl::capture_before_spatial(cmd_list, draw_state);
+
         let Some((title_res, copy, tex_dims, uav_fmt)) =
             bound_f10_target(draw_state, SPATIAL_FILTER_F10_UAV_OFFSET, true)
         else {
@@ -569,7 +585,7 @@ pub(crate) fn before_compute(
                 active_dims[1].div_ceil(GROUP_EDGE),
                 1,
             );
-            crate::barriers::record_textures(raw_list, &[uav_barrier]);
+            crate::barriers::record_textures_v7(cmd_list.d3d_list_v7(), &[uav_barrier]);
         }
         cmd_list.keep(&copy.texture);
         cmd_list.hold(Box::new(Arc::clone(&copy)));
@@ -618,14 +634,26 @@ pub(crate) fn before_compute(
     }
 }
 
-/// Called right AFTER a compute dispatch finishes; snapshots the active `f10` sub-rect
-/// right after `CS_SpatialFilter` (`ff6fdf23ce0b9048`) while still in `UNORDERED_ACCESS`.
+/// Called right AFTER a compute dispatch finishes:
+/// - When Raw Reflections is active, overwrites the console spatial or
+///   temporal reflection denoiser radiance UAV with sanitized raw pre-denoiser
+///   specular radiance so `nvngx_dlssd.dll` is never fed double-denoised input.
+/// - Snapshots the active `f10` sub-rect right after `CS_SpatialFilter`
+///   (`ff6fdf23ce0b9048`) while still in `UNORDERED_ACCESS`.
 pub(crate) fn after_compute(
     cmd_list: &HostList,
-    draw_state: &crate::draw::State,
+    draw_state: &mut crate::draw::State,
     shader_hash: &str,
 ) {
-    if !following() || DISABLED_REASON.get().is_some() || shader_hash != SPATIAL_FILTER_HASH {
+    if !following() || DISABLED_REASON.get().is_some() {
+        return;
+    }
+    if raw_reflections_active()
+        && (is_spatial_filter(shader_hash) || is_temporal_resolve_opaque(shader_hash))
+    {
+        raw_refl::overwrite_denoiser_output_after_compute(cmd_list, draw_state, shader_hash);
+    }
+    if shader_hash != SPATIAL_FILTER_HASH {
         return;
     }
     let Some((_, copy, tex_dims, srv_fmt)) =
@@ -694,8 +722,11 @@ pub(crate) fn note_raytrace_vbuffer(
 }
 
 enum HitDistSource {
-    /// Primary: full-res Opaque `CS_SpatialFilter` `f10` copied into our owned texture
-    /// (pre-cleared, zero stale trails, 100% immune to `<10 GiB` `poolheap` aliasing).
+    /// Raw Reflections primary: raw pre-denoiser `RaytraceVBuffer` linear `SpecularHitDistance`
+    /// captured directly from `CS_SpatialFilter*` `table1 + 0x40` into an owned texture.
+    RawOwned(Arc<raw_refl::OwnedSnapTex>),
+    /// Primary when Raw Reflections is off: full-res Opaque `CS_SpatialFilter` `f10` copied into
+    /// our owned texture (pre-cleared, zero stale trails, immune to `poolheap` aliasing).
     SpatialOwned(Arc<SpatialSnap>),
     /// Defense-in-depth fallback: Opaque-only (`u6 == 0`) `RaytraceVBuffer` `f34`,
     /// never used when `pool_is_shared()` is active.
@@ -705,6 +736,7 @@ enum HitDistSource {
 impl HitDistSource {
     fn dims(&self) -> [u32; 2] {
         match self {
+            Self::RawOwned(s) => s.dims,
             Self::SpatialOwned(s) => s.dims,
             Self::RaytraceTitle(c) => c.dims,
         }
@@ -712,6 +744,7 @@ impl HitDistSource {
 
     fn srv_format(&self) -> dxgi::DXGI_FORMAT {
         match self {
+            Self::RawOwned(s) => s.srv_format,
             Self::SpatialOwned(s) => s.srv_format,
             Self::RaytraceTitle(c) => c.srv_format,
         }
@@ -719,6 +752,7 @@ impl HitDistSource {
 
     fn texture(&self) -> &d3d12::ID3D12Resource {
         match self {
+            Self::RawOwned(s) => &s.resource,
             Self::SpatialOwned(s) => &s.resource,
             Self::RaytraceTitle(c) => &c.surface.texture,
         }
@@ -726,13 +760,17 @@ impl HitDistSource {
 
     fn source_label(&self) -> &'static str {
         match self {
+            Self::RawOwned(_) => "raw_refl_f34",
             Self::SpatialOwned(_) => "spatial_filter_f10",
             Self::RaytraceTitle(_) => "raytrace_vbuffer_f34_fallback",
         }
     }
 }
 
-fn find_fresh_hit_distance() -> Option<HitDistSource> {
+fn find_fresh_hit_distance(raw_frame: Option<&raw_refl::RawReflFrame>) -> Option<HitDistSource> {
+    if let Some(hit) = raw_frame.and_then(|f| f.hit_dist.as_ref()) {
+        return Some(HitDistSource::RawOwned(Arc::clone(hit)));
+    }
     let cur_frame = crate::frame::frame_index();
     {
         let track = SPATIAL_TRACK.lock().unwrap_or_else(|p| p.into_inner());
@@ -778,7 +816,7 @@ pub(crate) fn follow(active: bool) {
     }
 }
 
-/// Clears cached G-buffer and hit-distance target bindings (e.g. after a title frame/target reset).
+/// Clears cached G-buffer, hit-distance, and Raw Reflections bindings.
 pub(crate) fn forget() {
     let mut cache = GBUFFER_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     cache.clear();
@@ -786,6 +824,7 @@ pub(crate) fn forget() {
     *hit = None;
     let mut spatial = SPATIAL_TRACK.lock().unwrap_or_else(|p| p.into_inner());
     *spatial = SpatialTrack::default();
+    raw_refl::forget_snaps();
 }
 
 fn is_rgba8_family(fmt: dxgi::DXGI_FORMAT) -> bool {
@@ -822,20 +861,19 @@ pub(crate) fn note(rtvs: &[crate::descriptor::RtvRecord]) {
         cache.retain(|entry| entry.fingerprint != fingerprint);
     }
 
-    let mut host_copies = Vec::with_capacity(4);
-    host_copies.push(rt0);
-    for rec in &rtvs[1..4] {
-        let Some(hc) = crate::resource::host_copy(rec.resource) else {
-            return;
-        };
-        host_copies.push(hc);
-    }
+    let Some(rt1) = crate::resource::host_copy(rtvs[1].resource) else {
+        return;
+    };
+    let Some(rt2) = crate::resource::host_copy(rtvs[2].resource) else {
+        return;
+    };
+    let Some(rt3) = crate::resource::host_copy(rtvs[3].resource) else {
+        return;
+    };
+    let host_copies = [rt0, rt1, rt2, rt3];
 
     // SAFETY: live D3D12 host texture references held by Arc.
-    let descs: Vec<d3d12::D3D12_RESOURCE_DESC> = host_copies
-        .iter()
-        .map(|hc| unsafe { hc.texture.GetDesc() })
-        .collect();
+    let descs = std::array::from_fn::<_, 4, _>(|i| unsafe { host_copies[i].texture.GetDesc() });
     let base_w = descs[0].Width;
     let base_h = descs[0].Height;
     let valid = descs.iter().all(|d| {
@@ -853,11 +891,11 @@ pub(crate) fn note(rtvs: &[crate::descriptor::RtvRecord]) {
     let albedo_is_srgb = rtvs[0]
         .desc()
         .is_some_and(|d| d.Format == dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-    let mut iter = host_copies.into_iter();
+    let [hc0, hc1, hc2, _hc3] = host_copies;
     let surfaces = [
-        (rtvs[0].resource as usize, iter.next().expect("rt0 present")),
-        (rtvs[1].resource as usize, iter.next().expect("rt1 present")),
-        (rtvs[2].resource as usize, iter.next().expect("rt2 present")),
+        (rtvs[0].resource as usize, hc0),
+        (rtvs[1].resource as usize, hc1),
+        (rtvs[2].resource as usize, hc2),
     ];
     let entry = CapturedGBuffer {
         fingerprint,
@@ -907,19 +945,25 @@ struct UnpackUniforms {
     hit_dist_max: [u32; 2],
     dispatch_dims: [u32; 2],
     viz_channel: u32,
-    pad: u32,
+    heap_tag: u32,
+    raw_scale: [f32; 2],
+    raw_max: [u32; 2],
+    prev_vp_rows: [[f32; 4]; 4],
 }
 
 const UNIFORM_DWORDS: u32 = (std::mem::size_of::<UnpackUniforms>() / 4) as u32;
-const _: () = assert!(UNIFORM_DWORDS == 24);
+const _: () = assert!(UNIFORM_DWORDS == 44);
 const CLEAR_DIM_DWORDS: u32 = 2;
 
-const SRV_SLOTS: u32 = 4;
-const UAV_SLOTS: u32 = 4;
+const SRV_SLOTS: u32 = 5;
+const UAV_SLOTS: u32 = 6;
 const SLOTS_PER_DISPATCH: u32 = SRV_SLOTS + UAV_SLOTS;
 const RING_FRAMES: u32 = 32;
 const GROUP_EDGE: u32 = 8;
 const SUBRESOURCE_ZERO: [u32; 6] = [0; 6];
+
+static PREV_VIEW_PROJ: Mutex<Option<[[f32; 4]; 4]>> = Mutex::new(None);
+static LOGGED_RAW_HIT_DIST: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
 const CLEAR_F10_HLSL: &str = r#"
 cbuffer ClearDims : register(b0) {
@@ -944,16 +988,24 @@ cbuffer UnpackUniforms : register(b0) {
     float3 cam_back;      uint  unpack_flags;
     float2 inv_render;    float2 viz_scale;
     float2 hit_scale;     uint2 hit_max;
-    uint2  dispatch_dims; uint  viz_mode; uint _pad;
+    uint2  dispatch_dims; uint  viz_mode; uint heap_tag;
+    float2 raw_scale;     uint2 raw_max;
+    float4 prev_vp_row0;
+    float4 prev_vp_row1;
+    float4 prev_vp_row2;
+    float4 prev_vp_row3;
 };
 Texture2D<float4> src_rt0      : register(t0);
 Texture2D<float4> src_rt1      : register(t1);
 Texture2D<float4> src_rt2      : register(t2);
 Texture2D<float4> src_hit_dist : register(t3);
+Texture2D<float4> src_raw_refl : register(t4);
 RWTexture2D<float4> dst_diffuse       : register(u0);
 RWTexture2D<float4> dst_specular      : register(u1);
 RWTexture2D<float4> dst_norm_rgh      : register(u2);
 RWTexture2D<float>  dst_spec_hit_dist : register(u3);
+RWTexture2D<float2> dst_spec_mv       : register(u4);
+RWTexture2D<float4> dst_raw_spec_rad  : register(u5);
 
 #ifdef VIZ_OVERLAY
 [numthreads(8, 8, 1)]
@@ -964,11 +1016,14 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     int3 coord = int3(int2((float2(tid.xy) + 0.5) * viz_scale), 0);
     float4 nr = src_rt2.Load(coord);
     float hd = saturate(src_hit_dist.Load(coord).x * 0.02);
+    float3 raw_rad = src_raw_refl.Load(coord).rgb;
     float3 rgb = (viz_mode == 1u) ? src_rt0.Load(coord).rgb
                : (viz_mode == 2u) ? src_rt1.Load(coord).rgb
                : (viz_mode == 3u) ? (nr.xyz * 0.5 + 0.5)
                : (viz_mode == 4u) ? nr.www
-               : hd.xxx;
+               : (viz_mode == 5u) ? hd.xxx
+               : (viz_mode == 6u) ? (raw_rad * rcp(1.0 + raw_rad))
+               : float3(saturate(abs(raw_rad.xy) * 16.0), 0.0);
     dst_diffuse[tid.xy] = float4(rgb, 1.0);
 }
 #else
@@ -1009,7 +1064,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 world_n = decode_oct_world_normal(rt1.gba);
     float rough = saturate(1.0 - rt1.r);
 
-    float2 ndc = (float2(tid.xy) + 0.5) * inv_render * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float2 cur_uv = (float2(tid.xy) + 0.5) * inv_render;
+    float2 ndc = cur_uv * float2(2.0, -2.0) + float2(-1.0, 1.0);
     float3 view_ray = normalize(cam_right * (ndc.x * half_fov_tan_x) + cam_up * (ndc.y * half_fov_tan_y) - cam_back);
     float ndotv = saturate(dot(world_n, -view_ray));
     float3 spec = env_brdf_specular_albedo(f0, rough, ndotv);
@@ -1021,12 +1077,6 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
             : min(uint2((float2(tid.xy) + 0.5) * hit_scale), hit_max);
         float raw_t = src_hit_dist.Load(int3(int2(hc), 0)).x;
         if ((unpack_flags & 8u) != 0u) {
-            // Opaque CS_SpatialFilter (`f10.x`): signed world-space hit distance.
-            // - Valid filtered reflection pixels (`weight > 0`) write `-t` (0 < t <= 10000),
-            //   preserving real geometry hits AND filtered sky reflections (`-10000 -> 10000`).
-            // - Zero-weight fallback pixels write `+t`: keep valid neighbor hits (`< 9999`)
-            //   and drop fallback miss sentinels (`+10000`) to `0.0`.
-            // - Cleared/unwritten tiles carry `0.0`.
             if (isfinite(raw_t)) {
                 if (raw_t < 0.0) {
                     hit_d = min(-raw_t, 65504.0);
@@ -1039,18 +1089,47 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // Cleared sky pixels carry zero across all three targets; emit neutral RR sky guides.
+    float3 raw_rad = float3(0.0, 0.0, 0.0);
+    if ((unpack_flags & 16u) != 0u) {
+        uint2 rc = min(uint2((float2(tid.xy) + 0.5) * raw_scale), raw_max);
+        float3 sample_rad = src_raw_refl.Load(int3(int2(rc), 0)).rgb;
+        if (all(isfinite(sample_rad))) {
+            raw_rad = clamp(sample_rad, 0.0, 65504.0);
+        }
+    }
+
+    float2 spec_mv = float2(0.0, 0.0);
+    if ((unpack_flags & 32u) != 0u && hit_d > 0.0 && hit_d < 65000.0) {
+        float3 virtual_vec = view_ray * hit_d;
+        float4 prev_clip = prev_vp_row0 * virtual_vec.x
+            + prev_vp_row1 * virtual_vec.y
+            + prev_vp_row2 * virtual_vec.z
+            + prev_vp_row3;
+        if (abs(prev_clip.w) > 1e-5) {
+            float2 prev_ndc = prev_clip.xy * rcp(prev_clip.w);
+            float2 prev_uv = float2(prev_ndc.x * 0.5 + 0.5, prev_ndc.y * -0.5 + 0.5);
+            float2 mv = (prev_uv - cur_uv) * float2(dispatch_dims);
+            if (all(isfinite(mv))) {
+                spec_mv = clamp(mv, -2048.0, 2048.0);
+            }
+        }
+    }
+
     if (!any(diffuse) && !any(rt1) && !any(rt2)) {
         diffuse = 0.5;
         spec = 0.0;
         world_n = 0.0;
         rough = 0.0;
         hit_d = 0.0;
+        spec_mv = 0.0;
+        raw_rad = 0.0;
     }
     dst_diffuse[tid.xy]       = float4(diffuse, 1.0);
     dst_specular[tid.xy]      = float4(spec, 1.0);
     dst_norm_rgh[tid.xy]      = float4(world_n, rough);
     dst_spec_hit_dist[tid.xy] = hit_d;
+    dst_spec_mv[tid.xy]       = spec_mv;
+    dst_raw_spec_rad[tid.xy]  = float4(raw_rad, 1.0);
 }
 #endif
 "#;
@@ -1060,6 +1139,8 @@ const TARGET_FORMATS: [dxgi::DXGI_FORMAT; UAV_SLOTS as usize] = [
     dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT,
     dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT,
     dxgi::DXGI_FORMAT_R16_FLOAT,
+    dxgi::DXGI_FORMAT_R16G16_FLOAT,
+    dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT,
 ];
 
 struct GuideSurfaces {
@@ -1232,6 +1313,37 @@ impl ExtractorContext {
     ) -> Option<&d3d12::ID3D12PipelineState> {
         self.psos[variant]
             .get_or_init(|| {
+                let limit = pegasus_shader::emit::view_heap_limit();
+                let sm66_bytes = if variant == PSO_VIZ {
+                    raw_refl::select_cs66_pair(
+                        raw_refl::RAW_REFL_VIZ_CS66_1M,
+                        raw_refl::RAW_REFL_VIZ_CS66_2M,
+                        limit,
+                    )
+                } else {
+                    raw_refl::select_cs66_pair(
+                        raw_refl::RAW_REFL_GUIDE_CS66_1M,
+                        raw_refl::RAW_REFL_GUIDE_CS66_2M,
+                        limit,
+                    )
+                };
+                // Prefer dual-heap SM 6.6 DXIL; fall back seamlessly to `cs_5_1` FXC if declined.
+                // SAFETY: live root signature and embedded SM 6.6 DXIL bytecode slice.
+                let sm66_res = unsafe {
+                    let desc = d3d12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&self.root_sig),
+                        CS: d3d12::D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: sm66_bytes.as_ptr().cast(),
+                            BytecodeLength: sm66_bytes.len(),
+                        },
+                        ..Default::default()
+                    };
+                    device.CreateComputePipelineState(&desc)
+                };
+                if let Ok(p) = sm66_res {
+                    return Some(p);
+                }
+
                 let prefix = if variant == PSO_VIZ {
                     "#define VIZ_OVERLAY 1\n"
                 } else {
@@ -1482,6 +1594,7 @@ pub(crate) struct Guides {
     pub(crate) specular_hit_distance: Option<*mut c_void>,
     pub(crate) world_to_view: [f32; 16],
     pub(crate) view_to_clip: [f32; 16],
+    pub(crate) aspect: f32,
 }
 
 fn tex2d_srv(fmt: dxgi::DXGI_FORMAT) -> d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1575,7 +1688,8 @@ pub(crate) fn record_guide_pass(
         linear_fmt(gb.formats[2]),
     ];
 
-    let hit_dist = find_fresh_hit_distance();
+    let raw_frame = raw_refl::latest_fresh_frame();
+    let hit_dist = find_fresh_hit_distance(raw_frame.as_ref());
     let has_hit_dist = hit_dist.is_some();
     let hit_dist_direct = hit_dist.as_ref().is_some_and(|hd| hd.dims() == render_dims);
     let (hit_dist_scale, hit_dist_max) = match hit_dist.as_ref() {
@@ -1592,6 +1706,41 @@ pub(crate) fn record_guide_pass(
         None => ([1.0, 1.0], [0, 0]),
     };
 
+    let (raw_scale, raw_max) = match raw_frame.as_ref() {
+        Some(rf) => {
+            let rd = rf.radiance.dims;
+            (
+                [
+                    rd[0] as f32 / render_dims[0].max(1) as f32,
+                    rd[1] as f32 / render_dims[1].max(1) as f32,
+                ],
+                [rd[0].saturating_sub(1), rd[1].saturating_sub(1)],
+            )
+        }
+        None => ([1.0, 1.0], [0, 0]),
+    };
+
+    // Compose current view-projection rows (row-vector convention matching shader mul)
+    // and swap with previous frame's matrix for virtual reflection Specular Motion Vectors.
+    let cur_vp = {
+        let v = cam.world_to_view;
+        let p = cam.view_to_clip;
+        let mut rows = [[0.0f32; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                rows[r][c] = v[r * 4] * p[c]
+                    + v[r * 4 + 1] * p[4 + c]
+                    + v[r * 4 + 2] * p[8 + c]
+                    + v[r * 4 + 3] * p[12 + c];
+            }
+        }
+        rows
+    };
+    let prev_vp_opt = {
+        let mut guard = PREV_VIEW_PROJ.lock().unwrap_or_else(|p| p.into_inner());
+        guard.replace(cur_vp)
+    };
+
     let mut unpack_flags =
         u32::from(gb.albedo_is_srgb && rt0_view_fmt != dxgi::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
     if let Some(hd) = hit_dist.as_ref() {
@@ -1602,6 +1751,12 @@ pub(crate) fn record_guide_pass(
         if matches!(hd, HitDistSource::SpatialOwned(_)) {
             unpack_flags |= 8u32;
         }
+    }
+    if raw_frame.is_some() {
+        unpack_flags |= 16u32;
+    }
+    if prev_vp_opt.is_some() {
+        unpack_flags |= 32u32;
     }
 
     let uniforms = UnpackUniforms {
@@ -1620,7 +1775,10 @@ pub(crate) fn record_guide_pass(
         hit_dist_max,
         dispatch_dims: render_dims,
         viz_channel: 0,
-        pad: 0,
+        heap_tag: 0,
+        raw_scale,
+        raw_max,
+        prev_vp_rows: prev_vp_opt.unwrap_or([[0.0; 4]; 4]),
     };
 
     const STATE_NON_PS_SRV: u32 = 0x40;
@@ -1635,32 +1793,79 @@ pub(crate) fn record_guide_pass(
         );
     }
 
-    let pairs: Vec<[crate::barriers::TextureBarrier; 2]> = guides
-        .resources
-        .iter()
-        .map(|res| {
-            crate::barriers::around(
-                res,
+    // Stack-allocated enhanced barrier pairs (6 guide UAVs + up to 2 owned snapshots):
+    // zero heap allocations per frame and compute-list safe (`around_for(..., compute)`).
+    const MAX_GUIDE_BARRIERS: usize = UAV_SLOTS as usize + 2;
+    let compute = cmd_list.is_compute_type();
+    let mut pre_buf: [std::mem::MaybeUninit<crate::barriers::TextureBarrier>; MAX_GUIDE_BARRIERS] =
+        [const { std::mem::MaybeUninit::uninit() }; MAX_GUIDE_BARRIERS];
+    let mut post_buf: [std::mem::MaybeUninit<crate::barriers::TextureBarrier>; MAX_GUIDE_BARRIERS] =
+        [const { std::mem::MaybeUninit::uninit() }; MAX_GUIDE_BARRIERS];
+    let mut barrier_len = 0usize;
+    for res in &guides.resources {
+        let [enter, exit] = crate::barriers::around_for(
+            res,
+            SUBRESOURCE_ZERO,
+            LAYOUT_COMMON,
+            ACCESS_UNORDERED_ACCESS,
+            compute,
+        );
+        pre_buf[barrier_len].write(enter);
+        post_buf[barrier_len].write(exit);
+        barrier_len += 1;
+    }
+    match hit_dist.as_ref() {
+        Some(HitDistSource::RawOwned(snap)) => {
+            let [snap_in, snap_out] = crate::barriers::around_for(
+                &snap.resource,
                 SUBRESOURCE_ZERO,
                 LAYOUT_COMMON,
-                ACCESS_UNORDERED_ACCESS,
-            )
-        })
-        .collect();
-    let mut pre_barriers: Vec<crate::barriers::TextureBarrier> =
-        pairs.iter().map(|pair| pair[0]).collect();
-    let mut post_barriers: Vec<crate::barriers::TextureBarrier> =
-        pairs.iter().map(|pair| pair[1]).collect();
-    if let Some(HitDistSource::SpatialOwned(snap)) = hit_dist.as_ref() {
-        let [snap_in, snap_out] = crate::barriers::around(
-            &snap.resource,
+                ACCESS_SHADER_RESOURCE,
+                compute,
+            );
+            pre_buf[barrier_len].write(snap_in);
+            post_buf[barrier_len].write(snap_out);
+            barrier_len += 1;
+        }
+        Some(HitDistSource::SpatialOwned(snap)) => {
+            let [snap_in, snap_out] = crate::barriers::around_for(
+                &snap.resource,
+                SUBRESOURCE_ZERO,
+                LAYOUT_COMMON,
+                ACCESS_SHADER_RESOURCE,
+                compute,
+            );
+            pre_buf[barrier_len].write(snap_in);
+            post_buf[barrier_len].write(snap_out);
+            barrier_len += 1;
+        }
+        _ => {}
+    }
+    if let Some(rf) = raw_frame.as_ref() {
+        let [rad_in, rad_out] = crate::barriers::around_for(
+            &rf.radiance.resource,
             SUBRESOURCE_ZERO,
             LAYOUT_COMMON,
             ACCESS_SHADER_RESOURCE,
+            compute,
         );
-        pre_barriers.push(snap_in);
-        post_barriers.push(snap_out);
+        pre_buf[barrier_len].write(rad_in);
+        post_buf[barrier_len].write(rad_out);
+        barrier_len += 1;
     }
+    // SAFETY: `pre_buf[..barrier_len]` and `post_buf[..barrier_len]` were all initialized above.
+    let (pre_barriers, post_barriers) = unsafe {
+        (
+            std::slice::from_raw_parts(
+                pre_buf.as_ptr().cast::<crate::barriers::TextureBarrier>(),
+                barrier_len,
+            ),
+            std::slice::from_raw_parts(
+                post_buf.as_ptr().cast::<crate::barriers::TextureBarrier>(),
+                barrier_len,
+            ),
+        )
+    };
 
     crate::cardzones::own(
         cmd_list,
@@ -1668,11 +1873,14 @@ pub(crate) fn record_guide_pass(
     );
     #[cfg(feature = "diagnostics")]
     cmd_list.note_op(|| {
-        String::from("pegasus RR guide unpack (FP16 diffuse/specular/normal+rgh/hitdist)")
+        String::from(
+            "pegasus RR guide unpack (FP16 diffuse/specular/normal+rgh/hitdist/specmv/rawrefl)",
+        )
     });
 
     let base_slot = ctx.alloc_ring_base();
     let raw_list = cmd_list.d3d_list();
+    let v7 = cmd_list.d3d_list_v7();
     // SAFETY: open command list, live descriptors, and tracked textures kept alive below.
     unsafe {
         for (idx, ((_, copy), fmt)) in gb.surfaces.iter().zip(srv_formats).enumerate() {
@@ -1689,6 +1897,20 @@ pub(crate) fn record_guide_pass(
         host.device
             .CreateShaderResourceView(hd_tex, Some(&tex2d_srv(hd_fmt)), hd_dst);
         crate::shows::wrote(hd_dst, Some(hd_tex), "pegasus RR specular hit-distance SRV");
+
+        let (raw_tex, raw_fmt) = match raw_frame.as_ref() {
+            Some(rf) => (&rf.radiance.resource, rf.radiance.srv_format),
+            None => (&gb.surfaces[0].1.texture, srv_formats[0]),
+        };
+        let raw_dst = ctx.cpu_handle(base_slot + 4);
+        host.device
+            .CreateShaderResourceView(raw_tex, Some(&tex2d_srv(raw_fmt)), raw_dst);
+        crate::shows::wrote(
+            raw_dst,
+            Some(raw_tex),
+            "pegasus Raw Reflections raw radiance SRV",
+        );
+
         for (idx, (tex, fmt)) in guides.resources.iter().zip(TARGET_FORMATS).enumerate() {
             let dst = ctx.cpu_handle(base_slot + SRV_SLOTS + idx as u32);
             host.device.CreateUnorderedAccessView(
@@ -1699,7 +1921,7 @@ pub(crate) fn record_guide_pass(
             );
             crate::shows::wrote(dst, Some(tex), "pegasus RR guide UAV");
         }
-        crate::barriers::record_textures(raw_list, &pre_barriers);
+        crate::barriers::record_textures_v7(v7, pre_barriers);
         raw_list.SetDescriptorHeaps(&[Some(ctx.heap.clone())]);
         raw_list.SetComputeRootSignature(&ctx.root_sig);
         raw_list.SetPipelineState(pso);
@@ -1710,7 +1932,7 @@ pub(crate) fn record_guide_pass(
             render_dims[1].div_ceil(GROUP_EDGE),
             1,
         );
-        crate::barriers::record_textures(raw_list, &post_barriers);
+        crate::barriers::record_textures_v7(v7, post_barriers);
     }
 
     if crate::diag_snapshot::is_recording() {
@@ -1730,8 +1952,16 @@ pub(crate) fn record_guide_pass(
     for (_, copy) in &gb.surfaces {
         cmd_list.hold(Box::new(Arc::clone(copy)));
     }
+    if let Some(rf) = raw_frame.as_ref() {
+        cmd_list.keep(&rf.radiance.resource);
+        cmd_list.hold(Box::new(Arc::clone(&rf.radiance)));
+    }
     if let Some(hd) = hit_dist.as_ref() {
         match hd {
+            HitDistSource::RawOwned(snap) => {
+                cmd_list.keep(&snap.resource);
+                cmd_list.hold(Box::new(Arc::clone(snap)));
+            }
             HitDistSource::SpatialOwned(snap) => {
                 cmd_list.keep(&snap.resource);
                 cmd_list.hold(Box::new(Arc::clone(snap)));
@@ -1742,6 +1972,7 @@ pub(crate) fn record_guide_pass(
         }
         HIT_DIST_BOUND_COUNT.fetch_add(1, Ordering::Relaxed);
         let first_for_source = match hd {
+            HitDistSource::RawOwned(_) => !LOGGED_RAW_HIT_DIST.swap(true, Ordering::Relaxed),
             HitDistSource::SpatialOwned(_) => {
                 !LOGGED_SPATIAL_HIT_DIST.swap(true, Ordering::Relaxed)
             }
@@ -1788,6 +2019,7 @@ pub(crate) fn record_guide_pass(
         specular_hit_distance: has_hit_dist.then(|| guides.resources[3].as_raw()),
         world_to_view: cam.world_to_view,
         view_to_clip: cam.view_to_clip,
+        aspect: cam.aspect,
     })
 }
 
@@ -1805,6 +2037,8 @@ fn active_viz_channel() -> u32 {
             "normal" | "3" => VizPolicy::Fixed(3),
             "roughness" | "4" => VizPolicy::Fixed(4),
             "hitdist" | "5" => VizPolicy::Fixed(5),
+            "rawrefl" | "6" => VizPolicy::Fixed(6),
+            "specmv" | "7" => VizPolicy::Fixed(7),
             s if s == "cycle" || s.starts_with("cycle:") => {
                 let period = s
                     .strip_prefix("cycle:")
@@ -1892,7 +2126,10 @@ pub(crate) fn show(
         hit_dist_max: [0, 0],
         dispatch_dims: output_dims,
         viz_channel: channel,
-        pad: 0,
+        heap_tag: 0,
+        raw_scale: [1.0, 1.0],
+        raw_max: [0, 0],
+        prev_vp_rows: [[0.0; 4]; 4],
     };
 
     let base_slot = ctx.alloc_ring_base();
@@ -1903,11 +2140,13 @@ pub(crate) fn show(
     let raw_list = cmd_list.d3d_list();
     // SAFETY: open list, live output in UAV layout, and extracted guide SRVs.
     unsafe {
+        let fifth_idx = if channel == 7 { 4 } else { 5 };
         let viz_srvs = [
             (&guides.resources[0], TARGET_FORMATS[0]),
             (&guides.resources[1], TARGET_FORMATS[1]),
             (&guides.resources[2], TARGET_FORMATS[2]),
             (&guides.resources[3], TARGET_FORMATS[3]),
+            (&guides.resources[fifth_idx], TARGET_FORMATS[fifth_idx]),
         ];
         for (idx, (tex, fmt)) in viz_srvs.into_iter().enumerate() {
             let dst = ctx.cpu_handle(base_slot + idx as u32);
@@ -1985,12 +2224,14 @@ mod tests {
             Some(dxgi::DXGI_FORMAT_R32_FLOAT)
         );
         assert_eq!(hit_dist_srv_format(dxgi::DXGI_FORMAT_R8_UINT), None);
-        assert_eq!(TARGET_FORMATS.len(), 4);
+        assert_eq!(TARGET_FORMATS.len(), 6);
         assert_eq!(TARGET_FORMATS[0], dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT);
         assert_eq!(TARGET_FORMATS[1], dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT);
         assert_eq!(TARGET_FORMATS[2], dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT);
         assert_eq!(TARGET_FORMATS[3], dxgi::DXGI_FORMAT_R16_FLOAT);
-        assert_eq!(UNIFORM_DWORDS, 24);
+        assert_eq!(TARGET_FORMATS[4], dxgi::DXGI_FORMAT_R16G16_FLOAT);
+        assert_eq!(TARGET_FORMATS[5], dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(UNIFORM_DWORDS, 44);
     }
 
     #[test]

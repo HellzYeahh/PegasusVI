@@ -55,6 +55,12 @@ struct Tally {
     released: AtomicU64,
     /// Title creations with shaders: graphics (and mesh), compute.
     created: [AtomicU64; 2],
+    /// Currently queued pipelines split by kind (`[0]` = graphics/mesh, `[1]` = compute).
+    queued_by_kind: [AtomicU64; 2],
+    /// Pipelines actively building right now split by kind (`[0]` = graphics/mesh, `[1]` = compute).
+    making_by_kind: [AtomicU64; 2],
+    /// Estimated resident driver code/blob bytes split by kind (`[0]` = graphics/mesh, `[1]` = compute).
+    resident_code_bytes: [AtomicU64; 2],
     /// Compile threads' time waiting for work, and building, in ns.
     idle_ns: AtomicU64,
     build_ns: AtomicU64,
@@ -74,6 +80,9 @@ static TALLY: Tally = Tally {
     kept_compute: AtomicU64::new(0),
     released: AtomicU64::new(0),
     created: [const { AtomicU64::new(0) }; 2],
+    queued_by_kind: [const { AtomicU64::new(0) }; 2],
+    making_by_kind: [const { AtomicU64::new(0) }; 2],
+    resident_code_bytes: [const { AtomicU64::new(0) }; 2],
     idle_ns: AtomicU64::new(0),
     build_ns: AtomicU64::new(0),
 };
@@ -365,9 +374,24 @@ impl Pending {
             return;
         };
         if host.is_some() && self.let_go_if_unasked(resident) {
+            super::blobs::take_last_blob_bytes();
             TALLY.released.fetch_add(1, Ordering::Relaxed);
             std::mem::drop(host);
         } else {
+            let blob_bytes = super::blobs::take_last_blob_bytes();
+            if host.is_some() {
+                let code_bytes = if blob_bytes > 0 {
+                    blob_bytes
+                } else {
+                    self.shaders
+                        .iter()
+                        .filter_map(|sh| sh.translated.get().and_then(|opt| opt.as_ref()))
+                        .map(|tr| tr.host.dxil.len() as u64)
+                        .sum()
+                };
+                TALLY.resident_code_bytes[usize::from(compute)]
+                    .fetch_add(code_bytes, Ordering::Relaxed);
+            }
             let tally = if compute {
                 &TALLY.kept_compute
             } else {
@@ -426,6 +450,7 @@ fn pass_counts(skip: bool, released: bool) -> (bool, bool) {
 /// manifest, so what [`Pending::build`] notes belongs to this pipeline.
 fn clear_last_description() {
     super::blobs::take_probed_key();
+    super::blobs::take_last_blob_bytes();
     super::samplers::claim_own_run();
 }
 
@@ -480,6 +505,25 @@ pub(crate) fn waiting() -> u64 {
 #[inline]
 pub(crate) fn builds_running() -> u64 {
     TALLY.busy.load(Ordering::Relaxed) + TALLY.here_now.load(Ordering::Relaxed)
+}
+
+/// Lock-free Graphics (`[0]`) vs Compute (`[1]`) active build counts, queue depths,
+/// and estimated resident driver shader-code bytes for the Extended F2 HUD.
+#[inline]
+pub(crate) fn hud_counts() -> ([u64; 2], [u64; 2], [u64; 2]) {
+    let making = [
+        TALLY.making_by_kind[0].load(Ordering::Relaxed),
+        TALLY.making_by_kind[1].load(Ordering::Relaxed),
+    ];
+    let waiting = [
+        TALLY.queued_by_kind[0].load(Ordering::Relaxed),
+        TALLY.queued_by_kind[1].load(Ordering::Relaxed),
+    ];
+    let resident_bytes = [
+        TALLY.resident_code_bytes[0].load(Ordering::Relaxed),
+        TALLY.resident_code_bytes[1].load(Ordering::Relaxed),
+    ];
+    (making, waiting, resident_bytes)
 }
 
 /// The host pipeline, if built or built within this wait; the first ask

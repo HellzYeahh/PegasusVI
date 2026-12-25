@@ -55,6 +55,14 @@ pub struct PillSegment {
     pub value_tone: Shade,
 }
 
+/// One color-coded stage readout inside the Extended HUD pipeline latency legend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageLegendItem {
+    pub label: String,
+    pub value: String,
+    pub colour: [u8; 3],
+}
+
 /// Row layout variants for HUD and progress panels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowStyle {
@@ -74,6 +82,8 @@ pub enum RowStyle {
         mark: Option<u16>,
         thick: u8,
     },
+    /// Compact 2x3 color-coded stage legend matching a stacked latency bar above it.
+    StageLegend(Vec<StageLegendItem>),
     /// Smooth anti-aliased rolling sparkline area + trace graph.
     StripGraph {
         label: String,    // graph corner chip
@@ -430,14 +440,27 @@ fn panel_row_height(item: &Line, dense: bool) -> i32 {
     match &item.look {
         RowStyle::Title => 30,
         RowStyle::Head => 52,
-        RowStyle::Divider => 10,
+        RowStyle::Divider => {
+            if dense {
+                8
+            } else {
+                10
+            }
+        }
         RowStyle::Pill(_) => HUD_PILL_H,
         RowStyle::Meter { thick, .. } if item.pieces.is_empty() => i32::from(*thick) + 8,
+        RowStyle::StageLegend(items) => {
+            if items.len() > 3 {
+                28
+            } else {
+                15
+            }
+        }
         RowStyle::StripGraph { .. } => 32,
         RowStyle::Toast { .. } => 52,
         RowStyle::Body | RowStyle::Meter { .. } => {
             if dense {
-                20
+                19
             } else {
                 22
             }
@@ -633,9 +656,9 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
                 for &(span_len, rgb) in segs {
                     let end_pos = (accum + u64::from(span_len)).min(u64::from(u16::MAX));
                     let x0 = x_for(accum);
-                    // Preserve subpixel nonzero pools on the compact individual tracks.
-                    let x1 = if !item.pieces.is_empty() && span_len > 0 {
-                        x_for(end_pos).max(x0 + 1)
+                    // Preserve subpixel nonzero segments without overflowing the track right edge.
+                    let x1 = if span_len > 0 {
+                        x_for(end_pos).max(x0 + 1).min(inner_l + inner_w)
                     } else {
                         x_for(end_pos)
                     };
@@ -664,6 +687,9 @@ fn raster_panel(panel: &Card, scale: f32) -> Bitmap {
                         0.95,
                     );
                 }
+            }
+            RowStyle::StageLegend(items) => {
+                hud::stage_legend(&mut pic, row, items, s);
             }
             RowStyle::StripGraph {
                 label,

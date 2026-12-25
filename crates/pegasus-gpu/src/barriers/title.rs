@@ -590,20 +590,90 @@ impl Translation {
         list.truncate(distinct);
     }
 
-    /// Pass 22C (`PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`): collapses consecutive zero-work
-    /// globals across differing sync masks into ONE D3D12-legal unioned barrier and drops
-    /// provably zero-effect no-op / exact same-state duplicate texture barriers within a
-    /// single title `Barrier()` call.
+    /// Pass 22C / Pass 26A (`PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`): drops provably
+    /// zero-effect same-domain Read-After-Read (`is_pure_rar_noop`) and `SYNC_NONE -> SYNC_NONE`
+    /// barriers across globals, buffers, and textures (compacting `self.tells` and
+    /// `self.buffer_hosts` in strict 1:1 lockstep), collapses consecutive zero-work
+    /// globals across differing sync masks into ONE D3D12-legal unioned barrier, and
+    /// drops exact same-state duplicates within a single title `Barrier()` call.
     pub(super) fn prune_zero_work_barriers(&mut self) {
         if !self.textures.is_empty() {
-            let dropped = super::prune_redundant_textures(&mut self.textures);
-            super::record_pruned_noop_resource_barriers(dropped);
+            debug_assert!(
+                self.tells.is_empty() || self.tells.len() == self.textures.len(),
+                "textures and tells must stay 1:1 aligned before pruning"
+            );
+            let before_t = self.textures.len();
+            let mut out_t = 0usize;
+            for i in 0..self.textures.len() {
+                let t = self.textures[i];
+                if t.is_strict_noop() || t.is_pure_rar_noop() {
+                    continue;
+                }
+                if self.textures[..out_t]
+                    .iter()
+                    .any(|prev| prev.same_state_duplicate(&t))
+                {
+                    continue;
+                }
+                if out_t != i {
+                    self.textures[out_t] = t;
+                    if self.tells.len() > i {
+                        self.tells.swap(out_t, i);
+                    }
+                }
+                out_t += 1;
+            }
+            if out_t < before_t {
+                self.textures.truncate(out_t);
+                if self.tells.len() > out_t {
+                    self.tells.truncate(out_t);
+                }
+                super::record_pruned_noop_resource_barriers((before_t - out_t) as u64);
+            }
+        }
+        if !self.buffers.is_empty() {
+            let before_b = self.buffers.len();
+            let mut out_b = 0usize;
+            for i in 0..self.buffers.len() {
+                let b = self.buffers[i];
+                if b.is_strict_noop() || b.is_pure_rar_noop() {
+                    continue;
+                }
+                if self.buffers[..out_b]
+                    .iter()
+                    .any(|prev| prev.same_state_duplicate(&b))
+                {
+                    continue;
+                }
+                if out_b != i {
+                    self.buffers[out_b] = b;
+                    if self.buffer_hosts.len() > i {
+                        self.buffer_hosts.swap(out_b, i);
+                    }
+                }
+                out_b += 1;
+            }
+            if out_b < before_b {
+                self.buffers.truncate(out_b);
+                if self.buffer_hosts.len() > out_b {
+                    self.buffer_hosts.truncate(out_b);
+                }
+                super::record_pruned_noop_resource_barriers((before_b - out_b) as u64);
+            }
         }
         let list = &mut self.globals;
-        if list.len() < 2 {
+        if list.is_empty() {
             return;
         }
         let before = list.len();
+        list.retain(|g| !g.is_pure_rar_noop());
+        let after_rar = list.len();
+        if after_rar < before {
+            super::record_pruned_globals((before - after_rar) as u64);
+        }
+        if after_rar < 2 {
+            return;
+        }
         let mut distinct = 0usize;
         for i in 0..list.len() {
             let next = list[i];
@@ -640,8 +710,8 @@ impl Translation {
             distinct = compacted;
         }
         list.truncate(distinct);
-        if before > distinct {
-            super::record_pruned_globals((before - distinct) as u64);
+        if after_rar > distinct {
+            super::record_pruned_globals((after_rar - distinct) as u64);
         }
     }
 }
@@ -758,20 +828,28 @@ pub(crate) fn title_groups(list: &HostList, count: u32, at: *const u8) -> bool {
         if crate::perf_flags::opt_barrier_diet() {
             call.coalesce();
         }
-        if crate::perf_flags::opt_prune_redundant_barriers() {
-            call.prune_zero_work_barriers();
-        }
-        #[cfg(feature = "diagnostics")]
-        super::diag::title_call(list, count, at, call);
-        for (barrier, &(place, writes)) in call.textures.iter_mut().zip(&call.tells) {
-            // Before the native, stream and folded paths copy this payload.
-            prepare_for_batch(barrier);
+        // Record every title-named texture in `list.named` / `list.entries` strictly BEFORE
+        // pruning so no texture is ever dropped from cross-queue ordering (`QueueReach`),
+        // host layout tracking (`HostTexture::stated`), or lifetime retention, and `textures`
+        // and `tells` are guaranteed 1:1 aligned.
+        debug_assert_eq!(call.textures.len(), call.tells.len());
+        for (barrier, &(place, writes)) in call.textures.iter().zip(&call.tells) {
             list.stated(
                 &call.hosts[place],
                 barrier.range,
                 barrier.layout_after,
                 writes,
             );
+        }
+        if crate::perf_flags::opt_prune_redundant_barriers() {
+            call.prune_zero_work_barriers();
+        }
+        debug_assert_eq!(call.textures.len(), call.tells.len());
+        #[cfg(feature = "diagnostics")]
+        super::diag::title_call(list, count, at, call);
+        for barrier in &mut call.textures {
+            // Before the native, stream and folded paths copy this payload.
+            prepare_for_batch(barrier);
         }
         if !call.twin_copies.is_empty() {
             list.mark_non_pure_barrier();

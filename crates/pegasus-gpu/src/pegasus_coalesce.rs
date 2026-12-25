@@ -1398,7 +1398,13 @@ impl CmdStream {
 
             let wave_pack = pegasus_framegraph::dag_wave_pack_enabled();
             let prefer_global = !pegasus_framegraph::scoped_barriers_enabled();
-            let plan = graph.compile_in_order_wave_pack(compute_type, wave_pack, prefer_global);
+            let initial_dom = tracker.barrier_coalescer.active_global_dom();
+            let plan = graph.compile_in_order_aegis_v2(
+                compute_type,
+                wave_pack,
+                prefer_global,
+                initial_dom,
+            );
             let stats = plan.stats;
             if stats.nodes_compiled > 0 {
                 pegasus_framegraph::record_dag_compile(
@@ -1413,6 +1419,9 @@ impl CmdStream {
                     u64::from(stats.compute_nodes_tracked),
                     u64::from(stats.buffer_globals_pruned),
                 );
+            }
+            if stats.uav_barriers_elided > 0 {
+                pegasus_framegraph::record_dag_uav_elided(u64::from(stats.uav_barriers_elided));
             }
 
             // `compile_in_order` guarantees surviving nodes appear in strictly increasing
@@ -1598,24 +1607,17 @@ impl CmdStream {
         }
         coalesce_globals(&mut scratch.wave_globals, compute_type);
         if crate::perf_flags::opt_prune_redundant_barriers() {
-            let dropped_b = barriers::prune_redundant_buffers(&mut scratch.buf_barriers);
-            barriers::record_pruned_noop_resource_barriers(dropped_b);
-            if scratch.buf_barriers.is_empty() {
-                let pruned = tracker
-                    .barrier_coalescer
-                    .push_globals(&scratch.wave_globals, |gs| {
-                        barriers::record_all_raw(cmd_v7, gs, &[], &[]);
-                    });
-                barriers::record_pruned_globals(pruned);
-                return;
-            }
-            let pruned =
-                tracker
-                    .barrier_coalescer
-                    .flush_with_combined(&scratch.wave_globals, false, |gs| {
-                        barriers::record_all_raw(cmd_v7, gs, &scratch.buf_barriers, &[])
-                    });
-            barriers::record_pruned_globals(pruned);
+            let (pg, pr) = tracker.barrier_coalescer.push_all(
+                &scratch.wave_globals,
+                &scratch.buf_barriers,
+                &[],
+                compute_type,
+                |gs, bs, ts| {
+                    barriers::record_all_raw(cmd_v7, gs, bs, ts);
+                },
+            );
+            barriers::record_pruned_globals(pg);
+            barriers::record_pruned_noop_resource_barriers(pr);
             return;
         }
         barriers::record_all_raw(cmd_v7, &scratch.wave_globals, &scratch.buf_barriers, &[]);
@@ -1987,8 +1989,6 @@ impl CmdStream {
                     ));
                 }
                 if crate::perf_flags::opt_prune_redundant_barriers() {
-                    let dropped_b = barriers::prune_redundant_buffers(&mut scratch.buf_barriers);
-                    barriers::record_pruned_noop_resource_barriers(dropped_b);
                     let final_ts: &[TextureBarrier] = if !ts.is_empty() {
                         scratch.tex_barriers.clear();
                         scratch.tex_barriers.extend_from_slice(ts);
@@ -1997,34 +1997,21 @@ impl CmdStream {
                                 tb.sanitize_for_merge(has_prior_work, has_following_work);
                             }
                         }
-                        let dropped_t =
-                            barriers::prune_redundant_textures(&mut scratch.tex_barriers);
-                        barriers::record_pruned_noop_resource_barriers(dropped_t);
                         &scratch.tex_barriers
                     } else {
                         &[]
                     };
-                    if scratch.buf_barriers.is_empty() && final_ts.is_empty() {
-                        let pruned = tracker.barrier_coalescer.push_globals(gs, |spill| {
-                            barriers::record_all_raw(cmd_v7, spill, &[], &[]);
-                        });
-                        barriers::record_pruned_globals(pruned);
-                    } else {
-                        let has_discard = final_ts.iter().any(TextureBarrier::has_discard);
-                        let pruned = tracker.barrier_coalescer.flush_with_combined(
-                            gs,
-                            has_discard,
-                            |combined_gs| {
-                                barriers::record_all_raw(
-                                    cmd_v7,
-                                    combined_gs,
-                                    &scratch.buf_barriers,
-                                    final_ts,
-                                );
-                            },
-                        );
-                        barriers::record_pruned_globals(pruned);
-                    }
+                    let (pg, pr) = tracker.barrier_coalescer.push_all(
+                        gs,
+                        &scratch.buf_barriers,
+                        final_ts,
+                        compute_type,
+                        |out_g, out_b, out_t| {
+                            barriers::record_all_raw(cmd_v7, out_g, out_b, out_t);
+                        },
+                    );
+                    barriers::record_pruned_globals(pg);
+                    barriers::record_pruned_noop_resource_barriers(pr);
                 } else if sanitize_barriers && !ts.is_empty() {
                     scratch.tex_barriers.clear();
                     scratch.tex_barriers.extend_from_slice(ts);
@@ -2058,23 +2045,17 @@ impl CmdStream {
                     ));
                 }
                 if crate::perf_flags::opt_prune_redundant_barriers() {
-                    let dropped_b = barriers::prune_redundant_buffers(&mut scratch.buf_barriers);
-                    barriers::record_pruned_noop_resource_barriers(dropped_b);
-                    if !scratch.buf_barriers.is_empty() {
-                        let pruned = tracker.barrier_coalescer.flush_with_combined(
-                            &[],
-                            false,
-                            |combined_gs| {
-                                barriers::record_all_raw(
-                                    cmd_v7,
-                                    combined_gs,
-                                    &scratch.buf_barriers,
-                                    &[],
-                                );
-                            },
-                        );
-                        barriers::record_pruned_globals(pruned);
-                    }
+                    let (pg, pr) = tracker.barrier_coalescer.push_all(
+                        &[],
+                        &scratch.buf_barriers,
+                        &[],
+                        compute_type,
+                        |out_g, out_b, out_t| {
+                            barriers::record_all_raw(cmd_v7, out_g, out_b, out_t);
+                        },
+                    );
+                    barriers::record_pruned_globals(pg);
+                    barriers::record_pruned_noop_resource_barriers(pr);
                 } else {
                     barriers::record_buffers_raw(cmd_v7, &scratch.buf_barriers);
                 }
@@ -2295,34 +2276,17 @@ impl CmdStream {
                         cmp_textures.push(tb.for_compute());
                     }
                     if crate::perf_flags::opt_prune_redundant_barriers() {
-                        barriers::record_pruned_noop_resource_barriers(
-                            barriers::prune_redundant_buffers(&mut cmp_buffers)
-                                + barriers::prune_redundant_textures(&mut cmp_textures),
+                        let (pg, pr) = tracker.barrier_coalescer.push_all(
+                            &cmp_globals,
+                            &cmp_buffers,
+                            &cmp_textures,
+                            true,
+                            |out_g, out_b, out_t| {
+                                barriers::record_all_raw(cmd_v7, out_g, out_b, out_t);
+                            },
                         );
-                        if cmp_buffers.is_empty() && cmp_textures.is_empty() {
-                            let pruned =
-                                tracker
-                                    .barrier_coalescer
-                                    .push_globals(&cmp_globals, |spill| {
-                                        barriers::record_all_raw(cmd_v7, spill, &[], &[]);
-                                    });
-                            barriers::record_pruned_globals(pruned);
-                        } else {
-                            let has_discard = cmp_textures.iter().any(TextureBarrier::has_discard);
-                            let pruned = tracker.barrier_coalescer.flush_with_combined(
-                                &cmp_globals,
-                                has_discard,
-                                |combined_gs| {
-                                    barriers::record_all_raw(
-                                        cmd_v7,
-                                        combined_gs,
-                                        &cmp_buffers,
-                                        &cmp_textures,
-                                    );
-                                },
-                            );
-                            barriers::record_pruned_globals(pruned);
-                        }
+                        barriers::record_pruned_globals(pg);
+                        barriers::record_pruned_noop_resource_barriers(pr);
                     } else {
                         barriers::record_all_raw(cmd_v7, &cmp_globals, &cmp_buffers, &cmp_textures);
                     }
@@ -2341,24 +2305,17 @@ impl CmdStream {
                         ));
                     }
                     if crate::perf_flags::opt_prune_redundant_barriers() {
-                        barriers::record_pruned_noop_resource_barriers(
-                            barriers::prune_redundant_buffers(&mut cmp_buffers),
+                        let (pg, pr) = tracker.barrier_coalescer.push_all(
+                            &[],
+                            &cmp_buffers,
+                            &[],
+                            true,
+                            |out_g, out_b, out_t| {
+                                barriers::record_all_raw(cmd_v7, out_g, out_b, out_t);
+                            },
                         );
-                        if !cmp_buffers.is_empty() {
-                            let pruned = tracker.barrier_coalescer.flush_with_combined(
-                                &[],
-                                false,
-                                |combined_gs| {
-                                    barriers::record_all_raw(
-                                        cmd_v7,
-                                        combined_gs,
-                                        &cmp_buffers,
-                                        &[],
-                                    );
-                                },
-                            );
-                            barriers::record_pruned_globals(pruned);
-                        }
+                        barriers::record_pruned_globals(pg);
+                        barriers::record_pruned_noop_resource_barriers(pr);
                     } else {
                         barriers::record_buffers_raw(cmd_v7, &cmp_buffers);
                     }
@@ -2551,7 +2508,7 @@ pub(crate) struct ReplayTracker {
     dirty_blend: bool,
     dirty_stencil: bool,
     dirty_depth_bounds: bool,
-    barrier_coalescer: barriers::ZeroWorkGlobalCoalescer,
+    barrier_coalescer: barriers::ZeroWorkBarrierBatcher,
 }
 
 impl ReplayTracker {
@@ -2568,7 +2525,7 @@ impl ReplayTracker {
             dirty_blend: false,
             dirty_stencil: false,
             dirty_depth_bounds: false,
-            barrier_coalescer: barriers::ZeroWorkGlobalCoalescer::new(),
+            barrier_coalescer: barriers::ZeroWorkBarrierBatcher::new(),
         }
     }
 
@@ -2586,26 +2543,26 @@ impl ReplayTracker {
             dirty_blend: true,
             dirty_stencil: true,
             dirty_depth_bounds: true,
-            barrier_coalescer: barriers::ZeroWorkGlobalCoalescer::new(),
+            barrier_coalescer: barriers::ZeroWorkBarrierBatcher::new(),
         }
     }
 
-    /// Emits any pending deferred zero-work global barriers strictly before a GPU work
+    /// Emits any pending deferred zero-work barriers strictly before a GPU work
     /// command executes, then resets the zero-work subsumption tracker immediately.
     #[inline]
     fn on_gpu_work(&mut self, cmd_v7: &ID3D12GraphicsCommandList7) {
-        self.barrier_coalescer.on_gpu_work(|gs| {
-            barriers::record_all_raw(cmd_v7, gs, &[], &[]);
+        self.barrier_coalescer.on_gpu_work(|gs, bs, ts| {
+            barriers::record_all_raw(cmd_v7, gs, bs, ts);
         });
     }
 
-    /// Emits any pending deferred zero-work global barriers (used before `CardZoneMark`
+    /// Emits any pending deferred zero-work barriers (used before `CardZoneMark`
     /// and right before `Close()` / stream materialization exit so trailing barriers
     /// ordering subsequent lists are never lost).
     #[inline]
     fn flush_pending_barriers(&mut self, cmd_v7: &ID3D12GraphicsCommandList7) {
-        self.barrier_coalescer.flush_pending(|gs| {
-            barriers::record_all_raw(cmd_v7, gs, &[], &[]);
+        self.barrier_coalescer.flush_pending(|gs, bs, ts| {
+            barriers::record_all_raw(cmd_v7, gs, bs, ts);
         });
     }
 
@@ -3873,6 +3830,9 @@ impl DeferredClose {
         let hl = unsafe { &*self.list };
         let compute = hl.is_compute_type();
         let mut tracker = if self.native_prefix {
+            // Flush any deferred native barriers on `hl` strictly before replaying
+            // folded segments or merged streams onto it.
+            hl.flush_native_barriers_pending();
             ReplayTracker::after_native()
         } else {
             hl.card_zones.reset_last_key();
@@ -4025,6 +3985,70 @@ impl DeferredClose {
         Self::finish_slice(&mut items);
     }
 
+    /// Minimum estimated `StreamCmd` count for a `DeferredClose` item to be considered
+    /// "heavy" when deciding whether to split a ready prefix ahead of it onto `DIRECT`
+    /// while offloading the heavy close onto `pegasus-replay-0..2`.
+    pub(crate) const HEAVY_DEFERRED_CLOSE_CMDS: usize = 96;
+
+    /// Pure split planner: given sorted `(list_index, estimated_cmds)` pairs for pending
+    /// `DeferredClose` items inside `chunk`, returns `Some(split_at)` if `chunk` starts with
+    /// at least one already-closed or lightweight list (`< min_heavy_cmds`) followed by a
+    /// heavy unclosed list (`>= min_heavy_cmds`) at `split_at > chunk.start`.
+    ///
+    /// Splitting at `split_at` lets `pegasus-submit` immediately fire the ready prefix
+    /// (`chunk.start..split_at`, e.g. `CL_a` in `POST` right after `LaunchRt`) onto `DIRECT`
+    /// while `pegasus-replay-0..2` replay the heavy suffix (`split_at..chunk.end`, e.g. `CL_b`)
+    /// concurrently — eradicating the even-frame `0.59-1.49 ms` `MID -> POST` dead-idle stall.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn ready_prefix_split_from_counts(
+        pending_in_chunk: &[(usize, usize)],
+        chunk: std::ops::Range<usize>,
+        min_heavy_cmds: usize,
+    ) -> Option<usize> {
+        if chunk.len() < 2 {
+            return None;
+        }
+        for &(list_index, cmds) in pending_in_chunk {
+            if list_index < chunk.start {
+                continue;
+            }
+            if list_index >= chunk.end {
+                break;
+            }
+            if cmds >= min_heavy_cmds {
+                return (list_index > chunk.start).then_some(list_index);
+            }
+        }
+        None
+    }
+
+    /// Scans `items[cursor..]` within `chunk` and returns `Some(split_at)` when a non-empty
+    /// already-closed/lightweight prefix precedes a heavy unclosed `DeferredClose` item.
+    #[inline]
+    pub(crate) fn ready_prefix_split(
+        items: &[Self],
+        cursor: usize,
+        chunk: std::ops::Range<usize>,
+        min_heavy_cmds: usize,
+    ) -> Option<usize> {
+        if chunk.len() < 2 {
+            return None;
+        }
+        for item in &items[cursor..] {
+            if item.list_index < chunk.start {
+                continue;
+            }
+            if item.list_index >= chunk.end {
+                break;
+            }
+            if item.estimated_cmd_count() >= min_heavy_cmds {
+                return (item.list_index > chunk.start).then_some(item.list_index);
+            }
+        }
+        None
+    }
+
     /// Returns the exclusive index in `items` covering every sorted deferred close starting at
     /// `start` whose `list_index < end_exclusive`.
     #[inline]
@@ -4137,12 +4161,17 @@ impl BarrierBatch {
         }
         if prune_22c && self.buffers.is_empty() && self.textures.is_empty() {
             let cmd_v7 = target_list.raw_d3d_list_v7();
-            let pruned = tracker
-                .barrier_coalescer
-                .push_globals(&self.globals, |spill| {
-                    barriers::record_all_raw(cmd_v7, spill, &[], &[]);
-                });
-            barriers::record_pruned_globals(pruned);
+            let (pg, pr) = tracker.barrier_coalescer.push_all(
+                &self.globals,
+                &[],
+                &[],
+                compute,
+                |gs, bs, ts| {
+                    barriers::record_all_raw(cmd_v7, gs, bs, ts);
+                },
+            );
+            barriers::record_pruned_globals(pg);
+            barriers::record_pruned_noop_resource_barriers(pr);
             STATS[BARRIER_CALLS_EMITTED].fetch_add(1, Ordering::Relaxed);
             self.globals.clear();
             return;
@@ -4158,19 +4187,18 @@ impl BarrierBatch {
                 raw_buffers.push(BufferBarrier::from_desc(&entry.resource, entry.desc));
             }
             if prune_22c {
-                barriers::record_pruned_noop_resource_barriers(barriers::prune_redundant_buffers(
-                    raw_buffers,
-                ));
                 let cmd_v7 = target_list.raw_d3d_list_v7();
-                let has_discard = self.textures.iter().any(TextureBarrier::has_discard);
-                let pruned = tracker.barrier_coalescer.flush_with_combined(
+                let (pg, pr) = tracker.barrier_coalescer.push_all(
                     &self.globals,
-                    has_discard,
-                    |combined_gs| {
-                        barriers::record_all_raw(cmd_v7, combined_gs, raw_buffers, &self.textures);
+                    raw_buffers,
+                    &self.textures,
+                    compute,
+                    |gs, bs, ts| {
+                        barriers::record_all_raw(cmd_v7, gs, bs, ts);
                     },
                 );
-                barriers::record_pruned_globals(pruned);
+                barriers::record_pruned_globals(pg);
+                barriers::record_pruned_noop_resource_barriers(pr);
             } else {
                 barriers::record_all_raw(
                     target_list.raw_d3d_list_v7(),
@@ -4339,7 +4367,19 @@ const EARLY_REPLAYED: usize = 8;
 const EARLY_REPLAY_CANCELLED: usize = 9;
 const PIPELINED_CHUNKS: usize = 10;
 const PREFETCH_ALLOC_SKIPS: usize = 11;
-static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+const READY_PREFIX_SPLITS: usize = 12;
+const CROSS_OP_PREFETCHES: usize = 13;
+static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+#[inline]
+pub(crate) fn note_ready_prefix_split() {
+    STATS[READY_PREFIX_SPLITS].fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_cross_op_prefetch() {
+    STATS[CROSS_OP_PREFETCHES].fetch_add(1, Ordering::Relaxed);
+}
 
 #[inline]
 pub(crate) fn note_early_kick() {
@@ -4413,6 +4453,8 @@ pub(crate) fn report_line(frame_count: f64) {
     let early_cancelled = STATS[EARLY_REPLAY_CANCELLED].swap(0, Ordering::Relaxed);
     let pipelined_chunks = STATS[PIPELINED_CHUNKS].swap(0, Ordering::Relaxed);
     let prefetch_alloc_skips = STATS[PREFETCH_ALLOC_SKIPS].swap(0, Ordering::Relaxed);
+    let ready_prefix_splits = STATS[READY_PREFIX_SPLITS].swap(0, Ordering::Relaxed);
+    let cross_op_prefetches = STATS[CROSS_OP_PREFETCHES].swap(0, Ordering::Relaxed);
     if folded == 0 && write_only == 0 && submitted == 0 && merged == 0 {
         return;
     }
@@ -4426,7 +4468,7 @@ pub(crate) fn report_line(frame_count: f64) {
         *last = [sub_f, mer_f, eli_f, mat_f, fol_f, wr_f];
     }
     tracing::info!(
-        "coalesce lists: {:.1} submitted/f, {:.1} stream-merged/f ({:.1} state elided/f, {:.1} materialized/f, {:.1} early-replayed/f [{:.1} cancelled/f], {:.1} pipelined-chunks/f [{:.1} alloc-skips/f]), {:.1} barrier-only folded/f ({:.1} fused Barrier calls/f), {:.1} write-only skipped/f, {:.1} early-kicks/f",
+        "coalesce lists: {:.1} submitted/f, {:.1} stream-merged/f ({:.1} state elided/f, {:.1} materialized/f, {:.1} early-replayed/f [{:.1} cancelled/f], {:.1} pipelined-chunks/f [{:.1} cross-op/f, {:.1} ready-splits/f, {:.1} alloc-skips/f]), {:.1} barrier-only folded/f ({:.1} fused Barrier calls/f), {:.1} write-only skipped/f, {:.1} early-kicks/f",
         sub_f,
         mer_f,
         eli_f,
@@ -4434,6 +4476,8 @@ pub(crate) fn report_line(frame_count: f64) {
         early_replayed as f64 / frame_count,
         early_cancelled as f64 / frame_count,
         pipelined_chunks as f64 / frame_count,
+        cross_op_prefetches as f64 / frame_count,
+        ready_prefix_splits as f64 / frame_count,
         prefetch_alloc_skips as f64 / frame_count,
         fol_f,
         emitted as f64 / frame_count,
@@ -5353,5 +5397,73 @@ mod tests {
                 true, true, false, true, 512, min_cmds, true
             ));
         }
+    }
+
+    #[test]
+    fn ready_prefix_split_fires_ready_cl_a_before_heavy_cl_b_without_splitting_all_light_or_head_heavy()
+     {
+        // Classic even-frame POST pattern: chunk = [CL_a (idx 5, already closed), CL_b (idx 6, 420 cmds)].
+        // Must split at 6 so CL_a hits DIRECT immediately while CL_b prefetches on pegasus-replay!
+        assert_eq!(
+            DeferredClose::ready_prefix_split_from_counts(
+                &[(6, 420)],
+                5..7,
+                DeferredClose::HEAVY_DEFERRED_CLOSE_CMDS
+            ),
+            Some(6)
+        );
+        // Light close on CL_a (12 cmds) + heavy close on CL_b (250 cmds) -> still splits at 6.
+        assert_eq!(
+            DeferredClose::ready_prefix_split_from_counts(
+                &[(5, 12), (6, 250)],
+                5..7,
+                DeferredClose::HEAVY_DEFERRED_CLOSE_CMDS
+            ),
+            Some(6)
+        );
+        // Multi-list chunk [0, 1 (light), 2 (heavy), 3 (heavy)] -> splits at 2.
+        assert_eq!(
+            DeferredClose::ready_prefix_split_from_counts(
+                &[(1, 16), (2, 180), (3, 300)],
+                0..4,
+                DeferredClose::HEAVY_DEFERRED_CLOSE_CMDS
+            ),
+            Some(2)
+        );
+        // First list is itself heavy -> cannot split a ready prefix ahead of it.
+        assert_eq!(
+            DeferredClose::ready_prefix_split_from_counts(
+                &[(5, 300), (6, 400)],
+                5..7,
+                DeferredClose::HEAVY_DEFERRED_CLOSE_CMDS
+            ),
+            None
+        );
+        // All lists already closed or lightweight -> zero unnecessary ECL split!
+        assert_eq!(
+            DeferredClose::ready_prefix_split_from_counts(
+                &[(5, 20), (6, 40)],
+                5..7,
+                DeferredClose::HEAVY_DEFERRED_CLOSE_CMDS
+            ),
+            None
+        );
+        assert_eq!(
+            DeferredClose::ready_prefix_split_from_counts(
+                &[],
+                5..7,
+                DeferredClose::HEAVY_DEFERRED_CLOSE_CMDS
+            ),
+            None
+        );
+        // Single-list chunk -> never splits.
+        assert_eq!(
+            DeferredClose::ready_prefix_split_from_counts(
+                &[(5, 300)],
+                5..6,
+                DeferredClose::HEAVY_DEFERRED_CLOSE_CMDS
+            ),
+            None
+        );
     }
 }

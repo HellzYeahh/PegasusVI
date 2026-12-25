@@ -112,13 +112,7 @@ fn classify_override_path(path: Option<&Path>) -> &'static str {
     let Some(p) = path else {
         return "stock";
     };
-    const TAGS: [&str; 5] = [
-        "no-local-exposure",
-        "var-lds",
-        "full-rt",
-        "nvidia-od",
-        "counts",
-    ];
+    const TAGS: [&str; 4] = ["var-lds", "full-rt", "nvidia-od", "counts"];
     for comp in p.components() {
         if let Some(seg) = comp.as_os_str().to_str() {
             for &tag in &TAGS {
@@ -137,6 +131,8 @@ pub(crate) static TRANSLATION_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) };
 static INTERN_MAP: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 /// `[containers, container_bytes, translated, dxil_bytes]`.
 static FOOTPRINT_COUNTERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Translated host DXIL bytes split by stage family: `[0]` = graphics/mesh, `[1]` = compute.
+static DXIL_BYTES_BY_KIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[cfg(feature = "diagnostics")]
 static DROP_COUNTS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
@@ -357,7 +353,10 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 self.tally_diagnostics(tr);
                 FOOTPRINT_COUNTERS[2].fetch_add(1, Ordering::Relaxed);
-                FOOTPRINT_COUNTERS[3].fetch_add(tr.host.dxil.len() as u64, Ordering::Relaxed);
+                let dxil_len = tr.host.dxil.len() as u64;
+                FOOTPRINT_COUNTERS[3].fetch_add(dxil_len, Ordering::Relaxed);
+                DXIL_BYTES_BY_KIND[usize::from(self.stage == "compute")]
+                    .fetch_add(dxil_len, Ordering::Relaxed);
                 tracing::trace!(
                     stage = self.stage,
                     hash = %self.hash,
@@ -833,6 +832,47 @@ pub(crate) fn pso_counts() -> [u64; 4] {
         make::builds_running(),
         make::waiting(),
     ]
+}
+
+/// Lock-free Graphics vs Compute pipeline counts and shader-code heap footprint for Extended HUD.
+#[inline]
+pub(crate) fn hud_pipeline_stats() -> crate::hud_telemetry::PipelineHeapStats {
+    let blob = blobs::hud_metrics();
+    let ([gfx_making, cmp_making], [gfx_waiting, cmp_waiting], [res_gfx, res_cmp]) =
+        make::hud_counts();
+    let dxil_gfx = DXIL_BYTES_BY_KIND[0].load(Ordering::Relaxed);
+    let dxil_cmp = DXIL_BYTES_BY_KIND[1].load(Ordering::Relaxed);
+
+    // Prefer exact resident driver PSO blob/DXIL bytes; fall back cleanly to
+    // loaded/compiled blob bytes or translated DXIL bytes when residency tallies are zero.
+    let gfx_code_bytes = if res_gfx > 0 {
+        res_gfx
+    } else if blob.gfx_blob_bytes > 0 {
+        blob.gfx_blob_bytes
+    } else {
+        dxil_gfx
+    };
+    let cmp_code_bytes = if res_cmp > 0 {
+        res_cmp
+    } else if blob.cmp_blob_bytes > 0 {
+        blob.cmp_blob_bytes
+    } else {
+        dxil_cmp
+    };
+
+    crate::hud_telemetry::PipelineHeapStats {
+        gfx_ready: blob.gfx_ready,
+        cmp_ready: blob.cmp_ready,
+        gfx_making,
+        cmp_making,
+        gfx_waiting,
+        cmp_waiting,
+        runtime_misses: blob.misses,
+        recompiled: blob.recompiled,
+        gfx_code_bytes,
+        cmp_code_bytes,
+        manifest_entries: manifest::entry_count(),
+    }
 }
 
 fn parse_skip_hashes(raw: &str) -> Vec<String> {

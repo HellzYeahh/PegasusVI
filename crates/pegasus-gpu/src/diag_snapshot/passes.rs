@@ -49,7 +49,7 @@ pub(crate) struct ShaderStageInfo {
     pub(crate) stage: &'static str,
     pub(crate) hash: String,
     pub(crate) name: Option<String>,
-    /// Replacement variant (`stock`, `replace`, `var-lds`, `no-local-exposure`, `full-rt`, `nvidia-od`, `counts`).
+    /// Replacement variant (`stock`, `replace`, `var-lds`, `full-rt`, `nvidia-od`, `counts`).
     pub(crate) variant: &'static str,
 }
 
@@ -490,7 +490,7 @@ mod tests {
                         stage: "PS",
                         hash: "7c649c422f6208e4".to_owned(),
                         name: known_shader_name("7c649c422f6208e4"),
-                        variant: "no-local-exposure",
+                        variant: "replace",
                     }],
                     draw_count: 1,
                     dispatch_count: 0,
@@ -545,7 +545,7 @@ mod tests {
         let json = format_passes_json(&passes, &ctx);
         assert!(json.contains("\"frame_idx\": 2400"));
         assert!(json.contains("\"pass_count\": 2"));
-        assert!(json.contains("\"variant\": \"no-local-exposure\""));
+        assert!(json.contains("\"variant\": \"replace\""));
         assert!(json.contains("\"variant\": \"var-lds\""));
         assert!(json.contains("\"grid_dims\": [240, 135, 1]"));
         assert!(json.contains("\"PS_PostFX_CompositeToneMap\""));

@@ -69,13 +69,16 @@ fn serve(index: usize, steady: usize) {
             boost::set_current_priority(normal);
         });
         let build_from = Instant::now();
+        let kind_slot = usize::from(p.is_compute());
         TALLY.busy.fetch_add(1, Ordering::Relaxed);
+        TALLY.making_by_kind[kind_slot].fetch_add(1, Ordering::Relaxed);
         {
             // Clears the tag however the build ends, so no waiter raises a
             // thread that has moved on.
             let _building = boost::Building::new(&p.builder, boost::tag_of(index));
             p.build();
         }
+        TALLY.making_by_kind[kind_slot].fetch_sub(1, Ordering::Relaxed);
         TALLY.busy.fetch_sub(1, Ordering::Relaxed);
         // Only the thread lowers itself again, before its next pipeline.
         known = gate.settle(known);
@@ -85,6 +88,6 @@ fn serve(index: usize, steady: usize) {
         TALLY
             .build_ns
             .fetch_add(nanos(build_from.elapsed()), Ordering::Relaxed);
-        progress::one_done();
+        progress::one_done(p.is_compute());
     }
 }

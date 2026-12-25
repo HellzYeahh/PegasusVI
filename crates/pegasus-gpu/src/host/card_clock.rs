@@ -504,6 +504,7 @@ pub(super) fn say_card_clock(frames: f64, ms: f64) -> f64 {
     } else {
         0.0
     };
+    crate::hud_telemetry::publish_card_clock(idle, held_graphics, (ms - idle).max(0.0));
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {share:.0}% busy by this \
          count), {idle_behind:.1} ms of that while the submitting thread was working (the card idle behind us), the \

@@ -517,6 +517,9 @@ impl Context {
                         copy_depth.then_some(&depth),
                     );
                 }
+                if crate::sentinel::is_enabled() {
+                    crate::sentinel::tap_pre_upscale_color(list, Some(&color));
+                }
                 packet.reset |= LAST_GOOD.load(Ordering::Acquire) != epoch;
                 let frame = Frame {
                     key,
@@ -538,10 +541,19 @@ impl Context {
                     // Order them before a fallback writes this same UAV.
                     let barrier =
                         crate::barriers::uav_texture_barrier(out, [0; 6], list.is_compute_type());
-                    crate::barriers::record_textures(list.d3d_list(), &[barrier]);
+                    crate::barriers::record_textures_v7(list.d3d_list_v7(), &[barrier]);
                 }
                 packet.reset |= rc?;
                 LAST_GOOD.store(epoch, Ordering::Release);
+                super::publish_camera_frame_from_dispatch(
+                    packet.render,
+                    packet.upscale,
+                    packet.planes,
+                    packet.fov,
+                    packet.jitter,
+                    packet.depth_inverted,
+                    None,
+                );
                 if out_desc.Width == u64::from(packet.upscale[0])
                     && out_desc.Height == packet.upscale[1]
                 {

@@ -37,8 +37,16 @@ pub(super) fn title_waits_for_all() -> bool {
 }
 
 /// One queued pipeline came out built (by a compile or a title thread).
-pub(super) fn one_done() {
+pub(super) fn one_done(is_compute: bool) {
     TALLY.finished.fetch_add(1, Ordering::Relaxed);
+    let slot = &TALLY.queued_by_kind[usize::from(is_compute)];
+    let mut cur = slot.load(Ordering::Relaxed);
+    while cur > 0 {
+        match slot.compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
     if TALLY.queued.fetch_sub(1, Ordering::Relaxed) == 1 {
         report_drained();
     }

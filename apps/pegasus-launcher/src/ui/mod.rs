@@ -120,6 +120,7 @@ pub enum ActionId {
     SetGenerator(Provider),
     SetFrameGen(FrameGenPreset),
     ToggleHighVramResident,
+    ToggleVisualSentinel,
     SetHudMode(HudMode),
     SetMenuTransparency(u8),
     SetHudTransparency(u8),
@@ -142,6 +143,7 @@ pub enum ActionId {
     OpenModsFolder,
     ToggleMod(usize),
     RescanCrashLogs,
+    ClearCrashHistory,
     CopySafeReport,
     OpenLogsFolder,
     RunDoctorAction(DoctorAction),
@@ -271,7 +273,11 @@ impl LauncherState {
         let shaders = shaders::inspect_shader_cache(&runtime_root);
         let saves = saves_mods::inspect_saves(&runtime_root);
         let mods = saves_mods::scan_mods(&runtime_root);
-        let doctor = crash_doctor::analyze_runtime_logs(&runtime_root, config.game_dir.as_deref());
+        let doctor = crash_doctor::analyze_runtime_logs_for_vendor(
+            &runtime_root,
+            config.game_dir.as_deref(),
+            Some(hardware.gpu_vendor),
+        );
         let snapshots = updater::list_rollback_snapshots(&runtime_root);
 
         let has_dlss_srfg = health.dlss.sr_fg_ready();

@@ -440,6 +440,34 @@ fn ffx_state_to_d3d12_legacy(ffx_bits: u32) -> u32 {
     out
 }
 
+#[inline]
+fn sanitize_delta_ms(delta_ms: f32) -> f32 {
+    if delta_ms.is_finite() && delta_ms > 0.0 {
+        delta_ms.clamp(0.1, 1000.0)
+    } else {
+        16.666_666
+    }
+}
+
+#[inline]
+fn sanitize_pre_exposure(pre_exp: f32) -> f32 {
+    if pre_exp.is_finite() && pre_exp > 0.0 {
+        pre_exp
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn sanitize_mv_scale(mv_scale: [f32; 2]) -> [f32; 2] {
+    mv_scale.map(|s| if s.is_finite() && s != 0.0 { s } else { 1.0 })
+}
+
+#[inline]
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|j| if j.is_finite() { j } else { 0.0 })
+}
+
 fn log_dispatch_failure(rc: u32) {
     STAT_FAILED.fetch_add(1, Ordering::Relaxed);
     static WARNED: atomic::AtomicBool = atomic::AtomicBool::new(false);
@@ -494,14 +522,16 @@ pub(crate) fn dispatch(
             {
                 let before = ffx_state_to_d3d12_legacy(src.surfaces[idx].state);
                 let during = ffx_state_to_d3d12_legacy(required_state(idx));
-                *pair = Some((before, during));
-                crate::barriers::title_transition(
-                    cmd_list,
-                    guest_ptrs[idx] as usize,
-                    u32::MAX,
-                    before,
-                    during,
-                );
+                if before != during {
+                    *pair = Some((before, during));
+                    crate::barriers::title_transition(
+                        cmd_list,
+                        guest_ptrs[idx] as usize,
+                        u32::MAX,
+                        before,
+                        during,
+                    );
+                }
             }
         }
 
@@ -530,6 +560,10 @@ pub(crate) fn dispatch(
             let sharp = crate::sharpen::amount();
             patched.enable_sharpening = u8::from(sharp > 0.0);
             patched.rcas_sharpness = sharp;
+            patched.jitter_px = sanitize_jitter(src.jitter_px);
+            patched.mv_scale = sanitize_mv_scale(src.mv_scale);
+            patched.delta_ms = sanitize_delta_ms(src.delta_ms);
+            patched.pre_exp = sanitize_pre_exposure(src.pre_exp);
 
             if crate::diag_snapshot::is_recording() {
                 crate::cardzones::own(cmd_list, crate::diag_snapshot::targets::ZONE_DIAG_READBACK);
@@ -538,6 +572,9 @@ pub(crate) fn dispatch(
                     host_surfaces[0],
                     host_surfaces[1],
                 );
+            }
+            if crate::sentinel::is_enabled() {
+                crate::sentinel::tap_pre_upscale_color(cmd_list, host_surfaces[0]);
             }
 
             crate::cardzones::own(cmd_list, "layer: upscaler (FSR)");
@@ -614,6 +651,15 @@ pub(crate) fn dispatch(
         }
         STAT_DISPATCHED.fetch_add(1, Ordering::Relaxed);
         status_out = ffx::OK;
+        crate::dlss::publish_camera_frame_from_dispatch(
+            src.render_dims,
+            src.output_dims,
+            src.clip_planes,
+            src.fov_y_rad,
+            sanitize_jitter(src.jitter_px),
+            (create_flags & FLAG_DEPTH_INVERTED) != 0,
+            None,
+        );
         if !early {
             crate::dlssfg::dispatched(cmd_list, title_list, &fg_packet);
         }
@@ -651,5 +697,25 @@ mod tests {
         assert!(!runtime_ready_given(false, false));
         assert!(!runtime_ready_given(true, true));
         assert!(!runtime_ready_given(false, true));
+    }
+
+    #[test]
+    fn fsr_dispatch_sanitizes_invalid_temporal_and_motion_inputs() {
+        assert!((sanitize_delta_ms(16.666) - 16.666).abs() < 1e-4);
+        assert!((sanitize_delta_ms(0.0) - 16.666_666).abs() < 1e-4);
+        assert!((sanitize_delta_ms(-1.0) - 16.666_666).abs() < 1e-4);
+        assert!((sanitize_delta_ms(f32::NAN) - 16.666_666).abs() < 1e-4);
+        assert_eq!(sanitize_delta_ms(0.01), 0.1);
+        assert_eq!(sanitize_delta_ms(2500.0), 1000.0);
+
+        assert_eq!(sanitize_pre_exposure(2.5), 2.5);
+        assert_eq!(sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-3.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY), 1.0);
+
+        assert_eq!(sanitize_mv_scale([-1280.0, 720.0]), [-1280.0, 720.0]);
+        assert_eq!(sanitize_mv_scale([0.0, f32::NAN]), [1.0, 1.0]);
+        assert_eq!(sanitize_jitter([0.25, f32::NEG_INFINITY]), [0.25, 0.0]);
     }
 }

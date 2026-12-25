@@ -63,6 +63,18 @@ static STAT_LISTS: AtomicU64 = AtomicU64::new(0);
 static STAT_CALLS: AtomicU64 = AtomicU64::new(0);
 static STAT_DXR_BUILDS: AtomicU64 = AtomicU64::new(0);
 static STAT_SPLITS: AtomicU64 = AtomicU64::new(0);
+static CUM_BATCHES: AtomicU64 = AtomicU64::new(0);
+static CUM_DXR_BUILDS: AtomicU64 = AtomicU64::new(0);
+static CUM_SPLITS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns cumulative `(batches, dxr_builds, splits)` counters for Augur Sentinel & F10 `state.json`.
+pub(crate) fn counters_snapshot() -> (u64, u64, u64) {
+    (
+        CUM_BATCHES.load(Ordering::Relaxed),
+        CUM_DXR_BUILDS.load(Ordering::Relaxed),
+        CUM_SPLITS.load(Ordering::Relaxed),
+    )
+}
 static STAT_PRODUCER_SIGNALS: AtomicU64 = AtomicU64::new(0);
 static STAT_CONSUMER_WAITS: AtomicU64 = AtomicU64::new(0);
 static STAT_HAZARD_WAITS: AtomicU64 = AtomicU64::new(0);
@@ -86,6 +98,7 @@ static AUTO_ASYNC_FRAME_BUDGET: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
 #[inline]
 pub(crate) fn note_split() {
     STAT_SPLITS.fetch_add(1, Ordering::Relaxed);
+    CUM_SPLITS.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
@@ -1145,6 +1158,23 @@ pub(crate) fn completed() -> u64 {
     unsafe { eng.fence.GetCompletedValue() }
 }
 
+/// Lock-free check returning `true` when an async-RT compute batch has been planned or
+/// submitted and has not yet retired on the GPU. Used by `pegasus-submit` to prioritize
+/// immediate ready-prefix `DIRECT` dispatch during async-RT build windows so even frames
+/// achieve the same `100%` `COMPUTE`/`DIRECT` overlap as odd frames.
+#[inline]
+pub(crate) fn has_gpu_in_flight() -> bool {
+    let Some(Some(eng)) = ENGINE.get() else {
+        return false;
+    };
+    let pending = eng.pending_atomic.load(Ordering::Acquire);
+    if pending == 0 {
+        return false;
+    }
+    // SAFETY: plain read of our own fence's completed value.
+    unsafe { eng.fence.GetCompletedValue() < pending }
+}
+
 /// Arms `event` to fire when `ASYNC_RT`'s fence reaches `value` (for `relay_worker`).
 pub(crate) fn arm_fence_event(value: u64, event: HANDLE) -> windows::core::Result<()> {
     let Some(Some(eng)) = ENGINE.get() else {
@@ -1682,9 +1712,11 @@ pub(crate) fn launch(
         crate::queues::record_hw_dxr_build();
     }
     STAT_BATCHES.fetch_add(1, Ordering::Relaxed);
+    CUM_BATCHES.fetch_add(1, Ordering::Relaxed);
     STAT_LISTS.fetch_add(list_count as u64, Ordering::Relaxed);
     STAT_CALLS.fetch_add(total_calls, Ordering::Relaxed);
     STAT_DXR_BUILDS.fetch_add(total_builds, Ordering::Relaxed);
+    CUM_DXR_BUILDS.fetch_add(total_builds, Ordering::Relaxed);
 
     {
         let mut st = eng.state.lock().unwrap_or_else(|e| e.into_inner());

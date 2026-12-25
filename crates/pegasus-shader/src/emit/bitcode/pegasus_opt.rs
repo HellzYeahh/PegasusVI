@@ -74,11 +74,11 @@ const MAX_REBASE_RAW_BYTE: u32 = 0x7FFF_FFC0 - 16;
 
 /// Cached function IDs for matching `t<SLOT_SHIFTS>` (`t253` space 1) raw buffer loads.
 #[derive(Clone, Copy)]
-struct ShiftsFns {
-    raw_i32: Option<u32>,
-    raw_f32: Option<u32>,
-    annotate: u32,
-    binding: u32,
+pub(super) struct ShiftsFns {
+    pub(super) raw_i32: Option<u32>,
+    pub(super) raw_f32: Option<u32>,
+    pub(super) annotate: u32,
+    pub(super) binding: u32,
 }
 
 /// Sound IEEE-754 interval + FP-class over-approximation (`KnownFPClass` lattice).
@@ -1008,7 +1008,7 @@ impl Module {
     /// Sound upper bound on an unsigned 32-bit integer value, extending `opt::u32_max_bound`
     /// with `Ubfe`, `Countbits`, `UMax`, `Mul`, `UDiv`, `URem`, thread/wave IDs,
     /// `SLOT_SHIFTS` (`<= 0x80` on both `.i32` and `.f32`+bitcast loads), and bounded `Phi`s.
-    fn deep_u32_bound(&self, v: V, depth: u32, shifts_fn: Option<ShiftsFns>) -> u32 {
+    pub(super) fn deep_u32_bound(&self, v: V, depth: u32, shifts_fn: Option<ShiftsFns>) -> u32 {
         if let Some((bits, k)) = self.int_k(v) {
             return if bits <= 32 { k as u32 } else { u32::MAX };
         }
@@ -1253,7 +1253,7 @@ impl Module {
         }
     }
 
-    fn int_bits_of(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn int_bits_of(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(b) => Some(b),
             _ => None,
@@ -1261,7 +1261,7 @@ impl Module {
     }
 
     /// Finds `(rawBufferLoad.{i32,f32}, dx.op.annotateHandle, dx.op.createHandleFromBinding)` ids.
-    fn shifts_func_ids(&self) -> Option<ShiftsFns> {
+    pub(super) fn shifts_func_ids(&self) -> Option<ShiftsFns> {
         let (mut raw_i32, mut raw_f32, mut ann_fn, mut bind_fn) = (None, None, None, None);
         for (fid, decl) in self.funcs.iter().enumerate() {
             match decl.name.as_str() {
@@ -1329,7 +1329,7 @@ impl Module {
     }
 
     /// Returns true iff `load_id` is a `dx.op.rawBufferLoad.{i32,f32}` reading `t<SLOT_SHIFTS>` space `ROOT_CBV_SPACE`.
-    fn is_slot_shifts_load(&self, load_id: u32, sf: ShiftsFns) -> bool {
+    pub(super) fn is_slot_shifts_load(&self, load_id: u32, sf: ShiftsFns) -> bool {
         self.is_root_srv_slot_load(load_id, sf, SLOT_SHIFTS)
     }
 
@@ -1437,7 +1437,7 @@ impl Module {
 
     /// Returns `Some(load_id)` when `id` is the extracted `i32` shift value of a `t253` load
     /// (either `Extract(rawBufferLoad.i32, 0)` or `Bitcast(Extract(rawBufferLoad.f32, 0))`).
-    fn is_slot_shifts_value(&self, id: u32, sf: ShiftsFns) -> Option<u32> {
+    pub(super) fn is_slot_shifts_value(&self, id: u32, sf: ShiftsFns) -> Option<u32> {
         match self.insts[id as usize].op {
             Op::Extract(V::Inst(load_id), 0) if self.is_slot_shifts_load(load_id, sf) => {
                 Some(load_id)
@@ -3207,7 +3207,7 @@ impl Module {
     /// CRITICAL AMD RDNA4 (`amdxc64`) INVARIANT (`lower.rs:10167`): handles feeding
     /// `getDimensions` MUST remain distinct and uncached/non-uniform so driver compilation
     /// never crashes with `0xC0000005`.
-    fn find_get_dimensions_handles(&self) -> Vec<bool> {
+    pub(super) fn find_get_dimensions_handles(&self) -> Vec<bool> {
         let n = self.insts.len();
         let mut protected = vec![false; n];
         let mut is_get_dim = vec![false; self.funcs.len()];
@@ -3257,7 +3257,7 @@ impl Module {
     }
 
     /// Computes exact reverse-CFG immediate post-dominators (`nb` = synthetic virtual exit).
-    fn post_dominators(&self, reached: &[bool]) -> Vec<usize> {
+    pub(super) fn post_dominators(&self, reached: &[bool]) -> Vec<usize> {
         let nb = self.blocks.len();
         let vexit = nb;
         let mut rpreds: Vec<Vec<usize>> = vec![Vec::new(); nb + 1];
@@ -5008,15 +5008,48 @@ impl Module {
                 _ => false,
             }
         }
+        // Whether `a == false` implies `target == false`.
+        fn false_implies_false(m: &Module, a: u32, target: u32, depth: u8, ext: bool) -> bool {
+            if a == target {
+                return true;
+            }
+            if depth == 0 {
+                return false;
+            }
+            match m.insts[a as usize].op {
+                // `(x || y) == false` => `x == false && y == false`.
+                Op::Bin(Bin::Or, x, y) => {
+                    (matches!(x, V::Inst(xi) if false_implies_false(m, xi, target, depth - 1, ext)))
+                        || (matches!(y, V::Inst(yi) if false_implies_false(m, yi, target, depth - 1, ext)))
+                }
+                // `select(c, true, f)` is `c || f`: `false` => `c == false && f == false`.
+                Op::Select(c, t, f)
+                    if ext && m.int_k(t).is_some_and(|(bits, val)| bits == 1 && val == 1) =>
+                {
+                    (matches!(c, V::Inst(ci) if false_implies_false(m, ci, target, depth - 1, ext)))
+                        || (matches!(f, V::Inst(fi) if false_implies_false(m, fi, target, depth - 1, ext)))
+                }
+                // `select(c, t, true)` is `!c || t`: `false` => `t == false`.
+                Op::Select(_, t, f)
+                    if ext && m.int_k(f).is_some_and(|(bits, val)| bits == 1 && val == 1) =>
+                {
+                    matches!(t, V::Inst(ti) if false_implies_false(m, ti, target, depth - 1, ext))
+                }
+                _ => false,
+            }
+        }
+        // Whether `a == true` implies `target == false`.
         fn implies_false(m: &Module, a: u32, target: u32, depth: u8, ext: bool) -> bool {
             if depth == 0 {
                 return false;
             }
             match m.insts[a as usize].op {
+                // `(!x) == true` => `x == false`. Only `Or`/disjunctions (NOT `And`!)
+                // propagate `false` down to their operands by De Morgan's law.
                 Op::Bin(Bin::Xor, V::Inst(x), k) | Op::Bin(Bin::Xor, k, V::Inst(x))
                     if m.int_k(k).is_some_and(|(bits, val)| bits == 1 && val == 1) =>
                 {
-                    x == target || implies_true(m, x, target, depth - 1, ext)
+                    false_implies_false(m, x, target, depth - 1, ext)
                 }
                 Op::Bin(Bin::And, x, y) if ext => {
                     (matches!(x, V::Inst(xi) if implies_false(m, xi, target, depth - 1, ext)))
@@ -5024,7 +5057,7 @@ impl Module {
                 }
                 // `select(c, false, f)` is `!c && f` -> implies `c == false` and any false-implication of `f`.
                 Op::Select(c, t, f) if ext && m.int_k(t).is_some_and(|(_, val)| val == 0) => {
-                    (matches!(c, V::Inst(ci) if ci == target))
+                    (matches!(c, V::Inst(ci) if false_implies_false(m, ci, target, depth - 1, ext)))
                         || (matches!(f, V::Inst(fi) if implies_false(m, fi, target, depth - 1, ext)))
                 }
                 // `select(c, t, false)` is `c && t`.
@@ -6834,7 +6867,7 @@ impl Module {
 
     /// Iterative Tarjan SCC over reached CFG blocks, returning `(scc_id, in_cycle)`.
     /// Catches both reducible and irreducible loops so sinking never enters any cycle.
-    fn cfg_cycle_info(&self, reached: &[bool]) -> (Vec<usize>, Vec<bool>) {
+    pub(super) fn cfg_cycle_info(&self, reached: &[bool]) -> (Vec<usize>, Vec<bool>) {
         let nb = self.blocks.len();
         let mut index = vec![usize::MAX; nb];
         let mut lowlink = vec![0usize; nb];
@@ -6907,7 +6940,7 @@ impl Module {
     /// Strict whitelist of memory-order-independent, lane-independent instructions safe to
     /// sink across blocks or inside a block without altering derivatives, wave ops, or
     /// AMD RDNA4 `getDimensions` handles.
-    fn is_safe_sink_inst(
+    pub(super) fn is_safe_sink_inst(
         &self,
         id: u32,
         get_dim_handles: &[bool],
@@ -7816,7 +7849,7 @@ impl Module {
     }
 
     /// Rewrites all operand uses according to `repl` and strips replaced instructions from blocks.
-    fn apply_replacements(&mut self, repl: &[Option<V>]) {
+    pub(super) fn apply_replacements(&mut self, repl: &[Option<V>]) {
         let resolve = |mut v: V| -> V {
             let mut hops = 0;
             while let V::Inst(id) = v

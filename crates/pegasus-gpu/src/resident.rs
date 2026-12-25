@@ -631,6 +631,12 @@ pub fn pressure() -> Pressure {
     Pressure::from_u8(PRESSURE.load(Ordering::Relaxed))
 }
 
+/// Returns a short lowercase label for the active combined memory pressure state.
+#[inline]
+pub(crate) fn pressure_label() -> &'static str {
+    pressure().label()
+}
+
 /// Returns the last probed physical adapter dedicated VRAM in bytes (`0` before probe).
 #[inline]
 pub(crate) fn last_dedicated_vram() -> u64 {

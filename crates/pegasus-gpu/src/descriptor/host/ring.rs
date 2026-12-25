@@ -2,6 +2,11 @@
 //! single views, the scratch chunks' views, root UAVs' one-view tables and
 //! the runs of title memory's copies, and give back when their submissions
 //! have run or they are reset or released.
+//!
+//! Uses a clean-room 2-level `u64` bitset (`words` + `l2_free` summary) with
+//! hardware `TZCNT` (`trailing_zeros`) scanning and word-level range updates
+//! for O(1) amortized slot allocation and recycling across both `1M` NVIDIA
+//! and `2M` AMD (`heap-2097152`) view heaps.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -9,11 +14,274 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use super::HostHeap;
 
 /// Which dynamic slots are taken, and where the next search begins.
+///
+/// Bit `i` in `words[i >> 6]` is `1` when dynamic slot `i` is TAKEN and `0`
+/// when FREE. Padding bits `>= len` in the final word are permanently set to
+/// `1` (taken). Bit `w` in `l2_free[w >> 6]` is `1` iff `words[w] != u64::MAX`
+/// (i.e. word `w` contains at least one free slot).
 pub(super) struct Taken {
     /// The search for a free run starts here, just past the last run taken.
     pub(super) cursor: u32,
-    /// One flag per dynamic slot.
-    pub(super) slots: Vec<bool>,
+    /// Number of dynamic slots tracked by this bitset.
+    len: usize,
+    /// L1 taken bitmap: 1 bit per dynamic slot (16 KiB for `SINGLES = 131,072`).
+    words: Vec<u64>,
+    /// L2 free summary: 1 bit per L1 word (256 B for `SINGLES = 131,072`).
+    l2_free: Vec<u64>,
+}
+
+impl Taken {
+    /// Allocates a bitset of `len` dynamic slots with `0..reserved` marked taken.
+    pub(super) fn new(len: usize, reserved: usize) -> Self {
+        let word_count = len.div_ceil(64);
+        let l2_count = word_count.div_ceil(64);
+        let mut words = vec![0u64; word_count];
+        let mut l2_free = vec![0u64; l2_count];
+
+        // Mark padding tail bits >= len permanently taken so scans stay in bounds.
+        let tail_bits = len & 63;
+        if tail_bits != 0
+            && let Some(last) = words.last_mut()
+        {
+            *last = !((1u64 << tail_bits) - 1);
+        }
+
+        // Initialize L2 free summary bits for every word that has at least one free slot.
+        for (w, &word) in words.iter().enumerate() {
+            if word != u64::MAX {
+                l2_free[w >> 6] |= 1u64 << (w & 63);
+            }
+        }
+
+        let mut out = Self {
+            cursor: 0,
+            len,
+            words,
+            l2_free,
+        };
+        let res = reserved.min(len);
+        if res > 0 {
+            out.mark_taken_range(0, res);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_flags(flags: &[bool]) -> Self {
+        let mut t = Self::new(flags.len(), 0);
+        for (i, &busy) in flags.iter().enumerate() {
+            if busy {
+                t.set_taken(i);
+            }
+        }
+        t
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_taken(&self, idx: usize) -> bool {
+        if idx >= self.len {
+            return true;
+        }
+        ((self.words[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_taken(&mut self, idx: usize) {
+        if idx >= self.len {
+            return;
+        }
+        let w = idx >> 6;
+        self.words[w] |= 1u64 << (idx & 63);
+        if self.words[w] == u64::MAX {
+            self.l2_free[w >> 6] &= !(1u64 << (w & 63));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn to_flags(&self) -> Vec<bool> {
+        (0..self.len).map(|i| self.is_taken(i)).collect()
+    }
+
+    /// Marks `[first .. first + want)` as taken in word-sized batches (`O(want / 64)`).
+    #[inline]
+    pub(super) fn mark_taken_range(&mut self, first: usize, want: usize) {
+        if want == 0 {
+            return;
+        }
+        let end = (first + want).min(self.len);
+        if first >= end {
+            return;
+        }
+        let mut cur = first;
+        while cur < end {
+            let w = cur >> 6;
+            let bit_lo = cur & 63;
+            let take = (64 - bit_lo).min(end - cur);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << bit_lo
+            };
+            self.words[w] |= mask;
+            if self.words[w] == u64::MAX {
+                self.l2_free[w >> 6] &= !(1u64 << (w & 63));
+            }
+            cur += take;
+        }
+    }
+
+    /// Finds the lowest L1 word index `>= w_min` and `<= w_max` that has at least one free slot
+    /// using the 256-byte L2 summary bitmap (`TZCNT`).
+    #[inline]
+    fn next_word_with_free(&self, w_min: usize, w_max: usize) -> Option<usize> {
+        if w_min > w_max {
+            return None;
+        }
+        let l2_start = w_min >> 6;
+        let l2_end = w_max >> 6;
+        for l2_idx in l2_start..=l2_end {
+            let mut m = self.l2_free[l2_idx];
+            if l2_idx == l2_start {
+                m &= !0u64 << (w_min & 63);
+            }
+            if l2_idx == l2_end {
+                let end_bits = (w_max & 63) + 1;
+                if end_bits < 64 {
+                    m &= (1u64 << end_bits) - 1;
+                }
+            }
+            if m != 0 {
+                return Some((l2_idx << 6) + m.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+
+    /// Scans `[lo .. hi)` for the first contiguous run of `want` free (`0`) bits.
+    #[inline]
+    fn find_run_in_range(&self, lo: usize, hi: usize, want: usize) -> Option<usize> {
+        if want == 0 || hi.saturating_sub(lo) < want {
+            return None;
+        }
+        let w_start = lo >> 6;
+        let w_end = (hi - 1) >> 6;
+
+        // Ultra-fast O(1) TZCNT path for single-slot allocations (`want == 1`).
+        if want == 1 {
+            let mut first_free = (!self.words[w_start]) & (!0u64 << (lo & 63));
+            if w_start == w_end {
+                let hi_rem = hi & 63;
+                if hi_rem != 0 {
+                    first_free &= (1u64 << hi_rem) - 1;
+                }
+            }
+            if first_free != 0 {
+                return Some((w_start << 6) + first_free.trailing_zeros() as usize);
+            }
+            if w_start < w_end
+                && let Some(w) = self.next_word_with_free(w_start + 1, w_end)
+            {
+                let mut free = !self.words[w];
+                if w == w_end {
+                    let hi_rem = hi & 63;
+                    if hi_rem != 0 {
+                        free &= (1u64 << hi_rem) - 1;
+                    }
+                }
+                if free != 0 {
+                    return Some((w << 6) + free.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+
+        // General multi-slot word-level TZCNT scan with L2 busy-region skipping.
+        let mut streak = 0usize;
+        let mut run_start = lo;
+        let mut w = w_start;
+        while w <= w_end {
+            if streak == 0 && w > w_start && self.words[w] == u64::MAX {
+                w = self.next_word_with_free(w + 1, w_end)?;
+            }
+            let b_lo = if w == w_start { lo & 63 } else { 0 };
+            let b_hi = if w == w_end {
+                let r = hi & 63;
+                if r == 0 { 64 } else { r }
+            } else {
+                64
+            };
+            let width = b_hi - b_lo;
+            let valid_mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            let free = ((!self.words[w]) >> b_lo) & valid_mask;
+
+            if free == 0 {
+                streak = 0;
+                w += 1;
+                continue;
+            }
+            if free == valid_mask {
+                if streak == 0 {
+                    run_start = (w << 6) + b_lo;
+                }
+                streak += width;
+                if streak >= want {
+                    return Some(run_start);
+                }
+                w += 1;
+                continue;
+            }
+
+            let base_slot = (w << 6) + b_lo;
+            // Leading free run starting at bit 0 (extends incoming streak across word boundary).
+            let lead = (!free).trailing_zeros() as usize;
+            if streak > 0 {
+                if streak + lead >= want {
+                    return Some(run_start);
+                }
+                streak = 0;
+            } else if lead >= want {
+                return Some(base_slot);
+            }
+
+            // Remaining intra-word free runs via TZCNT (`trailing_zeros`) jumps.
+            let mut cur_bit = lead;
+            let mut rem = free >> cur_bit;
+            while rem != 0 {
+                let skip_busy = rem.trailing_zeros() as usize;
+                cur_bit += skip_busy;
+                rem >>= skip_busy;
+                let run_len = (!rem).trailing_zeros() as usize;
+                if run_len >= want {
+                    return Some(base_slot + cur_bit);
+                }
+                if cur_bit + run_len == width {
+                    run_start = base_slot + cur_bit;
+                    streak = run_len;
+                    break;
+                }
+                cur_bit += run_len;
+                rem >>= run_len;
+            }
+            w += 1;
+        }
+        None
+    }
+
+    /// Finds the first run of `want` consecutive free slots starting at `start`
+    /// (`start..len` then `0..start`, never wrapping across `len -> 0` or bridging `start`).
+    #[inline]
+    pub(super) fn find_free_run(&self, start: usize, want: usize, search: bool) -> Option<usize> {
+        if !search || want == 0 || want > self.len {
+            return None;
+        }
+        let s = start.min(self.len);
+        self.find_run_in_range(s, self.len, want)
+            .or_else(|| self.find_run_in_range(0, s, want))
+    }
 }
 
 pub(super) struct SlotRing {
@@ -41,21 +309,16 @@ impl SlotRing {
         SlotRing {
             base,
             len,
-            taken: Mutex::new(Taken {
-                cursor: 0,
-                slots: (0..len).map(|slot| slot < reserved).collect(),
-            }),
+            taken: Mutex::new(Taken::new(len as usize, reserved as usize)),
             free: AtomicU32::new(len.saturating_sub(reserved)),
             too_long: AtomicU32::new(u32::MAX),
         }
     }
 }
 
-/// Index of the first slot of a run of `want` consecutive free entries in
-/// `slots`. The scan visits each slot once, from `start` to the end and then
-/// from 0 up to `start`; with `search` false it does not scan at all. Runs
-/// do not wrap from the last slot back to the first, and a run split by
-/// `start` is not recognised as one.
+/// Test-facing adapter preserving the legacy `&[bool]` signature for `pins.rs`
+/// while routing every call through the production `Taken` TZCNT bitset scanner.
+#[cfg(test)]
 pub(super) fn find_free_run(
     slots: &[bool],
     start: usize,
@@ -63,26 +326,8 @@ pub(super) fn find_free_run(
     want: usize,
     search: bool,
 ) -> Option<usize> {
-    if !search {
-        return None;
-    }
-    let mut streak = 0;
-    for slot in (start..len).chain(0..start).take(len) {
-        // The walk comes back to slot 0 only by wrapping (or at its start,
-        // with no streak yet).
-        if slot == 0 {
-            streak = 0;
-        }
-        if slots[slot] {
-            streak = 0;
-            continue;
-        }
-        streak += 1;
-        if streak == want {
-            return Some(slot + 1 - want);
-        }
-    }
-    None
+    let bitset = Taken::from_flags(&slots[..len.min(slots.len())]);
+    bitset.find_free_run(start, want, search)
 }
 
 /// Marks ring positions `start..start + n` free again, stopping at the
@@ -91,13 +336,8 @@ pub(super) fn find_free_run(
 /// can retire it, and `on_freed` learns, while the ring is still locked,
 /// how many of the positions had actually been taken.
 ///
-/// Slots a list used keep nothing themselves (the list owns what they
-/// show), so this is where other users' kept resources are dropped rather
-/// than at the slot's next write. They are taken out while the positions
-/// still count as taken and the lock is held; once a position is free,
-/// another taker may claim it and park its own resource there, which a
-/// later clear from here would then retire too early. Positions that were
-/// not taken are left alone.
+/// Uses `TZCNT` (`trailing_zeros`) + `BLSR` (`active &= active - 1`) to visit
+/// ONLY actually-taken slots in O(freed_count) instead of scanning free slots.
 pub(super) fn give_back<Held>(
     taken: &Mutex<Taken>,
     cells: &[Mutex<Option<Held>>],
@@ -111,21 +351,42 @@ pub(super) fn give_back<Held>(
     let mut guard = taken
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let stop = start.saturating_add(n).min(len) as usize;
-    if let Some(run) = guard.slots.get_mut(start as usize..stop) {
+    let limit = (len as usize).min(guard.len);
+    let from = start as usize;
+    let stop = start.saturating_add(n).min(limit as u32) as usize;
+    if from < stop {
         let mut count = 0u32;
-        for (step, busy) in run.iter_mut().enumerate() {
-            if !*busy {
-                continue;
+        let mut cur = from;
+        while cur < stop {
+            let w = cur >> 6;
+            let bit_lo = cur & 63;
+            let take = (64 - bit_lo).min(stop - cur);
+            let range_mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << bit_lo
+            };
+            let mut active = guard.words[w] & range_mask;
+            if active != 0 {
+                // Drain held resources strictly while the slots remain marked taken.
+                let mut iter_bits = active;
+                while iter_bits != 0 {
+                    let bit = iter_bits.trailing_zeros() as usize;
+                    iter_bits &= iter_bits - 1;
+                    count += 1;
+                    let slot_pos = (w << 6) + bit;
+                    let at = (first_index as usize).saturating_add(slot_pos);
+                    let held = cells
+                        .get(at)
+                        .and_then(|cell| cell.lock().unwrap_or_else(|p| p.into_inner()).take());
+                    freed_resources.extend(held);
+                }
+                guard.words[w] &= !active;
+                guard.l2_free[w >> 6] |= 1u64 << (w & 63);
+                active = 0;
+                let _ = active;
             }
-            count += 1;
-            let at = (first_index as usize).saturating_add(start as usize + step);
-            // The cell's lock is let go before the vector grows.
-            let held = cells
-                .get(at)
-                .and_then(|cell| cell.lock().unwrap_or_else(|p| p.into_inner()).take());
-            freed_resources.extend(held);
-            *busy = false;
+            cur += take;
         }
         on_freed(count);
     }
@@ -158,13 +419,7 @@ impl HostHeap {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let worth_it = n <= ring.free.load(Relaxed) && n < ring.too_long.load(Relaxed);
         let want = n as usize;
-        let Some(first) = find_free_run(
-            &state.slots,
-            state.cursor as usize,
-            ring.len as usize,
-            want,
-            worth_it,
-        ) else {
+        let Some(first) = state.find_free_run(state.cursor as usize, want, worth_it) else {
             if worth_it {
                 ring.too_long.fetch_min(n, Relaxed);
             }
@@ -188,9 +443,7 @@ impl HostHeap {
             crate::copystat::C::DynamicNs,
             asked_at.elapsed().as_nanos() as u64,
         );
-        state.slots[first..first + want]
-            .iter_mut()
-            .for_each(|busy| *busy = true);
+        state.mark_taken_range(first, want);
         ring.free.fetch_sub(n, Relaxed);
         #[cfg(feature = "diagnostics")]
         super::drawstat::free_left(ring.free.load(Relaxed));
@@ -225,6 +478,34 @@ impl HostHeap {
 mod tests {
     use super::*;
 
+    /// Naive `Vec<bool>` oracle mirroring the legacy linear scan for differential proof.
+    fn oracle_find_free_run(
+        slots: &[bool],
+        start: usize,
+        len: usize,
+        want: usize,
+        search: bool,
+    ) -> Option<usize> {
+        if !search || want == 0 || want > len {
+            return None;
+        }
+        let mut streak = 0;
+        for slot in (start..len).chain(0..start).take(len) {
+            if slot == 0 {
+                streak = 0;
+            }
+            if slots[slot] {
+                streak = 0;
+                continue;
+            }
+            streak += 1;
+            if streak == want {
+                return Some(slot + 1 - want);
+            }
+        }
+        None
+    }
+
     #[test]
     fn slot_ring_scales_cleanly_to_amd_2m_uncapped_view_heap() {
         use super::super::layout::{SINGLES, STAGED, UNCAPPED_VIEWS, title_end};
@@ -239,23 +520,18 @@ mod tests {
 
         let ring = SlotRing::new(ring_base, SINGLES, 1);
         let mut guard = ring.taken.lock().unwrap();
-        assert!(guard.slots[0], "slot 0 reserved for heap_view");
-        assert!(!guard.slots[1]);
-        assert!(!guard.slots[(SINGLES - 1) as usize]);
+        assert!(guard.is_taken(0), "slot 0 reserved for heap_view");
+        assert!(!guard.is_taken(1));
+        assert!(!guard.is_taken((SINGLES - 1) as usize));
 
-        let low_pos = find_free_run(&guard.slots, 0, SINGLES as usize, 16, true).expect("low run");
+        let low_pos = guard.find_free_run(0, 16, true).expect("low run");
         assert_eq!(low_pos, 1);
-        for busy in &mut guard.slots[low_pos..low_pos + 16] {
-            *busy = true;
-        }
+        guard.mark_taken_range(low_pos, 16);
 
         let high_start = (SINGLES - 32) as usize;
-        let high_pos =
-            find_free_run(&guard.slots, high_start, SINGLES as usize, 32, true).expect("tail run");
+        let high_pos = guard.find_free_run(high_start, 32, true).expect("tail run");
         assert_eq!(high_pos, high_start);
-        for busy in &mut guard.slots[high_pos..high_pos + 32] {
-            *busy = true;
-        }
+        guard.mark_taken_range(high_pos, 32);
         drop(guard);
 
         let cells: Vec<Mutex<Option<u32>>> = (0..held_slots).map(|_| Mutex::new(None)).collect();
@@ -294,6 +570,94 @@ mod tests {
         assert_eq!(
             *cells[staged_tail].lock().unwrap(),
             Some(staged_tail as u32)
+        );
+    }
+
+    #[test]
+    fn tzcnt_bitset_matches_bool_oracle_across_non_aligned_lengths_and_fuzz() {
+        let mut lcg = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || {
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lcg
+        };
+
+        for len in [1usize, 7, 63, 64, 65, 127, 128, 193, 517] {
+            let mut oracle = vec![false; len];
+            let mut bitset = Taken::new(len, 0);
+            for round in 0..200 {
+                // Random busy pattern with clustered runs.
+                let idx = (next() as usize) % len;
+                let span = ((next() as usize) % 24).min(len - idx);
+                if round % 3 != 0 {
+                    for s in &mut oracle[idx..idx + span] {
+                        *s = true;
+                    }
+                    bitset.mark_taken_range(idx, span);
+                } else {
+                    for s in &mut oracle[idx..idx + span] {
+                        *s = false;
+                    }
+                    // Free via give_back with empty cells slice to verify bit + L2 maintenance.
+                    let m = Mutex::new(bitset);
+                    let empty: [Mutex<Option<u8>>; 0] = [];
+                    let _ = give_back(&m, &empty, 0, len as u32, idx as u32, span as u32, |_| {});
+                    bitset = m.into_inner().unwrap();
+                }
+
+                for want in [1usize, 2, 7, 16, 32, 63, 64, 65, 130] {
+                    let start = (next() as usize) % len;
+                    let got = bitset.find_free_run(start, want, true);
+                    let exp = oracle_find_free_run(&oracle, start, len, want, true);
+                    assert_eq!(
+                        got, exp,
+                        "mismatch len={len} start={start} want={want} round={round}"
+                    );
+                }
+            }
+            assert_eq!(bitset.to_flags(), oracle);
+        }
+    }
+
+    #[test]
+    fn microbench_tzcnt_bitset_vs_linear_bool_scan() {
+        use super::super::layout::SINGLES;
+        let len = SINGLES as usize; // 131,072 dynamic slots (1M NVIDIA & 2M AMD)
+        let mut oracle = vec![true; len];
+        // Fragmented high-occupancy ring: 95% full with free pockets near the tail.
+        for pocket in [64_000usize, 96_000, 120_000, 130_000] {
+            for s in &mut oracle[pocket..pocket + 32] {
+                *s = false;
+            }
+        }
+        let bitset = Taken::from_flags(&oracle);
+        const ITERS: usize = 2_000;
+
+        let t0 = std::time::Instant::now();
+        let mut acc_oracle = 0usize;
+        for i in 0..ITERS {
+            let start = (i * 17) % 60_000;
+            let want = if i & 1 == 0 { 1 } else { 16 };
+            acc_oracle = acc_oracle
+                .wrapping_add(oracle_find_free_run(&oracle, start, len, want, true).unwrap_or(0));
+        }
+        let oracle_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        let t1 = std::time::Instant::now();
+        let mut acc_bitset = 0usize;
+        for i in 0..ITERS {
+            let start = (i * 17) % 60_000;
+            let want = if i & 1 == 0 { 1 } else { 16 };
+            acc_bitset =
+                acc_bitset.wrapping_add(bitset.find_free_run(start, want, true).unwrap_or(0));
+        }
+        let bitset_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        assert_eq!(acc_oracle, acc_bitset);
+        eprintln!(
+            "MICROBENCH ring(131072, 95% full): bool_linear={oracle_ns:.1} ns/op vs tzcnt_bitset={bitset_ns:.1} ns/op ({:.1}x faster)",
+            oracle_ns / bitset_ns.max(0.1)
         );
     }
 }

@@ -814,6 +814,87 @@ pub fn apply_frame_overrides(frame: &mut [f32], cfg: &TimecycleConfig) -> usize 
     written
 }
 
+/// Verified directional-shadow `CTimecycle` variable metadata in retail `.rdata`
+/// `tcVarInfo` (`0x1465D9A20`), used to block `OPTI_cascades_low_resolution`
+/// downgrade boxes and tune near-cascade sharpness when High-Res CSM is enabled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CsmTimecycleVar {
+    pub id: u16,
+    pub name: &'static str,
+    pub hash: u32,
+    pub stock_default: f32,
+}
+
+const fn csm_tc_var(id: u16, name: &'static str, stock_default: f32) -> CsmTimecycleVar {
+    CsmTimecycleVar {
+        id,
+        name,
+        hash: joaat32(name),
+        stock_default,
+    }
+}
+
+/// Verified retail `dir_shadow_*` `CTimecycle` slots (`0x1465D9A20`):
+/// - `198`: `dir_shadow_use_low_resolution` (`0x32EAC1C2`, `OPTI_cascades_low_resolution` sets `1.0`)
+/// - `196`: `dir_shadow_quality_override` (`0x86A3B43E`, modifier quality drop override)
+/// - `179`: `dir_shadow_cascade0_scale` (`0x4F157E8D`, C0 distance scale)
+/// - `180`: `dir_shadow_cascade2_scale` (`0x35BAC6B0`, C2 distance scale)
+pub const CSM_TIMECYCLE_VARS: &[CsmTimecycleVar] = &[
+    csm_tc_var(198, "dir_shadow_use_low_resolution", 0.0),
+    csm_tc_var(196, "dir_shadow_quality_override", 0.0),
+    csm_tc_var(179, "dir_shadow_cascade0_scale", 1.0),
+    csm_tc_var(180, "dir_shadow_cascade2_scale", 1.0),
+];
+
+pub const TC_DIR_SHADOW_CASCADE0_SCALE_ID: usize = 179;
+pub const TC_DIR_SHADOW_CASCADE2_SCALE_ID: usize = 180;
+pub const TC_DIR_SHADOW_QUALITY_OVERRIDE_ID: usize = 196;
+pub const TC_DIR_SHADOW_USE_LOW_RES_ID: usize = 198;
+
+/// Applies High-Res CSM `CTimecycle` protections in-place on `tcKeyframeUncompressed`:
+/// - Strict NO-OP returning `0` when `csm_res == 0` (Xbox Series X stock default).
+/// - When `csm_res >= 2048`:
+///   - Forces `dir_shadow_use_low_resolution = 0.0` so hidden city
+///     `OPTI_cascades_low_resolution` modifier boxes cannot silently halve CSM resolution.
+///   - Forces `dir_shadow_quality_override = 0.0` so modifier boxes cannot downgrade CSM tier.
+///   - Scales `dir_shadow_cascade0_scale` slightly tighter on `3072` (`0.90x`) and `4096`
+///     (`0.85x`) to maximize crisp near-camera texel density without breaking negative sentinels.
+pub fn apply_csm_timecycle_overrides(frame: &mut [f32], csm_res: u32) -> usize {
+    if csm_res < 2048 {
+        return 0;
+    }
+    let mut written = 0usize;
+    for id in [
+        TC_DIR_SHADOW_USE_LOW_RES_ID,
+        TC_DIR_SHADOW_QUALITY_OVERRIDE_ID,
+    ] {
+        if let Some(slot) = frame.get_mut(id)
+            && slot.is_finite()
+            && slot.to_bits() != 0.0f32.to_bits()
+        {
+            *slot = 0.0;
+            written += 1;
+        }
+    }
+    let c0_scale = match csm_res {
+        3072 => 0.90_f32,
+        4096.. => 0.85_f32,
+        _ => 1.0_f32,
+    };
+    if (c0_scale - 1.0).abs() > f32::EPSILON
+        && let Some(slot) = frame.get_mut(TC_DIR_SHADOW_CASCADE0_SCALE_ID)
+        && slot.is_finite()
+        && *slot > 0.0
+    {
+        let next = (*slot * c0_scale).clamp(0.50, 2.0);
+        if next.to_bits() != slot.to_bits() {
+            *slot = next;
+            written += 1;
+        }
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1037,5 +1118,48 @@ mod tests {
             Some((0.85, 1.00))
         );
         assert_eq!(TimecycleDial::refl_rough_cap_override(99), None);
+    }
+
+    #[test]
+    fn csm_timecycle_vars_match_verified_retail_hashes_and_block_opti_downgrade() {
+        assert_eq!(CSM_TIMECYCLE_VARS.len(), 4);
+        assert_eq!(joaat32("dir_shadow_use_low_resolution"), 0x32EA_C1C2);
+        assert_eq!(joaat32("dir_shadow_quality_override"), 0x86A3_B43E);
+        assert_eq!(joaat32("dir_shadow_cascade0_scale"), 0x4F15_7E8D);
+        assert_eq!(joaat32("dir_shadow_cascade2_scale"), 0x35BA_C6B0);
+        for v in CSM_TIMECYCLE_VARS {
+            assert!(usize::from(v.id) < TIMECYCLE_VAR_COUNT);
+            assert_eq!(joaat32(v.name), v.hash);
+        }
+
+        // Stock (csm_res == 0): strict NO-OP with zero writes.
+        let mut frame = vec![1.0_f32; TIMECYCLE_VAR_COUNT];
+        frame[TC_DIR_SHADOW_USE_LOW_RES_ID] = 1.0;
+        frame[TC_DIR_SHADOW_QUALITY_OVERRIDE_ID] = 2.0;
+        frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID] = 1.0;
+        assert_eq!(apply_csm_timecycle_overrides(&mut frame, 0), 0);
+        assert_eq!(frame[TC_DIR_SHADOW_USE_LOW_RES_ID], 1.0);
+        assert_eq!(frame[TC_DIR_SHADOW_QUALITY_OVERRIDE_ID], 2.0);
+        assert_eq!(frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID], 1.0);
+
+        // 2048: blocks OPTI_cascades_low_resolution & quality override, leaves C0 scale at 1.0.
+        assert_eq!(apply_csm_timecycle_overrides(&mut frame, 2048), 2);
+        assert_eq!(frame[TC_DIR_SHADOW_USE_LOW_RES_ID], 0.0);
+        assert_eq!(frame[TC_DIR_SHADOW_QUALITY_OVERRIDE_ID], 0.0);
+        assert_eq!(frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID], 1.0);
+
+        // 3072: also tightens C0 scale to 0.90x.
+        frame[TC_DIR_SHADOW_USE_LOW_RES_ID] = 1.0;
+        assert_eq!(apply_csm_timecycle_overrides(&mut frame, 3072), 2);
+        assert_eq!(frame[TC_DIR_SHADOW_USE_LOW_RES_ID], 0.0);
+        assert!((frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID] - 0.90).abs() < 1e-6);
+
+        // 4096: tightens C0 scale to 0.85x; negative sentinels stay untouched.
+        frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID] = -1.0;
+        assert_eq!(apply_csm_timecycle_overrides(&mut frame, 4096), 0);
+        assert_eq!(frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID], -1.0);
+        frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID] = 1.0;
+        assert_eq!(apply_csm_timecycle_overrides(&mut frame, 4096), 1);
+        assert!((frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID] - 0.85).abs() < 1e-6);
     }
 }

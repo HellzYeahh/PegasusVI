@@ -3,7 +3,7 @@
 //! height ranges, and Bink video plane writeback hooks.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 
 use pegasus_hle::{
@@ -141,6 +141,7 @@ extern "system" fn hook_post_frame_token(token: u64) -> u64 {
     hle_reflex::frame_posted(token);
     hle_dlss::on_render_frame();
     refresh_ttdb_budget_on_frame();
+    sync_sr_control_flags();
     orig(token)
 }
 
@@ -602,5 +603,761 @@ pub fn video_planes(build_hash: &str, img: TitleImage) {
             "title_hooks: video_planes detour failed at title+{:#x}: {err}",
             wb.rva
         ),
+    }
+}
+
+// === Decoupled Hair Tile Shadows (PS5 Pro / Non-RT Local Shadows) ===
+
+/// Decouples hair tile shadows (`0x1403B10A5`, bit 28 `0x10000000`) from
+/// `rt_local_shadows` on the PS5 Pro profile so hair shadows stay enabled
+/// without triggering the RT local-shadow pipeline.
+///
+/// Strict NO-OP on Xbox Series X and Xbox Series S defaults.
+pub fn hair_tile_shadows(
+    build_hash: &str,
+    img: TitleImage,
+    console: pegasus_hle::console::Console,
+) {
+    if console != pegasus_hle::console::Console::Ps5Pro {
+        return;
+    }
+    let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.hair_tile_shadows) else {
+        tracing::warn!("title_hooks: no hair_tile_shadows entry for this build");
+        return;
+    };
+    let patched = cfg.patched();
+    // SAFETY: Verified build hash and exact 40-byte gate span before title threads start.
+    match unsafe { img.install_patch(cfg.rva, &cfg.orig_bytes, &patched) } {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{:#x}", cfg.rva),
+            "title_hooks: enabled decoupled hair tile shadows for PS5 Pro"
+        ),
+        Err(err) => tracing::warn!(
+            "title_hooks: hair_tile_shadows patch skipped at title+{:#x}: {err}",
+            cfg.rva
+        ),
+    }
+}
+
+// === Clean-Room Tree LOD Distance Safety Clamp (`0x140DC5580` / `0x144E67210`) ===
+
+#[derive(Clone, Copy)]
+struct TreeLodClampLayout {
+    scale_addr: usize,
+    mult_addr: usize,
+    soa_count_addr: usize,
+    soa_far_ptr_addr: usize,
+    soa_near_ptr_addr: usize,
+    arch_has_imposter_at: usize,
+    arch_imposter_slot_at: usize,
+    arch_imposter_far_at: usize,
+    arch_base_switch_at: usize,
+}
+
+static TREE_LOD_LAYOUT: OnceLock<TreeLodClampLayout> = OnceLock::new();
+static TREE_LOD_FRAME_UPDATE_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static TREE_LOD_SWITCH_DIST_ORIG: TrampolineSlot = TrampolineSlot::empty();
+
+/// Clamps a single tree archetype's scaled 3D-to-imposter switch distance so
+/// `tree_quality = high (1.5x)` / `ultra (2.0x)` never overshoot `far_limit`
+/// (`arch->imposter_far_dist`, `+0x30`), while remaining an exact pass-through
+/// whenever `scale <= 1.0` (Xbox Series X / Low / Medium).
+#[inline]
+fn clamp_tree_lod_distance(scaled: f32, base_switch: f32, far_limit: f32, scale: f32) -> f32 {
+    if !scale.is_finite() || scale <= 1.0 {
+        return scaled;
+    }
+    if !scaled.is_finite() || scaled <= 0.0 || !far_limit.is_finite() || far_limit <= 0.0 {
+        return scaled;
+    }
+    let ceiling = if base_switch.is_finite() && base_switch > 0.0 {
+        far_limit.max(base_switch)
+    } else {
+        far_limit
+    };
+    scaled.min(ceiling)
+}
+
+/// Keeps the global per-frame `g_tree_scaled_dist_mult` (`0x147676738`) safely
+/// bounded against live imposter SoA `(near, far)` pairs so SIMD imposter
+/// culling (`0x1455642F0`) never opens a dead-air gap (`imposter_near > imposter_far`).
+///
+/// Exact NO-OP when `scale <= 1.0` (Xbox Series X / Low / Medium).
+fn clamp_tree_lod_multiplier(mult: f32, scale: f32, soa_near: &[f32], soa_far: &[f32]) -> f32 {
+    if !scale.is_finite() || scale <= 1.0 || !mult.is_finite() || mult <= 0.0 {
+        return mult;
+    }
+    let base_mult = mult / scale;
+    if !base_mult.is_finite() || base_mult <= 0.0 {
+        return mult;
+    }
+    let mut min_ratio = f32::INFINITY;
+    for (&near, &far) in soa_near.iter().zip(soa_far.iter()) {
+        if near.is_finite() && far.is_finite() && near > 1.0 && far > near {
+            let ratio = far / near;
+            if ratio < min_ratio {
+                min_ratio = ratio;
+            }
+        }
+    }
+    if !min_ratio.is_finite() {
+        return mult;
+    }
+    let safe_scale = scale.min(min_ratio).max(1.0);
+    base_mult * safe_scale
+}
+
+extern "system" fn hook_tree_switch_dist(arch: usize) -> f32 {
+    // SAFETY: Matches 1-arg `GetTreeImposterSwitchDist(const TreeArchetype *)`.
+    let orig: extern "system" fn(usize) -> f32 = unsafe { TREE_LOD_SWITCH_DIST_ORIG.load_fn() };
+    let scaled = orig(arch);
+    let Some(&layout) = TREE_LOD_LAYOUT.get() else {
+        return scaled;
+    };
+    // SAFETY: `scale_addr` is verified `.data` `g_tree_lod_scale` (`0x1468BD138`).
+    let scale = unsafe { TitleImage::read::<f32>(layout.scale_addr) };
+    if !scale.is_finite() || scale <= 1.0 || arch == 0 {
+        return scaled;
+    }
+    // SAFETY: `arch` is a live `TreeArchetype` pointer validated by retail `0x144E671E0`.
+    unsafe {
+        let slot = TitleImage::read::<i16>(arch + layout.arch_imposter_slot_at);
+        let has_imp = TitleImage::read::<u8>(arch + layout.arch_has_imposter_at);
+        if slot == -1 || has_imp == 0 {
+            return scaled;
+        }
+        let far_limit = TitleImage::read::<f32>(arch + layout.arch_imposter_far_at);
+        let base_switch = TitleImage::read::<f32>(arch + layout.arch_base_switch_at);
+        clamp_tree_lod_distance(scaled, base_switch, far_limit, scale)
+    }
+}
+
+extern "system" fn hook_tree_lod_frame_update() {
+    // SAFETY: Matches 0-arg per-frame tree LOD multiplier update (`0x140DC5580`).
+    let orig: extern "system" fn() = unsafe { TREE_LOD_FRAME_UPDATE_ORIG.load_fn() };
+    orig();
+    let Some(&layout) = TREE_LOD_LAYOUT.get() else {
+        return;
+    };
+    // SAFETY: All global RVAs are byte-verified against `game_scarlett_master.exe` at install time.
+    unsafe {
+        let scale = TitleImage::read::<f32>(layout.scale_addr);
+        if !scale.is_finite() || scale <= 1.0 {
+            return;
+        }
+        let mult = TitleImage::read::<f32>(layout.mult_addr);
+        let count = TitleImage::read::<u32>(layout.soa_count_addr) as usize;
+        let far_ptr = TitleImage::read::<usize>(layout.soa_far_ptr_addr);
+        let near_ptr = TitleImage::read::<usize>(layout.soa_near_ptr_addr);
+        if count == 0 || count > 262_144 || far_ptr < 0x10000 || near_ptr < 0x10000 {
+            return;
+        }
+        let soa_far = std::slice::from_raw_parts(far_ptr as *const f32, count);
+        let soa_near = std::slice::from_raw_parts(near_ptr as *const f32, count);
+        let clamped = clamp_tree_lod_multiplier(mult, scale, soa_near, soa_far);
+        if clamped.to_bits() != mult.to_bits() {
+            TitleImage::write::<f32>(layout.mult_addr, clamped);
+        }
+    }
+}
+
+/// Installs the byte-verified clean-room tree LOD distance safety clamp.
+/// Strictly NO-OP at runtime whenever `g_tree_lod_scale <= 1.0` (Series X / Low / Med).
+pub fn tree_lod_clamp(build_hash: &str, img: TitleImage) {
+    let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.tree_lod_clamp) else {
+        tracing::warn!("title_hooks: no tree_lod_clamp entry for this build");
+        return;
+    };
+    // SAFETY: Verified build hash mapped in `img`; check exact retail anchors before detouring.
+    let anchors_ok = unsafe {
+        img.code_slice(cfg.scale_mul_verify_rva, cfg.scale_mul_verify_bytes.len())
+            == cfg.scale_mul_verify_bytes
+            && img.code_slice(cfg.mult_store_verify_rva, cfg.mult_store_verify_bytes.len())
+                == cfg.mult_store_verify_bytes
+            && img.code_slice(cfg.far_dist_verify_rva, cfg.far_dist_verify_bytes.len())
+                == cfg.far_dist_verify_bytes
+    };
+    if !anchors_ok {
+        tracing::warn!("title_hooks: tree_lod_clamp anchor byte mismatch; skipping detours");
+        return;
+    }
+    let _ = TREE_LOD_LAYOUT.set(TreeLodClampLayout {
+        scale_addr: img.rva(cfg.tree_lod_scale_rva),
+        mult_addr: img.rva(cfg.scaled_dist_mult_rva),
+        soa_count_addr: img.rva(cfg.soa_count_rva),
+        soa_far_ptr_addr: img.rva(cfg.soa_far_ptr_rva),
+        soa_near_ptr_addr: img.rva(cfg.soa_near_ptr_rva),
+        arch_has_imposter_at: cfg.arch_has_imposter_at,
+        arch_imposter_slot_at: cfg.arch_imposter_slot_at,
+        arch_imposter_far_at: cfg.arch_imposter_far_at,
+        arch_base_switch_at: cfg.arch_base_switch_at,
+    });
+    // SAFETY: Exact build hash and verified prologues; title threads have not started yet.
+    if let Err(err) = unsafe {
+        img.install_detour(
+            &cfg.switch_dist_fn,
+            hook_tree_switch_dist as *const () as usize,
+            &TREE_LOD_SWITCH_DIST_ORIG,
+        )
+    } {
+        tracing::warn!(
+            "title_hooks: tree_lod_clamp switch_dist detour failed at title+{:#x}: {err}",
+            cfg.switch_dist_fn.rva
+        );
+        return;
+    }
+    // SAFETY: Exact build hash and verified prologue; title threads have not started yet.
+    if let Err(err) = unsafe {
+        img.install_detour(
+            &cfg.frame_update,
+            hook_tree_lod_frame_update as *const () as usize,
+            &TREE_LOD_FRAME_UPDATE_ORIG,
+        )
+    } {
+        tracing::warn!(
+            "title_hooks: tree_lod_clamp frame_update detour failed at title+{:#x}: {err}",
+            cfg.frame_update.rva
+        );
+        return;
+    }
+    tracing::info!(
+        frame_update = format_args!("{:#x}", cfg.frame_update.rva),
+        switch_dist = format_args!("{:#x}", cfg.switch_dist_fn.rva),
+        "title_hooks: installed clean-room tree LOD distance safety clamp"
+    );
+}
+
+// === Clean-Room High-Res CSM (`2048 / 3072 / 4096`) & PSSM Cascade Split Lambda ===
+
+static CSM_GET_RES_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static PSSM_SPLIT_ORIG: TrampolineSlot = TrampolineSlot::empty();
+
+/// Resolves overridden CSM atlas dimensions `[W, 4*W]` when `override_res` is active
+/// (`2048`, `3072`, or `4096`), or `None` for pure Xbox Series X `Stock` passthrough.
+#[inline]
+fn resolve_csm_dimensions(override_res: u32) -> Option<[u32; 2]> {
+    match override_res {
+        2048 | 3072 | 4096 => Some([override_res, override_res * 4]),
+        _ => None,
+    }
+}
+
+/// Computes the exact retail PSSM cascade 0 split distance `lerp(d_lin, d_log, lambda)`
+/// for near/far planes `(z_near, z_far)` and `cascade_count = 4`.
+#[cfg(test)]
+fn compute_pssm_split_c0(z_near: f32, z_far: f32, lambda: f32) -> f32 {
+    let frac = 0.25_f32;
+    let d_lin = z_near + (z_far - z_near) * frac;
+    let d_log = z_near * (z_far / z_near).powf(frac);
+    d_lin + (d_log - d_lin) * lambda
+}
+
+extern "system" fn hook_csm_get_res(
+    out_wh: *mut [u32; 2],
+    quality: i32,
+    rt_dir_shadows: i32,
+    use_low_res: u8,
+    out_levels: *mut u32,
+) {
+    // SAFETY: Matches verified 5-arg `CSM_GetRes` (`0x141CE8BB0`) ABI.
+    let orig: extern "system" fn(*mut [u32; 2], i32, i32, u8, *mut u32) =
+        unsafe { CSM_GET_RES_ORIG.load_fn() };
+    orig(out_wh, quality, rt_dir_shadows, use_low_res, out_levels);
+
+    let override_res = pegasus_hle::settings::csm_resolution_override();
+    let Some(dims) = resolve_csm_dimensions(override_res) else {
+        return;
+    };
+    if !out_wh.is_null() {
+        // SAFETY: `out_wh` is the caller-provided `[u32; 2]` output pointer filled by `orig`.
+        unsafe { out_wh.write(dims) };
+    }
+    if !out_levels.is_null() {
+        // SAFETY: `out_levels` is optional caller output (`7` matches full-res cascade depth).
+        unsafe { out_levels.write(7) };
+    }
+}
+
+extern "system" fn hook_pssm_split_lambda(lambda: f32) {
+    // SAFETY: Matches verified 1-arg `ApplyPssmSplitLambda(f32)` (`0x140CC1690`) ABI.
+    let orig: extern "system" fn(f32) = unsafe { PSSM_SPLIT_ORIG.load_fn() };
+    let effective = pegasus_hle::settings::csm_cascade_lambda_override().unwrap_or(lambda);
+    orig(effective);
+}
+
+/// Installs byte-verified clean-room High-Res CSM (`CSM_GetRes`) and PSSM cascade
+/// split lambda (`ApplyPssmSplitLambda`) detours. Both hooks remain exact pass-throughs
+/// on Xbox Series X `Stock` defaults.
+pub fn csm_quality(build_hash: &str, img: TitleImage) {
+    let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.csm_quality) else {
+        tracing::warn!("title_hooks: no csm_quality entry for this build");
+        return;
+    };
+    // SAFETY: Verified build hash mapped in `img`; byte-check all 4 anchors before patching.
+    let anchors_ok = unsafe {
+        img.code_slice(cfg.halving_verify_rva, cfg.halving_verify_bytes.len())
+            == cfg.halving_verify_bytes
+            && img.code_slice(cfg.res_lut_rva, cfg.res_lut_expected_bytes.len())
+                == cfg.res_lut_expected_bytes
+            && img.code_slice(cfg.texel_scale_call_rva, cfg.texel_scale_call_bytes.len())
+                == cfg.texel_scale_call_bytes
+            && img.code_slice(cfg.pssm_call_verify_rva, cfg.pssm_call_verify_bytes.len())
+                == cfg.pssm_call_verify_bytes
+    };
+    if !anchors_ok {
+        tracing::warn!("title_hooks: csm_quality anchor byte mismatch; skipping detours");
+        return;
+    }
+
+    // SAFETY: Exact build hash and verified prologues; title threads have not started yet.
+    if let Err(err) = unsafe {
+        img.install_detour(
+            &cfg.get_res_fn,
+            hook_csm_get_res as *const () as usize,
+            &CSM_GET_RES_ORIG,
+        )
+    } {
+        tracing::warn!(
+            "title_hooks: CSM_GetRes detour failed at title+{:#x}: {err}",
+            cfg.get_res_fn.rva
+        );
+        return;
+    }
+    // SAFETY: Exact build hash and verified prologue; title threads have not started yet.
+    if let Err(err) = unsafe {
+        img.install_detour(
+            &cfg.pssm_split_fn,
+            hook_pssm_split_lambda as *const () as usize,
+            &PSSM_SPLIT_ORIG,
+        )
+    } {
+        tracing::warn!(
+            "title_hooks: ApplyPssmSplitLambda detour failed at title+{:#x}: {err}",
+            cfg.pssm_split_fn.rva
+        );
+        return;
+    }
+
+    tracing::info!(
+        csm_get_res = format_args!("{:#x}", cfg.get_res_fn.rva),
+        pssm_split = format_args!("{:#x}", cfg.pssm_split_fn.rva),
+        "title_hooks: installed clean-room High-Res CSM & PSSM lambda detours"
+    );
+}
+
+// === Clean-Room 4-Part `GI Ultra` Fix & Specular-Reflection Denoiser Control ===
+
+const GI_Q3_DEGENERATE_BLOCK_OFF: usize = 0x60;
+const GI_Q3_DEGENERATE_BLOCK_LEN: usize = 0x50; // 5 float4s (`+0x60..+0xAF`)
+const GI_Q3_TILE_SIZE_OFF: usize = 0xF0;
+
+struct GiSrControlLayout {
+    sr_upscale_addr: usize,
+    sr_frame_stats_addr: usize,
+    sr_temporal_enable_addr: usize,
+    destroy_slot_arrays: Vec<(usize, usize)>,
+}
+
+static GI_SR_LAYOUT: OnceLock<GiSrControlLayout> = OnceLock::new();
+static SR_CREATE_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static SR_DESTROY_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static SR_UPSCALE_UPDATE_ORIG: TrampolineSlot = TrampolineSlot::empty();
+
+static GI_Q3_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SR_UPSCALE_BASELINE: AtomicU8 = AtomicU8::new(1);
+static SR_TEMPORAL_BASELINE: AtomicU8 = AtomicU8::new(1);
+static SR_FRAME_STATS_BASELINE: AtomicU8 = AtomicU8::new(1);
+static SR_BASELINE_CAPTURED: AtomicBool = AtomicBool::new(false);
+static SR_FORCING_Q3_UPSCALE_OFF: AtomicBool = AtomicBool::new(false);
+static SR_FORCING_RAW_REFL_SUPPRESS: AtomicBool = AtomicBool::new(false);
+
+/// Computes desired `(sr_upscale, sr_temporal_enable, sr_frame_stats)` byte flag values
+/// from retail baselines, Q3 GI Ultra state, and active Raw Reflections state.
+#[inline]
+fn compute_sr_flag_state(
+    gi_q3_active: bool,
+    raw_refl_active: bool,
+    base_upscale: u8,
+    base_temporal: u8,
+    base_frame_stats: u8,
+) -> (u8, u8, u8) {
+    let upscale = if gi_q3_active { 0 } else { base_upscale };
+    let temporal = if raw_refl_active { 0 } else { base_temporal };
+    let frame_stats = if raw_refl_active { 0 } else { base_frame_stats };
+    (upscale, temporal, frame_stats)
+}
+
+/// Synchronizes retail `.data` `SR_UPSCALE` (`0x146B4DF58`), `SR_TEMPORAL_ENABLE`
+/// (`0x146B4DF28`), and `SR_FRAME_STATS_ENABLE` (`0x146B4DF5A`) safely without
+/// touching title memory on pure Xbox Series X defaults (neither Q3 nor Raw Reflections active).
+fn sync_sr_control_flags() {
+    let Some(layout) = GI_SR_LAYOUT.get() else {
+        return;
+    };
+    let q3_on = GI_Q3_ACTIVE.load(Ordering::Acquire);
+    let raw_refl_on = pegasus_gpu::rr::raw_reflections_active();
+    let need_q3_restore = !q3_on && SR_FORCING_Q3_UPSCALE_OFF.load(Ordering::Acquire);
+    let need_raw_refl_restore =
+        !raw_refl_on && SR_FORCING_RAW_REFL_SUPPRESS.load(Ordering::Acquire);
+
+    if !q3_on && !raw_refl_on && !need_q3_restore && !need_raw_refl_restore {
+        return;
+    }
+
+    // SAFETY: Verified `.data` byte flags mapped in retail `game_scarlett_master.exe`.
+    unsafe {
+        if !SR_BASELINE_CAPTURED.swap(true, Ordering::AcqRel) {
+            SR_UPSCALE_BASELINE.store(
+                TitleImage::read_volatile::<u8>(layout.sr_upscale_addr),
+                Ordering::Release,
+            );
+            SR_TEMPORAL_BASELINE.store(
+                TitleImage::read_volatile::<u8>(layout.sr_temporal_enable_addr),
+                Ordering::Release,
+            );
+            SR_FRAME_STATS_BASELINE.store(
+                TitleImage::read_volatile::<u8>(layout.sr_frame_stats_addr),
+                Ordering::Release,
+            );
+        }
+        let (want_up, want_temp, want_stats) = compute_sr_flag_state(
+            q3_on,
+            raw_refl_on,
+            SR_UPSCALE_BASELINE.load(Ordering::Acquire),
+            SR_TEMPORAL_BASELINE.load(Ordering::Acquire),
+            SR_FRAME_STATS_BASELINE.load(Ordering::Acquire),
+        );
+        if q3_on || need_q3_restore {
+            (layout.sr_upscale_addr as *mut u8).write_volatile(want_up);
+            SR_FORCING_Q3_UPSCALE_OFF.store(q3_on, Ordering::Release);
+        }
+        if raw_refl_on || need_raw_refl_restore {
+            (layout.sr_temporal_enable_addr as *mut u8).write_volatile(want_temp);
+            (layout.sr_frame_stats_addr as *mut u8).write_volatile(want_stats);
+            SR_FORCING_RAW_REFL_SUPPRESS.store(raw_refl_on, Ordering::Release);
+        }
+    }
+}
+
+/// Deduplicates aliased non-zero pointers across a collection of global pointer slices,
+/// zeroing out every second or later appearance while preserving the first occurrence so
+/// each live object is freed exactly once (zero double-frees, zero leaks).
+fn deduplicate_sr_pointer_slots(slot_slices: &mut [&mut [usize]]) -> usize {
+    let mut seen: Vec<usize> = Vec::with_capacity(128);
+    let mut cleared = 0usize;
+    for slice in slot_slices.iter_mut() {
+        for slot in slice.iter_mut() {
+            let ptr = *slot;
+            if ptr == 0 {
+                continue;
+            }
+            if seen.contains(&ptr) {
+                *slot = 0;
+                cleared += 1;
+            } else {
+                seen.push(ptr);
+            }
+        }
+    }
+    cleared
+}
+
+extern "system" fn hook_sr_create(ctx: usize) -> u64 {
+    if ctx >= 0x10000 {
+        // SAFETY: Retail `SR_CREATE` reads `*(u32*)(rcx + 0x58)` as `global_illumination_quality`.
+        let gi_tier = unsafe { TitleImage::read::<u32>(ctx + 0x58) };
+        let q3 = gi_tier >= 3;
+        let prev = GI_Q3_ACTIVE.swap(q3, Ordering::AcqRel);
+        if q3 != prev {
+            tracing::info!(
+                gi_tier,
+                q3_active = q3,
+                "title_hooks: GI Ultra Q3 SR_CREATE state updated"
+            );
+        }
+    }
+    // SAFETY: Matches verified 1-arg `SR_CREATE(ctx)` (`0x141EEA9E0`).
+    let orig: extern "system" fn(usize) -> u64 = unsafe { SR_CREATE_ORIG.load_fn() };
+    let ret = orig(ctx);
+    sync_sr_control_flags();
+    ret
+}
+
+extern "system" fn hook_sr_upscale_update(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: Matches verified `SR_UPSCALE_UPDATE` (`0x1415EB440`).
+    let orig: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { SR_UPSCALE_UPDATE_ORIG.load_fn() };
+    let ret = orig(a, b, c, d);
+    sync_sr_control_flags();
+    ret
+}
+
+extern "system" fn hook_sr_destroy() {
+    if let Some(layout) = GI_SR_LAYOUT.get() {
+        // SAFETY: All `(addr, count)` spans are verified `.bss` global pointer arrays
+        // freed sequentially by `SR_DESTROY` (`0x14358D170`) under exclusive teardown.
+        let cleared = unsafe {
+            let mut slices: Vec<&mut [usize]> = layout
+                .destroy_slot_arrays
+                .iter()
+                .map(|&(addr, len)| std::slice::from_raw_parts_mut(addr as *mut usize, len))
+                .collect();
+            deduplicate_sr_pointer_slots(&mut slices)
+        };
+        if cleared > 0 {
+            tracing::info!(
+                cleared_aliases = cleared,
+                "title_hooks: SR_DESTROY deduplicated aliased Q3 resource/view pointers"
+            );
+        }
+    }
+    // SAFETY: Matches verified 0-arg `SR_DESTROY` (`0x14358D170`).
+    let orig: extern "system" fn() = unsafe { SR_DESTROY_ORIG.load_fn() };
+    orig();
+}
+
+/// Installs the byte-verified 4-part clean-room `GI Ultra` (`global_illumination_quality = 3`)
+/// runtime fixes (Q3 `.data` NaN/tile patch, `SR_UPSCALE` full-res bypass, `SR_DESTROY`
+/// alias-safe pointer dedup) and Raw Reflections denoiser flag cooperation.
+pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
+    let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.gi_ultra_fix) else {
+        tracing::warn!("title_hooks: no gi_ultra_fix entry for this build");
+        return;
+    };
+
+    // Verify all code & .data anchors before patching a single byte.
+    // SAFETY: Mapped retail title PE image before title threads start.
+    let (anchors_ok, q2_clean_vec, q3_orig_vec) = unsafe {
+        let up_ok = img.code_slice(
+            cfg.sr_upscale_get_verify_rva,
+            cfg.sr_upscale_get_verify_bytes.len(),
+        ) == cfg.sr_upscale_get_verify_bytes;
+        let alias_ok = img.code_slice(
+            cfg.sr_alias_copy_verify_rva,
+            cfg.sr_alias_copy_verify_bytes.len(),
+        ) == cfg.sr_alias_copy_verify_bytes;
+        let flags_ok = img.code_slice(
+            cfg.sr_create_flags_verify_rva,
+            cfg.sr_create_flags_verify_bytes.len(),
+        ) == cfg.sr_create_flags_verify_bytes;
+
+        let q3_vec = img.code_slice(
+            cfg.q3_config_rva + GI_Q3_DEGENERATE_BLOCK_OFF,
+            GI_Q3_DEGENERATE_BLOCK_LEN,
+        );
+        let q2_vec = img.code_slice(
+            cfg.q2_config_rva + GI_Q3_DEGENERATE_BLOCK_OFF,
+            GI_Q3_DEGENERATE_BLOCK_LEN,
+        );
+        let q3_all_ones = q3_vec
+            .chunks_exact(4)
+            .all(|c| c == 1.0_f32.to_le_bytes().as_slice());
+        let q3_tile_32 = img.code_slice(cfg.q3_config_rva + GI_Q3_TILE_SIZE_OFF, 4)
+            == 32_u32.to_le_bytes().as_slice();
+        let q2_tile_16 = img.code_slice(cfg.q2_config_rva + GI_Q3_TILE_SIZE_OFF, 4)
+            == 16_u32.to_le_bytes().as_slice();
+
+        let mut q2_copy = [0u8; GI_Q3_DEGENERATE_BLOCK_LEN];
+        q2_copy.copy_from_slice(q2_vec);
+        let mut q3_copy = [0u8; GI_Q3_DEGENERATE_BLOCK_LEN];
+        q3_copy.copy_from_slice(q3_vec);
+        (
+            up_ok && alias_ok && flags_ok && q3_all_ones && q3_tile_32 && q2_tile_16,
+            q2_copy,
+            q3_copy,
+        )
+    };
+    if !anchors_ok {
+        tracing::warn!("title_hooks: gi_ultra_fix anchor/data verification failed; skipping");
+        return;
+    }
+
+    // Part 1: Patch retail Q3 `.data` config block (`+0x60..+0xAF` NaN blowout vectors & `+0xF0` 32 -> 16).
+    // SAFETY: Verified exact Q3 `.data` offsets and expected original bytes before title start.
+    if let Err(err) = unsafe {
+        img.install_patch(
+            cfg.q3_config_rva + GI_Q3_DEGENERATE_BLOCK_OFF,
+            &q3_orig_vec,
+            &q2_clean_vec,
+        )
+    } {
+        tracing::warn!("title_hooks: GI Ultra Q3 +0x60..+0xAF patch failed: {err}");
+        return;
+    }
+    // SAFETY: Verified exact Q3 `.data` `+0xF0` = `32u32` -> `16u32`.
+    if let Err(err) = unsafe {
+        img.install_patch(
+            cfg.q3_config_rva + GI_Q3_TILE_SIZE_OFF,
+            &32_u32.to_le_bytes(),
+            &16_u32.to_le_bytes(),
+        )
+    } {
+        tracing::warn!("title_hooks: GI Ultra Q3 +0xF0 tile patch failed: {err}");
+        return;
+    }
+
+    let destroy_slot_arrays: Vec<(usize, usize)> = cfg
+        .sr_destroy_slot_arrays
+        .iter()
+        .map(|&(rva, count)| (img.rva(rva), count))
+        .collect();
+    let _ = GI_SR_LAYOUT.set(GiSrControlLayout {
+        sr_upscale_addr: img.rva(cfg.sr_upscale_rva),
+        sr_frame_stats_addr: img.rva(cfg.sr_upscale_rva + 2),
+        sr_temporal_enable_addr: img.rva(cfg.sr_temporal_enable_rva),
+        destroy_slot_arrays,
+    });
+
+    // Parts 2 & 3: Install `SR_CREATE`, `SR_UPSCALE_UPDATE`, and `SR_DESTROY` detours.
+    // SAFETY: Verified exact build hash and non-RIP prologues prior to title threads start.
+    for (label, target, hook_fn, slot) in [
+        (
+            "SR_CREATE",
+            &cfg.sr_create,
+            hook_sr_create as *const () as usize,
+            &SR_CREATE_ORIG,
+        ),
+        (
+            "SR_UPSCALE_UPDATE",
+            &cfg.sr_upscale_update,
+            hook_sr_upscale_update as *const () as usize,
+            &SR_UPSCALE_UPDATE_ORIG,
+        ),
+        (
+            "SR_DESTROY",
+            &cfg.sr_destroy,
+            hook_sr_destroy as *const () as usize,
+            &SR_DESTROY_ORIG,
+        ),
+    ] {
+        if let Err(err) = unsafe { img.install_detour(target, hook_fn, slot) } {
+            tracing::warn!(
+                "title_hooks: gi_ultra_fix {label} detour failed at title+{:#x}: {err}",
+                target.rva
+            );
+            return;
+        }
+    }
+
+    tracing::info!(
+        q3_cfg = format_args!("{:#x}", cfg.q3_config_rva),
+        sr_create = format_args!("{:#x}", cfg.sr_create.rva),
+        sr_destroy = format_args!("{:#x}", cfg.sr_destroy.rva),
+        sr_upscale_update = format_args!("{:#x}", cfg.sr_upscale_update.rva),
+        "title_hooks: installed 4-part clean-room GI Ultra fix & Raw Reflections SR control"
+    );
+}
+
+#[cfg(test)]
+mod csm_and_gi_ultra_tests {
+    use super::{
+        compute_pssm_split_c0, compute_sr_flag_state, deduplicate_sr_pointer_slots,
+        resolve_csm_dimensions,
+    };
+
+    #[test]
+    fn csm_dimensions_and_pssm_lambda_match_verified_math() {
+        // Stock (0) and invalid sizes return None (exact passthrough).
+        assert_eq!(resolve_csm_dimensions(0), None);
+        assert_eq!(resolve_csm_dimensions(1024), None);
+        assert_eq!(resolve_csm_dimensions(2048), Some([2048, 8192]));
+        assert_eq!(resolve_csm_dimensions(3072), Some([3072, 12288]));
+        assert_eq!(resolve_csm_dimensions(4096), Some([4096, 16384]));
+
+        // Retail near=0.5, far=176.55 -> lambda 0.78 yields ~11.48m C0, 0.85 yields ~8.52m C0.
+        let c0_78 = compute_pssm_split_c0(0.5, 176.55, 0.78);
+        assert!((c0_78 - 11.48).abs() < 0.15, "c0_78={c0_78}");
+        let c0_85 = compute_pssm_split_c0(0.5, 176.55, 0.85);
+        assert!((c0_85 - 8.52).abs() < 0.15, "c0_85={c0_85}");
+        assert!(c0_85 < c0_78);
+    }
+
+    #[test]
+    fn sr_destroy_dedup_eliminates_q3_aliased_double_frees_without_leaking() {
+        let mut full_bufs = [0x1000usize, 0x2000, 0x3000, 0];
+        let mut trace_bufs = [0x1000usize, 0x2000, 0x3000, 0]; // aliased copy from SR_CREATE Q3!
+        let mut full_views = [0xA000usize, 0xB000, 0xC000, 0];
+        let mut trace_views = [0xA000usize, 0xB000, 0xD000, 0]; // 2 aliased, 1 distinct!
+
+        let cleared = deduplicate_sr_pointer_slots(&mut [
+            &mut full_bufs,
+            &mut trace_bufs,
+            &mut full_views,
+            &mut trace_views,
+        ]);
+        assert_eq!(cleared, 5);
+        assert_eq!(full_bufs, [0x1000, 0x2000, 0x3000, 0]);
+        assert_eq!(trace_bufs, [0, 0, 0, 0]);
+        assert_eq!(full_views, [0xA000, 0xB000, 0xC000, 0]);
+        assert_eq!(trace_views, [0, 0, 0xD000, 0]);
+
+        // Second pass on already deduplicated slots clears 0.
+        assert_eq!(
+            deduplicate_sr_pointer_slots(&mut [
+                &mut full_bufs,
+                &mut trace_bufs,
+                &mut full_views,
+                &mut trace_views,
+            ]),
+            0
+        );
+    }
+
+    #[test]
+    fn sr_control_flags_cooperate_cleanly_between_q3_and_raw_refl() {
+        // Pure Series X stock (neither Q3 nor Raw Reflections): exact retail baselines preserved.
+        assert_eq!(compute_sr_flag_state(false, false, 1, 1, 1), (1, 1, 1));
+        // Q3 GI Ultra alone: clears SR_UPSCALE (0), keeps retail temporal/frame-stats (1, 1).
+        assert_eq!(compute_sr_flag_state(true, false, 1, 1, 1), (0, 1, 1));
+        // Raw Reflections alone (on High GI): keeps SR_UPSCALE (1), suppresses console temporal & stats (0, 0).
+        assert_eq!(compute_sr_flag_state(false, true, 1, 1, 1), (1, 0, 0));
+        // Both Q3 GI Ultra + Raw Reflections active simultaneously: (0, 0, 0).
+        assert_eq!(compute_sr_flag_state(true, true, 1, 1, 1), (0, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod tree_lod_clamp_tests {
+    use super::{clamp_tree_lod_distance, clamp_tree_lod_multiplier};
+
+    #[test]
+    fn tree_lod_distance_passthrough_at_series_x_default_and_clamps_high_ultra() {
+        // 1.0x (Xbox Series X / Low / Med): exact pass-through even if far_limit < scaled.
+        assert_eq!(clamp_tree_lod_distance(120.0, 120.0, 90.0, 1.0), 120.0);
+        assert_eq!(clamp_tree_lod_distance(80.0, 80.0, 200.0, 0.75), 80.0);
+
+        // 1.5x (High): within far_limit passes through; exceeding far_limit clamps to far_limit.
+        assert_eq!(clamp_tree_lod_distance(120.0, 80.0, 200.0, 1.5), 120.0);
+        assert_eq!(clamp_tree_lod_distance(150.0, 100.0, 130.0, 1.5), 130.0);
+
+        // 2.0x (Ultra): exceeding far_limit clamps cleanly without shrinking below base_switch.
+        assert_eq!(clamp_tree_lod_distance(200.0, 100.0, 160.0, 2.0), 160.0);
+        assert_eq!(clamp_tree_lod_distance(200.0, 100.0, 90.0, 2.0), 100.0);
+
+        // NaN / zero / negative guards never produce NaN or corrupt distances.
+        assert!(clamp_tree_lod_distance(f32::NAN, 80.0, 160.0, 2.0).is_nan());
+        assert_eq!(clamp_tree_lod_distance(0.0, 80.0, 160.0, 2.0), 0.0);
+        assert_eq!(clamp_tree_lod_distance(-1.0, 80.0, 160.0, 2.0), -1.0);
+        assert_eq!(clamp_tree_lod_distance(160.0, 80.0, 0.0, 2.0), 160.0);
+        assert_eq!(clamp_tree_lod_distance(160.0, 80.0, f32::NAN, 2.0), 160.0);
+        assert_eq!(clamp_tree_lod_distance(160.0, 80.0, 120.0, f32::NAN), 160.0);
+    }
+
+    #[test]
+    fn tree_lod_multiplier_locks_imposter_cull_range_and_ignores_invalid_entries() {
+        let near = [80.0, 100.0, 0.0, 50.0, f32::NAN];
+        let far = [240.0, 160.0, 10.0, 40.0, 200.0]; // valid ratios: 3.0 and 1.6 (dummy <= near ignored)
+
+        // 1.0x pass-through.
+        assert_eq!(clamp_tree_lod_multiplier(1.1, 1.0, &near, &far), 1.1);
+        // 1.5x (High): 1.5 <= min_ratio (1.6) -> untouched.
+        assert!((clamp_tree_lod_multiplier(1.5, 1.5, &near, &far) - 1.5).abs() < 1e-6);
+        // 2.0x (Ultra): clamped to base_mult * 1.6 = 1.0 * 1.6 = 1.6.
+        assert!((clamp_tree_lod_multiplier(2.0, 2.0, &near, &far) - 1.6).abs() < 1e-6);
+        // Scaled with camera factor base_mult = 1.25: 1.25 * 2.0 = 2.5 -> 1.25 * 1.6 = 2.0.
+        assert!((clamp_tree_lod_multiplier(2.5, 2.0, &near, &far) - 2.0).abs() < 1e-6);
+        // Empty / invalid SoA or NaN mult passes through cleanly.
+        assert_eq!(clamp_tree_lod_multiplier(2.0, 2.0, &[], &[]), 2.0);
+        assert!(clamp_tree_lod_multiplier(f32::NAN, 2.0, &near, &far).is_nan());
     }
 }

@@ -159,6 +159,7 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     // or upscaler crashes are captured before title execution begins.
     if opts.execute {
         pegasus_loader::log_crashes_to(resolve_runtime_crash_log(&config.data_dir));
+        pegasus_loader::register_blackbox_hook(pegasus_gpu::sentinel::flush_crash_blackbox);
         pegasus_loader::report_crashes();
     }
     let _cache_access = crate::prepare::run_access(&config)?;
@@ -227,12 +228,8 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     };
     let settings_path = title_meta.settings_file();
     let console = select_console_profile(opts.console, &settings_path);
-    // Apply the title's saved local-exposure preference before scanning the shader
-    // override catalog and any pipeline warmup.
-    pegasus_hle::modules::d3d12x::shader_replace::load_title_overrides(
-        pegasus_hle::settings::local_exposure_disabled(&settings_path),
-    )
-    .map_err(anyhow::Error::msg)?;
+    pegasus_hle::settings::apply_boot_ray_tracing(&settings_path);
+    pegasus_hle::modules::d3d12x::shader_replace::load_overrides().map_err(anyhow::Error::msg)?;
     pegasus_hle::runtime::set_title(title_meta);
     pegasus_hle::console::set(console);
     println!("console        {}", pegasus_hle::console::current().name());
@@ -362,6 +359,10 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     title_hooks::view_pool_free(&build_hash, title_img);
     title_hooks::stream_band_choice(&build_hash, title_img);
     title_hooks::settings(&build_hash, title_img)?;
+    title_hooks::hair_tile_shadows(&build_hash, title_img, console);
+    title_hooks::tree_lod_clamp(&build_hash, title_img);
+    title_hooks::csm_quality(&build_hash, title_img);
+    title_hooks::gi_ultra_and_sr_control(&build_hash, title_img);
     title_hooks::timecycle(&build_hash, title_img);
     pegasus_hle::settings::refresh_menu();
     title_hooks::rain_height_range(&build_hash, title_img);

@@ -56,6 +56,7 @@ pub(crate) fn drops_so_far() -> u64 {
 /// A command could not run on the host.
 pub(super) fn not_run() {
     TOTALS.not_run.fetch_add(1, Relaxed);
+    crate::sentinel::note_draw_dropped();
 }
 
 /// One list's counts not yet added to the totals.

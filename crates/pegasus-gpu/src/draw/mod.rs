@@ -183,7 +183,7 @@ pub(crate) struct State {
     /// avoiding repeated `list.pipelines` and `list.deferred` mutex locks on
     /// repeat pipeline binds within the same command list.
     kept_list_id: u64,
-    kept_pso_recent: [usize; 4],
+    kept_pso_recent: [usize; 8],
     kept_pso_cursor: u8,
     kept_pipelines: FastSet<usize>,
     /// Distinct `Arc::as_ptr(&pipeline.name)` already recorded via `list.used_pipeline_arc`
@@ -214,6 +214,11 @@ pub(crate) struct State {
     /// `(title_addr, size, min_bytes, is_raw_srv)` -> `(gpu_va, size_bytes)` (backing
     /// resources held once in `self.alive`), invalidated whenever `promoted_cbv_epoch` changes.
     promoted_cbvs: FastMap<(u64, u32, u32, bool), (u64, u32)>,
+    /// 4-slot inline zero-hash MRU cache checked strictly before `promoted_cbvs` (same exact
+    /// key & `promoted_cbv_epoch` invalidation; catches hot per-frame view/camera CBVs in ~3 ns).
+    promoted_cbv_fast: [((u64, u32, u32, bool), (u64, u32)); 4],
+    promoted_cbv_fast_len: u8,
+    promoted_cbv_fast_cursor: u8,
     /// `(list_id, refresh_epoch_0, refresh_epoch_1, cuts)` governing `promoted_cbvs`.
     promoted_cbv_epoch: (u64, u64, u64, u64),
     /// Cumulative dynamic descriptor slots allocated for promoted compact tables in this list.
@@ -387,6 +392,9 @@ impl State {
             root_uav_slots: root_uavs,
             promoted_tables,
             promoted_cbvs,
+            promoted_cbv_fast,
+            promoted_cbv_fast_len,
+            promoted_cbv_fast_cursor,
             promoted_cbv_epoch,
             promoted_slots_used,
             tables,
@@ -414,7 +422,7 @@ impl State {
             mega_collector,
         } = self;
         *kept_list_id = 0;
-        *kept_pso_recent = [0; 4];
+        *kept_pso_recent = [0; 8];
         *kept_pso_cursor = 0;
         kept_pipelines.clear();
         kept_pipeline_names.clear();
@@ -448,6 +456,9 @@ impl State {
         root_uavs.clear_keeping_room();
         promoted_tables.clear_keeping_room();
         promoted_cbvs.clear_keeping_room();
+        *promoted_cbv_fast = Default::default();
+        *promoted_cbv_fast_len = 0;
+        *promoted_cbv_fast_cursor = 0;
         *promoted_cbv_epoch = (0, 0, 0, 0);
         *promoted_slots_used = 0;
         // (Lists keep bounded room: a reset forgets what they hold.)

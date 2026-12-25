@@ -245,6 +245,11 @@ impl State {
                 .is_some()
             {
                 self.counts.draws += 1;
+                if crate::sentinel::is_enabled() {
+                    crate::sentinel::note_graphics_draw(
+                        host.stages.last().map(|s| s.shader.hash.as_str()),
+                    );
+                }
                 self.tally(list, true);
                 return;
             }
@@ -288,6 +293,10 @@ impl State {
                     }
                 },
             );
+        }
+        if ran && crate::sentinel::is_enabled() {
+            let hash = host_opt.and_then(|h| h.stages.last().map(|s| s.shader.hash.as_str()));
+            crate::sentinel::note_graphics_draw(hash);
         }
         self.tally(list, ran);
     }
@@ -337,6 +346,11 @@ impl State {
                 .is_some()
             {
                 self.counts.draws += 1;
+                if crate::sentinel::is_enabled() {
+                    crate::sentinel::note_graphics_draw(
+                        host.stages.last().map(|s| s.shader.hash.as_str()),
+                    );
+                }
                 self.tally(list, true);
                 return;
             }
@@ -380,6 +394,10 @@ impl State {
                     }
                 },
             );
+        }
+        if ran && crate::sentinel::is_enabled() {
+            let hash = host_opt.and_then(|h| h.stages.last().map(|s| s.shader.hash.as_str()));
+            crate::sentinel::note_graphics_draw(hash);
         }
         self.tally(list, ran);
     }
@@ -425,6 +443,11 @@ impl State {
                 .is_some()
             {
                 self.counts.draws += 1;
+                if crate::sentinel::is_enabled() {
+                    crate::sentinel::note_graphics_draw(
+                        host.stages.last().map(|s| s.shader.hash.as_str()),
+                    );
+                }
                 self.tally(list, true);
                 return;
             }
@@ -456,6 +479,10 @@ impl State {
                     }
                 },
             );
+        }
+        if ran && crate::sentinel::is_enabled() {
+            let hash = host_opt.and_then(|h| h.stages.last().map(|s| s.shader.hash.as_str()));
+            crate::sentinel::note_graphics_draw(hash);
         }
         self.tally(list, ran);
     }
@@ -759,6 +786,9 @@ impl State {
             crate::rr::after_compute(list, self, hash);
         }
         self.counts.dispatches += 1;
+        if let Some(hash) = program {
+            crate::sentinel::note_compute_shader(hash);
+        }
         if crate::diag_snapshot::is_recording() {
             crate::cardzones::set_current_forensic_meta(list, |m| {
                 m.kind = crate::diag_snapshot::passes::PassKind::Dispatch;

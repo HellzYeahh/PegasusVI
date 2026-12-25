@@ -87,17 +87,17 @@ pub(super) struct LastIndirectMeta {
     dispatch: bool,
 }
 
-/// Inline 4-slot device-lifetime command signature cache stored directly on [`State`],
+/// Inline 8-slot device-lifetime command signature cache stored directly on [`State`],
 /// avoiding per-call TLS `RefCell` borrows, linear scans, and COM `AddRef`/`Release` pairs.
 pub(super) struct CmdSigCache<T = ID3D12CommandSignature> {
-    slots: [Option<(u32, u32, T)>; 4],
+    slots: [Option<(u32, u32, T)>; 8],
     next_evict: u8,
 }
 
 impl<T> Default for CmdSigCache<T> {
     fn default() -> Self {
         Self {
-            slots: [None, None, None, None],
+            slots: std::array::from_fn(|_| None),
             next_evict: 0,
         }
     }
@@ -670,6 +670,19 @@ impl State {
         if !dispatch && (self.quad_masked_out() || self.csm_cascade_skipped(list)) {
             return true;
         }
+        if crate::sentinel::is_enabled() {
+            crate::sentinel::note_indirect_exec();
+            if let Some(h) = crate::pipeline::host_pipeline(pipeline) {
+                let hash = h.stages.last().map(|s| s.shader.hash.as_str());
+                if dispatch {
+                    if let Some(ch) = hash {
+                        crate::sentinel::note_compute_shader(ch);
+                    }
+                } else {
+                    crate::sentinel::note_graphics_draw(hash);
+                }
+            }
+        }
 
         // Phase 4 PegasusVI Frame Graph: capture single-record graphics/mesh
         // `ExecuteIndirect(1)` draws (even when `b0` constants or Root CBV/SRVs
@@ -753,12 +766,13 @@ impl State {
             && self.pending_indirect.is_none()
             && self.mega_collector.is_empty()
             && let Some(prev) = self.last_fast_indirect
+            && prev.list_id == list.id()
             && prev.state_epoch == self.state_epoch
             && prev.pipeline == self.pipeline
             && prev.dispatch == dispatch
             && prev.feed_kind == feed_kind
             && prev.cuts == self.cuts
-            && !list.plane_pass_state_left()
+            && !list.has_plane_pass_state_left()
             && !crate::diag_snapshot::is_recording()
             && prev
                 == FastIndirectBindStamp::capture(self, list, self.pipeline, dispatch, feed_kind)
@@ -834,7 +848,7 @@ impl State {
                     && p.kind == kind
                     && p.stride == stride
                     && p.total_count() < MAX_COALESCED_RUN
-                    && !list.plane_pass_state_left()
+                    && !list.has_plane_pass_state_left()
             }) {
                 let span = u64::from(stride);
                 let Some(records) = self.finds.find(first_record, span, Seeker::Indirect) else {
@@ -873,7 +887,7 @@ impl State {
                 && prev.stride == stride
                 && prev.dispatch == dispatch
                 && prev.fence_epoch == list.indirect_fence_epoch()
-                && !list.plane_pass_state_left()
+                && !list.has_plane_pass_state_left()
             {
                 let span = u64::from(stride);
                 let Some(records) = self.finds.find(first_record, span, Seeker::Indirect) else {
@@ -1667,12 +1681,16 @@ mod tests {
                 .unwrap()
         };
 
-        // Fill all 4 slots.
+        // Fill all 8 slots.
         assert_eq!(fetch(&mut cache, 0, 16), 16);
         assert_eq!(fetch(&mut cache, 1, 20), (1 << 32) | 20);
         assert_eq!(fetch(&mut cache, 2, 12), (2 << 32) | 12);
         assert_eq!(fetch(&mut cache, 10, 12), (10 << 32) | 12);
-        assert_eq!(builds.get(), 4);
+        assert_eq!(fetch(&mut cache, 0, 24), 24);
+        assert_eq!(fetch(&mut cache, 1, 28), (1 << 32) | 28);
+        assert_eq!(fetch(&mut cache, 2, 16), (2 << 32) | 16);
+        assert_eq!(fetch(&mut cache, 10, 24), (10 << 32) | 24);
+        assert_eq!(builds.get(), 8);
 
         // Repeat hits never invoke builder.
         for _ in 0..16 {
@@ -1680,11 +1698,11 @@ mod tests {
             assert_eq!(fetch(&mut cache, 2, 12), (2 << 32) | 12);
             assert_eq!(cache.get(0, 16), Some(&16));
         }
-        assert_eq!(builds.get(), 4);
+        assert_eq!(builds.get(), 8);
 
-        // 5th distinct signature evicts slot 0 and caches cleanly.
+        // 9th distinct signature evicts slot 0 and caches cleanly.
         assert_eq!(fetch(&mut cache, 1, 32), (1 << 32) | 32);
-        assert_eq!(builds.get(), 5);
+        assert_eq!(builds.get(), 9);
         assert!(cache.get(0, 16).is_none());
         assert_eq!(cache.get(1, 32), Some(&((1 << 32) | 32)));
         assert_eq!(cache.get(1, 20), Some(&((1 << 32) | 20)));

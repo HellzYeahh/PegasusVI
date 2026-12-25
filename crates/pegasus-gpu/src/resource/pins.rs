@@ -909,3 +909,38 @@ fn pin_describe_at() {
         Some("no texture object lies there")
     );
 }
+
+#[test]
+fn twin_plane_uav_used_tracks_stencil_only_vs_depth_plane_requests() {
+    use std::sync::atomic::Ordering::Acquire;
+    // Depth+stencil texture with ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS (flags = 6).
+    // Format 45 = D24_UNORM_S8_UINT -> creates both colour (stencil) and plane (depth) twins.
+    let stencil = committed_of(words(3, 64, 32, 1, 1, 45, 1, 0, 6));
+    assert!(uses_depth_twin(stencil));
+    let Some((_, Some(twin))) = host_side(stencil) else {
+        // Test machine without a D3D12 device available: nothing to assert.
+        assert_eq!(resource_release(stencil), 0);
+        return;
+    };
+    assert!(twin.plane.is_some());
+    assert!(
+        !twin.plane_uav_used.load(Acquire),
+        "fresh Twin must start with plane_uav_used == false"
+    );
+
+    // Binding only stencil (`TwinPart::Colour`) must leave `plane_uav_used == false`.
+    assert!(twin_resource(stencil).is_some());
+    assert!(
+        !twin.plane_uav_used.load(Acquire),
+        "stencil-only TwinPart::Colour request must NOT set plane_uav_used"
+    );
+
+    // Binding depth plane (`TwinPart::DepthPlane`) must set `plane_uav_used == true`.
+    assert!(twin_plane_resource(stencil).is_some());
+    assert!(
+        twin.plane_uav_used.load(Acquire),
+        "TwinPart::DepthPlane request MUST set plane_uav_used"
+    );
+
+    assert_eq!(resource_release(stencil), 0);
+}

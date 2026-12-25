@@ -288,6 +288,48 @@ thread_local! {
     static LOOP_LIMIT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
     static MS_DYNAMIC_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static P24_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    static C4_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Compiler 4.0 optimization bitmask (`PEGASUS_C4_OPT`, default [`C4_ALL`]):
+/// - [`C4_GVN_LICM`] (`0x01`): Pass C4-1 — dominator GVN, cross-type CBV/raw load unification,
+///   sibling/loop redundant CBV & read-only resource load elimination & loop-invariant hoisting.
+/// - [`C4_LIVE_COMPRESS`] (`0x02`): Pass C4-2 — long-latency barrier live-range compression,
+///   multi-lane aggregate sinking & cheap-op rematerialization, bitcast/mask/select/phi cleanup.
+/// - [`C4_CFG_ICACHE`] (`0x04`): Pass C4-3 — CFG simplification (same-target CondBr, trampoline
+///   bypass, single-predecessor block merging), algebraic/FMad/boolean I-cache compression.
+/// - [`C4_F16_WAVE_ATOMIC`] (`0x08`): Pass C4-4 — native SM 6.2 `half` (`f16`) chain narrowing
+///   and wave-size-agnostic uniform atomic reduction (`WaveActiveCountBits`/`WaveActiveSum`).
+pub const C4_GVN_LICM: u32 = 1 << 0;
+pub const C4_LIVE_COMPRESS: u32 = 1 << 1;
+pub const C4_CFG_ICACHE: u32 = 1 << 2;
+pub const C4_F16_WAVE_ATOMIC: u32 = 1 << 3;
+pub const C4_ALL: u32 = C4_GVN_LICM | C4_LIVE_COMPRESS | C4_CFG_ICACHE | C4_F16_WAVE_ATOMIC;
+
+/// Active Compiler 4.0 optimization bitmask from `PEGASUS_C4_OPT`
+/// (unset defaults to [`C4_ALL`]; `0` disables all Compiler 4.0 passes;
+/// decimal or `0x` hex selects individual passes). Included in `SWITCHES`.
+#[inline]
+pub fn c4_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = C4_OPT_OVERRIDE.with(Cell::get) {
+        return forced & C4_ALL;
+    }
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| parse_c4_opt(crate::env_var("PEGASUS_C4_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_c4_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            C4_OPT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = C4_OPT_OVERRIDE.with(|slot| slot.replace(Some(mask & C4_ALL)));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// Pass 24B Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`, default [`P24_ALL`]):
@@ -387,6 +429,24 @@ fn parse_shader_opt(raw: Option<&str>) -> u32 {
 
 fn parse_p24_opt(raw: Option<&str>) -> u32 {
     parse_u32_setting(raw).map_or(P24_ALL, |mask| mask & P24_ALL)
+}
+
+fn parse_c4_opt(raw: Option<&str>) -> u32 {
+    parse_u32_setting(raw).map_or(C4_ALL, |mask| mask & C4_ALL)
+}
+
+#[test]
+fn c4_opt_kill_switch_parses_defaults_hex_and_override() {
+    assert_eq!(parse_c4_opt(None), C4_ALL);
+    assert_eq!(parse_c4_opt(Some("bad")), C4_ALL);
+    assert_eq!(parse_c4_opt(Some("0")), 0);
+    assert_eq!(parse_c4_opt(Some("0x5")), C4_GVN_LICM | C4_CFG_ICACHE);
+    assert_eq!(parse_c4_opt(Some("0xFF")), C4_ALL);
+    assert_eq!(with_c4_opt(0, c4_opt), 0);
+    assert_eq!(
+        with_c4_opt(C4_LIVE_COMPRESS | C4_F16_WAVE_ATOMIC, c4_opt),
+        0x0A
+    );
 }
 
 #[test]

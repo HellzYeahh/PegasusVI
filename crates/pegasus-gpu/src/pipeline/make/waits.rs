@@ -98,11 +98,14 @@ pub(super) fn until_built_or(p: &Pending, limit: Duration) {
 /// (title threads once built the last ones of world entry and the batch
 /// was never reported).
 pub(super) fn build_here(p: &Pending) {
+    let kind_slot = usize::from(p.is_compute());
     TALLY.here_now.fetch_add(1, Ordering::Relaxed);
+    TALLY.making_by_kind[kind_slot].fetch_add(1, Ordering::Relaxed);
     p.build();
+    TALLY.making_by_kind[kind_slot].fetch_sub(1, Ordering::Relaxed);
     TALLY.here_now.fetch_sub(1, Ordering::Relaxed);
     TALLY.made_here.fetch_add(1, Ordering::Relaxed);
-    super::progress::one_done();
+    super::progress::one_done(p.is_compute());
 }
 
 /// The opt-in capped wait: a compile thread only, never built here.

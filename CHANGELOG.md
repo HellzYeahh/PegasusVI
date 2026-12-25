@@ -4,6 +4,31 @@ All notable changes to **PegasusVI** are documented in this file.
 
 ---
 
+## [v3.4.1] — 2026-12-25
+
+### Core Engine, Compiler 4.0 & Framegraph
+- **`Compiler 4.0` Native Shader Optimizer (`37,864 / 37,864` Dual-Mode Validated):** Added a 4-stage clean-room DXIL IR optimizer (dominator GVN/LICM, live-range compression with BURR DAG register-pressure scheduling, CFG/algebraic folding with `0`-ULP powers-of-two `FMad` fusion, and SM 6.2 FP16 + wave-agnostic atomic reductions) reducing CFG blocks by `34%` and peak VGPRs by `10%` across all `19,051` shaders in Wave32-1M and Wave64-2M modes, with automatic shader ABI digest bumping.
+- **`AegisDAG 2.0` & Engine Overdrive:** Added disjoint-UAV compute wave-packing and barrier dominance pruning, eliminated inter-ECL GPU bubbles with `ZeroWorkBarrierBatcher`, preserved cross-cache RAR and aliasing barrier ordering, and optimized hot Tier-S shaders (`b1eb5db3`, `c0782359`, `7c649c42`).
+- **`1,840x` Faster `TZCNT`/`BLSR` Descriptor Allocator & Inline SoA `HeldArgs`:** Replaced linear descriptor scanning with a 2-level hardware `TZCNT`/`BLSR` bitset ring across `1M` and `2M` heaps, paired with 64-dword inline SoA `HeldArgs` and MRU command-list caches.
+- **Multi-CCD AMD X3D / Intel Hybrid P+E Topology & Opt-In RAGE Worker Scaling:** Added OS CPU topology discovery and thread placement for title, render, audio, and background threads plus byte-verified opt-in RAGE `sysDependencyScheduler` Pool 0/1 worker scaling (`PEGASUS_RAGE_EXTRA_WORKERS`).
+- **Clean-Room Core Upgrades:** Replaced generated Mesa/Valve opcode tables with an original `29.7 KB` `O(1)` GFX10 ISA catalog, moved DXBC/DXIL parsing to zero-copy slices, and implemented a compact SIMD AVX2/BMI2 BCPack decoder (`-64.1%` archive size, `+9–36%` faster).
+
+### Visual Breakthroughs & Correctness Fixes
+- **4-Part Cured `GI Ultra` (`24` Native Shaders / `52` `.dxil` Variants):** Patched degenerate Q3 `.data` vectors & `32 -> 16` tile size, cleared redundant full-res `SR_UPSCALE`, deduplicated aliased `SR_DESTROY` pointers for safe live toggling, and added `3` new dual-heap (`1M` + `2M`) SM 6.6 temporal resolve replacement shaders (`4031c6c05fa7ec48`, `71883e40620a567a`, `81c535cf85fd9fd5`).
+- **High-Res Cascaded Shadow Maps (`2048` / `3072` / `4096`) & PSSM Lambda:** Added clean-room CSM resolution overrides (`Stock` / `2048` / `3072` / `4096`), PSSM cascade split lambda (`Stock` / `0.78` / `0.85`), and `OPTI_cascades_low_resolution` downgrade blocking.
+- **Clean-Room Raw Reflections for DLSS Ray Reconstruction:** Captures raw pre-denoiser RT specular radiance, linear hit distance, and packed ray direction straight into DLSS Ray Reconstruction (`1M`/`2M` SM 6.6 + `cs_5_1` fallback) while suppressing redundant console denoisers (strict no-op when Ray Reconstruction is off).
+- **Purified `PS5 Pro` Preset & Stability Fixes:** Purified `PS5 Pro` with decoupled hair shadows and 3-tier `water_lighting`, retired `disable_local_exposure`, and fixed `a7ea75e2` shadow atlas flicker, `022eb453` volumetric cloud overflow, Ultra tree LOD clamping, nighttime lamp flicker, `#1331` `local_shadow_mask` barrier crashes, and in-vehicle phone-draw blackouts.
+
+### Upscaling, `WarpForge v2`, Diagnostics & Launcher
+- **Upscaler Modernization & `WarpForge v2`:** Cut Frame-Generation barrier overhead by `54%`, added `Spaced` Multi-FG pacing, hardened live FG ON/OFF swap-chain recreation (`0x887A0001` eliminated), and added opt-in **`WarpForge v2`** clean-room HUD-less 3D spherical Frame Warp (`~0.45–1.95 ms` camera turn latency alongside `2x`–`6x` Multi-FG + HDR10 PQ).
+- **`Augur Sentinel`, Enhanced `F10` / `Shift+F10` & Extended `F2` HUD:** Added opt-in `Augur Sentinel` live visual anomaly & blackbox recorder (default OFF), enhanced `F10` snapshots (`3072`/`4096` CSM + Reinhard nighttime preview + `Shift+F10` anomaly mark), and Extended `F2` 6-stage pipeline latency bars + NVIDIA shader-heap telemetry.
+- **Launcher, CDN & Multi-Vendor Polish:** Allowlisted `lucia.st` CDN redirects with automatic GitHub Releases fallback, added AMD FSR4 ACO Crash Doctor diagnostics, added opt-in hardware `ray_tracing` toggle (`PEGASUS_RAY_TRACING=off`), overhauled Crash Doctor history management, and updated all `7` locales (`en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW`).
+
+### Credits
+- Special thanks to **`LongjumpingRelease32`**, **`Master-Variety3841`**, **`Marcoc2`**, **`@Art3mis-Ghub`**, and **`@sl4y3r3343`** for community testing, cross-hardware diagnostics, and feedback.
+
+---
+
 ## [v3.2.0] — 2026-12-23
 
 ### Performance & Architecture

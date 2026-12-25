@@ -339,10 +339,8 @@ fn configure(root: &Path, config: &Config, options: &Options) -> Result<()> {
     title.storage = config.data_dir.join(format!("{:08X}/storage", title.id));
     let settings = title.settings_file();
     let console = crate::run::select_console_profile(options.console, &settings);
-    pegasus_hle::modules::d3d12x::shader_replace::load_title_overrides(
-        pegasus_hle::settings::local_exposure_disabled(&settings),
-    )
-    .map_err(|_| End::Error("overrides_failed"))?;
+    pegasus_hle::modules::d3d12x::shader_replace::load_overrides()
+        .map_err(|_| End::Error("overrides_failed"))?;
     pegasus_hle::console::set(console);
 
     let cache = End::Error("cache_unavailable");

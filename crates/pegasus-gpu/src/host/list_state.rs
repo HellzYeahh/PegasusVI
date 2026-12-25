@@ -98,13 +98,15 @@ pub(crate) struct HostList {
     /// submission must not leave such a list out
     /// (`HostList::skippable_after_steps`).
     pub(super) has_barrier: AtomicBool,
-    /// Lock-free tracker of the most recent eligible native `GlobalBarrier` emitted directly
-    /// onto `list_v7` with ZERO intervening native commands (`PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`).
-    /// Immediately cleared by `d3d_list()`, `d3d_list_v7()`, `record_budget_zeroing()`,
-    /// `materialize_into()`, and `forget_recording()`.
-    pub(super) native_global_active: AtomicBool,
-    pub(super) native_global_syncs: AtomicU64,
-    pub(super) native_global_accesses: AtomicU64,
+    /// Fast lock-free indicator that `native_barrier_batcher` holds either pending deferred
+    /// zero-work barriers or active global subsumption state (`PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`).
+    /// Checked in 1 atomic load by `d3d_list()`, `d3d_list_v7()`, `record_budget_zeroing()`,
+    /// `materialize_into()`, `finish_close()`, and `forget_recording()`.
+    pub(super) native_barriers_active: AtomicBool,
+    /// Multi-group zero-work Enhanced Barrier batcher for natively recorded / materialized
+    /// command lists (collapses PostFX 6-9 consecutive zero-work texture/global `Barrier()`
+    /// calls into ONE parallel call while upholding `#1328`/`#1331`/`#1334`/aliasing legality).
+    pub(super) native_barrier_batcher: Mutex<crate::barriers::ZeroWorkBarrierBatcher>,
     /// The list belongs to a title command list (`crate::list`). The
     /// layer's own lists (`present`, `rt`, `capture`, `passrec`) record
     /// straight into the command list, with nothing deferred.
@@ -118,7 +120,7 @@ pub(crate) struct HostList {
     /// Set when the pass drawing a depth plane's twin into the plane was
     /// recorded, leaving its own heap, graphics root signature, pipeline,
     /// target, viewport, scissor and topology bound on the list, as
-    /// `HostList::plane_pass_state_left` reports.
+    /// `HostList::has_plane_pass_state_left` / `take_plane_pass_state_left` report.
     pub(super) plane_pass_left: AtomicBool,
     /// Counts for reports: how often the last use of a named texture
     /// changed (`HostList::texture_use_key`), and how often to a writing one

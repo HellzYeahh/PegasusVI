@@ -469,7 +469,9 @@ unsafe extern "C" fn on_look_exit(_rax: u64, ret_slot: *mut u64) {
     unsafe { ret_slot.write(saved_rip) };
 
     let stamp = elapsed_us();
-    if !DIRECT_MODE.load(Ordering::Relaxed) || !kbm::mouse_captured() {
+    if !DIRECT_MODE.load(Ordering::Relaxed)
+        || (!kbm::mouse_captured() && !crate::modules::gameinput::script::synth_mouse_active())
+    {
         MOTION_QUEUE.clear();
         MOTION_QUEUE.touch_pull(stamp);
         return;
@@ -479,6 +481,37 @@ unsafe extern "C" fn on_look_exit(_rax: u64, ret_slot: *mut u64) {
         return;
     }
     let (dx, dy) = MOTION_QUEUE.consume_for_block(block_addr as usize, stamp);
+    // Snapshot the exact simulation-tick mouse accumulator and live per-axis zoom scale
+    // for WarpForge Frame Warp even on zero-delta ticks so sim_qpc_ns stays lock-stepped.
+    if pegasus_gpu::latewarp::is_enabled() {
+        let sens = *RAD_PER_COUNT * kbm::camera_look_sensitivity();
+        let invert = kbm::look_invert_y();
+        // SAFETY: `block_addr` is the title's live `LookInputBlock` validated at entry.
+        let (zoom_x, zoom_y) = unsafe {
+            let block = block_addr as *const u8;
+            let zx = block
+                .add(abi::LOOK_OFF_ZOOM_X)
+                .cast::<f32>()
+                .read_unaligned();
+            let zy = block
+                .add(abi::LOOK_OFF_ZOOM_Y)
+                .cast::<f32>()
+                .read_unaligned();
+            let clean = |z: f32| {
+                if z.is_finite() && (0.02..=2.0).contains(&z) {
+                    z
+                } else {
+                    1.0
+                }
+            };
+            (clean(zx), clean(zy))
+        };
+        pegasus_core::warp_input::on_sim_input_sampled_with_scale(
+            sens * zoom_x,
+            sens * zoom_y,
+            invert,
+        );
+    }
     if (dx | dy) == 0 {
         return;
     }

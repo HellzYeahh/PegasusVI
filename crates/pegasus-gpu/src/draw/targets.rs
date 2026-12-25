@@ -207,9 +207,10 @@ impl super::State {
                         && res_desc.DepthOrArraySize == 1
                         && res_desc.SampleDesc.Count == 1
                     {
-                        if res_desc.Width >= 1024
-                            && u64::from(res_desc.Height) == res_desc.Width * 4
-                        {
+                        if crate::diag_snapshot::targets::is_csm_atlas_dims(
+                            res_desc.Width,
+                            res_desc.Height,
+                        ) {
                             crate::diag_snapshot::targets::note_csm_atlas(copy);
                         } else if res_desc.Width >= 512 && res_desc.Height >= 256 {
                             crate::diag_snapshot::targets::note_fallback_depth(copy);

@@ -99,6 +99,9 @@ pub(super) struct Answer {
 pub(super) struct FindAnswers {
     /// Sized at the first ask.
     pub(super) slots: Vec<Option<Answer>>,
+    /// Bitmask of currently occupied slots in `0..MEMO_ANSWERS` (`64` bits), letting
+    /// [`Self::empty`] clear ONLY populated slots via `TZCNT` + `BLSR` instead of wiping 64.
+    occupied_mask: u64,
     /// How many slots hold an answer.
     pub(super) taken: usize,
     /// The change count and the frame the answers belong to.
@@ -106,11 +109,18 @@ pub(super) struct FindAnswers {
 }
 
 impl FindAnswers {
+    #[inline]
     pub(super) fn empty(&mut self) {
-        if self.taken == 0 {
+        let mut mask = self.occupied_mask;
+        if mask == 0 {
             return;
         }
-        self.slots.fill_with(|| None);
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.slots[idx] = None;
+        }
+        self.occupied_mask = 0;
         self.taken = 0;
     }
 
@@ -149,6 +159,7 @@ impl FindAnswers {
             stats::add(who.find_count(), 1);
             let copy = crate::shadow::find(address, len)?;
             let held = self.slots[slot].replace(Answer { address, len, copy });
+            self.occupied_mask |= 1u64 << slot;
             self.taken += usize::from(held.is_none());
             return self.slots[slot].as_ref().map(|answer| &answer.copy);
         }

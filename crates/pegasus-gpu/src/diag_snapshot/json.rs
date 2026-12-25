@@ -3,11 +3,12 @@
 
 use std::fmt::Write as _;
 
-/// Streaming pretty-printed JSON builder.
+/// Streaming pretty-printed (or single-line compact) JSON builder.
 pub(crate) struct JsonWriter {
     buf: String,
     depth: usize,
     need_comma: Vec<bool>,
+    compact: bool,
 }
 
 impl JsonWriter {
@@ -16,6 +17,17 @@ impl JsonWriter {
             buf: String::with_capacity(cap),
             depth: 0,
             need_comma: Vec::with_capacity(16),
+            compact: false,
+        }
+    }
+
+    /// Creates a single-line compact JSON writer suitable for `.jsonl` records.
+    pub(crate) fn compact(cap: usize) -> Self {
+        Self {
+            buf: String::with_capacity(cap),
+            depth: 0,
+            need_comma: Vec::with_capacity(16),
+            compact: true,
         }
     }
 
@@ -24,6 +36,9 @@ impl JsonWriter {
     }
 
     fn write_indent(&mut self) {
+        if self.compact {
+            return;
+        }
         for _ in 0..self.depth {
             self.buf.push_str("  ");
         }
@@ -32,9 +47,15 @@ impl JsonWriter {
     fn before_item(&mut self) {
         if let Some(comma) = self.need_comma.last_mut() {
             if *comma {
-                self.buf.push_str(",\n");
+                if self.compact {
+                    self.buf.push(',');
+                } else {
+                    self.buf.push_str(",\n");
+                }
             } else {
-                self.buf.push('\n');
+                if !self.compact {
+                    self.buf.push('\n');
+                }
                 *comma = true;
             }
             self.write_indent();
@@ -71,7 +92,7 @@ impl JsonWriter {
     pub(crate) fn end_object(&mut self) {
         let had_items = self.need_comma.pop().unwrap_or(false);
         self.depth = self.depth.saturating_sub(1);
-        if had_items {
+        if had_items && !self.compact {
             self.buf.push('\n');
             self.write_indent();
         }
@@ -81,7 +102,7 @@ impl JsonWriter {
     pub(crate) fn end_array(&mut self) {
         let had_items = self.need_comma.pop().unwrap_or(false);
         self.depth = self.depth.saturating_sub(1);
-        if had_items {
+        if had_items && !self.compact {
             self.buf.push('\n');
             self.write_indent();
         }
@@ -91,7 +112,11 @@ impl JsonWriter {
     fn write_key(&mut self, key: &str) {
         self.before_item();
         self.write_escaped_str(key);
-        self.buf.push_str(": ");
+        if self.compact {
+            self.buf.push(':');
+        } else {
+            self.buf.push_str(": ");
+        }
     }
 
     pub(crate) fn key_object(&mut self, key: &str) {
@@ -175,7 +200,7 @@ impl JsonWriter {
         self.buf.push('[');
         for (i, v) in values.iter().enumerate() {
             if i != 0 {
-                self.buf.push_str(", ");
+                self.buf.push_str(if self.compact { "," } else { ", " });
             }
             let _ = write!(self.buf, "{v}");
         }

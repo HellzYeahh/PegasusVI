@@ -168,6 +168,14 @@ pub(crate) enum WarmChoice {
 pub(crate) static WARM_SKIPS: AtomicU64 = AtomicU64::new(0);
 /// Entries flagged as mismatched while running with `PEGASUS_WARM_MANIFEST=verify`.
 pub(crate) static WARM_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+/// Cached count of entries in the active `PEGMAN02` warm pipeline manifest (lock-free).
+static MANIFEST_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the number of entries currently recorded in the `PEGMAN02` warm manifest.
+#[inline]
+pub(crate) fn entry_count() -> u64 {
+    MANIFEST_ENTRIES.load(Ordering::Relaxed)
+}
 
 type KeyPair = ([u8; 16], [u8; 16]);
 type ManifestMap = HashMap<[u8; 16], [u8; 16]>;
@@ -275,6 +283,7 @@ pub(crate) fn read_in() {
     if ACTIVE.set(loaded).is_err() {
         return;
     }
+    MANIFEST_ENTRIES.store(entry_count as u64, Ordering::Relaxed);
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     if entry_count > 0 {
@@ -324,6 +333,7 @@ pub(crate) fn note(title_key: &str, blob_key: Option<String>, ephemeral_sampler_
         ephemeral_sampler_key,
     ) {
         guard.modified = true;
+        MANIFEST_ENTRIES.store(guard.mapping.len() as u64, Ordering::Relaxed);
     }
 }
 

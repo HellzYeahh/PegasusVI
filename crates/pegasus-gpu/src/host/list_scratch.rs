@@ -305,6 +305,7 @@ impl HostList {
             return;
         }
         self.materialize_stream();
+        self.invalidate_native_global_barrier();
         let list = &self.list;
         // SAFETY: the list is open; both buffers are the list's. The mapped
         // one is promoted from common to a copy destination.

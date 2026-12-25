@@ -166,6 +166,20 @@ pub const BUFFER_READ_ACCESS: u32 = access::VERTEX_BUFFER
     | access::COPY_SOURCE
     | access::RTAS_READ;
 
+/// All concrete D3D12 read-only access bits across buffers and textures.
+/// Excludes `COMMON` (`0`), `NO_ACCESS`, every write bit (UAV, RT, depth write,
+/// stream output, copy/resolve dest, RTAS write, video writes), and unknown bits.
+pub const ALL_PURE_READ_ACCESS: u32 = access::VERTEX_BUFFER
+    | access::CONSTANT_BUFFER
+    | access::INDEX_BUFFER
+    | access::DEPTH_READ
+    | access::SHADER_RESOURCE
+    | access::INDIRECT_ARGUMENT
+    | access::COPY_SOURCE
+    | access::RESOLVE_SOURCE
+    | access::RTAS_READ
+    | access::SHADING_RATE;
+
 /// Resource-agnostic sync/access payload of a `D3D12_BUFFER_BARRIER`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BufferBarrierDesc {
@@ -275,6 +289,78 @@ pub const fn is_pure_rar(access_before: u32, access_after: u32) -> bool {
         classify_hazard(access_before, access_after),
         HazardKind::ReadAfterRead
     )
+}
+
+/// Expands composite D3D12 sync scopes (`DRAW`, `ALL_SHADING`, `NON_PIXEL_SHADING`)
+/// into their constituent stage bits for conservative subset checks.
+#[inline]
+pub const fn expand_sync(mut s: u32) -> u32 {
+    if s & sync::DRAW != 0 {
+        s |= sync::INDEX_INPUT
+            | sync::VERTEX_SHADING
+            | sync::PIXEL_SHADING
+            | sync::DEPTH_STENCIL
+            | sync::RENDER_TARGET;
+    }
+    if s & sync::ALL_SHADING != 0 {
+        s |= sync::VERTEX_SHADING
+            | sync::PIXEL_SHADING
+            | sync::COMPUTE_SHADING
+            | sync::RAYTRACING
+            | sync::NON_PIXEL_SHADING;
+    }
+    if s & sync::NON_PIXEL_SHADING != 0 {
+        s |= sync::VERTEX_SHADING | sync::COMPUTE_SHADING | sync::RAYTRACING;
+    }
+    s
+}
+
+/// Returns `true` iff non-`NONE`, non-`SPLIT` sync mask `outer` covers every stage in `inner`.
+#[inline]
+pub const fn sync_covers(outer: u32, inner: u32) -> bool {
+    if outer == sync::NONE || inner == sync::NONE || ((outer | inner) & sync::SPLIT) != 0 {
+        return false;
+    }
+    if outer == sync::ALL {
+        return true;
+    }
+    if inner == sync::ALL {
+        return false;
+    }
+    (expand_sync(inner) & !expand_sync(outer)) == 0
+}
+
+/// Returns `true` iff BOTH `access_before` and `access_after` are non-empty subsets
+/// of [`ALL_PURE_READ_ACCESS`] (zero writes across buffers/textures/video, zero
+/// `COMMON`, zero `NO_ACCESS`, zero unknown bits).
+#[inline]
+pub const fn is_strict_pure_rar(access_before: u32, access_after: u32) -> bool {
+    access_before != 0
+        && access_after != 0
+        && (access_before & !ALL_PURE_READ_ACCESS) == 0
+        && (access_after & !ALL_PURE_READ_ACCESS) == 0
+}
+
+/// Returns `true` iff a non-split, non-`SYNC_NONE` Read-After-Read barrier is provably
+/// a zero-effect hardware no-op across NVIDIA, AMD, and Intel:
+/// - Both `access_before` and `access_after` are strictly pure read-only bits
+///   ([`is_strict_pure_rar`]), AND
+/// - `access_after` introduces NO new read cache domain (`(access_after & !access_before) == 0`),
+///   preserving cross-cache invalidations such as `SRV -> CBV` (constant cache),
+///   `SRV -> INDIRECT_ARGUMENT` (command processor), `SRV -> DEPTH_READ` (HiZ),
+///   `SRV -> COPY_SOURCE`, `SRV -> VERTEX_BUFFER`/`INDEX_BUFFER`, and `SRV -> RTAS_READ`, AND
+/// - `sync_before` covers every stage in `sync_after` ([`sync_covers`]), preserving
+///   cross-stage read visibility transitions (e.g. `COMPUTE_SHADING -> PIXEL_SHADING`).
+#[inline]
+pub const fn is_redundant_same_domain_rar(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) -> bool {
+    sync_covers(sync_before, sync_after)
+        && is_strict_pure_rar(access_before, access_after)
+        && (access_after & !access_before) == 0
 }
 
 /// Returns the mask of buffer-legal `D3D12_BARRIER_ACCESS` bits compatible with
@@ -392,9 +478,11 @@ pub const fn is_valid_buffer_side(sync_bits: u32, access_bits: u32) -> bool {
     if sync_bits & !BUFFER_LEGAL_SYNC != 0 {
         return false;
     }
-    // `COMMON` (0) is legal with any non-NONE buffer-legal sync.
+    // `COMMON` (0) is legal with every non-NONE buffer-legal sync EXCEPT
+    // `CLEAR_UNORDERED_ACCESS_VIEW`, which D3D12 Debug Layer `#1331` rejects
+    // when paired with `COMMON` (use `UNORDERED_ACCESS` or `SYNC_ALL`).
     if access_bits == access::COMMON {
-        return true;
+        return (sync_bits & sync::CLEAR_UAV) == 0;
     }
     // Reject texture-only or unknown access bits.
     if access_bits & !BUFFER_LEGAL_ACCESS != 0 {
@@ -541,6 +629,11 @@ const fn sanitize_side(
         if stages == sync::NONE || accesses == access::NO_ACCESS {
             return None;
         }
+    }
+    // `CLEAR_UNORDERED_ACCESS_VIEW` is incompatible with `ACCESS_COMMON` (`#1331`);
+    // widen to `SYNC_ALL` (which includes UAV clears and is valid with `COMMON`).
+    if accesses == access::COMMON && (stages & sync::CLEAR_UAV) != 0 {
+        stages = sync::ALL;
     }
     // Minimally widen `stages` if a legal buffer access bit isn't covered by
     // the current sync mask (e.g., `ALL_SHADING` paired with `INDEX_BUFFER`).
@@ -909,6 +1002,89 @@ mod tests {
             classify_hazard(access::NO_ACCESS, access::SHADER_RESOURCE),
             HazardKind::None
         );
+
+        // `is_strict_pure_rar` checks ALL resource classes (never fooled by mixed texture write bits).
+        assert!(is_strict_pure_rar(
+            access::SHADER_RESOURCE,
+            access::COPY_SOURCE | access::CONSTANT_BUFFER
+        ));
+        assert!(is_strict_pure_rar(
+            access::DEPTH_READ | access::SHADER_RESOURCE,
+            access::INDIRECT_ARGUMENT | access::VERTEX_BUFFER
+        ));
+        assert!(!is_strict_pure_rar(
+            access::RENDER_TARGET | access::SHADER_RESOURCE,
+            access::SHADER_RESOURCE
+        ));
+        assert!(!is_strict_pure_rar(
+            access::SHADER_RESOURCE,
+            access::DEPTH_WRITE | access::SHADER_RESOURCE
+        ));
+        assert!(!is_strict_pure_rar(
+            access::UNORDERED_ACCESS,
+            access::SHADER_RESOURCE
+        ));
+        assert!(!is_strict_pure_rar(access::COMMON, access::SHADER_RESOURCE));
+        assert!(!is_strict_pure_rar(
+            access::NO_ACCESS,
+            access::SHADER_RESOURCE
+        ));
+        assert!(!is_strict_pure_rar(
+            access::SHADER_RESOURCE,
+            access::RESOLVE_DEST
+        ));
+
+        // Same-domain & covered-stage RAR is provably redundant; cross-cache or cross-stage
+        // RAR transitions MUST be preserved so destination read caches (K$/FE/HiZ/CE/stage L1)
+        // are properly invalidated on Blackwell, RDNA, and Arc.
+        assert!(is_redundant_same_domain_rar(
+            sync::ALL_SHADING,
+            sync::PIXEL_SHADING,
+            access::SHADER_RESOURCE | access::COPY_SOURCE,
+            access::SHADER_RESOURCE
+        ));
+        assert!(is_redundant_same_domain_rar(
+            sync::COMPUTE_SHADING,
+            sync::COMPUTE_SHADING,
+            access::SHADER_RESOURCE,
+            access::SHADER_RESOURCE
+        ));
+        assert!(!is_redundant_same_domain_rar(
+            sync::COMPUTE_SHADING,
+            sync::ALL_SHADING,
+            access::SHADER_RESOURCE,
+            access::CONSTANT_BUFFER
+        ));
+        assert!(!is_redundant_same_domain_rar(
+            sync::ALL_SHADING,
+            sync::COMPUTE_SHADING,
+            access::SHADER_RESOURCE,
+            access::CONSTANT_BUFFER
+        ));
+        assert!(!is_redundant_same_domain_rar(
+            sync::ALL_SHADING,
+            sync::COPY,
+            access::SHADER_RESOURCE,
+            access::COPY_SOURCE
+        ));
+        assert!(!is_redundant_same_domain_rar(
+            sync::COMPUTE_SHADING,
+            sync::PIXEL_SHADING,
+            access::SHADER_RESOURCE,
+            access::SHADER_RESOURCE
+        ));
+        assert!(!is_redundant_same_domain_rar(
+            sync::COMPUTE_SHADING,
+            sync::EXECUTE_INDIRECT,
+            access::SHADER_RESOURCE,
+            access::INDIRECT_ARGUMENT
+        ));
+        assert!(!is_redundant_same_domain_rar(
+            sync::ALL_SHADING | sync::SPLIT,
+            sync::ALL_SHADING,
+            access::SHADER_RESOURCE,
+            access::SHADER_RESOURCE
+        ));
     }
 
     #[test]
@@ -951,6 +1127,48 @@ mod tests {
             a.access_after,
             access::SHADER_RESOURCE | access::CONSTANT_BUFFER | access::INDIRECT_ARGUMENT
         );
+        assert!(is_valid_buffer_barrier(a, false, false));
+    }
+
+    #[test]
+    fn clear_uav_common_rejected_and_widened_to_sync_all() {
+        // D3D12 Debug Layer `#1331`: `CLEAR_UNORDERED_ACCESS_VIEW` is incompatible with `COMMON`.
+        assert!(!is_valid_buffer_side(sync::CLEAR_UAV, access::COMMON));
+        assert!(!is_valid_buffer_side(
+            sync::ALL_SHADING | sync::CLEAR_UAV,
+            access::COMMON
+        ));
+        assert!(is_valid_buffer_side(
+            sync::CLEAR_UAV,
+            access::UNORDERED_ACCESS
+        ));
+
+        let raw = BufferBarrierDesc::new(
+            sync::ALL_SHADING | sync::CLEAR_UAV,
+            sync::COPY,
+            access::COMMON,
+            access::COPY_DEST,
+        );
+        let sanitized = sanitize_buffer_barrier(raw, false, false).expect("widens to SYNC_ALL");
+        assert_eq!(sanitized.sync_before, sync::ALL);
+        assert_eq!(sanitized.access_before, access::COMMON);
+        assert!(is_valid_buffer_barrier(sanitized, false, false));
+
+        let mut a = BufferBarrierDesc::new(
+            sync::CLEAR_UAV,
+            sync::COPY,
+            access::UNORDERED_ACCESS,
+            access::COPY_DEST,
+        );
+        let b = BufferBarrierDesc::new(
+            sync::ALL_SHADING,
+            sync::COPY,
+            access::COMMON,
+            access::COPY_DEST,
+        );
+        assert!(merge_same_resource_barrier(&mut a, b, false, false));
+        assert_eq!(a.sync_before, sync::ALL);
+        assert_eq!(a.access_before, access::COMMON);
         assert!(is_valid_buffer_barrier(a, false, false));
     }
 }

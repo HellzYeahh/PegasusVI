@@ -47,8 +47,8 @@ mod patcher;
 pub use crate::build_addrs::watchdog_heartbeat;
 pub use crate::call_intercept as callhook;
 pub use crate::crash::{
-    also_log_crashes_to, locate, log_crash, log_crashes_to, note_title_output, report_crashes,
-    report_unhandled,
+    also_log_crashes_to, locate, log_crash, log_crashes_to, note_title_output,
+    register_blackbox_hook, report_crashes, report_unhandled,
 };
 pub use crate::data_reloc::{MoveError, Moved, function_ends, move_data};
 pub use crate::dualsense_notch as vehicle_notch;

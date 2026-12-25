@@ -200,13 +200,17 @@ mod telemetry {
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
-    use super::super::{Card, Line, Piece, PillSegment, RowStyle, Shade};
+    use super::super::{Card, Line, Piece, PillSegment, RowStyle, Shade, StageLegendItem};
     use super::{
         COPYBACK_BITS, DRAWS_BITS, DROPPED_BITS, FG_DRAWS_SAVED_BITS, FG_PAR_LISTS_BITS,
         FG_RT_FUSED_BITS, FG_WAVES_BITS, GPU_BUSY_BITS, Ordering, OverlayStyle, STYLE_REVISION,
         TOTAL_PRESENTS, VISIBILITY_EPOCH, current_epoch, style,
     };
     use crate::hostmem;
+    use crate::hud_telemetry::{
+        self, HeapPressureTier, PipelineLatencySmoother, PipelineLatencySnapshot, STAGE_COLOURS,
+        STAGE_LABELS, ShaderHeapSnapshot,
+    };
 
     const COLS_SIMPLE: u16 = 34;
     const COLS_EXTENDED: u16 = 38;
@@ -236,6 +240,9 @@ mod telemetry {
     const FREE_POOL: [u8; 3] = [118, 138, 168];
     const OTHER_POOL: [u8; 3] = [150, 142, 130];
     const UNNAMED_POOL: [u8; 3] = [104, 96, 86];
+    const SHADER_GFX_COLOUR: [u8; 3] = [112, 172, 240];
+    const SHADER_CMP_COLOUR: [u8; 3] = [188, 142, 232];
+    const SHADER_WARN_COLOUR: [u8; 3] = [251, 191, 36];
 
     pub(super) struct TelemetrySnapshot {
         pub(super) fps: Option<f32>,
@@ -253,6 +260,8 @@ mod telemetry {
         pub(super) fsr_version: Option<String>,
         pub(super) fg_each: u32,
         pub(super) fg_generator: Option<&'static str>,
+        pub(super) frame_warp_hud: Option<(String, bool)>,
+        pub(super) sentinel_hud: Option<(String, bool)>,
         pub(super) rt_active: bool,
         pub(super) rt_tier: u64,
         pub(super) rt_vram_bytes: u64,
@@ -282,6 +291,8 @@ mod telemetry {
         pub(super) pipelines_ready: u64,
         pub(super) pipelines_making: u64,
         pub(super) pipelines_waiting: u64,
+        pub(super) pipeline_latency: PipelineLatencySnapshot,
+        pub(super) shader_heap: ShaderHeapSnapshot,
         pub(super) specs: [String; 4],
         pub(super) fps_ceiling: u32,
         pub(super) hist_frametime: Vec<u8>,
@@ -302,6 +313,7 @@ mod telemetry {
         last_redraw: Option<Instant>,
         present_marks: VecDeque<(Instant, u64)>,
         prev_cpu: Option<((u64, u64, u64), Instant)>,
+        latency_smoother: PipelineLatencySmoother,
         hist_fps: VecDeque<u8>,
         hist_cpu: VecDeque<u8>,
         hist_ram: VecDeque<u8>,
@@ -339,6 +351,7 @@ mod telemetry {
                 last_redraw: None,
                 present_marks: VecDeque::with_capacity(PRESENT_WINDOW + 1),
                 prev_cpu: Some((sample_cpu_ticks(), now)),
+                latency_smoother: PipelineLatencySmoother::new(),
                 hist_fps: VecDeque::with_capacity(HISTORY_CAP + 1),
                 hist_cpu: VecDeque::with_capacity(HISTORY_CAP + 1),
                 hist_ram: VecDeque::with_capacity(HISTORY_CAP + 1),
@@ -673,6 +686,9 @@ mod telemetry {
 
             let (rt_active, rt_tier) = crate::rt::status_info();
             let [pso_made, pso_loaded, pso_making, pso_waiting] = crate::pipeline::pso_counts();
+            let raw_latency = hud_telemetry::sample_raw_latency(frame_time_ms, gpu_busy);
+            let pipeline_latency = self.latency_smoother.update(raw_latency);
+            let shader_heap = hud_telemetry::capture_shader_heap_snapshot();
 
             let console = crate::console::current().hud_label();
 
@@ -692,6 +708,8 @@ mod telemetry {
                 fsr_version: crate::fsr::runtime_version(),
                 fg_each,
                 fg_generator,
+                frame_warp_hud: crate::latewarp::hud_line(),
+                sentinel_hud: crate::sentinel::hud_line(),
                 rt_active,
                 rt_tier,
                 rt_vram_bytes,
@@ -721,6 +739,8 @@ mod telemetry {
                 pipelines_ready: pso_made + pso_loaded,
                 pipelines_making: pso_making,
                 pipelines_waiting: pso_waiting,
+                pipeline_latency,
+                shader_heap,
                 specs: super::super::specs::lines(COLS_EXTENDED as usize),
                 fps_ceiling,
                 hist_frametime: encode_frametime_history(&self.recent_ms),
@@ -998,6 +1018,196 @@ mod telemetry {
                 format!("{} READY", snap.pipelines_ready),
                 Shade::Active,
             ));
+        }
+    }
+
+    fn fmt_stage_ms(ms: f32) -> String {
+        let clean = hud_telemetry::sanitize_ms(ms);
+        if clean < 99.95 {
+            format!("{clean:.1}")
+        } else {
+            format!("{clean:.0}")
+        }
+    }
+
+    fn push_latency_breakdown_rows(rows: &mut Vec<Line>, cols: u16, snap: &TelemetrySnapshot) {
+        let lat = &snap.pipeline_latency;
+        let label = if !lat.valid || lat.card_times_exact {
+            "LATENCY"
+        } else {
+            "LATENCY (EST)"
+        };
+        let (total_text, total_tone) = if lat.valid {
+            let total = hud_telemetry::sanitize_ms(lat.total_ms);
+            let prefix = if lat.card_times_exact { "" } else { "~" };
+            let tone = if total >= 50.0 {
+                Shade::Rgb(ALERT_CRIMSON)
+            } else if total >= 25.0 {
+                Shade::Fixed
+            } else {
+                Shade::Value
+            };
+            (format!("{prefix}{total:.1} ms"), tone)
+        } else {
+            ("-".to_owned(), Shade::Dim)
+        };
+        rows.push(kv_row(cols, label, total_text, total_tone));
+
+        rows.push(Line {
+            look: RowStyle::Meter {
+                parts: if lat.valid {
+                    lat.stacked_bar_parts()
+                } else {
+                    Vec::new()
+                },
+                mark: None,
+                thick: 5,
+            },
+            pieces: Vec::new(),
+        });
+
+        let legend_items: Vec<StageLegendItem> = (0..6)
+            .map(|i| StageLegendItem {
+                label: STAGE_LABELS[i].to_owned(),
+                value: if lat.valid {
+                    fmt_stage_ms(lat.stages_ms[i])
+                } else {
+                    "-".to_owned()
+                },
+                colour: STAGE_COLOURS[i],
+            })
+            .collect();
+        rows.push(Line {
+            look: RowStyle::StageLegend(legend_items),
+            pieces: Vec::new(),
+        });
+    }
+
+    fn push_extended_shader_heap_rows(rows: &mut Vec<Line>, cols: u16, snap: &TelemetrySnapshot) {
+        let heap = &snap.shader_heap;
+        let st = &heap.stats;
+        let waiting = snap
+            .pipelines_waiting
+            .max(st.gfx_waiting.saturating_add(st.cmp_waiting));
+        let making = snap
+            .pipelines_making
+            .max(st.gfx_making.saturating_add(st.cmp_making));
+
+        if waiting > 0 {
+            rows.push(kv_row(
+                cols,
+                "PIPELINES",
+                format!("G:{} C:{} ({making}/{waiting})", st.gfx_ready, st.cmp_ready),
+                Shade::Fixed,
+            ));
+            rows.push(dim_kv_row(
+                cols,
+                "PSO BUILD",
+                format!(
+                    "G:{}/{} C:{}/{} {}M {}R",
+                    st.gfx_making,
+                    st.gfx_waiting,
+                    st.cmp_making,
+                    st.cmp_waiting,
+                    st.runtime_misses,
+                    st.recompiled
+                ),
+                Shade::Fixed,
+            ));
+        } else {
+            rows.push(kv_row(
+                cols,
+                "PIPELINES",
+                format!("G:{} C:{} READY", st.gfx_ready, st.cmp_ready),
+                Shade::Active,
+            ));
+            let cache_tone = if st.recompiled > 0 {
+                Shade::Fixed
+            } else if st.runtime_misses > 0 {
+                Shade::Text
+            } else {
+                Shade::Dim
+            };
+            let cache_val = if st.manifest_entries > 0 {
+                format!(
+                    "{}M {}R · {} MAN",
+                    st.runtime_misses, st.recompiled, st.manifest_entries
+                )
+            } else {
+                format!("{} MISS · {} RECOMP", st.runtime_misses, st.recompiled)
+            };
+            rows.push(dim_kv_row(cols, "PSO CACHE", cache_val, cache_tone));
+        }
+
+        let g_mb = st.gfx_code_bytes >> 20;
+        let c_mb = st.cmp_code_bytes >> 20;
+        let total_mb = st.gfx_code_bytes.saturating_add(st.cmp_code_bytes) >> 20;
+
+        if let Some(cap_mb) = heap.cap_mb {
+            let heap_tone = match heap.tier {
+                HeapPressureTier::Critical => Shade::Rgb(ALERT_CRIMSON),
+                HeapPressureTier::Warning => Shade::Fixed,
+                HeapPressureTier::Normal => {
+                    if heap.is_default_cap {
+                        Shade::Value
+                    } else {
+                        Shade::Active
+                    }
+                }
+            };
+            rows.push(kv_row(
+                cols,
+                "SHADER HEAP",
+                format!("{total_mb} / {cap_mb} MB (G:{g_mb} C:{c_mb})"),
+                heap_tone,
+            ));
+        } else {
+            let label = match heap.vendor {
+                hud_telemetry::HudGpuVendor::Amd => "AMD SHADERS",
+                hud_telemetry::HudGpuVendor::Intel => "INTEL SHADERS",
+                _ => "SHADER CODE",
+            };
+            let code_tone = if total_mb > 0 {
+                Shade::Value
+            } else {
+                Shade::Dim
+            };
+            rows.push(kv_row(
+                cols,
+                label,
+                format!("{total_mb} MB (G:{g_mb} C:{c_mb})"),
+                code_tone,
+            ));
+        }
+
+        let (parts, mark) = hud_telemetry::shader_heap_bar_parts(
+            heap,
+            SHADER_GFX_COLOUR,
+            SHADER_CMP_COLOUR,
+            SHADER_WARN_COLOUR,
+            ALERT_CRIMSON,
+        );
+        rows.push(Line {
+            look: RowStyle::Meter {
+                parts,
+                mark,
+                thick: 4,
+            },
+            pieces: Vec::new(),
+        });
+
+        if heap.show_nv_profile_hint {
+            let (warn_lbl, warn_tone) = match heap.tier {
+                HeapPressureTier::Critical => ("HEAP >= 90%", Shade::Rgb(ALERT_CRIMSON)),
+                _ => ("HEAP >= 75%", Shade::Fixed),
+            };
+            rows.push(Line {
+                look: RowStyle::Body,
+                pieces: vec![
+                    make_span(0, warn_lbl, warn_tone),
+                    right_span(cols, "nv-profile --mb 2048", warn_tone),
+                ],
+            });
         }
     }
 
@@ -1360,6 +1570,7 @@ mod telemetry {
                 .map_or_else(|| "-".to_owned(), fmt_fps_and_ms),
             Shade::Dim,
         ));
+        push_latency_breakdown_rows(&mut rows, cols, snap);
 
         rows.push(divider_row());
         rows.push(kv_row(cols, "CONSOLE", snap.console, Shade::Text));
@@ -1393,6 +1604,30 @@ mod telemetry {
         rows.push(kv_row(cols, "UPSCALER", up_t, up_c));
         let (fg_t, fg_c) = fg_text(snap);
         rows.push(kv_row(cols, "FRAME GEN", fg_t, fg_c));
+        if let Some((ref fw_text, is_bypass)) = snap.frame_warp_hud {
+            rows.push(kv_row(
+                cols,
+                "FRAME WARP",
+                fw_text.as_str(),
+                if is_bypass {
+                    Shade::Fixed
+                } else {
+                    Shade::Active
+                },
+            ));
+        }
+        if let Some((ref sent_text, is_alert)) = snap.sentinel_hud {
+            rows.push(kv_row(
+                cols,
+                "SENTINEL",
+                sent_text.as_str(),
+                if is_alert {
+                    Shade::Fixed
+                } else {
+                    Shade::Active
+                },
+            ));
+        }
         let (rt_t, rt_c) = rt_text(snap, true);
         rows.push(kv_row(cols, "RAY TRACING", rt_t, rt_c));
 
@@ -1521,7 +1756,7 @@ mod telemetry {
             format!("{:.1} GB", bytes_to_gib(snap.commit_left)),
             Shade::Dim,
         ));
-        push_pipeline_rows(&mut rows, cols, snap, true);
+        push_extended_shader_heap_rows(&mut rows, cols, snap);
 
         rows.push(divider_row());
         for spec_line in &snap.specs {
@@ -1591,6 +1826,8 @@ mod telemetry {
                 fsr_version: None,
                 fg_each: 1,
                 fg_generator: Some("DLSS"),
+                frame_warp_hud: None,
+                sentinel_hud: None,
                 rt_active: true,
                 rt_tier: 12,
                 rt_vram_bytes: 343 << 20,
@@ -1651,6 +1888,29 @@ mod telemetry {
                 pipelines_ready: 90556,
                 pipelines_making: 0,
                 pipelines_waiting: 0,
+                pipeline_latency: PipelineLatencySnapshot {
+                    valid: true,
+                    card_times_exact: true,
+                    stages_ms: [2.1, 1.4, 0.7, 0.9, 1.5, 16.9],
+                    total_ms: 23.5,
+                },
+                shader_heap: hud_telemetry::evaluate_shader_heap(
+                    hud_telemetry::HudGpuVendor::Nvidia,
+                    Some(2048),
+                    hud_telemetry::PipelineHeapStats {
+                        gfx_ready: 88_412,
+                        cmp_ready: 2_144,
+                        gfx_making: 0,
+                        cmp_making: 0,
+                        gfx_waiting: 0,
+                        cmp_waiting: 0,
+                        runtime_misses: 12,
+                        recompiled: 1,
+                        gfx_code_bytes: 312 << 20,
+                        cmp_code_bytes: 78 << 20,
+                        manifest_entries: 90_556,
+                    },
+                ),
                 // Reproducible offscreen proofs without probing the host or recording its identity.
                 specs: [
                     "CPU EXAMPLE 12-CORE PROCESSOR".to_owned(),
@@ -1924,6 +2184,24 @@ mod telemetry {
             snap.resident_hud = Some(("BACK-OFF (28.3G CAP)".into(), true));
             snap.pipelines_waiting = 2000;
             snap.pipelines_making = 12;
+            snap.shader_heap = hud_telemetry::evaluate_shader_heap(
+                hud_telemetry::HudGpuVendor::Nvidia,
+                Some(512),
+                hud_telemetry::PipelineHeapStats {
+                    gfx_ready: 88_412,
+                    cmp_ready: 2_144,
+                    gfx_making: 10,
+                    cmp_making: 2,
+                    gfx_waiting: 1900,
+                    cmp_waiting: 100,
+                    runtime_misses: 99,
+                    recompiled: 12,
+                    gfx_code_bytes: 390 << 20,
+                    cmp_code_bytes: 90 << 20,
+                    manifest_entries: 90_556,
+                },
+            );
+            assert!(snap.shader_heap.show_nv_profile_hint);
             snap.fg_each = 3;
             snap.fps = Some(120.0);
             snap.fg_shown_fps = Some(480.0);
@@ -2089,6 +2367,141 @@ mod telemetry {
             assert!(push_lows_sample(&mut ring, &mut sum, &mut settle, 16.0));
             assert_eq!(ring.len(), 5);
             assert!((ring.iter().copied().fold(0.0f32, f32::max) - 417.0).abs() < 1e-3);
+        }
+
+        #[test]
+        fn extended_pipeline_latency_and_shader_heap_panels_render_cleanly_across_modes_and_vendors()
+         {
+            let has_text = |panel: &Card, needle: &str| {
+                panel
+                    .rows
+                    .iter()
+                    .flat_map(|r| &r.pieces)
+                    .any(|p| p.text.contains(needle))
+            };
+
+            // 1. Simple and Medium HUD must stay completely free of the Extended latency/heap rows.
+            let base = sample_snapshot();
+            let simple = build_panel(OverlayStyle::Simple, &base);
+            let medium = build_panel(OverlayStyle::Medium, &base);
+            assert!(!has_text(&simple, "LATENCY") && !has_text(&simple, "SHADER HEAP"));
+            assert!(!has_text(&medium, "LATENCY") && !has_text(&medium, "SHADER HEAP"));
+            assert!(
+                !medium
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r.look, RowStyle::StageLegend(_)))
+            );
+
+            // 2. Extended HUD with exact CARD_TIMES=1 + NVIDIA 2048 MB unlocked.
+            let ext_exact = build_panel(OverlayStyle::Extended, &base);
+            assert!(has_text(&ext_exact, "LATENCY") && !has_text(&ext_exact, "LATENCY (EST)"));
+            assert!(has_text(&ext_exact, "23.5 ms"));
+            assert!(has_text(&ext_exact, "G:88412 C:2144 READY"));
+            assert!(has_text(&ext_exact, "12M 1R · 90556 MAN"));
+            assert!(has_text(&ext_exact, "SHADER HEAP"));
+            assert!(has_text(&ext_exact, "390 / 2048 MB (G:312 C:78)"));
+            assert!(!has_text(&ext_exact, "nv-profile --mb 2048"));
+            assert!(
+                ext_exact
+                    .rows
+                    .iter()
+                    .any(|r| matches!(&r.look, RowStyle::StageLegend(items) if items.len() == 6))
+            );
+            for scale in [0.65_f32, 0.75, 1.0, 1.25, 1.5, 2.25] {
+                let pic = raster_panel(&ext_exact, scale);
+                assert!(pic.width > 120 && pic.height > 300);
+            }
+
+            // 3. Extended HUD with CARD_TIMES=0 graceful degradation (`LATENCY (EST)` + `~ms`).
+            let mut est_snap = sample_snapshot();
+            est_snap.pipeline_latency.card_times_exact = false;
+            let ext_est = build_panel(OverlayStyle::Extended, &est_snap);
+            assert!(has_text(&ext_est, "LATENCY (EST)"));
+            assert!(has_text(&ext_est, "~23.5 ms"));
+
+            // 4. Warmup (invalid latency) displays "-" cleanly with zero NaN/panics.
+            let mut warm_snap = sample_snapshot();
+            warm_snap.pipeline_latency = PipelineLatencySnapshot::default();
+            let ext_warm = build_panel(OverlayStyle::Extended, &warm_snap);
+            assert!(has_text(&ext_warm, "LATENCY"));
+            let _ = raster_panel(&ext_warm, 1.0);
+
+            // 5. NVIDIA default 512 MB cap at >= 75% triggers amber warning + nv-profile hint.
+            let mut nv_warn = sample_snapshot();
+            nv_warn.shader_heap = hud_telemetry::evaluate_shader_heap(
+                hud_telemetry::HudGpuVendor::Nvidia,
+                Some(512),
+                hud_telemetry::PipelineHeapStats {
+                    gfx_ready: 50_000,
+                    cmp_ready: 2_000,
+                    gfx_making: 0,
+                    cmp_making: 0,
+                    gfx_waiting: 0,
+                    cmp_waiting: 0,
+                    runtime_misses: 5,
+                    recompiled: 0,
+                    gfx_code_bytes: 320 << 20,
+                    cmp_code_bytes: 80 << 20,
+                    manifest_entries: 52_000,
+                },
+            );
+            let ext_warn = build_panel(OverlayStyle::Extended, &nv_warn);
+            assert!(has_text(&ext_warn, "400 / 512 MB (G:320 C:80)"));
+            assert!(has_text(&ext_warn, "HEAP >= 75%"));
+            assert!(has_text(&ext_warn, "nv-profile --mb 2048"));
+            let _ = raster_panel(&ext_warn, 0.75);
+
+            // 6. AMD and Intel GPUs display clean vendor-neutral shader footprint with zero NVIDIA hints.
+            for (vendor, expected_label) in [
+                (hud_telemetry::HudGpuVendor::Amd, "AMD SHADERS"),
+                (hud_telemetry::HudGpuVendor::Intel, "INTEL SHADERS"),
+                (hud_telemetry::HudGpuVendor::Other, "SHADER CODE"),
+            ] {
+                let mut non_nv = sample_snapshot();
+                non_nv.shader_heap = hud_telemetry::evaluate_shader_heap(
+                    vendor,
+                    Some(512),
+                    nv_warn.shader_heap.stats,
+                );
+                let ext_non_nv = build_panel(OverlayStyle::Extended, &non_nv);
+                assert!(has_text(&ext_non_nv, expected_label));
+                assert!(!has_text(&ext_non_nv, "SHADER HEAP"));
+                assert!(has_text(&ext_non_nv, "400 MB (G:320 C:80)"));
+                assert!(!has_text(&ext_non_nv, "nv-profile --mb 2048"));
+                let _ = raster_panel(&ext_non_nv, 1.0);
+            }
+        }
+
+        #[test]
+        fn extended_hud_shows_frame_warp_readout_only_when_enabled() {
+            let has_text = |panel: &Card, needle: &str| {
+                panel
+                    .rows
+                    .iter()
+                    .flat_map(|r| &r.pieces)
+                    .any(|s| s.text.contains(needle))
+            };
+            // Default OFF: zero FRAME WARP row in Extended HUD.
+            let off_snap = sample_snapshot();
+            let off_panel = build_panel(OverlayStyle::Extended, &off_snap);
+            assert!(!has_text(&off_panel, "FRAME WARP"));
+
+            // Active Native warp: renders turn latency and angular delta cleanly.
+            let mut active_snap = sample_snapshot();
+            active_snap.frame_warp_hud = Some(("NATIVE 1.2ms Δ0.4°".to_owned(), false));
+            let active_panel = build_panel(OverlayStyle::Extended, &active_snap);
+            assert!(has_text(&active_panel, "FRAME WARP"));
+            assert!(has_text(&active_panel, "NATIVE 1.2ms Δ0.4°"));
+            let _ = raster_panel(&active_panel, 1.0);
+
+            // Bypassed in menu: renders BYPASS (MENU) cleanly.
+            let mut bypass_snap = sample_snapshot();
+            bypass_snap.frame_warp_hud = Some(("BYPASS (MENU)".to_owned(), true));
+            let bypass_panel = build_panel(OverlayStyle::Extended, &bypass_snap);
+            assert!(has_text(&bypass_panel, "FRAME WARP"));
+            assert!(has_text(&bypass_panel, "BYPASS (MENU)"));
+            let _ = raster_panel(&bypass_panel, 0.75);
         }
     }
 }

@@ -372,6 +372,8 @@ impl Shader {
         let mut m = Module::default();
         m.opt_vgpr_diet_off = !super::vgpr_diet();
         m.opt_p24_mask = super::p24_opt();
+        m.opt_c4_mask = super::c4_opt();
+        m.opt_native_16bit = super::host_native_16bit();
         m.opt_view_heap_limit = view_heap_limit();
         m.opt_wide_raw_loads = super::host_float_bits() != 0;
         m.opt_is_pixel = pixel;
@@ -916,6 +918,12 @@ impl Shader {
                 *entry = self.m.p24_diag_stats();
             }
         });
+        #[cfg(test)]
+        LAST_C4_FORENSICS.with(|cell| {
+            if let Some(entry) = cell.borrow_mut().as_mut() {
+                *entry = self.m.c4_forensics();
+            }
+        });
         let (resources, bindings) = self.declare_resources(ud_size);
         let signatures = self.declare_signatures();
         self.collect_stage_flags();
@@ -937,18 +945,26 @@ impl Shader {
         }
         self.m.optimise(passes);
         let usage = self.m.usage();
-        let mut clear_unused = |bits: u64, live: bool| {
-            if !live {
+        let mut sync_flag = |bits: u64, live: bool, can_add: bool| {
+            if live {
+                if can_add {
+                    self.flags |= bits;
+                }
+            } else {
                 self.flags &= !bits;
             }
         };
-        clear_unused(flags::WAVE_OPS, usage.wave_ops);
-        clear_unused(flags::INT64, usage.int64);
-        clear_unused(flags::NATIVE_16BIT, usage.native_16bit);
-        clear_unused(flags::TYPED_UAV_LOADS, usage.typed_uav_loads);
-        clear_unused(flags::RESOURCE_HEAP, usage.heap_views);
-        clear_unused(flags::SAMPLER_HEAP, usage.heap_samplers);
-        clear_unused(flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, usage.atomic64);
+        sync_flag(flags::WAVE_OPS, usage.wave_ops, true);
+        sync_flag(flags::INT64, usage.int64, false);
+        sync_flag(flags::NATIVE_16BIT, usage.native_16bit, true);
+        sync_flag(flags::TYPED_UAV_LOADS, usage.typed_uav_loads, false);
+        sync_flag(flags::RESOURCE_HEAP, usage.heap_views, false);
+        sync_flag(flags::SAMPLER_HEAP, usage.heap_samplers, false);
+        sync_flag(
+            flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64,
+            usage.atomic64,
+            false,
+        );
         Some(usage)
     }
 
@@ -1655,6 +1671,18 @@ thread_local! {
         Option<((usize, std::collections::HashMap<String, usize>), super::bitcode::OpportunityStats)>,
     > = const { RefCell::new(None) };
     static LAST_P24_DIAG: RefCell<Option<super::bitcode::P24DiagStats>> = const { RefCell::new(None) };
+    static LAST_C4_FORENSICS: RefCell<Option<super::bitcode::C4Forensics>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn capturing_c4_forensics<T>(f: impl FnOnce() -> T) -> (T, super::bitcode::C4Forensics) {
+    LAST_C4_FORENSICS.with(|c| *c.borrow_mut() = Some(Default::default()));
+    let out = f();
+    let diag = LAST_C4_FORENSICS
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_default();
+    (out, diag)
 }
 
 #[cfg(test)]

@@ -40,6 +40,7 @@ pub(crate) fn hudless_wanted() -> bool {
     }
     !DISABLED.load(Ordering::Relaxed)
         && (crate::dlssnr::wants_guides()
+            || crate::latewarp::wants_hudless()
             || (crate::dlssfg::extra_frames() != 0
                 && crate::dlssfg::active_provider() != Some(crate::dlssfg::FgProvider::Xess)))
 }

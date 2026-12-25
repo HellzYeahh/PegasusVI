@@ -108,6 +108,7 @@ pub(super) fn enqueue(p: &Arc<Pending>, level: u8) {
         return;
     };
     if fresh {
+        super::TALLY.queued_by_kind[usize::from(p.is_compute())].fetch_add(1, Ordering::Relaxed);
         let pending = super::TALLY.queued.fetch_add(1, Ordering::Relaxed) + 1;
         super::TALLY
             .batch_peak

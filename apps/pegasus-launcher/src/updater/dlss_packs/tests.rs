@@ -939,6 +939,74 @@ fn recovers_interrupted_fsr_and_xess_transactions_atomically() {
 }
 
 #[test]
+fn falls_back_to_github_when_gtahub_latest_release_omits_requested_pack() {
+    let root = Temp::new();
+    let fsr_zip = pack(Pack::AmdFsr);
+    let xess_zip = pack(Pack::IntelXess);
+    let gtahub_sums = format!("{}  {FSR}\r\n", sha256_bytes(&fsr_zip).unwrap()).into_bytes();
+    let github_sums = format!(
+        "{}  {FSR}\r\n{}  {XESS}\r\n",
+        sha256_bytes(&fsr_zip).unwrap(),
+        sha256_bytes(&xess_zip).unwrap()
+    )
+    .into_bytes();
+
+    // GTAHub release has AMD FSR only (missing Intel XeSS); GitHub release has both.
+    let gtahub_api = format!(
+        "[{}]",
+        release(TAG, &[(SUMS, gtahub_sums.len()), (FSR, fsr_zip.len())])
+    );
+    let gh_root = github_download_root();
+    let github_api = format!(
+        r#"[{{"tag_name":"{TAG}","draft":false,"prerelease":false,"assets":[
+          {{"name":"{SUMS}","size":{},"browser_download_url":"{gh_root}/download/{TAG}/{SUMS}"}},
+          {{"name":"{FSR}","size":{},"browser_download_url":"{gh_root}/download/{TAG}/{FSR}"}},
+          {{"name":"{XESS}","size":{},"browser_download_url":"{gh_root}/download/{TAG}/{XESS}"}}
+        ]}}]"#,
+        github_sums.len(),
+        fsr_zip.len(),
+        xess_zip.len(),
+    );
+
+    let mut github_api_hit = false;
+    let (report, applied) = install_selected_with_prefetched(
+        &root.0,
+        None,
+        PackSelection::Kinds(&[Pack::IntelXess]),
+        &AtomicBool::new(false),
+        &mut |_, _| {},
+        &mut |url, limit, cb| {
+            if url == GTAHUB_API_RELEASES_URL {
+                return Ok(gtahub_api.as_bytes().to_vec());
+            }
+            if url == GITHUB_API_RELEASES_URL {
+                github_api_hit = true;
+                return Ok(github_api.as_bytes().to_vec());
+            }
+            if url == format!("{gh_root}/download/{TAG}/{SUMS}") {
+                assert_eq!(github_sums.len() as u64, limit);
+                cb(limit);
+                return Ok(github_sums.clone());
+            }
+            if url == format!("{gh_root}/download/{TAG}/{XESS}") {
+                assert_eq!(xess_zip.len() as u64, limit);
+                cb(limit);
+                return Ok(xess_zip.clone());
+            }
+            panic!("unexpected URL requested: {url}");
+        },
+    )
+    .expect("GitHub fallback should install missing XeSS pack cleanly");
+
+    assert!(github_api_hit);
+    assert!(report.intel_xess);
+    assert_eq!(applied.asset_name, XESS);
+    for dll in Pack::IntelXess.files() {
+        assert!(root.dest_dir(PackDir::Xess).join(dll).is_file());
+    }
+}
+
+#[test]
 #[ignore = "requires an explicit read-only offline release fixture directory (v3.0.1 or v3.1.0+)"]
 fn offline_v300_acceptance() {
     let source = PathBuf::from(std::env::var_os("PEGASUS_DLSS_FIXTURE_DIR").unwrap());

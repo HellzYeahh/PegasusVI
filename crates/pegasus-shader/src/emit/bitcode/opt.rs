@@ -689,8 +689,10 @@ impl Module {
             for _ in 0..ROUND_LIMIT {
                 let merged = self.merge(passes);
                 let transformed = self.pegasus_optimise_round(passes);
+                let c4_round = self.c4_optimise_round(passes);
                 let pruned = passes & FOLD != 0 && self.prune();
-                if !(merged || transformed || pruned) {
+                let cfg_simp = passes & FOLD != 0 && self.c4_simplify_cfg();
+                if !(merged || transformed || c4_round || pruned || cfg_simp) {
                     break;
                 }
             }
@@ -698,11 +700,24 @@ impl Module {
         if passes & DEAD != 0 {
             let reachable = self.reached();
             self.drop_dead(&reachable);
-            // Mask shrinking and sinking can change uses, but leave all CFG edges intact.
-            if self.pegasus_optimise_post_dce(passes) {
+            if self.c4_post_dce_cfg(passes) {
+                let reachable2 = self.reached();
+                self.drop_dead(&reachable2);
+            }
+            let reachable = self.reached();
+            // Mask shrinking, C4-2 live-range compression, and sinking preserve CFG edges.
+            let mut needs_dce = self.pegasus_optimise_post_dce(passes);
+            needs_dce |= self.c4_optimise_post_dce(passes);
+            if needs_dce {
                 debug_assert_eq!(reachable, self.reached());
                 self.drop_dead(&reachable);
             }
+            if passes & FOLD != 0 && self.c4_simplify_cfg() {
+                let reachable_final = self.reached();
+                self.drop_dead(&reachable_final);
+            }
+            // Final post-DCE, post-CFG-merge DAG min-register-pressure scheduling on clean blocks.
+            self.c4_schedule_post_dce(passes);
         }
     }
 

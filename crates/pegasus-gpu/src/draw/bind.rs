@@ -658,8 +658,22 @@ fn note_framegraph_bind_wave_pack(state: &mut State, list: &HostList, pipeline: 
                     };
                     let in_heap = u32::try_from(heap.past_end().saturating_sub(table).div_ceil(32))
                         .unwrap_or(u32::MAX);
+                    // AegisDAG 2.0: when this compute shader statically indexes its table
+                    // (`!all_slot_only && root_picked.is_empty()`), walk ONLY the slots the
+                    // shader actually reads/writes instead of polluting the footprint with
+                    // 50-200 unrelated descriptors in a shared frame table.
+                    let filter_shader_slots = !tp.all_slot_only && tp.root_picked.is_empty();
                     for (ix, &e) in tl.entries.iter().enumerate() {
                         let pos = super::tables::mark::slot(e);
+                        if filter_shader_slots {
+                            let named = tp
+                                .entry_kinds
+                                .get(pos as usize)
+                                .is_some_and(Option::is_some);
+                            if !named && tp.half_entries.binary_search(&pos).is_err() {
+                                continue;
+                            }
+                        }
                         let word = tl.words.get(pos as usize).copied().unwrap_or(null_slot);
                         if word == null_slot
                             || super::tables::mark::kind(e) == super::tables::WordKind::NullOwn
@@ -1088,7 +1102,7 @@ impl State {
         let _zone = pegasus_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // A pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left state of its own on the list.
-        let state_left = list.plane_pass_state_left();
+        let state_left = list.take_plane_pass_state_left();
         if state_left {
             self.forget_host_state(list);
         }
@@ -1195,6 +1209,8 @@ impl State {
         }
         if self.promoted_cbv_epoch != cur_cbv_epoch {
             self.promoted_cbvs.clear();
+            self.promoted_cbv_fast_len = 0;
+            self.promoted_cbv_fast_cursor = 0;
             self.promoted_cbv_epoch = cur_cbv_epoch;
         }
         // When `size >= min_bytes`, a `RawCbvSrv` zero-copy bind depends only on `(addr, size)`
@@ -1206,7 +1222,23 @@ impl State {
             min_bytes
         };
         let key = (addr, size, key_min, is_raw_srv);
+        // Inline 4-slot zero-hash fast probe before `FastMap::get` (identical epoch invalidation).
+        let fast_len = usize::from(self.promoted_cbv_fast_len);
+        for &(k, val) in &self.promoted_cbv_fast[..fast_len] {
+            if k == key {
+                if is_raw_srv {
+                    super::tables::note_raw_srv_cache_hit();
+                }
+                return Ok(val);
+            }
+        }
         if let Some(&cached) = self.promoted_cbvs.get(&key) {
+            let slot = usize::from(self.promoted_cbv_fast_cursor) & 3;
+            self.promoted_cbv_fast[slot] = (key, cached);
+            self.promoted_cbv_fast_cursor = self.promoted_cbv_fast_cursor.wrapping_add(1);
+            if self.promoted_cbv_fast_len < 4 {
+                self.promoted_cbv_fast_len += 1;
+            }
             if is_raw_srv {
                 super::tables::note_raw_srv_cache_hit();
             }
@@ -1235,10 +1267,22 @@ impl State {
             super::tables::PromotedCbvFetch::Ready(res, gpu_va, size_bytes) => {
                 self.alive.push(KeptAlive(res));
                 self.promoted_cbvs.insert(key, (gpu_va, size_bytes));
+                let slot = usize::from(self.promoted_cbv_fast_cursor) & 3;
+                self.promoted_cbv_fast[slot] = (key, (gpu_va, size_bytes));
+                self.promoted_cbv_fast_cursor = self.promoted_cbv_fast_cursor.wrapping_add(1);
+                if self.promoted_cbv_fast_len < 4 {
+                    self.promoted_cbv_fast_len += 1;
+                }
                 Ok((gpu_va, size_bytes))
             }
             super::tables::PromotedCbvFetch::ReadyStatic(gpu_va, size_bytes) => {
                 self.promoted_cbvs.insert(key, (gpu_va, size_bytes));
+                let slot = usize::from(self.promoted_cbv_fast_cursor) & 3;
+                self.promoted_cbv_fast[slot] = (key, (gpu_va, size_bytes));
+                self.promoted_cbv_fast_cursor = self.promoted_cbv_fast_cursor.wrapping_add(1);
+                if self.promoted_cbv_fast_len < 4 {
+                    self.promoted_cbv_fast_len += 1;
+                }
                 Ok((gpu_va, size_bytes))
             }
             super::tables::PromotedCbvFetch::DeferredCardCopy => Err(MEGA_CARD_COPY_DEFERRED),
@@ -1907,7 +1951,7 @@ impl State {
     fn first_in_list(&mut self, list_id: u64, pso: usize) -> bool {
         if self.kept_list_id != list_id {
             self.kept_list_id = list_id;
-            self.kept_pso_recent = [0; 4];
+            self.kept_pso_recent = [0; 8];
             self.kept_pso_cursor = 0;
             self.kept_pipelines.clear();
             self.kept_pipeline_names.clear();
@@ -1915,7 +1959,7 @@ impl State {
             return false;
         }
         let inserted = self.kept_pipelines.insert(pso);
-        let idx = usize::from(self.kept_pso_cursor) & 3;
+        let idx = usize::from(self.kept_pso_cursor) & 7;
         self.kept_pso_recent[idx] = pso;
         self.kept_pso_cursor = self.kept_pso_cursor.wrapping_add(1);
         inserted
@@ -2015,12 +2059,13 @@ impl State {
             writes,
             arrays: [None; sites::RTAS_VIEWS as usize],
         };
-        let reads = [(&stage.root_cbvs, false), (&stage.root_srvs, true)];
-        for (slot, param, srv) in reads
-            .into_iter()
-            .flat_map(|(views, srv)| views.iter().map(move |&(s, p)| (s, p, srv)))
-        {
-            if !self.bind_read(list, &mut ours, slot, param, srv, compute) {
+        for &(slot, param) in &stage.root_cbvs {
+            if !self.bind_read(list, &mut ours, slot, param, false, compute) {
+                return false;
+            }
+        }
+        for &(slot, param) in &stage.root_srvs {
+            if !self.bind_read(list, &mut ours, slot, param, true, compute) {
                 return false;
             }
         }
@@ -2106,6 +2151,20 @@ impl State {
         memory: Option<&crate::memory::Ready>,
         words: &mut [u32],
     ) {
+        // Direct-indexed O(1) slot map for root table dwords (`slot < 16`) avoids
+        // repeated linear scans over `made` inside the per-draw user-data loop.
+        let mut fast_made = [u32::MAX; 16];
+        let mut has_high_slot = false;
+        for &(slot, offset) in made {
+            let idx = usize::from(slot);
+            if idx < fast_made.len() {
+                if fast_made[idx] == u32::MAX {
+                    fast_made[idx] = offset;
+                }
+            } else {
+                has_high_slot = true;
+            }
+        }
         for entry in &code.host.user_data {
             let word = match entry.root {
                 RootType::Other(emit::USER_VIEW_BIAS) => {
@@ -2128,9 +2187,23 @@ impl State {
                     if made.is_empty() {
                         self.user_value(compute, entry.slot, entry.root, entry.dword)
                     } else {
-                        match made.iter().find(|&&(slot, _)| slot == entry.slot) {
-                            Some(&(_, offset)) => offset,
-                            None => self.user_value(compute, entry.slot, entry.root, entry.dword),
+                        let idx = usize::from(entry.slot);
+                        if idx < fast_made.len() {
+                            let off = fast_made[idx];
+                            if off != u32::MAX {
+                                off
+                            } else {
+                                self.user_value(compute, entry.slot, entry.root, entry.dword)
+                            }
+                        } else if has_high_slot {
+                            match made.iter().find(|&&(slot, _)| slot == entry.slot) {
+                                Some(&(_, offset)) => offset,
+                                None => {
+                                    self.user_value(compute, entry.slot, entry.root, entry.dword)
+                                }
+                            }
+                        } else {
+                            self.user_value(compute, entry.slot, entry.root, entry.dword)
                         }
                     }
                 }
@@ -2448,7 +2521,7 @@ impl State {
         let diag_active = false;
 
         if list.is_compute_type()
-            || list.plane_pass_state_left()
+            || list.has_plane_pass_state_left()
             || list.queries().any_open()
             || crate::host::dred_on()
             || diag_active

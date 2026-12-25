@@ -520,6 +520,30 @@ pub(crate) const fn should_early_kick(regime: ChronosRegime, after_idle: bool) -
     }
 }
 
+/// Selects the per-op `ExecuteCommandLists` chunk ceiling for `MainExec` on `pegasus-submit`.
+///
+/// - When the GPU already has unfinished work queued ahead (`gpu_has_backlog && !after_idle
+///   && !rt_overlap_priority`), expands the chunk limit to [`MAX_FLUSH_CHUNK_LISTS`] (`12`)
+///   so mid- and late-frame submissions (such as the 8-list pre-PoissonDisc batch) execute
+///   in ONE contiguous `ExecuteCommandLists` call instead of artificially splitting at 4 lists
+///   with an inter-ECL WDDM/GPU end-of-pipe drain.
+/// - When the GPU is idle/catching up (`!gpu_has_backlog || after_idle`) or an async-RT
+///   compute batch is actively overlapping `DIRECT` (`rt_overlap_priority`), preserves
+///   `regime_limit` so `DIRECT` receives immediate low-latency work.
+#[inline]
+pub(crate) const fn effective_chunk_limit_for_op(
+    regime_limit: usize,
+    after_idle: bool,
+    gpu_has_backlog: bool,
+    rt_overlap_priority: bool,
+) -> usize {
+    if gpu_has_backlog && !after_idle && !rt_overlap_priority {
+        MAX_FLUSH_CHUNK_LISTS
+    } else {
+        regime_limit
+    }
+}
+
 /// Returns the current safe `pegasus_submit` Ring-3 wait window in microseconds
 /// (`O(1)` lock-free).
 #[inline]
@@ -994,5 +1018,28 @@ mod tests {
         assert_eq!(after.transitions, before.transitions);
         assert!((after.ema_unsent_ms - before.ema_unsent_ms).abs() < 1e-12);
         assert!((after.ema_gpu_active_ms - before.ema_gpu_active_ms).abs() < 1e-12);
+    }
+
+    #[test]
+    fn gpu_backlog_fuses_mid_frame_chunks_without_delaying_idle_or_async_rt_overlap() {
+        // Mid/late-frame packet while GPU already has queued backlog -> fuses up to 12 lists
+        // (prevents 4+4 artificial ECL split between CL 742403 and CL 742495).
+        assert_eq!(
+            effective_chunk_limit_for_op(4, false, true, false),
+            MAX_FLUSH_CHUNK_LISTS
+        );
+        assert_eq!(
+            effective_chunk_limit_for_op(8, false, true, false),
+            MAX_FLUSH_CHUNK_LISTS
+        );
+
+        // Idle GPU / early-frame catch-up / after_idle wakeup -> preserves small regime limit.
+        assert_eq!(effective_chunk_limit_for_op(4, true, true, false), 4);
+        assert_eq!(effective_chunk_limit_for_op(4, false, false, false), 4);
+        assert_eq!(effective_chunk_limit_for_op(8, true, false, false), 8);
+
+        // Active async-RT overlap priority -> preserves small regime limit so DIRECT kicks fast.
+        assert_eq!(effective_chunk_limit_for_op(4, false, true, true), 4);
+        assert_eq!(effective_chunk_limit_for_op(8, false, true, true), 8);
     }
 }

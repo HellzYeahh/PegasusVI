@@ -229,7 +229,7 @@ fn draw_sidebar(ctx: &mut DrawCtx<'_>, state: &LauncherState, height: f32) {
             },
             Tab::CrashDoctor => match state.doctor.primary.severity {
                 DiagnosisSeverity::Critical => Some(theme::CRIMSON),
-                DiagnosisSeverity::Warning => Some(theme::AMBER),
+                DiagnosisSeverity::Historical | DiagnosisSeverity::Warning => Some(theme::AMBER),
                 DiagnosisSeverity::Healthy => Some(theme::EMERALD),
             },
             Tab::Updates if state.has_newer_release() => Some(theme::GOLD_BRIGHT),
@@ -1017,29 +1017,29 @@ fn draw_play_tab(
     ctx.draw_segmented(rect_wh(qs_r.left + 20.0, ry, ctrl_w, 32.0), &hud_items);
 
     // RIGHT COLUMN: Hardware Telemetry & Readiness + Launch Flags
-    let hw_h = 214.0;
+    let hw_h = 198.0;
     let hw_r = rect_wh(right_x, y, right_col_w, hw_h);
     ctx.draw_card(hw_r, false);
 
     ctx.draw_text(
         "SYSTEM READINESS",
-        rect_wh(hw_r.left + 18.0, hw_r.top + 14.0, right_col_w - 36.0, 16.0),
+        rect_wh(hw_r.left + 18.0, hw_r.top + 11.0, right_col_w - 36.0, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
 
-    let mut hy = hw_r.top + 34.0;
+    let mut hy = hw_r.top + 30.0;
     let row_w = right_col_w - 36.0;
     let draw_kv = |ctx: &DrawCtx<'_>, yy: f32, k: &str, v: &str, vcol| {
         ctx.draw_text(
             k,
-            rect_wh(hw_r.left + 18.0, yy, 112.0, 18.0),
+            rect_wh(hw_r.left + 18.0, yy, 112.0, 17.0),
             &ctx.text.caption,
             theme::TEXT_MUTED,
         );
         ctx.draw_text(
             v,
-            rect_wh(hw_r.left + 130.0, yy, row_w - 112.0, 18.0),
+            rect_wh(hw_r.left + 130.0, yy, row_w - 112.0, 17.0),
             &ctx.text.body_right,
             vcol,
         );
@@ -1052,7 +1052,7 @@ fn draw_play_tab(
         &state.hardware.gpu_name,
         theme::TEXT_PRIMARY,
     );
-    hy += 21.0;
+    hy += 19.5;
     draw_kv(
         ctx,
         hy,
@@ -1068,7 +1068,7 @@ fn draw_play_tab(
         ),
         theme::GOLD_BRIGHT,
     );
-    hy += 21.0;
+    hy += 19.5;
     draw_kv(
         ctx,
         hy,
@@ -1084,7 +1084,7 @@ fn draw_play_tab(
         ),
         theme::TEXT_PRIMARY,
     );
-    hy += 21.0;
+    hy += 19.5;
     draw_kv(
         ctx,
         hy,
@@ -1096,7 +1096,7 @@ fn draw_play_tab(
         ),
         theme::TEXT_SECONDARY,
     );
-    hy += 21.0;
+    hy += 19.5;
     let (sh_txt, sh_col) = match state.shaders.freshness {
         _ if state.prepare.active() => ("In progress".to_owned(), theme::GOLD_BRIGHT),
         _ if play && state.prepare.outcome == Some(Outcome::Ready) => {
@@ -1113,7 +1113,7 @@ fn draw_play_tab(
         CacheFreshness::ColdMissing => ("Cold · Prepare Game".to_owned(), theme::AMBER),
     };
     draw_kv(ctx, hy, "Shader Cache", &sh_txt, sh_col);
-    hy += 21.0;
+    hy += 19.5;
     let health_col = if state.health.missing_count > 0 {
         theme::CRIMSON
     } else if state.health.warn_count > 0 {
@@ -1135,17 +1135,17 @@ fn draw_play_tab(
         health_col,
     );
 
-    let btn_y = hw_r.bottom - 42.0;
+    let btn_y = hw_r.bottom - 38.0;
     let half_w = (row_w - 10.0) * 0.5;
     ctx.draw_button(
-        rect_wh(hw_r.left + 18.0, btn_y, half_w, 30.0),
+        rect_wh(hw_r.left + 18.0, btn_y, half_w, 28.0),
         "Open PC Health",
         ActionId::SelectTab(Tab::Health),
         true,
         false,
     );
     ctx.draw_button(
-        rect_wh(hw_r.left + 18.0 + half_w + 10.0, btn_y, half_w, 30.0),
+        rect_wh(hw_r.left + 18.0 + half_w + 10.0, btn_y, half_w, 28.0),
         "Preparation details",
         ActionId::SelectTab(Tab::Shaders),
         true,
@@ -1160,54 +1160,75 @@ fn draw_play_tab(
 
     ctx.draw_text(
         "LAUNCH FLAGS & RUNTIME",
-        rect_wh(opt_r.left + 18.0, opt_r.top + 14.0, row_w, 16.0),
+        rect_wh(opt_r.left + 18.0, opt_r.top + 11.0, row_w, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
 
-    let f1_y = opt_r.top + 36.0;
+    let f1_y = opt_r.top + 31.0;
     ctx.draw_text(
         "Skip Intro Movies (-skipToIIS)",
-        rect_wh(opt_r.left + 18.0, f1_y, row_w - 64.0, 18.0),
+        rect_wh(opt_r.left + 18.0, f1_y, row_w - 64.0, 17.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
         "Go straight to the loading screen",
-        rect_wh(opt_r.left + 18.0, f1_y + 18.0, row_w - 64.0, 15.0),
+        rect_wh(opt_r.left + 18.0, f1_y + 17.0, row_w - 64.0, 15.0),
         &ctx.text.caption,
         theme::TEXT_MUTED,
     );
     ctx.draw_toggle(
         opt_r.right - 66.0,
-        f1_y + 15.0,
+        f1_y + 14.0,
         state.config.skip_intro,
         ActionId::ToggleSkipIntro,
         true,
     );
 
-    let f2_y = f1_y + 42.0;
+    let f2_y = f1_y + 38.0;
     ctx.draw_text(
         "D3D12 Debug Layer (Developers)",
-        rect_wh(opt_r.left + 18.0, f2_y, row_w - 64.0, 18.0),
+        rect_wh(opt_r.left + 18.0, f2_y, row_w - 64.0, 17.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
         "Enable D3D12 validation",
-        rect_wh(opt_r.left + 18.0, f2_y + 18.0, row_w - 64.0, 15.0),
+        rect_wh(opt_r.left + 18.0, f2_y + 17.0, row_w - 64.0, 15.0),
         &ctx.text.caption,
         theme::TEXT_MUTED,
     );
     ctx.draw_toggle(
         opt_r.right - 66.0,
-        f2_y + 15.0,
+        f2_y + 14.0,
         state.config.d3d12_debug,
         ActionId::ToggleD3d12Debug,
         true,
     );
 
-    let menu_y = opt_r.top + 126.0;
+    let f3_y = f2_y + 38.0;
+    ctx.draw_text(
+        "Visual Sentinel (Anomaly Tracer)",
+        rect_wh(opt_r.left + 18.0, f3_y, row_w - 64.0, 17.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        "Detects flicker, pop-ins & draw errors (slight FPS cost; off by default)",
+        rect_wh(opt_r.left + 18.0, f3_y + 17.0, row_w - 64.0, 15.0),
+        &ctx.text.caption,
+        theme::TEXT_MUTED,
+    );
+    ctx.draw_toggle(
+        opt_r.right - 66.0,
+        f3_y + 14.0,
+        qs.visual_sentinel,
+        ActionId::ToggleVisualSentinel,
+        true,
+    );
+
+    let menu_y = opt_r.top + 154.0;
     let menu_x = opt_r.left + 18.0;
     ctx.line(
         menu_x,
@@ -1219,7 +1240,7 @@ fn draw_play_tab(
     );
     ctx.draw_text(
         "Menu Transparency",
-        rect_wh(menu_x, menu_y, row_w, 18.0),
+        rect_wh(menu_x, menu_y, row_w, 17.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
@@ -1232,12 +1253,12 @@ fn draw_play_tab(
             qs.menu_transparency == value,
         )
     });
-    ctx.draw_segmented(rect_wh(menu_x, menu_y + 21.0, row_w, 30.0), &menu_items);
+    ctx.draw_segmented(rect_wh(menu_x, menu_y + 19.0, row_w, 28.0), &menu_items);
 
-    let hud_y = opt_r.top + 186.0;
+    let hud_y = opt_r.top + 209.0;
     ctx.draw_text(
         "Stats HUD Transparency",
-        rect_wh(menu_x, hud_y, row_w, 18.0),
+        rect_wh(menu_x, hud_y, row_w, 17.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
@@ -1249,7 +1270,7 @@ fn draw_play_tab(
             qs.hud_transparency == value,
         )
     });
-    ctx.draw_segmented(rect_wh(menu_x, hud_y + 21.0, row_w, 30.0), &hud_items);
+    ctx.draw_segmented(rect_wh(menu_x, hud_y + 19.0, row_w, 28.0), &hud_items);
 
     y + qs_h
 }
@@ -1982,7 +2003,7 @@ fn draw_crash_doctor_tab(
             theme::EMERALD_BORDER,
             theme::EMERALD,
         ),
-        DiagnosisSeverity::Warning => (
+        DiagnosisSeverity::Historical | DiagnosisSeverity::Warning => (
             theme::AMBER,
             theme::AMBER_BG,
             theme::AMBER_BORDER,
@@ -2006,15 +2027,26 @@ fn draw_crash_doctor_tab(
         accent,
     );
 
+    let sev_w = match diag.severity {
+        DiagnosisSeverity::Historical => 332.0,
+        _ => 108.0,
+    };
+    let right_limit = if diag.action.is_some() {
+        hr.right - 234.0
+    } else {
+        hr.right - 22.0
+    };
+    let tag_x = hr.left + 22.0 + sev_w + 8.0;
+    let tag_w = (right_limit - tag_x).clamp(120.0, 232.0);
     ctx.draw_pill(
-        rect_wh(hr.left + 22.0, hr.top + 16.0, 108.0, 22.0),
+        rect_wh(hr.left + 22.0, hr.top + 16.0, sev_w, 22.0),
         diag.severity.label(),
         pbg,
         pbd,
         pfg,
     );
     ctx.draw_pill(
-        rect_wh(hr.left + 138.0, hr.top + 16.0, 232.0, 22.0),
+        rect_wh(tag_x, hr.top + 16.0, tag_w, 22.0),
         &diag.code_tag,
         theme::SLATE_PILL_BG,
         theme::SLATE_PILL_BORDER,
@@ -2072,28 +2104,54 @@ fn draw_crash_doctor_tab(
 
     y += hero_h + 14.0;
 
-    // Toolbar Row: Re-Scan, Copy Safe Report (Privacy-Scrubbed), Open Logs, Minidump badge
+    // Toolbar Row: Copy Safe Report, Re-Scan, Clear Crash History, Open Logs, Minidump badge
     let tb_h = 56.0;
     let tb_r = rect_wh(x, y, w, tb_h);
     ctx.draw_card(tb_r, false);
 
+    let compact_tb = w < 900.0;
+    let copy_w = if compact_tb { 206.0 } else { 244.0 };
+    let pill_w = if compact_tb { 166.0 } else { 198.0 };
+    let gap = 8.0;
+    let copy_x = tb_r.left + 14.0;
     ctx.draw_gold_button(
-        rect_wh(tb_r.left + 16.0, tb_r.top + 10.0, 264.0, 36.0),
-        "COPY SAFE DIAGNOSTIC REPORT",
+        rect_wh(copy_x, tb_r.top + 10.0, copy_w, 36.0),
+        if compact_tb {
+            "COPY SAFE REPORT"
+        } else {
+            "COPY SAFE DIAGNOSTIC REPORT"
+        },
         ActionId::CopySafeReport,
         true,
         false,
     );
-    let tool_w = ((w - 540.0) / 2.0).min(146.0);
+
+    let tools_left = copy_x + copy_w + gap;
+    let tools_right = tb_r.right - 14.0 - pill_w - gap;
+    let tools_avail = (tools_right - tools_left).max(240.0);
+    let clear_w = ((tools_avail - 2.0 * gap) * 0.38).clamp(112.0, 152.0);
+    let side_w = ((tools_avail - 2.0 * gap - clear_w) * 0.5).clamp(84.0, 138.0);
+
+    let rescan_x = tools_left;
+    let clear_x = rescan_x + side_w + gap;
+    let open_x = clear_x + clear_w + gap;
+
     ctx.draw_button(
-        rect_wh(tb_r.left + 292.0, tb_r.top + 10.0, tool_w, 36.0),
+        rect_wh(rescan_x, tb_r.top + 10.0, side_w, 36.0),
         "Re-Scan Logs",
         ActionId::RescanCrashLogs,
         true,
         false,
     );
     ctx.draw_button(
-        rect_wh(tb_r.left + 304.0 + tool_w, tb_r.top + 10.0, tool_w, 36.0),
+        rect_wh(clear_x, tb_r.top + 10.0, clear_w, 36.0),
+        "Clear Crash History",
+        ActionId::ClearCrashHistory,
+        true,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(open_x, tb_r.top + 10.0, side_w, 36.0),
         "Open Logs Folder",
         ActionId::OpenLogsFolder,
         true,
@@ -2101,8 +2159,12 @@ fn draw_crash_doctor_tab(
     );
 
     ctx.draw_pill(
-        rect_wh(tb_r.right - 224.0, tb_r.top + 16.0, 208.0, 24.0),
-        &format!("PRIVACY SCRUBBED · {} .DMP", state.doctor.dmp_count),
+        rect_wh(tb_r.right - 14.0 - pill_w, tb_r.top + 16.0, pill_w, 24.0),
+        &if compact_tb {
+            format!("SCRUBBED · {} .DMP", state.doctor.dmp_count)
+        } else {
+            format!("PRIVACY SCRUBBED · {} .DMP", state.doctor.dmp_count)
+        },
         theme::EMERALD_BG,
         theme::EMERALD_BORDER,
         theme::EMERALD,

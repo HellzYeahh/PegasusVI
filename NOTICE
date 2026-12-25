@@ -16,8 +16,9 @@ Upstream & Open-Source Attributions
    HLE OS/IO/storage/audio/input/prompts, Direct3D 12 GPU backend,
    texture/BCPack codecs, and shader compiler passes), clean-room replacement
    shaders, and original PegasusVI engineering across memory residency,
-   HDR/swap-chain presentation, TrueType UI rendering, launcher tooling,
-   built-in F5 Cheat & Director Menu, and performance telemetry.
+   HDR/swap-chain presentation, WarpForge native Frame Warp, Augur Sentinel
+   diagnostics, TrueType UI rendering, launcher tooling, built-in F5 Cheat &
+   Director Menu, and performance telemetry.
 
 2. D3D12 Memory Allocator (MIT License)
    Copyright (c) 2019-2025 Advanced Micro Devices, Inc.
@@ -38,18 +39,13 @@ Upstream & Open-Source Attributions
    crates/pegasus-formats/src/xma/tables.rs (used under GPL-3.0-or-later as
    permitted by LGPL-2.1).
 
-6. Mesa / Valve RDNA2 (GFX10) Opcode Tables (MIT License)
-   Copyright (c) 2018 Valve Corporation
-   Generated GFX10 opcode name tables from Mesa src/amd/compiler/aco_opcodes.py
-   in crates/pegasus-shader/src/gfx10/opcodes.rs.
-
-7. Rust Crate Dependencies
+6. Rust Crate Dependencies
    Built with open-source crates listed in Cargo.lock (including iced-x86,
    zlib-rs, opus-pure, blake3, object, clap, tracing, and windows-rs) under
    their respective permissive licenses (MIT, Apache-2.0, BSD-3-Clause, Zlib,
    CC0-1.0).
 
-8. Runtime Redistributables (not included in source repository; verified via SHA-256
+7. Runtime Redistributables (not included in source repository; verified via SHA-256
    and Authenticode signature by scripts/package-release.ps1 during CI release packaging)
    - Microsoft DirectX 12 Agility SDK 1.621.0 (D3D12Core.dll)
    - Simple DirectMedia Layer 3 (SDL3.dll v3.4.20, Zlib License)

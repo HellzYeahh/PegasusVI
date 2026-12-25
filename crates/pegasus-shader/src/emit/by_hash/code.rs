@@ -525,5 +525,55 @@
                 0x13058 => [0x4A02_0246] "v_add_nc_u32 v1, s70, v1",
             ],
         },
+
+        // Volumetric cloud/fog depth-tile list builder (`022eb4531da1421b`, #3111):
+        // Each 8x8 workgroup emits 2x2 recon tiles `(gid.x*2 + (tid.x>>2), gid.y*2 + (tid.y>>2))`.
+        // On odd-tile resolutions (e.g. PS5 Pro 2224x1248 -> 105x59 recon tiles dispatched as
+        // [53, 30, 1]), stock omits bounds checks against `(tiles_x, tiles_y)` (`CB+0x0B90`),
+        // appending 165 OOB tiles and overflowing list 0 into list 1. Hoisting the CB+0x0B90
+        // load and masking `exec_lo` with `(tile_x < tiles_x && tile_y < tiles_y)` before
+        // `buffer_atomic_add` and `buffer_store_format_xyzw` eliminates all OOB appends while
+        // keeping even-grid dispatches bit-for-bit identical.
+        patch "Volumetrics 022eb4531da1421b: guard odd-grid tile appends against CB+0x0B90" {
+            program: (2240, 0x344d_95a2_00f6_26b7),
+            span: 0x0700 .. 0x07b8,
+            scope: all_hosts,
+            body: gfx10_stream![
+                0x0700 => [0x3604_0483] "v_and_b32 v2, 3, v2",
+                0x0704 => [0x7DA4_0480] "v_cmpx_eq_u32 exec_lo, 0, v2",
+                0x0708 => [0xBF88_002A] "s_cbranch_execz +0x2a -> 0x07b4 (s_endpgm)",
+                0x070c => [0xF424_0118, 0xFA00_0B90] "s_buffer_load_dwordx2 s[4:5], s[48:51], 0x000b90 (tiles_x, tiles_y)",
+                0x0714 => [0xF408_001C, 0xFA00_0060] "s_load_dwordx4 s[0:3], s[56:57], 0x000060 (tile_list UAV)",
+                0x071c => [0xF408_021C, 0xFA00_0080] "s_load_dwordx4 s[8:11], s[56:57], 0x000080 (indirect_args UAV)",
+                0x0724 => [0x7E04_0280] "v_mov_b32 v2, 0",
+                0x0728 => [0xD8D8_0000, 0x0200_0002] "ds_read_b32 v2, v2 (tile min-depth)",
+                0x0730 => [0x2C00_0082] "v_lshrrev_b32 v0, 2, v0",
+                0x0734 => [0x2C02_0282] "v_lshrrev_b32 v1, 2, v1",
+                0x0738 => [0xD746_0000, 0x0401_0206] "v_lshl_add_u32 v0, s6, 1, v0 (tile_x)",
+                0x0740 => [0xD746_0005, 0x0405_0207] "v_lshl_add_u32 v5, s7, 1, v1 (tile_y)",
+                0x0748 => [0xBF8C_C07F] "s_waitcnt lgkmcnt(0)",
+                0x074c => [0x7DA8_0004] "v_cmpx_gt_u32 exec_lo, s4, v0 (tile_x < tiles_x)",
+                0x0750 => [0x7DA8_0A05] "v_cmpx_gt_u32 exec_lo, s5, v5 (tile_y < tiles_y)",
+                0x0754 => [0xBF88_0017] "s_cbranch_execz +0x17 -> 0x07b4 (s_endpgm)",
+                0x0758 => [0x7E08_0281] "v_mov_b32 v4, 1",
+                0x075c => [0x7E02_0280] "v_mov_b32 v1, 0",
+                0x0760 => [0xD76F_0000, 0x0415_2100] "v_lshl_or_b32 v0, v0, 16, v5",
+                0x0768 => [0xD488_0006, 0x0001_FF02, 0x0000_01F8] "v_cmp_class_f32 s6, v2, lit(0x1f8) (preserve s[4:5])",
+                0x0774 => [0xD501_0002, 0x0019_0280] "v_cndmask_b32 v2, 0, 1, s6",
+                0x077c => [0x3A04_0481] "v_xor_b32 v2, 1, v2",
+                0x0780 => [0x3406_0485] "v_lshlrev_b32 v3, 5, v2",
+                0x0784 => [0x4C04_0480] "v_sub_nc_u32 v2, 0, v2",
+                0x0788 => [0xE0C8_5000, 0x8002_0403] "buffer_atomic_add v4, v3, s[8:11], 0 offen glc",
+                0x0790 => [0x7E06_0280] "v_mov_b32 v3, 0",
+                0x0794 => [0x9304_0405] "s_mul_i32 s4, s5, s4",
+                0x0798 => [0x360C_0404] "v_and_b32 v6, s4, v2",
+                0x079c => [0x7E04_0280] "v_mov_b32 v2, 0",
+                0x07a0 => [0xBF8C_3F70] "s_waitcnt vmcnt(0)",
+                0x07a4 => [0x4A08_0906] "v_add_nc_u32 v4, v6, v4",
+                0x07a8 => [0xE01C_2000, 0x8000_0004] "buffer_store_format_xyzw v[0:3], v4, s[0:3], 0 idxen",
+                0x07b0 => [0xBF80_0000] "s_nop 0",
+                0x07b4 => [0xBF81_0000] "s_endpgm",
+            ],
+        },
     ]
 }

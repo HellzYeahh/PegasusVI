@@ -539,6 +539,7 @@ pub fn on_frame_reset() {
             Some((w, h)) => format!("{w}x{h}"),
             None => String::from("auto"),
         };
+        crate::sentinel::note_reset_marker();
         tracing::info!(
             backend = backend_label(after.backend),
             scale = f32::from_bits(after.scale_bits),
@@ -548,6 +549,11 @@ pub fn on_frame_reset() {
             "pegasus upscaler: applied configuration at frame reset"
         );
     }
+}
+
+/// Returns the human-readable active upscaler backend label (`DLSS`, `FSR`, `XeSS`, `Native TAA2`).
+pub(crate) fn active_backend_label() -> &'static str {
+    backend_label(active_backend())
 }
 
 /// Returns `true` when the title's FidelityFX upscaler calls should be intercepted.
@@ -625,8 +631,259 @@ const NGX_FLAG_MV_JITTERED: i32 = 1 << 2;
 const NGX_FLAG_DEPTH_INV: i32 = 1 << 3;
 const NGX_FLAG_AUTO_EXP: i32 = 1 << 6;
 
+const NGX_PRESET_DEFAULT: u32 = 0;
 const NGX_PRESET_E: u32 = 5;
+#[cfg(test)]
+const NGX_PRESET_K: u32 = 11;
+#[cfg(test)]
+const NGX_PRESET_L: u32 = 12;
 const NGX_PRESET_M: u32 = 13;
+
+// DLSS Ray Reconstruction (`nvngx_dlssd.dll 310.9.16.0`) presets are independent from SR presets:
+// - 0 (Auto): runtime default (RR2 Preset F on driver >= 580.00, automatic fallback to Preset E)
+// - A..C (1..3): CNN RR models (Preset C = 3)
+// - D (4), E (5): Transformer RR1 models (works across all RTX drivers)
+// - F (6): Transformer RR2 model (driver >= 580.00; auto-retried with E if forced on older drivers)
+const NGX_RR_PRESET_AUTO: u32 = 0;
+const NGX_RR_PRESET_C: u32 = 3;
+#[cfg(test)]
+const NGX_RR_PRESET_D: u32 = 4;
+const NGX_RR_PRESET_E: u32 = 5;
+const NGX_RR_PRESET_F: u32 = 6;
+
+/// Lock-free per-frame camera projection & jitter snapshot published by every
+/// upscaler backend (NVIDIA DLSS SR/RR, AMD FSR, Intel XeSS) for downstream
+/// latency-critical consumers such as native Frame Warp (`latewarp.rs`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CameraFrameParams {
+    pub(crate) fov_y_rad: f32,
+    pub(crate) aspect: f32,
+    pub(crate) near_plane: f32,
+    pub(crate) far_plane: f32,
+    pub(crate) jitter_x: f32,
+    pub(crate) jitter_y: f32,
+    pub(crate) render_w: u32,
+    pub(crate) render_h: u32,
+    pub(crate) output_w: u32,
+    pub(crate) output_h: u32,
+    pub(crate) depth_inverted: bool,
+    pub(crate) frame_seq: u64,
+    pub(crate) world_to_view: [f32; 16],
+    pub(crate) view_to_clip: [f32; 16],
+}
+
+const CAMERA_PARAM_WORDS: usize = 45;
+static CAMERA_PARAMS_SEQ: AtomicU64 = AtomicU64::new(0);
+static CAMERA_FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
+static CAMERA_PARAMS_WORDS: [AtomicU32; CAMERA_PARAM_WORDS] =
+    [const { AtomicU32::new(0) }; CAMERA_PARAM_WORDS];
+
+fn pack_camera_params(p: &CameraFrameParams) -> [u32; CAMERA_PARAM_WORDS] {
+    let mut w = [0u32; CAMERA_PARAM_WORDS];
+    w[0] = p.fov_y_rad.to_bits();
+    w[1] = p.aspect.to_bits();
+    w[2] = p.near_plane.to_bits();
+    w[3] = p.far_plane.to_bits();
+    w[4] = p.jitter_x.to_bits();
+    w[5] = p.jitter_y.to_bits();
+    w[6] = p.render_w;
+    w[7] = p.render_h;
+    w[8] = p.output_w;
+    w[9] = p.output_h;
+    w[10] = u32::from(p.depth_inverted);
+    w[11] = p.frame_seq as u32;
+    w[12] = (p.frame_seq >> 32) as u32;
+    for (i, &val) in p.world_to_view.iter().enumerate() {
+        w[13 + i] = val.to_bits();
+    }
+    for (i, &val) in p.view_to_clip.iter().enumerate() {
+        w[29 + i] = val.to_bits();
+    }
+    w
+}
+
+fn unpack_camera_params(w: &[u32; CAMERA_PARAM_WORDS]) -> CameraFrameParams {
+    CameraFrameParams {
+        fov_y_rad: f32::from_bits(w[0]),
+        aspect: f32::from_bits(w[1]),
+        near_plane: f32::from_bits(w[2]),
+        far_plane: f32::from_bits(w[3]),
+        jitter_x: f32::from_bits(w[4]),
+        jitter_y: f32::from_bits(w[5]),
+        render_w: w[6],
+        render_h: w[7],
+        output_w: w[8],
+        output_h: w[9],
+        depth_inverted: w[10] != 0,
+        frame_seq: u64::from(w[11]) | (u64::from(w[12]) << 32),
+        world_to_view: std::array::from_fn(|i| f32::from_bits(w[13 + i])),
+        view_to_clip: std::array::from_fn(|i| f32::from_bits(w[29 + i])),
+    }
+}
+
+fn publish_camera_params(params: CameraFrameParams) {
+    let words = pack_camera_params(&params);
+    // Lock-free seqlock writer: claim odd generation via CAS so even concurrent
+    // writers serialize safely without a Mutex, write relaxed atomic words, then
+    // publish the next even generation with Release ordering.
+    let start_seq = loop {
+        let cur = CAMERA_PARAMS_SEQ.load(Ordering::Acquire);
+        if (cur & 1) != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let writing = cur.wrapping_add(1);
+        if CAMERA_PARAMS_SEQ
+            .compare_exchange_weak(cur, writing, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            break cur;
+        }
+    };
+    std::sync::atomic::fence(Ordering::Release);
+    for (slot, word) in CAMERA_PARAMS_WORDS.iter().zip(words) {
+        slot.store(word, Ordering::Relaxed);
+    }
+    let next_even = start_seq.wrapping_add(2);
+    // Never wrap back onto the "unpublished" 0 sentinel.
+    let published = if next_even == 0 { 2 } else { next_even };
+    CAMERA_PARAMS_SEQ.store(published, Ordering::Release);
+    crate::latewarp::on_camera_frame(
+        params.frame_seq,
+        params.fov_y_rad,
+        params.aspect,
+        &params.world_to_view,
+    );
+}
+
+/// Reads the most recently published per-frame camera projection & jitter snapshot
+/// completely lock-free across NVIDIA DLSS SR/RR, AMD FSR, and Intel XeSS.
+#[allow(dead_code)]
+pub(crate) fn latest_camera_params() -> Option<CameraFrameParams> {
+    for _ in 0..64 {
+        let s1 = CAMERA_PARAMS_SEQ.load(Ordering::Acquire);
+        if s1 == 0 {
+            return None;
+        }
+        if (s1 & 1) != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let mut raw = [0u32; CAMERA_PARAM_WORDS];
+        for (dst, src) in raw.iter_mut().zip(CAMERA_PARAMS_WORDS.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::AcqRel);
+        let s2 = CAMERA_PARAMS_SEQ.load(Ordering::Acquire);
+        if s1 == s2 {
+            return Some(unpack_camera_params(&raw));
+        }
+    }
+    None
+}
+
+fn build_fallback_projection(
+    fov_y_rad: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+    depth_inverted: bool,
+) -> [f32; 16] {
+    let tan_half = (f64::from(fov_y_rad) * 0.5).tan();
+    let sx = (1.0 / (tan_half * f64::from(aspect))) as f32;
+    let sy = (1.0 / tan_half) as f32;
+    let near_d = f64::from(near);
+    let far_d = f64::from(far);
+    let span = far_d - near_d;
+    let (p_a, p_b) = if depth_inverted {
+        ((near_d / span) as f32, ((near_d * far_d) / span) as f32)
+    } else {
+        ((-far_d / span) as f32, (-(near_d * far_d) / span) as f32)
+    };
+    [
+        sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 0.0, p_a, -1.0, 0.0, 0.0, p_b, 0.0,
+    ]
+}
+
+const IDENTITY_MAT4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+/// Publishes live per-frame camera projection & jitter from any upscaler dispatch
+/// (NVIDIA DLSS SR/RR, AMD FSR, Intel XeSS) into [`latest_camera_params`].
+pub(crate) fn publish_camera_frame_from_dispatch(
+    render_dims: [u32; 2],
+    output_dims: [u32; 2],
+    planes: [f32; 2],
+    fov_y_rad: f32,
+    jitter: [f32; 2],
+    depth_inverted: bool,
+    precomputed: Option<([f32; 16], [f32; 16], f32)>,
+) {
+    let near = planes[0].min(planes[1]);
+    let far = planes[0].max(planes[1]);
+    if !fov_y_rad.is_finite()
+        || !(0.01..3.1).contains(&fov_y_rad)
+        || !near.is_finite()
+        || !far.is_finite()
+        || near <= 0.0
+        || far <= near
+        || output_dims[0] == 0
+        || output_dims[1] == 0
+    {
+        return;
+    }
+    let (world_to_view, view_to_clip, aspect) = if let Some(mats) = precomputed {
+        mats
+    } else if let Some(vm) = crate::dlssfg::view_matrices(planes, fov_y_rad, depth_inverted) {
+        (vm.world_to_view, vm.view_to_clip, vm.aspect)
+    } else {
+        let asp = output_dims[0] as f32 / output_dims[1] as f32;
+        (
+            IDENTITY_MAT4,
+            build_fallback_projection(fov_y_rad, asp, near, far, depth_inverted),
+            asp,
+        )
+    };
+    let jitter_x = if jitter[0].is_finite() {
+        jitter[0]
+    } else {
+        0.0
+    };
+    let jitter_y = if jitter[1].is_finite() {
+        jitter[1]
+    } else {
+        0.0
+    };
+    let frame_seq = CAMERA_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    publish_camera_params(CameraFrameParams {
+        fov_y_rad,
+        aspect,
+        near_plane: near,
+        far_plane: far,
+        jitter_x,
+        jitter_y,
+        render_w: render_dims[0],
+        render_h: render_dims[1],
+        output_w: output_dims[0],
+        output_h: output_dims[1],
+        depth_inverted,
+        frame_seq,
+        world_to_view,
+        view_to_clip,
+    });
+}
+
+/// Maps `model` (`MODEL_AUTO`/`MODEL_CNN`/`MODEL_TRANSFORMER`) to an independent
+/// NGX Ray Reconstruction preset ID (`0` = Auto RR2/E, `C` = CNN, `E` = Transformer RR1).
+pub const fn effective_rr_preset_for(model: u32, env_rr_preset: u32) -> u32 {
+    match model {
+        MODEL_CNN => NGX_RR_PRESET_C,
+        MODEL_TRANSFORMER => NGX_RR_PRESET_E,
+        _ => env_rr_preset,
+    }
+}
 
 /// Returns `true` when an `NVSDK_NGX_Result` code is not in the failure range (`0xBAD0_xxxx`).
 pub(crate) fn succeeded(code: u32) -> bool {
@@ -846,6 +1103,7 @@ pub(crate) struct NgxRuntime {
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: SlotLayout,
     env_preset: u32,
+    env_rr_preset: u32,
     negate_jitter: bool,
 }
 
@@ -987,12 +1245,35 @@ fn parse_preset_token(input: Option<&str>) -> Result<u32, &str> {
     if text.is_empty() {
         return Ok(NGX_PRESET_M);
     }
+    if text.eq_ignore_ascii_case("auto") || text.eq_ignore_ascii_case("default") {
+        return Ok(NGX_PRESET_DEFAULT);
+    }
     if let Ok(val) = text.parse::<u32>() {
         return if val <= 15 { Ok(val) } else { Err(text) };
     }
     let upper = text.to_ascii_uppercase();
     match upper.as_bytes() {
         [ch @ b'A'..=b'O'] => Ok(u32::from(ch - b'A') + 1),
+        _ => Err(text),
+    }
+}
+
+fn parse_rr_preset_token(input: Option<&str>) -> Result<u32, &str> {
+    let text = input.unwrap_or("").trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("auto") || text.eq_ignore_ascii_case("default")
+    {
+        return Ok(NGX_RR_PRESET_AUTO);
+    }
+    if let Ok(val) = text.parse::<u32>() {
+        return if val <= NGX_RR_PRESET_F {
+            Ok(val)
+        } else {
+            Err(text)
+        };
+    }
+    let upper = text.to_ascii_uppercase();
+    match upper.as_bytes() {
+        [ch @ b'A'..=b'F'] => Ok(u32::from(ch - b'A') + 1),
         _ => Err(text),
     }
 }
@@ -1004,19 +1285,73 @@ fn read_env_preset() -> u32 {
         Err(bad) => {
             tracing::warn!(
                 value = bad,
-                "PEGASUS_DLSS_PRESET invalid (expected A..O or 0..15); using Preset M"
+                "PEGASUS_DLSS_PRESET invalid (expected Auto, A..O, or 0..15); using Preset M"
             );
             NGX_PRESET_M
         }
     }
 }
 
+fn read_env_rr_preset() -> u32 {
+    let raw = pegasus_core::env::var("PEGASUS_DLSS_RR_PRESET").ok();
+    match parse_rr_preset_token(raw.as_deref()) {
+        Ok(id) => id,
+        Err(bad) => {
+            tracing::warn!(
+                value = bad,
+                "PEGASUS_DLSS_RR_PRESET invalid (expected Auto, A..F, or 0..6); using Auto"
+            );
+            NGX_RR_PRESET_AUTO
+        }
+    }
+}
+
 fn preset_label(preset: u32) -> String {
-    if (1..=15).contains(&preset) {
+    if preset == NGX_PRESET_DEFAULT {
+        String::from("Auto")
+    } else if (1..=15).contains(&preset) {
         char::from(b'A' + (preset - 1) as u8).to_string()
     } else {
         preset.to_string()
     }
+}
+
+fn rr_preset_label(preset: u32) -> String {
+    match preset {
+        NGX_RR_PRESET_AUTO => String::from("Auto (RR2/E)"),
+        1..=3 => format!("{} (CNN)", char::from(b'A' + (preset - 1) as u8)),
+        4 | 5 => format!("{} (Transformer)", char::from(b'A' + (preset - 1) as u8)),
+        NGX_RR_PRESET_F => String::from("F (RR2)"),
+        other => other.to_string(),
+    }
+}
+
+#[inline]
+fn sanitize_delta_ms(delta_ms: f32) -> f32 {
+    if delta_ms.is_finite() && delta_ms > 0.0 {
+        delta_ms.clamp(0.1, 1000.0)
+    } else {
+        16.666_666
+    }
+}
+
+#[inline]
+fn sanitize_pre_exposure(pre_exp: f32) -> f32 {
+    if pre_exp.is_finite() && pre_exp > 0.0 {
+        pre_exp
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn sanitize_mv_scale(mv_scale: [f32; 2]) -> [f32; 2] {
+    mv_scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+#[inline]
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
 }
 
 fn build_ngx_search_paths(
@@ -1161,12 +1496,16 @@ pub fn load_ngx() -> Result<String, String> {
     }
 
     let env_preset = read_env_preset();
+    let env_rr_preset = read_env_rr_preset();
     let negate_jitter = pegasus_core::env::var("PEGASUS_DLSS_JITTER").as_deref() == Ok("negate");
     let rr_ready = rr_avail == Some(1) && !rr_old_drv.is_some_and(|v| v != 0);
     RR_AVAILABLE.store(rr_ready, Ordering::Relaxed);
 
     let rr_note = if rr_ready {
-        String::from("Ray Reconstruction ready")
+        format!(
+            "Ray Reconstruction ready (preset {})",
+            rr_preset_label(env_rr_preset)
+        )
     } else {
         format!(
             "Ray Reconstruction unavailable (Available={rr_avail:?}, NeedsUpdatedDriver={rr_old_drv:?}, FeatureInitResult={})",
@@ -1183,6 +1522,7 @@ pub fn load_ngx() -> Result<String, String> {
         release: fn_rel,
         layout,
         env_preset,
+        env_rr_preset,
         negate_jitter,
     });
     let nr_note =
@@ -1194,7 +1534,7 @@ pub fn load_ngx() -> Result<String, String> {
         ""
     };
     Ok(format!(
-        "NGX core {dll_path}, models {}, preset {}, vtable {}{jitter_suffix}; {rr_note}; {nr_note}",
+        "NGX core {dll_path}, models {}, SR preset {}, vtable {}{jitter_suffix}; {rr_note}; {nr_note}",
         model_dir.as_deref().unwrap_or("process dir"),
         preset_label(env_preset),
         layout.label,
@@ -1630,21 +1970,33 @@ fn build_ngx_feature(
     tbl.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     tbl.set_i32(c"FreeMemOnReleaseFeature", 1);
 
+    const RR_HINT_KEYS: [&CStr; 6] = [
+        c"RayReconstruction.Hint.Render.Preset.UltraQuality",
+        c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
+        c"RayReconstruction.Hint.Render.Preset.Performance",
+        c"RayReconstruction.Hint.Render.Preset.Balanced",
+        c"RayReconstruction.Hint.Render.Preset.Quality",
+        c"RayReconstruction.Hint.Render.Preset.DLAA",
+    ];
+    const SR_HINT_KEYS: [&CStr; 6] = [
+        c"DLSS.Hint.Render.Preset.UltraQuality",
+        c"DLSS.Hint.Render.Preset.UltraPerformance",
+        c"DLSS.Hint.Render.Preset.Performance",
+        c"DLSS.Hint.Render.Preset.Balanced",
+        c"DLSS.Hint.Render.Preset.Quality",
+        c"DLSS.Hint.Render.Preset.DLAA",
+    ];
+
     if is_rr {
         tbl.set_i32(c"DLSS.Denoise.Mode", NGX_RR_DENOISE_UNIFIED);
         tbl.set_i32(c"DLSS.Roughness.Mode", NGX_RR_ROUGHNESS_PACKED);
         tbl.set_i32(c"DLSS.Use.HW.Depth", NGX_RR_HW_DEPTH);
+        for key in RR_HINT_KEYS {
+            tbl.set_u32(key, preset);
+        }
     } else {
         // Apply render preset across all 6 NGX quality buckets.
-        let hint_keys = [
-            c"DLSS.Hint.Render.Preset.UltraQuality",
-            c"DLSS.Hint.Render.Preset.UltraPerformance",
-            c"DLSS.Hint.Render.Preset.Performance",
-            c"DLSS.Hint.Render.Preset.Balanced",
-            c"DLSS.Hint.Render.Preset.Quality",
-            c"DLSS.Hint.Render.Preset.DLAA",
-        ];
-        for key in hint_keys {
+        for key in SR_HINT_KEYS {
             tbl.set_u32(key, preset);
         }
     }
@@ -1658,11 +2010,28 @@ fn build_ngx_feature(
         NGX_FEATURE_SR
     };
     let mut handle: *mut c_void = std::ptr::null_mut();
-    let create_rc = match is_rr.then(|| maybe_inject_rr_fault(false)).flatten() {
+    let mut applied_preset = preset;
+    let mut create_rc = match is_rr.then(|| maybe_inject_rr_fault(false)).flatten() {
         Some(injected) => injected,
         // SAFETY: Open D3D12 command list, initialized NGX parameter table, and out slot.
         None => unsafe { (ngx.create)(raw_list, feature_kind, raw_params, &mut handle) },
     };
+    // `nvngx_dlssd.dll 310.9.16.0` gates explicit `Preset_F` (RR2) on driver >= 580.00 and
+    // fails feature creation on older drivers. Automatically retry with Transformer `Preset_E`
+    // so multi-hardware older NVIDIA drivers stay on Transformer RR instead of tripping fallback.
+    if is_rr && applied_preset == NGX_RR_PRESET_F && (!succeeded(create_rc) || handle.is_null()) {
+        tracing::warn!(
+            rc = %rc_text(create_rc),
+            "pegasus dlss: RR Preset F rejected (likely driver < 580.00); retrying with Transformer Preset E"
+        );
+        applied_preset = NGX_RR_PRESET_E;
+        for key in RR_HINT_KEYS {
+            tbl.set_u32(key, applied_preset);
+        }
+        handle = std::ptr::null_mut();
+        // SAFETY: same open command list, parameter table, and out slot.
+        create_rc = unsafe { (ngx.create)(raw_list, feature_kind, raw_params, &mut handle) };
+    }
     if let Some(h) = crate::host::host() {
         h.log_video_memory("after DLSS feature create");
     }
@@ -1682,9 +2051,9 @@ fn build_ngx_feature(
 
     METRIC_CREATED.fetch_add(1, Ordering::Relaxed);
     let preset_txt = if is_rr {
-        String::from("RR default")
+        rr_preset_label(applied_preset)
     } else {
-        preset_label(preset)
+        preset_label(applied_preset)
     };
     let mode_txt = if is_rr {
         "Ray Reconstruction"
@@ -2004,6 +2373,12 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
                 crate::resource::host_resource(depth_guest),
             );
         }
+        if crate::sentinel::is_enabled() {
+            crate::sentinel::tap_pre_upscale_color(
+                cmd_list,
+                crate::resource::host_resource(color_guest),
+            );
+        }
 
         let mut built_now = false;
         let mut want_rr = rr_guides.is_some();
@@ -2017,7 +2392,7 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             let slot = &mut slots[usize::from(want_rr)];
             let auto_exp = (ctx.create_flags & FFX_FLAG_AUTO_EXPOSURE) != 0 || exp_ptr.is_none();
             let preset_id = if want_rr {
-                0
+                effective_rr_preset_for(snap.model, ngx.env_rr_preset)
             } else {
                 effective_preset_for(snap.model, ngx.env_preset)
             };
@@ -2089,6 +2464,12 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
         };
         feat.last_frame.store(now_frame, Ordering::Relaxed);
 
+        let effective_reset = reset || built_now;
+        let clean_jitter = sanitize_jitter(jitter);
+        let [mvx, mvy] = sanitize_mv_scale(mv_scale);
+        let exp_val = sanitize_pre_exposure(pre_exp);
+        let clean_delta_ms = sanitize_delta_ms(delta_ms);
+
         let eval_rc = {
             let _lock = ngx_guard();
             let tbl = ParamTable {
@@ -2101,18 +2482,15 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
             tbl.set_resource(c"MotionVectors", mv_ptr);
             tbl.set_resource(c"ExposureTexture", exp_ptr.unwrap_or(std::ptr::null_mut()));
 
-            let mvx = if mv_scale[0] == 0.0 { 1.0 } else { mv_scale[0] };
-            let mvy = if mv_scale[1] == 0.0 { 1.0 } else { mv_scale[1] };
-            let exp_val = if pre_exp == 0.0 { 1.0 } else { pre_exp };
-            tbl.set_f32(c"Jitter.Offset.X", jitter[0]);
-            tbl.set_f32(c"Jitter.Offset.Y", jitter[1]);
+            tbl.set_f32(c"Jitter.Offset.X", clean_jitter[0]);
+            tbl.set_f32(c"Jitter.Offset.Y", clean_jitter[1]);
             tbl.set_f32(c"MV.Scale.X", mvx);
             tbl.set_f32(c"MV.Scale.Y", mvy);
             tbl.set_f32(c"Sharpness", 0.0);
             tbl.set_f32(c"DLSS.Pre.Exposure", exp_val);
             tbl.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            tbl.set_f32(c"FrameTimeDeltaInMsec", delta_ms);
-            tbl.set_i32(c"Reset", i32::from(reset));
+            tbl.set_f32(c"FrameTimeDeltaInMsec", clean_delta_ms);
+            tbl.set_i32(c"Reset", i32::from(effective_reset));
             tbl.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render_dims[0]);
             tbl.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render_dims[1]);
 
@@ -2161,11 +2539,24 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
 
         if succeeded(eval_rc) {
             METRIC_EVALUATED.fetch_add(1, Ordering::Relaxed);
-            METRIC_RESETS.fetch_add(u64::from(reset), Ordering::Relaxed);
+            METRIC_RESETS.fetch_add(u64::from(effective_reset), Ordering::Relaxed);
             final_rc = FFX_OK_RC;
             if ctx.xess_ctx.is_some() {
                 xess::recovered_with(DLSS);
             }
+            let precomputed_cam = rr_guides
+                .as_ref()
+                .filter(|_| used_rr)
+                .map(|g| (g.world_to_view, g.view_to_clip, g.aspect));
+            publish_camera_frame_from_dispatch(
+                render_dims,
+                output_dims,
+                planes,
+                fov,
+                clean_jitter,
+                depth_inv,
+                precomputed_cam,
+            );
             if used_rr {
                 RR_EVAL_FRAME.store(crate::frame::frame_index().max(1), Ordering::Relaxed);
                 crate::rr::show(cmd_list, draw_state, out_ptr, render_dims, output_dims);
@@ -2184,9 +2575,9 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
                 vectors: mv_guest,
                 render: render_dims,
                 upscale: output_dims,
-                vectors_scale: mv_scale,
-                jitter,
-                reset,
+                vectors_scale: [mvx, mvy],
+                jitter: clean_jitter,
+                reset: effective_reset,
                 planes,
                 fov,
                 depth_inverted: depth_inv,
@@ -2211,7 +2602,7 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
                     [0; 6],
                     cmd_list.is_compute_type(),
                 );
-                crate::barriers::record_textures(cmd_list.d3d_list(), &[bar]);
+                crate::barriers::record_textures_v7(cmd_list.d3d_list_v7(), &[bar]);
             }
             record_ngx_failure("evaluate_feature", eval_rc);
         }
@@ -2363,18 +2754,31 @@ mod ngx_status_tests {
 
 #[cfg(test)]
 mod preset_parse_tests {
-    use super::parse_preset_token;
+    use super::{
+        NGX_PRESET_DEFAULT, NGX_PRESET_E, NGX_PRESET_K, NGX_PRESET_L, NGX_PRESET_M,
+        NGX_RR_PRESET_AUTO, NGX_RR_PRESET_C, NGX_RR_PRESET_D, NGX_RR_PRESET_E, NGX_RR_PRESET_F,
+        parse_preset_token, parse_rr_preset_token, preset_label, rr_preset_label,
+    };
 
     #[test]
-    fn dlss_preset_accepts_letters_a_to_o_and_numbers_0_to_15() {
+    fn dlss_preset_accepts_letters_a_to_o_auto_and_numbers_0_to_15() {
         for blank in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset_token(blank), Ok(13));
+            assert_eq!(parse_preset_token(blank), Ok(NGX_PRESET_M));
         }
-        assert_eq!(parse_preset_token(Some("L")), Ok(12));
-        assert_eq!(parse_preset_token(Some(" k ")), Ok(11));
+        assert_eq!(parse_preset_token(Some("auto")), Ok(NGX_PRESET_DEFAULT));
+        assert_eq!(
+            parse_preset_token(Some(" DEFAULT ")),
+            Ok(NGX_PRESET_DEFAULT)
+        );
+        assert_eq!(parse_preset_token(Some("E")), Ok(NGX_PRESET_E));
+        assert_eq!(parse_preset_token(Some(" k ")), Ok(NGX_PRESET_K));
+        assert_eq!(parse_preset_token(Some("L")), Ok(NGX_PRESET_L));
+        assert_eq!(parse_preset_token(Some("M")), Ok(NGX_PRESET_M));
         assert_eq!(parse_preset_token(Some("13")), Ok(13));
         assert_eq!(parse_preset_token(Some("0")), Ok(0));
         assert_eq!(parse_preset_token(Some("15")), Ok(15));
+        assert_eq!(preset_label(NGX_PRESET_DEFAULT), "Auto");
+        assert_eq!(preset_label(NGX_PRESET_M), "M");
         let invalid_cases = [
             ("Z", "Z"),
             (" z ", "z"),
@@ -2388,6 +2792,25 @@ mod preset_parse_tests {
             assert_eq!(parse_preset_token(Some(bad)), Err(echoed), "{bad:?}");
         }
         assert_eq!(parse_preset_token(Some("A")), Ok(1));
+    }
+
+    #[test]
+    fn dlss_rr_preset_is_independent_and_validates_a_to_f_and_auto() {
+        for auto in [None, Some(""), Some("auto"), Some("DEFAULT"), Some("0")] {
+            assert_eq!(parse_rr_preset_token(auto), Ok(NGX_RR_PRESET_AUTO));
+        }
+        assert_eq!(parse_rr_preset_token(Some("C")), Ok(NGX_RR_PRESET_C));
+        assert_eq!(parse_rr_preset_token(Some("d")), Ok(NGX_RR_PRESET_D));
+        assert_eq!(parse_rr_preset_token(Some("E")), Ok(NGX_RR_PRESET_E));
+        assert_eq!(parse_rr_preset_token(Some("F")), Ok(NGX_RR_PRESET_F));
+        assert_eq!(parse_rr_preset_token(Some("5")), Ok(NGX_RR_PRESET_E));
+        assert_eq!(parse_rr_preset_token(Some("6")), Ok(NGX_RR_PRESET_F));
+        assert!(parse_rr_preset_token(Some("G")).is_err());
+        assert!(parse_rr_preset_token(Some("M")).is_err());
+        assert!(parse_rr_preset_token(Some("7")).is_err());
+        assert_eq!(rr_preset_label(NGX_RR_PRESET_AUTO), "Auto (RR2/E)");
+        assert_eq!(rr_preset_label(NGX_RR_PRESET_E), "E (Transformer)");
+        assert_eq!(rr_preset_label(NGX_RR_PRESET_F), "F (RR2)");
     }
 }
 
@@ -2469,6 +2892,107 @@ mod dlss_unit_tests {
     }
 
     #[test]
+    fn rr_preset_selection_is_independent_from_sr_presets() {
+        use super::{
+            NGX_RR_PRESET_AUTO, NGX_RR_PRESET_C, NGX_RR_PRESET_D, NGX_RR_PRESET_E, NGX_RR_PRESET_F,
+            effective_rr_preset_for,
+        };
+        assert_eq!(
+            effective_rr_preset_for(MODEL_AUTO, NGX_RR_PRESET_AUTO),
+            NGX_RR_PRESET_AUTO
+        );
+        assert_eq!(
+            effective_rr_preset_for(MODEL_AUTO, NGX_RR_PRESET_D),
+            NGX_RR_PRESET_D
+        );
+        assert_eq!(
+            effective_rr_preset_for(MODEL_AUTO, NGX_RR_PRESET_F),
+            NGX_RR_PRESET_F
+        );
+        assert_eq!(
+            effective_rr_preset_for(MODEL_CNN, NGX_RR_PRESET_F),
+            NGX_RR_PRESET_C
+        );
+        assert_eq!(
+            effective_rr_preset_for(MODEL_TRANSFORMER, NGX_RR_PRESET_AUTO),
+            NGX_RR_PRESET_E
+        );
+    }
+
+    #[test]
+    fn camera_params_seqlock_publishes_and_reads_exact_snapshot_lock_free() {
+        use super::{
+            CameraFrameParams, latest_camera_params, publish_camera_frame_from_dispatch,
+            publish_camera_params, sanitize_delta_ms, sanitize_jitter, sanitize_mv_scale,
+            sanitize_pre_exposure,
+        };
+
+        let sample = CameraFrameParams {
+            fov_y_rad: std::f32::consts::FRAC_PI_3,
+            aspect: 16.0 / 9.0,
+            near_plane: 0.15,
+            far_plane: 10_000.0,
+            jitter_x: 0.25,
+            jitter_y: -0.125,
+            render_w: 1712,
+            render_h: 960,
+            output_w: 2560,
+            output_h: 1440,
+            depth_inverted: true,
+            frame_seq: 77,
+            world_to_view: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, -20.0, 30.0, 1.0,
+            ],
+            view_to_clip: [
+                0.97, 0.0, 0.0, 0.0, 0.0, 1.73, 0.0, 0.0, 0.0, 0.0, 0.0001, -1.0, 0.0, 0.0, 0.15,
+                0.0,
+            ],
+        };
+        publish_camera_params(sample);
+        assert_eq!(latest_camera_params(), Some(sample));
+
+        // Dispatch helper builds fallback projection when no title camera hook is installed
+        // and rejects invalid/non-finite frustum inputs without clobbering the last valid snapshot.
+        publish_camera_frame_from_dispatch(
+            [1280, 720],
+            [2560, 1440],
+            [10_000.0, 0.2],
+            1.1,
+            [0.125, -0.25],
+            true,
+            None,
+        );
+        let published = latest_camera_params().expect("camera params published");
+        assert_eq!(published.render_w, 1280);
+        assert_eq!(published.output_w, 2560);
+        assert!((published.near_plane - 0.2).abs() < 1e-6);
+        assert!((published.far_plane - 10_000.0).abs() < 1e-3);
+        assert!((published.aspect - (2560.0 / 1440.0)).abs() < 1e-5);
+        assert!(published.depth_inverted);
+        assert_eq!(published.view_to_clip[11], -1.0);
+
+        let before_bad = published;
+        publish_camera_frame_from_dispatch(
+            [1280, 720],
+            [2560, 1440],
+            [0.0, 0.0],
+            f32::NAN,
+            [0.0, 0.0],
+            true,
+            None,
+        );
+        assert_eq!(latest_camera_params(), Some(before_bad));
+
+        assert!((sanitize_delta_ms(0.0) - 16.666_666).abs() < 1e-4);
+        assert!((sanitize_delta_ms(f32::NAN) - 16.666_666).abs() < 1e-4);
+        assert_eq!(sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-2.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(sanitize_mv_scale([0.0, f32::INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_jitter([f32::NAN, 0.5]), [0.0, 0.5]);
+    }
+
+    #[test]
     fn ngx_search_paths_auto_probe_dlss_subdir_before_exe_dir() {
         use std::path::Path;
         let exe_dir = Path::new(r"C:\Games\PegasusVI\bin");
@@ -2490,5 +3014,39 @@ mod dlss_unit_tests {
         );
         let dedup = super::build_ngx_search_paths(Some(r"c:\games\pegasusvi\bin"), Some(exe_dir));
         assert_eq!(dedup.len(), 1);
+    }
+
+    #[test]
+    fn publish_camera_params_feeds_latewarp_fov_and_aspect() {
+        let (orig_fov, orig_aspect) = crate::latewarp::cached_camera_projection();
+        let target_fov = 72.5_f32.to_radians();
+        let target_aspect = 3440.0_f32 / 1440.0;
+        let sample = super::CameraFrameParams {
+            fov_y_rad: target_fov,
+            aspect: target_aspect,
+            near_plane: 0.15,
+            far_plane: 12_000.0,
+            jitter_x: 0.0,
+            jitter_y: 0.0,
+            render_w: 2293,
+            render_h: 960,
+            output_w: 3440,
+            output_h: 1440,
+            depth_inverted: true,
+            frame_seq: 901,
+            world_to_view: super::IDENTITY_MAT4,
+            view_to_clip: super::IDENTITY_MAT4,
+        };
+        super::publish_camera_params(sample);
+        let (lw_fov, lw_aspect) = crate::latewarp::cached_camera_projection();
+        assert!(
+            (lw_fov - target_fov).abs() < 1e-6,
+            "expected latewarp fov {target_fov}, got {lw_fov}"
+        );
+        assert!(
+            (lw_aspect - target_aspect).abs() < 1e-6,
+            "expected latewarp aspect {target_aspect}, got {lw_aspect}"
+        );
+        crate::latewarp::update_camera_fov(orig_fov, orig_aspect);
     }
 }

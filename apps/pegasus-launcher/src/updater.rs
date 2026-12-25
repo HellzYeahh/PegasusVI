@@ -37,6 +37,7 @@ pub const GITHUB_API_RELEASES_URL: &str =
     "https://api.github.com/repos/HellzYeahh/PegasusVI/releases";
 pub const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "git.gtahub.st",
+    "lucia.st",
     "github.com",
     "api.github.com",
     "objects.githubusercontent.com",
@@ -1385,6 +1386,20 @@ mod tests {
                 "https://release-assets.githubusercontent.com/github-production-release-asset/456"
             )
             .is_ok()
+        );
+        let gtahub_cur = validate_allowed_https_url(
+            "https://git.gtahub.st/HellzYeahh/PegasusVI/releases/download/v3.2.0/PegasusVI-v3.2.0-optional-amd-fsr.zip",
+        )
+        .unwrap();
+        assert!(
+            resolve_redirect_url(
+                &gtahub_cur,
+                "https://lucia.st/git/HellzYeahh/PegasusVI/v3.2.0/20048/PegasusVI-v3.2.0-optional-amd-fsr.zip"
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve_redirect_url(&gtahub_cur, "https://lucia.st.evil.invalid/file.zip").is_err()
         );
         assert!(resolve_redirect_url(&cur, "/HellzYeahh/PegasusVI/releases").is_ok());
         for bad in [

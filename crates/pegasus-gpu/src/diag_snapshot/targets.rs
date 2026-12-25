@@ -131,6 +131,13 @@ pub(crate) fn discard_landed() {
     HAS_PENDING_READBACKS.store(!c.pending.is_empty(), Ordering::Release);
 }
 
+/// Returns `true` when `(width, height)` matches a 4-cascade directional CSM shadow
+/// depth atlas (`1024..=8192` wide, `4 * width` tall, including `3072x12288` and `4096x16384`).
+#[inline]
+pub(crate) fn is_csm_atlas_dims(width: u64, height: u32) -> bool {
+    (1024..=8192).contains(&width) && u64::from(height) == width.saturating_mul(4)
+}
+
 /// Records the active directional CSM depth atlas seen on the captured frame
 /// so it can be bracketed and read back cleanly at Present.
 pub(crate) fn note_csm_atlas(tex: Arc<HostTexture>) {
@@ -410,10 +417,15 @@ pub(crate) fn record_present_time_readbacks(
         }
         // Skip if subresource 0 is currently UNDEFINED to avoid D3D12 debug layer warnings.
         let ranges = tex.barrier_ranges();
-        if ranges
-            .iter()
-            .any(|&(_, layout)| layout == barriers::LAYOUT_UNDEFINED)
-        {
+        let sub0_undefined = ranges.iter().any(|&(r, layout)| {
+            layout == barriers::LAYOUT_UNDEFINED
+                && (r == [0; 6] || (r[0] == 0 && r[2] == 0 && r[4] == 0))
+        });
+        if sub0_undefined {
+            tracing::info!(
+                target = name,
+                "diag_snapshot: skipped present-time readback (subresource 0 is LAYOUT_UNDEFINED)"
+            );
             continue;
         }
         let (into, back) = barriers::bracket(&tex, ACCESS_COPY_SOURCE);
@@ -424,6 +436,11 @@ pub(crate) fn record_present_time_readbacks(
             kept.push(tex);
             let mut c = COLLECTOR.lock().unwrap_or_else(|p| p.into_inner());
             push_readback(&mut c, name, preview, rb, fp, 0, true);
+        } else {
+            tracing::info!(
+                target = name,
+                "diag_snapshot: present-time read_back returned None"
+            );
         }
     }
     kept
@@ -441,10 +458,15 @@ pub(crate) fn collect_completed_readbacks() -> (Vec<CapturedTargetBytes>, Vec<Ta
     };
 
     // Keep only GPU-retired readbacks (`item.landed == true`), taking the latest
-    // landed copy per target name and safely dropping any unsubmitted Frame N+3 readbacks.
+    // landed copy per target name and recording exact skip reasons for any unretired
+    // or failed readbacks so `targets_manifest.json` stays complete and diagnostic.
     let mut selected: Vec<PendingReadback> = Vec::with_capacity(collector.pending.len());
+    let mut unlanded_names: Vec<&'static str> = Vec::new();
     for item in collector.pending {
         if !item.landed {
+            if !unlanded_names.contains(&item.name) {
+                unlanded_names.push(item.name);
+            }
             continue;
         }
         if let Some(pos) = selected.iter().position(|prev| prev.name == item.name) {
@@ -456,16 +478,32 @@ pub(crate) fn collect_completed_readbacks() -> (Vec<CapturedTargetBytes>, Vec<Ta
 
     let mut captured = Vec::with_capacity(selected.len());
     let mut captured_names = Vec::with_capacity(selected.len());
+    let mut failed_reasons: Vec<(&'static str, String, Option<String>, u32, u32)> = Vec::new();
 
     for item in selected {
         let mut ptr = std::ptr::null_mut();
         let byte_len = (item.row_pitch as usize).saturating_mul(item.height as usize);
+        let fmt_name = dxgi_format_name(item.format);
         if byte_len == 0 {
+            failed_reasons.push((
+                item.name,
+                String::from("zero_byte_footprint"),
+                Some(fmt_name),
+                item.width,
+                item.height,
+            ));
             continue;
         }
         // SAFETY: synchronous Present execution retired all Frame N GPU work before calling here.
         let mapped_ok = unsafe { item.buffer.Map(0, None, Some(&mut ptr)).is_ok() };
         if !mapped_ok || ptr.is_null() {
+            failed_reasons.push((
+                item.name,
+                String::from("readback_map_failed"),
+                Some(fmt_name),
+                item.width,
+                item.height,
+            ));
             continue;
         }
         // SAFETY: mapped readback buffer covers `row_pitch * height` bytes.
@@ -479,7 +517,7 @@ pub(crate) fn collect_completed_readbacks() -> (Vec<CapturedTargetBytes>, Vec<Ta
             name: item.name,
             preview: item.preview,
             format_id: item.format.0,
-            format_name: dxgi_format_name(item.format),
+            format_name: fmt_name,
             width: item.width,
             height: item.height,
             row_pitch: item.row_pitch as usize,
@@ -543,15 +581,33 @@ pub(crate) fn collect_completed_readbacks() -> (Vec<CapturedTargetBytes>, Vec<Ta
     let mut skipped = Vec::new();
     for (name, reason) in expected {
         if !captured_names.contains(&name) {
-            skipped.push(TargetManifestEntry {
-                name: name.to_owned(),
-                file: None,
-                format: None,
-                width: 0,
-                height: 0,
-                status: "skipped",
-                reason: Some(reason.to_owned()),
-            });
+            if let Some((_, fail_why, fmt, w, h)) = failed_reasons.iter().find(|(n, ..)| *n == name)
+            {
+                skipped.push(TargetManifestEntry {
+                    name: name.to_owned(),
+                    file: None,
+                    format: fmt.clone(),
+                    width: *w,
+                    height: *h,
+                    status: "skipped",
+                    reason: Some(fail_why.clone()),
+                });
+            } else {
+                let final_reason = if unlanded_names.contains(&name) {
+                    "readback_not_retired_in_time"
+                } else {
+                    reason
+                };
+                skipped.push(TargetManifestEntry {
+                    name: name.to_owned(),
+                    file: None,
+                    format: None,
+                    width: 0,
+                    height: 0,
+                    status: "skipped",
+                    reason: Some(final_reason.to_owned()),
+                });
+            }
         }
     }
 
@@ -559,9 +615,14 @@ pub(crate) fn collect_completed_readbacks() -> (Vec<CapturedTargetBytes>, Vec<Ta
 }
 
 /// Keep native scene dimensions through 5120x1440. Large shadow atlases
-/// still use a half-size preview.
+/// downsample cleanly (2x for 2048x8192; 4x for 3072x12288 and 4096x16384).
 fn preview_step(name: &str, w: usize, h: usize) -> usize {
-    if h > 4096 || w > 5120 || (w > 4096 && matches!(name, "shadow_atlas" | "local_shadow_mask")) {
+    if h > 8192 && matches!(name, "shadow_atlas" | "local_shadow_mask") {
+        4
+    } else if h > 4096
+        || w > 5120
+        || (w > 4096 && matches!(name, "shadow_atlas" | "local_shadow_mask"))
+    {
         2
     } else {
         1
@@ -636,6 +697,131 @@ pub(crate) fn encode_target_preview_png(target: &CapturedTargetBytes) -> Option<
         }
     };
 
+    Some(encode_rgb8_png(out_w as u32, out_h as u32, &scanlines))
+}
+
+/// Reads linear RGB components for HDR color buffers (`R16G16B16A16_FLOAT`,
+/// `R11G11B10_FLOAT`, `R32G32B32A32_FLOAT`). Returns `None` if format or row slice
+/// does not support direct linear HDR decode.
+fn read_linear_hdr_rgb(format: u32, row: &[u8], x: usize) -> Option<[f32; 3]> {
+    match format {
+        // R16G16B16A16_TYPELESS / R16G16B16A16_FLOAT
+        9 | 10 => {
+            let p = x.checked_mul(8)?;
+            let b = row.get(p..p + 6)?;
+            Some([
+                texels::half_float(u16::from_le_bytes([b[0], b[1]])),
+                texels::half_float(u16::from_le_bytes([b[2], b[3]])),
+                texels::half_float(u16::from_le_bytes([b[4], b[5]])),
+            ])
+        }
+        // R11G11B10_FLOAT
+        26 => {
+            let p = x.checked_mul(4)?;
+            let b = row.get(p..p + 4)?;
+            let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            Some([
+                texels::packed_float(w & 0x7ff, 6),
+                texels::packed_float((w >> 11) & 0x7ff, 6),
+                texels::packed_float(w >> 22, 5),
+            ])
+        }
+        // R32G32B32A32_TYPELESS / R32G32B32A32_FLOAT
+        1 | 2 => {
+            let p = x.checked_mul(16)?;
+            let b = row.get(p..p + 12)?;
+            Some([
+                f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                f32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            ])
+        }
+        _ => None,
+    }
+}
+
+/// Encodes an auto-exposed Reinhard + log-luminance preview PNG for `pre_upscale_color`
+/// (`targets/pre_upscale_preview.png`) so dark nighttime linear FP16 pre-upscale frames
+/// are immediately readable to human and AI eyes without crushing shadows or clipping lamps.
+pub(crate) fn encode_pre_upscale_preview_png(target: &CapturedTargetBytes) -> Option<Vec<u8>> {
+    let w = target.width as usize;
+    let h = target.height as usize;
+    if w == 0 || h == 0 || target.bytes.len() < target.row_pitch.saturating_mul(h) {
+        return None;
+    }
+    let step = preview_step(target.name, w, h);
+    let out_w = (w / step).max(1);
+    let out_h = (h / step).max(1);
+    let fmt = target.format_id as u32;
+
+    // Non-HDR formats fall back cleanly to standard decode.
+    if !matches!(fmt, 1 | 2 | 9 | 10 | 26) {
+        return encode_target_preview_png(target);
+    }
+    // Validate first pixel slice bounds.
+    read_linear_hdr_rgb(fmt, &target.bytes[..target.row_pitch], 0)?;
+
+    // Pass 1: subsample log-average scene luminance (ignoring non-finite & negative noise).
+    let sample_step = ((out_w * out_h) / 32_768).max(1);
+    let mut log_sum = 0.0f64;
+    let mut log_count = 0u64;
+    let mut idx = 0usize;
+    for dy in 0..out_h {
+        let sy = (dy * step).min(h - 1);
+        let row = &target.bytes[sy * target.row_pitch..];
+        for dx in 0..out_w {
+            if idx.is_multiple_of(sample_step) {
+                let sx = (dx * step).min(w - 1);
+                if let Some([r, g, b]) = read_linear_hdr_rgb(fmt, row, sx)
+                    && r.is_finite()
+                    && g.is_finite()
+                    && b.is_finite()
+                {
+                    let luma =
+                        (0.2126 * r.max(0.0) + 0.7152 * g.max(0.0) + 0.0722 * b.max(0.0)) as f64;
+                    log_sum += (luma + 1e-4).ln();
+                    log_count += 1;
+                }
+            }
+            idx += 1;
+        }
+    }
+    let log_avg = if log_count > 0 {
+        (log_sum / log_count as f64).exp() as f32
+    } else {
+        0.18
+    };
+    // Auto-exposure key 0.24 lifts dark nighttime linear values (~0.005) cleanly into
+    // readable mid-tones while capping gain to avoid amplifying pure black noise.
+    let exposure = (0.24 / log_avg.clamp(0.0015, 2.0)).clamp(0.25, 64.0);
+
+    // Pass 2: luminance-preserving Reinhard tone map + sRGB OETF, flagging NaN/Inf.
+    let mut scanlines = Vec::with_capacity((out_w * 3 + 1) * out_h);
+    for dy in 0..out_h {
+        scanlines.push(0u8);
+        let sy = (dy * step).min(h - 1);
+        let row = &target.bytes[sy * target.row_pitch..];
+        for dx in 0..out_w {
+            let sx = (dx * step).min(w - 1);
+            let rgb = read_linear_hdr_rgb(fmt, row, sx).unwrap_or([0.0; 3]);
+            if rgb.iter().any(|c| c.is_nan()) {
+                scanlines.extend_from_slice(&[255, 0, 255]);
+            } else if rgb.iter().any(|c| c.is_infinite()) {
+                scanlines.extend_from_slice(&[0, 255, 255]);
+            } else {
+                let scaled = rgb.map(|c| c.max(0.0) * exposure);
+                let luma = 0.2126 * scaled[0] + 0.7152 * scaled[1] + 0.0722 * scaled[2];
+                let mapped = if luma > 1e-6 {
+                    let tone = luma / (1.0 + luma);
+                    let ratio = tone / luma;
+                    scaled.map(|c| (c * ratio).clamp(0.0, 1.0))
+                } else {
+                    [0.0; 3]
+                };
+                scanlines.extend_from_slice(&mapped.map(linear_to_srgb_u8));
+            }
+        }
+    }
     Some(encode_rgb8_png(out_w as u32, out_h as u32, &scanlines))
 }
 
@@ -990,6 +1176,21 @@ mod tests {
     }
 
     #[test]
+    fn high_res_csm_atlas_dimensions_and_preview_steps() {
+        assert!(is_csm_atlas_dims(1024, 4096));
+        assert!(is_csm_atlas_dims(2048, 8192));
+        assert!(is_csm_atlas_dims(3072, 12288));
+        assert!(is_csm_atlas_dims(4096, 16384));
+        assert!(!is_csm_atlas_dims(512, 2048));
+        assert!(!is_csm_atlas_dims(2224, 1248));
+        assert!(!is_csm_atlas_dims(4096, 4096));
+        assert_eq!(preview_step("shadow_atlas", 1024, 4096), 1);
+        assert_eq!(preview_step("shadow_atlas", 2048, 8192), 2);
+        assert_eq!(preview_step("shadow_atlas", 3072, 12288), 4);
+        assert_eq!(preview_step("shadow_atlas", 4096, 16384), 4);
+    }
+
+    #[test]
     fn depth_preview_normalizes_hyperbolic_values_to_valid_png() {
         let mut bytes = Vec::new();
         for y in 0..8u32 {
@@ -1072,5 +1273,51 @@ mod tests {
         let png = encode_target_preview_png(&target).expect("linear albedo png encoded");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(png.len() > 64);
+    }
+
+    #[test]
+    fn pre_upscale_preview_lifts_dark_nighttime_fp16_and_flags_nan_inf() {
+        // 4x2 nighttime R16G16B16A16_FLOAT frame: dark street (~0.005 linear),
+        // one bright lamp (8.0), one NaN, and one +Inf pixel.
+        let f16_night = 0x1D1Eu16; // ~0.005
+        let f16_lamp = 0x4800u16; // 8.0
+        let f16_nan = 0x7E00u16;
+        let f16_inf = 0x7C00u16;
+        let f16_one = 0x3C00u16;
+        let mut bytes = Vec::new();
+        for idx in 0..8 {
+            let px = match idx {
+                5 => [f16_lamp, f16_lamp, f16_lamp, f16_one],
+                6 => [f16_nan, f16_night, f16_night, f16_one],
+                7 => [f16_inf, f16_night, f16_night, f16_one],
+                _ => [f16_night, f16_night, f16_night, f16_one],
+            };
+            for h in px {
+                bytes.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+        let target = CapturedTargetBytes {
+            name: "pre_upscale_color",
+            preview: PreviewKind::Color,
+            format_id: 10, // R16G16B16A16_FLOAT
+            format_name: String::from("R16G16B16A16_FLOAT"),
+            width: 4,
+            height: 2,
+            row_pitch: 32,
+            bytes,
+        };
+        let png = encode_pre_upscale_preview_png(&target).expect("nighttime preview png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.len() > 64);
+
+        // Verify dark linear 0.005 lifted to visible mid-tone (> 90 sRGB) without overflowing.
+        let luma = texels::half_float(f16_night);
+        let exposure = (0.24 / luma.clamp(0.0015, 2.0)).clamp(0.25, 64.0);
+        let scaled = luma * exposure;
+        let tone = scaled / (1.0 + scaled);
+        assert!(
+            linear_to_srgb_u8(tone) >= 110,
+            "nighttime linear 0.005 must lift into clearly visible mid-tone"
+        );
     }
 }

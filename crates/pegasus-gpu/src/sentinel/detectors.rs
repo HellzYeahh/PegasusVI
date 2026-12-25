@@ -1,0 +1,1182 @@
+//! Pure, deterministic visual & engine anomaly detectors and 120-frame forensic ring
+//! for PegasusVI Augur Sentinel.
+
+use std::collections::BTreeMap;
+
+use crate::diag_snapshot::json::JsonWriter;
+
+/// Pre-upscale & post-upscale world color reduction grid (`32x18 = 576` tiles).
+pub(crate) const COLOR_TILES_X: usize = 32;
+pub(crate) const COLOR_TILES_Y: usize = 18;
+pub(crate) const COLOR_TILE_COUNT: usize = COLOR_TILES_X * COLOR_TILES_Y;
+
+/// Local RT shadow mask (`R8_UINT`) reduction grid (`16x16 = 256` tiles).
+pub(crate) const MASK_TILES_X: usize = 16;
+pub(crate) const MASK_TILES_Y: usize = 16;
+pub(crate) const MASK_TILE_COUNT: usize = MASK_TILES_X * MASK_TILES_Y;
+
+/// Offsets inside the combined `TileStats` structured buffer (per ring slot).
+pub(crate) const PRE_TILE_OFFSET: usize = 0;
+pub(crate) const POST_TILE_OFFSET: usize = COLOR_TILE_COUNT;
+pub(crate) const MASK_TILE_OFFSET: usize = COLOR_TILE_COUNT * 2;
+pub(crate) const TOTAL_TILE_SLOTS: usize = COLOR_TILE_COUNT * 2 + MASK_TILE_COUNT;
+
+/// Rolling CPU forensic ring depth (120 frames).
+pub(crate) const FRAME_RING_CAP: usize = 120;
+
+/// Minimum total draws on a frame before treating it as an active 3D world scene
+/// (prevents loading screens and 2D menus from triggering false `OBJECT_POP_OUT` /
+/// `LIGHT_FLICKER` / `EXPOSURE_FLASH` hits).
+const MIN_3D_SCENE_DRAWS: u32 = 500;
+
+/// Maximum frame delta (ms) considered steady gameplay; frames above this threshold
+/// indicate a scene-load or shader/disk stall rather than steady-state flickering.
+const MAX_STEADY_FRAME_MS: f32 = 250.0;
+
+/// Exact 8-hex-char prefixes for key lighting/shadow/cloud/foliage/GI shaders
+/// tracked every frame when Sentinel is enabled for `OBJECT_POP_OUT` attribution.
+pub(crate) const WATCHED_SHADER_PREFIXES: [&str; 11] = [
+    "b1eb5db3", "c0782359", "96ccb14e", "0e64f14f", "002e93a6", "dbdbf362", "7c649c42", "34fb51b8",
+    "915ed81e", "8bbcbda6", "a3d1a26a",
+];
+
+/// Binary ABI matching `struct TileStats` in `shaders/sentinel_reduce.hlsl` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct TileStats {
+    pub(crate) mean_luma: f32,
+    pub(crate) max_luma: f32,
+    pub(crate) clipped_white_frac: f32,
+    pub(crate) dark_frac: f32,
+    pub(crate) nan_inf_count: u32,
+    pub(crate) mean_r: f32,
+    pub(crate) mean_g: f32,
+    pub(crate) mean_b: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<TileStats>() == 32);
+
+/// Maps a 16-char (or 8-char) shader hash string to its watched bucket index (`0..11`).
+#[inline]
+pub(crate) fn watched_shader_bucket(hash: &str) -> Option<usize> {
+    if hash.len() < 8 {
+        return None;
+    }
+    let prefix = &hash.as_bytes()[..8];
+    for (idx, &target) in WATCHED_SHADER_PREFIXES.iter().enumerate() {
+        if prefix.eq_ignore_ascii_case(target.as_bytes()) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Anomaly classes detected automatically by Augur Sentinel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnomalyKind {
+    LightFlicker,
+    ExposureFlash,
+    ShadowMaskDrop,
+    NanInfPoison,
+    ObjectPopOut,
+    DrawError,
+}
+
+impl AnomalyKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LightFlicker => "LIGHT_FLICKER",
+            Self::ExposureFlash => "EXPOSURE_FLASH",
+            Self::ShadowMaskDrop => "SHADOW_MASK_DROP",
+            Self::NanInfPoison => "NAN_INF_POISON",
+            Self::ObjectPopOut => "OBJECT_POP_OUT",
+            Self::DrawError => "DRAW_ERROR",
+        }
+    }
+
+    pub const fn is_high_severity_visual(self) -> bool {
+        matches!(
+            self,
+            Self::LightFlicker
+                | Self::ExposureFlash
+                | Self::ShadowMaskDrop
+                | Self::NanInfPoison
+                | Self::ObjectPopOut
+        )
+    }
+}
+
+/// Compact GPU readback summary attached to a completed `FrameRecord`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuSummary {
+    pub has_pre: bool,
+    pub has_post: bool,
+    pub has_mask: bool,
+    pub pre_mean_luma: f32,
+    pub post_mean_luma: f32,
+    pub post_clipped_white_frac: f32,
+    pub post_lower_half_white_frac: f32,
+    pub mask_mean_val: f32,
+    pub mask_nonzero_frac: f32,
+    pub nan_inf_pixels: u32,
+}
+
+/// Rich per-frame CPU, GPU, shader, and environment forensic snapshot stored in the
+/// 120-frame rolling ring while Sentinel is ON.
+#[derive(Debug, Clone, Default)]
+pub struct FrameRecord {
+    pub frame_seq: u64,
+    pub qpc_ns: u64,
+    pub frame_ms: f32,
+    pub fps_est: f32,
+    /// 6-stage pipeline latency breakdown `[sim, sub, prs, drv, que, gpu]` in ms.
+    pub hud_stages_ms: [f32; 6],
+    pub draws_total: u32,
+    pub draws_dropped: u32,
+    pub indirect_execs: u32,
+    pub mega_indirect_collapsed: u32,
+    pub mesh_draws: u32,
+    pub compute_dispatches: u32,
+    pub null_clamped_views: u32,
+    pub watched_shaders: [u32; 11],
+    pub console_profile: &'static str,
+    pub render_dims: [u32; 2],
+    pub output_dims: [u32; 2],
+    pub upscaler_mode: String,
+    pub upscaler_model: String,
+    pub rr_preset: String,
+    pub fg_provider: &'static str,
+    pub fg_rate_x: u32,
+    pub fg_pacing: &'static str,
+    pub cam_fov_y_deg: f32,
+    pub cam_aspect: f32,
+    pub cam_jitter: [f32; 2],
+    pub cam_yaw_deg: f32,
+    pub cam_pitch_deg: f32,
+    pub warp_turn_latency_ms: f32,
+    pub warp_delta_deg: f32,
+    pub warp_bypass: &'static str,
+    pub timecycle_overrides: Vec<(String, f32)>,
+    pub shadow_atlas_backups: u64,
+    pub shadow_atlas_unpacks: u64,
+    pub shadow_atlas_restores: u64,
+    pub async_rt_batches: u64,
+    pub async_rt_blas: u64,
+    pub async_rt_tlas: u64,
+    pub omm_arrays_built: u64,
+    pub barriers_pruned_globals: u64,
+    pub barriers_pruned_noop: u64,
+    pub barriers_merged_calls: u64,
+    pub vram_used_mb: u64,
+    pub vram_budget_mb: u64,
+    pub commit_used_mb: u64,
+    pub kept_evictions: u64,
+    pub pressure_state: &'static str,
+    pub reset_marker: bool,
+    pub non_default_settings: Vec<(String, String)>,
+    pub gpu: GpuSummary,
+}
+
+impl FrameRecord {
+    pub(crate) fn write_json(&self, j: &mut JsonWriter) {
+        j.begin_object();
+        j.key_u64("frame_seq", self.frame_seq);
+        j.key_u64("qpc_ns", self.qpc_ns);
+        j.key_f64("frame_ms", f64::from(self.frame_ms));
+        j.key_f64("fps_est", f64::from(self.fps_est));
+        j.key_object("hud_telemetry");
+        j.key_f64("sim_ms", f64::from(self.hud_stages_ms[0]));
+        j.key_f64("sub_ms", f64::from(self.hud_stages_ms[1]));
+        j.key_f64("prs_ms", f64::from(self.hud_stages_ms[2]));
+        j.key_f64("drv_ms", f64::from(self.hud_stages_ms[3]));
+        j.key_f64("que_ms", f64::from(self.hud_stages_ms[4]));
+        j.key_f64("gpu_ms", f64::from(self.hud_stages_ms[5]));
+        j.end_object();
+        j.key_u64("draws_total", u64::from(self.draws_total));
+        j.key_u64("draws_dropped", u64::from(self.draws_dropped));
+        j.key_u64("indirect_execs", u64::from(self.indirect_execs));
+        j.key_u64(
+            "mega_indirect_collapsed",
+            u64::from(self.mega_indirect_collapsed),
+        );
+        j.key_u64("mesh_draws", u64::from(self.mesh_draws));
+        j.key_u64("compute_dispatches", u64::from(self.compute_dispatches));
+        j.key_u64("null_clamped_views", u64::from(self.null_clamped_views));
+        j.key_object("watched_shaders");
+        for (idx, &prefix) in WATCHED_SHADER_PREFIXES.iter().enumerate() {
+            if self.watched_shaders[idx] > 0 {
+                j.key_u64(prefix, u64::from(self.watched_shaders[idx]));
+            }
+        }
+        j.end_object();
+        j.key_str("console_profile", self.console_profile);
+        j.key_u32_array("render_dims", &self.render_dims);
+        j.key_u32_array("output_dims", &self.output_dims);
+        j.key_str("upscaler_mode", &self.upscaler_mode);
+        j.key_str("upscaler_model", &self.upscaler_model);
+        j.key_str("rr_preset", &self.rr_preset);
+        j.key_str("fg_provider", self.fg_provider);
+        j.key_u64("fg_rate_x", u64::from(self.fg_rate_x));
+        j.key_str("fg_pacing", self.fg_pacing);
+        j.key_object("camera");
+        j.key_f64("fov_y_deg", f64::from(self.cam_fov_y_deg));
+        j.key_f64("aspect", f64::from(self.cam_aspect));
+        j.key_f64("jitter_x", f64::from(self.cam_jitter[0]));
+        j.key_f64("jitter_y", f64::from(self.cam_jitter[1]));
+        j.key_f64("yaw_deg", f64::from(self.cam_yaw_deg));
+        j.key_f64("pitch_deg", f64::from(self.cam_pitch_deg));
+        j.end_object();
+        j.key_object("warpforge");
+        j.key_f64("turn_latency_ms", f64::from(self.warp_turn_latency_ms));
+        j.key_f64("delta_deg", f64::from(self.warp_delta_deg));
+        j.key_str("bypass", self.warp_bypass);
+        j.end_object();
+        if !self.timecycle_overrides.is_empty() {
+            j.key_object("timecycle_overrides");
+            for (k, v) in &self.timecycle_overrides {
+                j.key_f64(k, f64::from(*v));
+            }
+            j.end_object();
+        }
+        j.key_object("shadow_atlas");
+        j.key_u64("backups", self.shadow_atlas_backups);
+        j.key_u64("unpacks", self.shadow_atlas_unpacks);
+        j.key_u64("restores", self.shadow_atlas_restores);
+        j.end_object();
+        j.key_object("async_rt");
+        j.key_u64("batches", self.async_rt_batches);
+        j.key_u64("blas", self.async_rt_blas);
+        j.key_u64("tlas", self.async_rt_tlas);
+        j.key_u64("omm_arrays_built", self.omm_arrays_built);
+        j.end_object();
+        j.key_object("barriers");
+        j.key_u64("pruned_globals", self.barriers_pruned_globals);
+        j.key_u64("pruned_noop", self.barriers_pruned_noop);
+        j.key_u64("merged_calls", self.barriers_merged_calls);
+        j.end_object();
+        j.key_object("memory");
+        j.key_u64("vram_used_mb", self.vram_used_mb);
+        j.key_u64("vram_budget_mb", self.vram_budget_mb);
+        j.key_u64("commit_used_mb", self.commit_used_mb);
+        j.key_u64("kept_evictions", self.kept_evictions);
+        j.key_str("pressure", self.pressure_state);
+        j.end_object();
+        j.key_bool("reset_marker", self.reset_marker);
+        if self.gpu.has_pre || self.gpu.has_post || self.gpu.has_mask {
+            j.key_object("gpu_stats");
+            j.key_f64("pre_mean_luma", f64::from(self.gpu.pre_mean_luma));
+            j.key_f64("post_mean_luma", f64::from(self.gpu.post_mean_luma));
+            j.key_f64(
+                "post_clipped_white_frac",
+                f64::from(self.gpu.post_clipped_white_frac),
+            );
+            j.key_f64("mask_mean_val", f64::from(self.gpu.mask_mean_val));
+            j.key_f64("mask_nonzero_frac", f64::from(self.gpu.mask_nonzero_frac));
+            j.key_u64("nan_inf_pixels", u64::from(self.gpu.nan_inf_pixels));
+            j.end_object();
+        }
+        j.end_object();
+    }
+}
+
+/// One detected anomaly event serialized as a single JSON line into `events.jsonl`.
+#[derive(Debug, Clone)]
+pub struct AnomalyEvent {
+    pub kind: AnomalyKind,
+    pub frame_seq: u64,
+    pub qpc_ns: u64,
+    pub stage: &'static str,
+    pub summary: String,
+    pub tile_xy: Option<(u32, u32)>,
+    pub tile_bbox: Option<[u32; 4]>,
+    pub cluster_tiles: u32,
+    pub delta_metric: f32,
+    pub shadow_mask_delta: Option<f32>,
+    pub nan_pixel_count: u32,
+    pub culprit_shaders: Vec<(String, u32, u32, u32)>,
+    pub recent_5_frames: Vec<FrameRecord>,
+}
+
+impl AnomalyEvent {
+    pub(crate) fn to_jsonl(&self) -> String {
+        let mut j = JsonWriter::compact(2048);
+        j.begin_object();
+        j.key_str("kind", self.kind.as_str());
+        j.key_u64("frame_seq", self.frame_seq);
+        j.key_u64("qpc_ns", self.qpc_ns);
+        j.key_str("stage", self.stage);
+        j.key_str("summary", &self.summary);
+        if let Some((tx, ty)) = self.tile_xy {
+            j.key_u32_array("tile", &[tx, ty]);
+        }
+        if let Some(bb) = self.tile_bbox {
+            j.key_u32_array("tile_bbox", &bb);
+        }
+        j.key_u64("cluster_tiles", u64::from(self.cluster_tiles));
+        j.key_f64("delta_metric", f64::from(self.delta_metric));
+        if let Some(sm) = self.shadow_mask_delta {
+            j.key_f64("shadow_mask_delta", f64::from(sm));
+        }
+        if self.nan_pixel_count > 0 {
+            j.key_u64("nan_pixel_count", u64::from(self.nan_pixel_count));
+        }
+        if !self.culprit_shaders.is_empty() {
+            j.key_array("culprit_shaders");
+            for (hash, before, during, after) in &self.culprit_shaders {
+                j.begin_object();
+                j.key_str("shader", hash);
+                j.key_u64("before", u64::from(*before));
+                j.key_u64("during", u64::from(*during));
+                j.key_u64("after", u64::from(*after));
+                j.end_object();
+            }
+            j.end_array();
+        }
+        j.key_array("preceding_frames");
+        for fr in &self.recent_5_frames {
+            fr.write_json(&mut j);
+        }
+        j.end_array();
+        j.end_object();
+        j.into_string()
+    }
+}
+
+/// 120-frame rolling ring buffer of [`FrameRecord`] snapshots.
+pub(crate) struct FrameRing {
+    buf: Vec<FrameRecord>,
+    head: usize,
+    full: bool,
+}
+
+impl FrameRing {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(FRAME_RING_CAP),
+            head: 0,
+            full: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, rec: FrameRecord) {
+        if self.buf.len() < FRAME_RING_CAP {
+            self.buf.push(rec);
+            if self.buf.len() == FRAME_RING_CAP {
+                self.full = true;
+                self.head = 0;
+            }
+        } else {
+            self.buf[self.head] = rec;
+            self.head = (self.head + 1) % FRAME_RING_CAP;
+            self.full = true;
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Returns all records in strictly chronological order (oldest first).
+    pub(crate) fn chronological(&self) -> Vec<FrameRecord> {
+        if !self.full {
+            return self.buf.clone();
+        }
+        let mut out = Vec::with_capacity(self.buf.len());
+        out.extend_from_slice(&self.buf[self.head..]);
+        out.extend_from_slice(&self.buf[..self.head]);
+        out
+    }
+
+    /// Returns up to the latest `n` records in chronological order.
+    pub(crate) fn last_n(&self, n: usize) -> Vec<FrameRecord> {
+        let all = self.chronological();
+        let skip = all.len().saturating_sub(n);
+        all.into_iter().skip(skip).collect()
+    }
+
+    pub(crate) fn find(&self, frame_seq: u64) -> Option<&FrameRecord> {
+        self.buf.iter().find(|rec| rec.frame_seq == frame_seq)
+    }
+
+    pub(crate) fn attach_gpu_summary(&mut self, frame_seq: u64, summary: GpuSummary) {
+        for rec in &mut self.buf {
+            if rec.frame_seq == frame_seq {
+                rec.gpu = summary;
+                return;
+            }
+        }
+    }
+}
+
+/// Completed GPU readback payload for one frame.
+#[derive(Debug, Clone)]
+pub(crate) struct GpuFrameReadback {
+    pub(crate) frame_seq: u64,
+    pub(crate) qpc_ns: u64,
+    pub(crate) cam_yaw_deg: f32,
+    pub(crate) cam_pitch_deg: f32,
+    pub(crate) reset_marker: bool,
+    pub(crate) shadow_unpacks: u64,
+    pub(crate) shadow_restores: u64,
+    pub(crate) pre_tiles: Option<Vec<TileStats>>,
+    pub(crate) post_tiles: Option<Vec<TileStats>>,
+    pub(crate) mask_tiles: Option<Vec<TileStats>>,
+}
+
+/// Session-wide aggregate metrics serialized to `session_summary.json`.
+#[derive(Debug, Clone, Default)]
+pub struct SessionSummary {
+    pub frames_watched: u64,
+    pub total_anomalies: u64,
+    pub counts_by_kind: BTreeMap<String, u64>,
+    pub offending_tiles: BTreeMap<(u32, u32), u64>,
+    pub offending_shaders: BTreeMap<String, u64>,
+    pub settings_timeline: Vec<(u64, Vec<(String, String)>)>,
+    pub worst_frame_spikes: Vec<(u64, f32)>,
+}
+
+impl SessionSummary {
+    pub(crate) fn record_frame(&mut self, rec: &FrameRecord) {
+        self.frames_watched = self.frames_watched.saturating_add(1);
+        if rec.frame_ms.is_finite()
+            && rec.frame_ms > 0.0
+            && (self.worst_frame_spikes.len() < 10
+                || self
+                    .worst_frame_spikes
+                    .last()
+                    .is_some_and(|&(_, ms)| rec.frame_ms > ms))
+        {
+            self.worst_frame_spikes.push((rec.frame_seq, rec.frame_ms));
+            self.worst_frame_spikes.sort_by(|a, b| b.1.total_cmp(&a.1));
+            self.worst_frame_spikes.truncate(10);
+        }
+        let changed = self
+            .settings_timeline
+            .last()
+            .is_none_or(|(_, prev)| prev != &rec.non_default_settings);
+        if changed && self.settings_timeline.len() < 64 {
+            self.settings_timeline
+                .push((rec.frame_seq, rec.non_default_settings.clone()));
+        }
+    }
+
+    pub(crate) fn record_anomaly(&mut self, ev: &AnomalyEvent) {
+        self.total_anomalies = self.total_anomalies.saturating_add(1);
+        *self
+            .counts_by_kind
+            .entry(ev.kind.as_str().to_owned())
+            .or_insert(0) += 1;
+        if let Some(xy) = ev.tile_xy {
+            *self.offending_tiles.entry(xy).or_insert(0) += 1;
+        }
+        for (shader, _, _, _) in &ev.culprit_shaders {
+            *self.offending_shaders.entry(shader.clone()).or_insert(0) += 1;
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> String {
+        let mut j = JsonWriter::with_capacity(2048);
+        j.begin_object();
+        j.key_u64("frames_watched", self.frames_watched);
+        j.key_u64("total_anomalies", self.total_anomalies);
+
+        j.key_object("anomalies_by_kind");
+        for (k, &v) in &self.counts_by_kind {
+            j.key_u64(k, v);
+        }
+        j.end_object();
+
+        let mut top_tiles: Vec<((u32, u32), u64)> =
+            self.offending_tiles.iter().map(|(&k, &v)| (k, v)).collect();
+        top_tiles.sort_by_key(|a| std::cmp::Reverse(a.1));
+        top_tiles.truncate(16);
+        j.key_array("top_offending_tiles");
+        for ((tx, ty), count) in top_tiles {
+            j.begin_object();
+            j.key_u64("tx", u64::from(tx));
+            j.key_u64("ty", u64::from(ty));
+            j.key_u64("hits", count);
+            j.end_object();
+        }
+        j.end_array();
+
+        let mut top_shaders: Vec<(String, u64)> = self
+            .offending_shaders
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        top_shaders.sort_by_key(|a| std::cmp::Reverse(a.1));
+        top_shaders.truncate(16);
+        j.key_array("top_offending_shaders");
+        for (shader, count) in top_shaders {
+            j.begin_object();
+            j.key_str("shader", &shader);
+            j.key_u64("hits", count);
+            j.end_object();
+        }
+        j.end_array();
+
+        j.key_array("worst_frame_spikes");
+        for &(seq, ms) in &self.worst_frame_spikes {
+            j.begin_object();
+            j.key_u64("frame_seq", seq);
+            j.key_f64("frame_ms", f64::from(ms));
+            j.end_object();
+        }
+        j.end_array();
+
+        j.key_array("settings_timeline");
+        for (seq, entries) in &self.settings_timeline {
+            j.begin_object();
+            j.key_u64("frame_seq", *seq);
+            j.key_object("overrides");
+            for (k, v) in entries {
+                j.key_str(k, v);
+            }
+            j.end_object();
+            j.end_object();
+        }
+        j.end_array();
+
+        j.end_object();
+        j.into_string()
+    }
+}
+
+/// Stateful anomaly detection engine consuming CPU `FrameRecord`s and lagged GPU readbacks.
+pub(crate) struct DetectorEngine {
+    pub(crate) ring: FrameRing,
+    pub(crate) summary: SessionSummary,
+    gpu_hist: Vec<GpuFrameReadback>,
+    last_null_views: u32,
+}
+
+impl DetectorEngine {
+    pub(crate) fn new() -> Self {
+        Self {
+            ring: FrameRing::new(),
+            summary: SessionSummary::default(),
+            gpu_hist: Vec::with_capacity(4),
+            last_null_views: 0,
+        }
+    }
+
+    /// Ingests one CPU frame record, updates the 120-frame ring and session summary,
+    /// and runs CPU-side `OBJECT_POP_OUT` and `DRAW_ERROR` detectors.
+    pub(crate) fn ingest_cpu_frame(&mut self, rec: FrameRecord) -> Vec<AnomalyEvent> {
+        self.summary.record_frame(&rec);
+        self.ring.push(rec);
+        let recent = self.ring.last_n(6);
+        let mut events = Vec::new();
+        let cur = match recent.last() {
+            Some(c) => c,
+            None => return events,
+        };
+
+        // 1. DRAW_ERROR: any dropped draws OR sudden surge in null-clamped descriptor views.
+        let null_surge = cur.null_clamped_views.saturating_sub(self.last_null_views) >= 64;
+        if cur.draws_dropped > 0 || null_surge {
+            let ev = AnomalyEvent {
+                kind: AnomalyKind::DrawError,
+                frame_seq: cur.frame_seq,
+                qpc_ns: cur.qpc_ns,
+                stage: "cpu_submit",
+                summary: format!(
+                    "draws_dropped={} null_clamped_views={} (+{})",
+                    cur.draws_dropped,
+                    cur.null_clamped_views,
+                    cur.null_clamped_views.saturating_sub(self.last_null_views)
+                ),
+                tile_xy: None,
+                tile_bbox: None,
+                cluster_tiles: 0,
+                delta_metric: cur.draws_dropped as f32,
+                shadow_mask_delta: None,
+                nan_pixel_count: 0,
+                culprit_shaders: Vec::new(),
+                recent_5_frames: self.ring.last_n(5),
+            };
+            self.summary.record_anomaly(&ev);
+            events.push(ev);
+        }
+        self.last_null_views = cur.null_clamped_views;
+
+        // 2. OBJECT_POP_OUT: total draws OR a major watched shader bucket drops >25% for
+        //    1-3 frames and snaps back to >=85% of baseline (without reset_marker).
+        if recent.len() >= 3 && !cur.reset_marker {
+            let max_gap = (recent.len() - 2).min(3);
+            'pop: for gap in 1..=max_gap {
+                let before_idx = recent.len() - 1 - gap - 1;
+                let before = &recent[before_idx];
+                let during_slice = &recent[before_idx + 1..recent.len() - 1];
+                if before.reset_marker || during_slice.iter().any(|f| f.reset_marker) {
+                    continue;
+                }
+                let mut culprits: Vec<(String, u32, u32, u32)> = Vec::new();
+                let mut worst_drop_frac = 0.0f32;
+
+                // Only run draw/shader pop-out detection on active 3D world frames
+                // (loading screens and 2D menus naturally fluctuate between 4 and 90 draws).
+                if before.draws_total < MIN_3D_SCENE_DRAWS || cur.draws_total < MIN_3D_SCENE_DRAWS {
+                    continue;
+                }
+
+                // Check total draw count dip: ALL frames in `during_slice` must be
+                // depressed so a single 1-3f dip fires ONCE on the exact recovery frame.
+                // Compare against `min(before, cur)` and reject zero-sum pipelined worker
+                // boundary shifts where `before` absorbed `+Δ` and `during` absorbed `-Δ`.
+                let baseline_draws = before.draws_total.min(cur.draws_total);
+                if cur.draws_total as f32 >= before.draws_total as f32 * 0.85 {
+                    let max_during = during_slice
+                        .iter()
+                        .map(|f| f.draws_total)
+                        .max()
+                        .unwrap_or(baseline_draws);
+                    let boundary_conserved = gap == 1
+                        && (before.draws_total.saturating_add(max_during) as f32)
+                            >= (cur.draws_total as f32 * 1.85);
+                    let drop_frac = 1.0 - (max_during as f32 / baseline_draws.max(1) as f32);
+                    if !boundary_conserved && drop_frac > 0.25 {
+                        worst_drop_frac = worst_drop_frac.max(drop_frac);
+                        culprits.push((
+                            String::from("draws_total"),
+                            before.draws_total,
+                            max_during,
+                            cur.draws_total,
+                        ));
+                    }
+                }
+
+                // Check each of the 11 watched shader buckets.
+                for (b_idx, &prefix) in WATCHED_SHADER_PREFIXES.iter().enumerate() {
+                    let b_cnt = before.watched_shaders[b_idx];
+                    let a_cnt = cur.watched_shaders[b_idx];
+                    if b_cnt >= 4 && a_cnt as f32 >= b_cnt as f32 * 0.85 {
+                        let max_d = during_slice
+                            .iter()
+                            .map(|f| f.watched_shaders[b_idx])
+                            .max()
+                            .unwrap_or(b_cnt);
+                        let drop_frac = 1.0 - (max_d as f32 / b_cnt as f32);
+                        if drop_frac > 0.25 {
+                            worst_drop_frac = worst_drop_frac.max(drop_frac);
+                            culprits.push((prefix.to_owned(), b_cnt, max_d, a_cnt));
+                        }
+                    }
+                }
+
+                if !culprits.is_empty() {
+                    let names: Vec<&str> = culprits.iter().map(|(s, _, _, _)| s.as_str()).collect();
+                    let ev = AnomalyEvent {
+                        kind: AnomalyKind::ObjectPopOut,
+                        frame_seq: cur.frame_seq,
+                        qpc_ns: cur.qpc_ns,
+                        stage: "cpu_draws",
+                        summary: format!(
+                            "1-{}f draw/shader dip -{:.0}% recovered: {}",
+                            gap,
+                            worst_drop_frac * 100.0,
+                            names.join(",")
+                        ),
+                        tile_xy: None,
+                        tile_bbox: None,
+                        cluster_tiles: culprits.len() as u32,
+                        delta_metric: worst_drop_frac,
+                        shadow_mask_delta: None,
+                        nan_pixel_count: 0,
+                        culprit_shaders: culprits,
+                        recent_5_frames: self.ring.last_n(5),
+                    };
+                    self.summary.record_anomaly(&ev);
+                    events.push(ev);
+                    break 'pop;
+                }
+            }
+        }
+
+        events
+    }
+
+    fn is_steady_3d_scene(&self, rb: &GpuFrameReadback) -> bool {
+        if rb.pre_tiles.is_none() {
+            return false;
+        }
+        match self.ring.find(rb.frame_seq) {
+            Some(rec) => {
+                rec.draws_total >= MIN_3D_SCENE_DRAWS && rec.frame_ms <= MAX_STEADY_FRAME_MS
+            }
+            None => true,
+        }
+    }
+
+    /// Evaluates one completed lagged GPU tile readback against the preceding 2 GPU frames.
+    pub(crate) fn evaluate_gpu_frame(&mut self, cur: GpuFrameReadback) -> Vec<AnomalyEvent> {
+        let gpu_sum = summarize_gpu(&cur);
+        self.ring.attach_gpu_summary(cur.frame_seq, gpu_sum);
+
+        let mut events = Vec::new();
+        let recent_5 = self.ring.last_n(5);
+
+        // 1. NAN_INF_POISON: any NaN/Inf texel in pre-upscale OR post-upscale world surface.
+        if let Some(ev) = detect_nan_inf(&cur, &recent_5) {
+            self.summary.record_anomaly(&ev);
+            events.push(ev);
+        }
+
+        let cur_3d = self.is_steady_3d_scene(&cur);
+
+        if let Some(prev) = self.gpu_hist.last() {
+            let prev_3d = self.is_steady_3d_scene(prev);
+            let step_cam_deg = camera_step_deg(prev, &cur);
+            let is_cut =
+                cur.reset_marker || prev.reset_marker || step_cam_deg > 12.0 || !cur_3d || !prev_3d;
+
+            // 2. EXPOSURE_FLASH: sudden clipped-white surge >25% or mean luma >2.2x in 1-2 frames.
+            if !is_cut && let Some(ev) = detect_exposure_flash(prev, &cur, &recent_5) {
+                self.summary.record_anomaly(&ev);
+                events.push(ev);
+            }
+
+            // 3. SHADOW_MASK_DROP: >20% coverage or mean drop in local_shadow_mask without cut/reset.
+            if !is_cut && let Some(ev) = detect_shadow_mask_drop(prev, &cur, &recent_5) {
+                self.summary.record_anomaly(&ev);
+                events.push(ev);
+            }
+        }
+
+        // 4. LIGHT_FLICKER: 3-frame V-shape or Lambda-shape tile luminance strobe,
+        //    camera-pan and 3D-scene gated so menus, loading fades, and fast panning
+        //    do not false-positive.
+        if cur_3d && self.gpu_hist.len() >= 2 {
+            let f0 = &self.gpu_hist[self.gpu_hist.len() - 2];
+            let f1 = &self.gpu_hist[self.gpu_hist.len() - 1];
+            let all_3d = self.is_steady_3d_scene(f0) && self.is_steady_3d_scene(f1);
+            let pan01 = camera_step_deg(f0, f1);
+            let pan12 = camera_step_deg(f1, &cur);
+            let max_pan_deg = pan01.max(pan12);
+            let any_reset = f0.reset_marker || f1.reset_marker || cur.reset_marker;
+            if all_3d
+                && !any_reset
+                && max_pan_deg <= 1.5
+                && let Some(ev) = detect_light_flicker(f0, f1, &cur, &recent_5)
+            {
+                self.summary.record_anomaly(&ev);
+                events.push(ev);
+            }
+        }
+
+        if self.gpu_hist.len() >= 3 {
+            self.gpu_hist.remove(0);
+        }
+        self.gpu_hist.push(cur);
+
+        events
+    }
+}
+
+fn camera_step_deg(a: &GpuFrameReadback, b: &GpuFrameReadback) -> f32 {
+    let dy = b.cam_yaw_deg - a.cam_yaw_deg;
+    let dp = b.cam_pitch_deg - a.cam_pitch_deg;
+    let d = dy.hypot(dp);
+    if d.is_finite() { d } else { 0.0 }
+}
+
+fn summarize_gpu(rb: &GpuFrameReadback) -> GpuSummary {
+    let mut s = GpuSummary {
+        has_pre: rb.pre_tiles.is_some(),
+        has_post: rb.post_tiles.is_some(),
+        has_mask: rb.mask_tiles.is_some(),
+        ..GpuSummary::default()
+    };
+    if let Some(tiles) = &rb.pre_tiles
+        && !tiles.is_empty()
+    {
+        let mut luma = 0.0f64;
+        for t in tiles {
+            luma += f64::from(t.mean_luma);
+            s.nan_inf_pixels = s.nan_inf_pixels.saturating_add(t.nan_inf_count);
+        }
+        s.pre_mean_luma = (luma / tiles.len() as f64) as f32;
+    }
+    if let Some(tiles) = &rb.post_tiles
+        && !tiles.is_empty()
+    {
+        let mut luma = 0.0f64;
+        let mut white = 0.0f64;
+        let mut lower_white = 0.0f64;
+        let mut lower_n = 0usize;
+        for (idx, t) in tiles.iter().enumerate() {
+            luma += f64::from(t.mean_luma);
+            white += f64::from(t.clipped_white_frac);
+            s.nan_inf_pixels = s.nan_inf_pixels.saturating_add(t.nan_inf_count);
+            let ty = idx / COLOR_TILES_X;
+            if ty >= COLOR_TILES_Y / 2 {
+                lower_white += f64::from(t.clipped_white_frac);
+                lower_n += 1;
+            }
+        }
+        s.post_mean_luma = (luma / tiles.len() as f64) as f32;
+        s.post_clipped_white_frac = (white / tiles.len() as f64) as f32;
+        if lower_n > 0 {
+            s.post_lower_half_white_frac = (lower_white / lower_n as f64) as f32;
+        }
+    }
+    if let Some(tiles) = &rb.mask_tiles
+        && !tiles.is_empty()
+    {
+        let mut mv = 0.0f64;
+        let mut nz = 0.0f64;
+        for t in tiles {
+            mv += f64::from(t.mean_luma);
+            nz += f64::from(t.clipped_white_frac);
+        }
+        s.mask_mean_val = (mv / tiles.len() as f64) as f32;
+        s.mask_nonzero_frac = (nz / tiles.len() as f64) as f32;
+    }
+    s
+}
+
+fn detect_nan_inf(cur: &GpuFrameReadback, recent_5: &[FrameRecord]) -> Option<AnomalyEvent> {
+    let scan = |tiles: &[TileStats]| -> (u32, u32, Option<[u32; 4]>, Option<(u32, u32)>) {
+        let mut pixels = 0u32;
+        let mut bad_tiles = 0u32;
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut peak = (0u32, 0u32, 0u32);
+        for (idx, t) in tiles.iter().enumerate() {
+            if t.nan_inf_count > 0 {
+                let tx = (idx % COLOR_TILES_X) as u32;
+                let ty = (idx / COLOR_TILES_X) as u32;
+                pixels = pixels.saturating_add(t.nan_inf_count);
+                bad_tiles += 1;
+                min_x = min_x.min(tx);
+                min_y = min_y.min(ty);
+                max_x = max_x.max(tx);
+                max_y = max_y.max(ty);
+                if t.nan_inf_count > peak.2 {
+                    peak = (tx, ty, t.nan_inf_count);
+                }
+            }
+        }
+        if bad_tiles == 0 {
+            (0, 0, None, None)
+        } else {
+            (
+                pixels,
+                bad_tiles,
+                Some([min_x, min_y, max_x, max_y]),
+                Some((peak.0, peak.1)),
+            )
+        }
+    };
+
+    let pre = cur
+        .pre_tiles
+        .as_deref()
+        .map(scan)
+        .unwrap_or((0, 0, None, None));
+    let post = cur
+        .post_tiles
+        .as_deref()
+        .map(scan)
+        .unwrap_or((0, 0, None, None));
+    if pre.0 == 0 && post.0 == 0 {
+        return None;
+    }
+    let stage = match (pre.0 > 0, post.0 > 0) {
+        (true, true) => "both",
+        (true, false) => "pre_upscale",
+        (false, true) => "post_upscale",
+        (false, false) => return None,
+    };
+    let (pixels, bad_tiles, bbox, peak_xy) = if pre.0 >= post.0 { pre } else { post };
+    Some(AnomalyEvent {
+        kind: AnomalyKind::NanInfPoison,
+        frame_seq: cur.frame_seq,
+        qpc_ns: cur.qpc_ns,
+        stage,
+        summary: format!(
+            "NaN/Inf pixels detected in {stage}: {pixels} px across {bad_tiles} tile(s)"
+        ),
+        tile_xy: peak_xy,
+        tile_bbox: bbox,
+        cluster_tiles: bad_tiles,
+        delta_metric: pixels as f32,
+        shadow_mask_delta: None,
+        nan_pixel_count: pixels,
+        culprit_shaders: Vec::new(),
+        recent_5_frames: recent_5.to_vec(),
+    })
+}
+
+/// Perceptual Reinhard compression `L / (1 + L)` mapping unbounded linear-HDR radiance
+/// into display-like `[0, 1)` perceptual luminance so bright sunlit specular water ripples
+/// (`10 -> 33 -> 10`) do not look like huge strobes while real light/shadow toggles
+/// (`0.05 <-> 0.80`) retain strong perceptual contrast.
+#[inline]
+fn reinhard_luma(luma: f32) -> f32 {
+    let clamped = luma.max(0.0);
+    clamped / (1.0 + clamped)
+}
+
+fn scan_flicker_grid(
+    g0: &[TileStats],
+    g1: &[TileStats],
+    g2: &[TileStats],
+    is_linear_hdr: bool,
+) -> Option<(u32, (u32, u32), f32, &'static str)> {
+    if g0.len() != COLOR_TILE_COUNT || g1.len() != COLOR_TILE_COUNT || g2.len() != COLOR_TILE_COUNT
+    {
+        return None;
+    }
+    let mut hits = 0u32;
+    let mut best_delta = 0.0f32;
+    let mut best_xy = (0u32, 0u32);
+    let mut best_polarity = "spike_lambda";
+    for idx in 0..COLOR_TILE_COUNT {
+        let r0 = g0[idx].mean_luma;
+        let r1 = g1[idx].mean_luma;
+        let r2 = g2[idx].mean_luma;
+        if !r0.is_finite() || !r1.is_finite() || !r2.is_finite() {
+            continue;
+        }
+        let (l0, l1, l2) = if is_linear_hdr {
+            (reinhard_luma(r0), reinhard_luma(r1), reinhard_luma(r2))
+        } else {
+            (r0, r1, r2)
+        };
+        let baseline = l0.max(l2);
+        let thresh = (0.35 * baseline).max(0.08);
+        let endpoints_close = (l0 - l2).abs() <= thresh * 0.65;
+        if !endpoints_close {
+            continue;
+        }
+        // Lambda-shape spike (L[t-1] jumps UP then snaps back).
+        let up_d = (l1 - l0).min(l1 - l2);
+        // V-shape drop (L[t-1] drops DOWN then snaps back).
+        let dn_d = (l0 - l1).min(l2 - l1);
+        if up_d > thresh {
+            hits += 1;
+            if up_d > best_delta {
+                best_delta = up_d;
+                best_xy = ((idx % COLOR_TILES_X) as u32, (idx / COLOR_TILES_X) as u32);
+                best_polarity = "spike_lambda";
+            }
+        } else if dn_d > thresh {
+            hits += 1;
+            if dn_d > best_delta {
+                best_delta = dn_d;
+                best_xy = ((idx % COLOR_TILES_X) as u32, (idx / COLOR_TILES_X) as u32);
+                best_polarity = "drop_v";
+            }
+        }
+    }
+    (hits > 0).then_some((hits, best_xy, best_delta, best_polarity))
+}
+
+fn detect_light_flicker(
+    f0: &GpuFrameReadback,
+    f1: &GpuFrameReadback,
+    f2: &GpuFrameReadback,
+    recent_5: &[FrameRecord],
+) -> Option<AnomalyEvent> {
+    let pre_hit = match (&f0.pre_tiles, &f1.pre_tiles, &f2.pre_tiles) {
+        (Some(a), Some(b), Some(c)) => scan_flicker_grid(a, b, c, true),
+        _ => None,
+    };
+    let post_hit = match (&f0.post_tiles, &f1.post_tiles, &f2.post_tiles) {
+        (Some(a), Some(b), Some(c)) => scan_flicker_grid(a, b, c, false),
+        _ => None,
+    };
+
+    // Correlate with local_shadow_mask delta on f1 vs endpoints when available.
+    let shadow_delta = match (&f0.mask_tiles, &f1.mask_tiles, &f2.mask_tiles) {
+        (Some(m0), Some(m1), Some(m2))
+            if m0.len() == MASK_TILE_COUNT
+                && m1.len() == MASK_TILE_COUNT
+                && m2.len() == MASK_TILE_COUNT =>
+        {
+            let avg = |m: &[TileStats]| -> f32 {
+                m.iter().map(|t| t.mean_luma).sum::<f32>() / m.len() as f32
+            };
+            let base = (avg(m0) + avg(m2)) * 0.5;
+            Some(avg(m1) - base)
+        }
+        _ => None,
+    };
+
+    // Pre-upscale-only hits invisible on the tonemapped display output require a coherent
+    // multi-tile cluster (>=3 tiles) or a correlated shadow-mask drop so wind-swayed single
+    // foliage/specular tiles do not spam false positives.
+    let shadow_correlated = shadow_delta.is_some_and(|d| d.abs() >= 0.05);
+    let (stage, (cluster, xy, delta, polarity)) = match (pre_hit, post_hit) {
+        (Some(p), Some(q)) => ("both", if p.2 >= q.2 { p } else { q }),
+        (Some(p), None) if p.0 >= 3 || shadow_correlated => ("pre_upscale", p),
+        (Some(_), None) => return None,
+        (None, Some(q)) => ("post_upscale", q),
+        (None, None) => return None,
+    };
+
+    Some(AnomalyEvent {
+        kind: AnomalyKind::LightFlicker,
+        frame_seq: f1.frame_seq,
+        qpc_ns: f1.qpc_ns,
+        stage,
+        summary: format!(
+            "3-frame {polarity} strobe in {stage} at tile ({},{}) cluster={cluster} dL={delta:.3}",
+            xy.0, xy.1
+        ),
+        tile_xy: Some(xy),
+        tile_bbox: None,
+        cluster_tiles: cluster,
+        delta_metric: delta,
+        shadow_mask_delta: shadow_delta,
+        nan_pixel_count: 0,
+        culprit_shaders: Vec::new(),
+        recent_5_frames: recent_5.to_vec(),
+    })
+}
+
+fn detect_exposure_flash(
+    prev: &GpuFrameReadback,
+    cur: &GpuFrameReadback,
+    recent_5: &[FrameRecord],
+) -> Option<AnomalyEvent> {
+    let check_surface = |stage: &'static str,
+                         is_linear_hdr: bool,
+                         p: &[TileStats],
+                         c: &[TileStats]|
+     -> Option<(&'static str, f32, &'static str)> {
+        if p.len() != COLOR_TILE_COUNT || c.len() != COLOR_TILE_COUNT {
+            return None;
+        }
+        let stats = |g: &[TileStats]| -> (f32, f32, f32) {
+            let mut luma = 0.0f32;
+            let mut white = 0.0f32;
+            let mut lower_white = 0.0f32;
+            let mut lower_n = 0u32;
+            for (i, t) in g.iter().enumerate() {
+                luma += t.mean_luma;
+                white += t.clipped_white_frac;
+                if i / COLOR_TILES_X >= COLOR_TILES_Y / 2 {
+                    lower_white += t.clipped_white_frac;
+                    lower_n += 1;
+                }
+            }
+            let n = g.len() as f32;
+            (luma / n, white / n, lower_white / lower_n.max(1) as f32)
+        };
+        let (p_luma, p_w, p_lw) = stats(p);
+        let (c_luma, c_w, c_lw) = stats(c);
+        if is_linear_hdr {
+            // Linear HDR scene radiance exceeds 1.0 naturally on sunlit sky/surfaces; detect
+            // genuine exposure explosions via perceptual Reinhard mean-luma surge.
+            let p_perc = reinhard_luma(p_luma);
+            let c_perc = reinhard_luma(c_luma);
+            let perc_ratio = if p_perc > 0.05 { c_perc / p_perc } else { 0.0 };
+            let raw_ratio = if p_luma > 0.05 { c_luma / p_luma } else { 0.0 };
+            if perc_ratio > 2.2 && c_perc > 0.15 && raw_ratio > 3.0 {
+                return Some((stage, raw_ratio, "mean_luma_spike"));
+            }
+            return None;
+        }
+        let full_w_jump = c_w - p_w;
+        let lower_w_jump = c_lw - p_lw;
+        let luma_ratio = if p_luma > 0.05 { c_luma / p_luma } else { 0.0 };
+        if full_w_jump > 0.25 {
+            Some((stage, full_w_jump, "full_frame_white_surge"))
+        } else if lower_w_jump > 0.25 {
+            Some((stage, lower_w_jump, "lower_half_road_white_surge"))
+        } else if luma_ratio > 2.2 && c_luma > 0.15 {
+            Some((stage, luma_ratio, "mean_luma_spike"))
+        } else {
+            None
+        }
+    };
+
+    let post_hit = match (&prev.post_tiles, &cur.post_tiles) {
+        (Some(p), Some(c)) => check_surface("post_upscale", false, p, c),
+        _ => None,
+    };
+    let pre_hit = match (&prev.pre_tiles, &cur.pre_tiles) {
+        (Some(p), Some(c)) => check_surface("pre_upscale", true, p, c),
+        _ => None,
+    };
+    let (stage, metric, reason) = match (pre_hit, post_hit) {
+        (Some((_, m1, r1)), Some((_, m2, r2))) => {
+            if m1 >= m2 {
+                ("both", m1, r1)
+            } else {
+                ("both", m2, r2)
+            }
+        }
+        (Some(hit), None) => hit,
+        (None, Some(hit)) => hit,
+        (None, None) => return None,
+    };
+    Some(AnomalyEvent {
+        kind: AnomalyKind::ExposureFlash,
+        frame_seq: cur.frame_seq,
+        qpc_ns: cur.qpc_ns,
+        stage,
+        summary: format!("exposure flash ({reason}) in {stage}: metric={metric:.3}"),
+        tile_xy: None,
+        tile_bbox: None,
+        cluster_tiles: COLOR_TILE_COUNT as u32,
+        delta_metric: metric,
+        shadow_mask_delta: None,
+        nan_pixel_count: 0,
+        culprit_shaders: Vec::new(),
+        recent_5_frames: recent_5.to_vec(),
+    })
+}
+
+fn detect_shadow_mask_drop(
+    prev: &GpuFrameReadback,
+    cur: &GpuFrameReadback,
+    recent_5: &[FrameRecord],
+) -> Option<AnomalyEvent> {
+    let (p, c) = match (&prev.mask_tiles, &cur.mask_tiles) {
+        (Some(a), Some(b)) if a.len() == MASK_TILE_COUNT && b.len() == MASK_TILE_COUNT => (a, b),
+        _ => return None,
+    };
+    let stats = |g: &[TileStats]| -> (f32, f32) {
+        let mut mean = 0.0f32;
+        let mut cov = 0.0f32;
+        for t in g {
+            mean += t.mean_luma;
+            cov += t.clipped_white_frac; // nonzero_frac
+        }
+        let n = g.len() as f32;
+        (mean / n, cov / n)
+    };
+    let (p_mean, p_cov) = stats(p);
+    let (c_mean, c_cov) = stats(c);
+    let cov_drop = p_cov - c_cov;
+    let mean_drop = p_mean - c_mean;
+    if (p_cov >= 0.25 && cov_drop > 0.20) || (p_mean >= 0.20 && mean_drop > 0.20) {
+        let worst = cov_drop.max(mean_drop);
+        return Some(AnomalyEvent {
+            kind: AnomalyKind::ShadowMaskDrop,
+            frame_seq: cur.frame_seq,
+            qpc_ns: cur.qpc_ns,
+            stage: "local_shadow_mask",
+            summary: format!(
+                "local_shadow_mask drop cov={p_cov:.2}->{c_cov:.2} mean={p_mean:.2}->{c_mean:.2} \
+                 (unpacks={} restores={})",
+                cur.shadow_unpacks, cur.shadow_restores
+            ),
+            tile_xy: None,
+            tile_bbox: None,
+            cluster_tiles: MASK_TILE_COUNT as u32,
+            delta_metric: worst,
+            shadow_mask_delta: Some(-worst),
+            nan_pixel_count: 0,
+            culprit_shaders: Vec::new(),
+            recent_5_frames: recent_5.to_vec(),
+        });
+    }
+    None
+}

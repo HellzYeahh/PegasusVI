@@ -445,36 +445,12 @@ fn fetch_releases_with_fallback(
     }
 }
 
-fn install_streamed(
+fn collect_selected_packs<'a>(
     root: &Path,
-    prefetched: Option<&[ReleaseInfo]>,
+    release: &'a ReleaseInfo,
     selection: PackSelection<'_>,
-    cancel: &AtomicBool,
-    progress: &mut Progress<'_>,
-    fetch: &mut StreamFetch<'_>,
-) -> Result<(InstallReport, DownloadApplyResult)> {
-    check_cancel(cancel)?;
-    let fetched_storage;
-    let releases: &[ReleaseInfo] = match prefetched.filter(|r| !r.is_empty()) {
-        Some(existing) => existing,
-        None => {
-            progress("Looking for official upscaler packs...", 0.01);
-            fetched_storage = fetch_releases_with_fallback(cancel, fetch)?;
-            &fetched_storage
-        }
-    };
-    let release = latest(releases)?;
+) -> Result<Vec<(Pack, &'a ReleaseAsset)>> {
     let tag = &release.tag_name;
-    let mut manifests = release.assets.iter().filter(|a| a.name == SUMS);
-    let sums = manifests
-        .next()
-        .context("Missing SHA256SUMS.txt in release.")?;
-    ensure!(
-        manifests.next().is_none(),
-        "Duplicate SHA256SUMS.txt in release."
-    );
-    validate_asset(tag, sums, MAX_SUMS)?;
-
     let mut selected = Vec::new();
     for kind in Pack::ALL {
         let mut matches = release.assets.iter().filter(|a| kind.matches(tag, &a.name));
@@ -510,6 +486,68 @@ fn install_streamed(
             selected.push((kind, asset));
         }
     }
+    Ok(selected)
+}
+
+fn install_streamed(
+    root: &Path,
+    prefetched: Option<&[ReleaseInfo]>,
+    selection: PackSelection<'_>,
+    cancel: &AtomicBool,
+    progress: &mut Progress<'_>,
+    fetch: &mut StreamFetch<'_>,
+) -> Result<(InstallReport, DownloadApplyResult)> {
+    check_cancel(cancel)?;
+    let fetched_storage;
+    let gh_fallback_storage;
+    let mut releases: &[ReleaseInfo] = match prefetched.filter(|r| !r.is_empty()) {
+        Some(existing) => existing,
+        None => {
+            progress("Looking for official upscaler packs...", 0.01);
+            fetched_storage = fetch_releases_with_fallback(cancel, fetch)?;
+            &fetched_storage
+        }
+    };
+    let mut release = latest(releases)?;
+    let mut selected = collect_selected_packs(root, release, selection)?;
+
+    // If GTAHub's latest release is missing a requested optional pack (for example XeSS),
+    // transparently retry against the official GitHub Releases API before failing.
+    if prefetched.is_none()
+        && matches!(selection, PackSelection::Kinds(_))
+        && selected.is_empty()
+        && release
+            .assets
+            .iter()
+            .any(|a| a.download_url.starts_with(&download_root()))
+    {
+        check_cancel(cancel)?;
+        if let Ok(gh_data) = fetch_bytes_via_stream(fetch, GITHUB_API_RELEASES_URL, MAX_RELEASES)
+            && let Ok(gh_text) = std::str::from_utf8(&gh_data)
+            && let Ok(gh_releases) = parse_forgejo_releases(gh_text)
+        {
+            gh_fallback_storage = gh_releases;
+            if let Ok(gh_latest) = latest(&gh_fallback_storage) {
+                let gh_selected = collect_selected_packs(root, gh_latest, selection)?;
+                if !gh_selected.is_empty() {
+                    releases = &gh_fallback_storage;
+                    release = latest(releases)?;
+                    selected = collect_selected_packs(root, release, selection)?;
+                }
+            }
+        }
+    }
+
+    let tag = &release.tag_name;
+    let mut manifests = release.assets.iter().filter(|a| a.name == SUMS);
+    let sums = manifests
+        .next()
+        .context("Missing SHA256SUMS.txt in release.")?;
+    ensure!(
+        manifests.next().is_none(),
+        "Duplicate SHA256SUMS.txt in release."
+    );
+    validate_asset(tag, sums, MAX_SUMS)?;
     ensure!(
         !selected.is_empty(),
         "Selected upscaler pack unavailable in the latest release. Check for updates again."

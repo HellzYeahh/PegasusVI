@@ -387,6 +387,7 @@ impl Meter {
             self.frames_since_copy_stats += 1;
         }
         self.plots.plot_frame();
+        crate::hud_telemetry::note_present_frame();
         overlay::perf::frame();
         cardzones::frame();
 
@@ -452,6 +453,7 @@ impl Meter {
         };
         // Per frame: ms preparing submissions and ms waiting for the card.
         let preparing_ms = per_frame(&SUBMISSION_US[0], 1000.0);
+        crate::hud_telemetry::publish_second_submit(preparing_ms);
         let card_ms = per_frame(&SUBMISSION_US[1], 1000.0);
         let copy_ms = per_frame(&PREPARING[0], 1e3);
         let copy_mb = per_frame(&PREPARING[1], 1e6);
@@ -556,6 +558,7 @@ impl Meter {
         self.reported_at = Instant::now();
         self.report_present_spread();
         reflex::line();
+        crate::latewarp::emit_telemetry_line();
         #[cfg(feature = "diagnostics")]
         {
             descriptor::makings_report();

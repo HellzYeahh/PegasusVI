@@ -43,6 +43,13 @@ pub enum SettingTarget {
     UpscalerModel, // layer-owned DLSS model preset
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution (`pegasus_gpu::dlss`): 0 off, 1 on.
     RayReconstruction, // layer-owned DLSS-RR toggle
+    /// Clean-room Raw Reflections pre-denoiser bypass for DLSS-RR (`pegasus_gpu::rr`): 0 off, 1 on.
+    /// Defaults to On whenever Ray Reconstruction is On; strict NO-OP when Ray Reconstruction is Off.
+    RawReflections,
+    /// Clean-room High-Res CSM resolution override (`0` = Stock, `2048`, `3072`, `4096`).
+    CsmResolution,
+    /// Clean-room PSSM cascade split lambda override (`0.0` = Stock, `0.78`, `0.85`).
+    CsmCascadeLambda,
     /// Native NVIDIA DLSS 5 Neural Rendering master toggle (`pegasus_gpu::dlssnr`): 0 off, 1 on.
     DlssNr,
     /// DLSS 5 Neural Rendering weight preset (`pegasus_gpu::dlssnr`): 2 Fast (Preset B FP8), 1 Quality (Preset A).
@@ -53,8 +60,6 @@ pub enum SettingTarget {
     DlssNrStyle,
     /// DLSS 5 Neural Rendering output blend intensity (`pegasus_gpu::dlssnr`): 0.25..=1.00.
     DlssNrIntensity,
-    /// Use unit local gain during the LUT composite. Global exposure is unchanged.
-    DisableLocalExposure,
     /// Post-upscale sharpening strength (`pegasus_gpu::sharpen`): 0.0 to 1.0.
     Sharpening, // layer-owned sharpening intensity
     /// Live exposure brightness offset in EV (`pegasus_gpu::planes`): -2.0 to +2.0.
@@ -67,13 +72,15 @@ pub enum SettingTarget {
     FrameGenerator, // layer-owned FG backend selector
     /// Startup profile. Series X = 0, Series S = 1, PS5 Pro = 2.
     ConsoleProfile,
+    /// Master host DXR 1.1 ray tracing toggle (`pegasus_gpu::rt`): 1 on (Series X default), 0 off (opt-out).
+    RayTracing,
     /// Streamed texture mip-drop levels (`pegasus_gpu::cardmem`): 0 to 2.
     TextureDetail, // layer-owned mip-drop bias
     /// High-VRAM Resident Mode (`pegasus_gpu::resident`): 0 off, 1 on (requires >= 20 GiB VRAM).
     HighVramResident, // layer-owned 24 GB+ VRAM residency toggle
-    /// Section 4.5 Pure DXR 1.2 RT Water Reflections plug-in (`pegasus_gpu::rt_plugins`): 0 off, 1 on.
+    /// Pure DXR 1.2 RT Water Reflections plug-in (`pegasus_gpu::rt_plugins`): 0 off, 1 on.
     FgRtWater,
-    /// Section 4.5 Full-Rate RT Local Lights & Directional RT Shadows plug-in (`pegasus_gpu::rt_plugins`): 0 off, 1 on.
+    /// Full-Rate RT Local Lights & Directional RT Shadows plug-in (`pegasus_gpu::rt_plugins`): 0 off, 1 on.
     FgRtLights,
     /// Display language for PegasusVI UI and advisor (`pegasus_core::i18n`).
     Language, // layer-owned UI locale
@@ -81,6 +88,8 @@ pub enum SettingTarget {
     PerfOverlay, // layer-owned F2 HUD toggle
     /// Performance HUD style (`pegasus_gpu::overlay::perf`): 0 simple, 1 medium, 2 extended.
     OverlayStyle, // layer-owned F2 HUD layout style
+    /// Augur Sentinel live visual flicker/pop-in/draw-error forensic tracer (`pegasus_gpu::sentinel`): 0 off (default), 1 on.
+    VisualSentinel, // layer-owned zero-overhead-when-off anomaly tracer
     /// Fraction of the scene visible through menus, in percentage points.
     MenuTransparency,
     /// Fraction of the scene visible through the F2 performance HUD, in percentage points.
@@ -100,6 +109,16 @@ pub enum SettingTarget {
     GameplayViewWidth,
     /// HUD placement for extended outputs. Auto leaves the native layout untouched.
     HudSafeframe,
+    /// WarpForge Reflex 2 Frame Warp master switch (`pegasus_gpu::latewarp`): 0 off (default), 1 on.
+    FrameWarp,
+    /// WarpForge Frame Warp backend (`pegasus_gpu::latewarp`): 0 Auto, 1 Native, 2 NVIDIA LateWarp.
+    WarpBackend,
+    /// WarpForge Frame Warp predictive `Draw Ahead` (`0.00..=1.00`, default `0.50`).
+    WarpDrawAhead,
+    /// WarpForge Frame Warp `Input Delay` lookback in ms (`0.0..=10.0`, default `0.0`).
+    WarpInputDelay,
+    /// WarpForge Frame Warp angular sensitivity multiplier (`0.25..=2.00`, default `1.00`).
+    WarpSensitivity,
     /// Live `CTimecycle` PC visual dial (`pegasus_game::timecycle` + `pegasus_hle::timecycle`).
     Timecycle(crate::timecycle::TimecycleDial),
 }
@@ -117,23 +136,30 @@ impl SettingTarget {
             Self::Upscaler | Self::FrameGenerator => Some("DLSS where available, else FSR"),
             Self::RayReconstruction
             | Self::DlssNr
-            | Self::DisableLocalExposure
             | Self::Sharpening
             | Self::FrameGenerationEnabled
             | Self::HighVramResident
             | Self::FgRtWater
             | Self::FgRtLights
             | Self::Hdr10
-            | Self::PerfOverlay => Some("off"),
+            | Self::PerfOverlay
+            | Self::VisualSentinel
+            | Self::FrameWarp => Some("off"),
+            Self::WarpBackend => Some("auto"),
+            Self::WarpDrawAhead => Some("0.50"),
+            Self::WarpInputDelay => Some("0.0 ms"),
+            Self::WarpSensitivity => Some("1.00"),
             Self::DlssNrPreset => Some("fast"),
             Self::DlssNrScale => Some("67%"),
             Self::DlssNrStyle => Some("natural"),
             Self::DlssNrIntensity => Some("100%"),
             Self::HdrPaperWhite => Some("200"),
             Self::HdrPeakNits => Some("auto"),
+            Self::RawReflections => Some("on"),
+            Self::CsmResolution | Self::CsmCascadeLambda => Some("stock"),
             Self::UpscalerScale => Some("quality"),
             Self::Exposure => Some("0.0 EV"),
-            Self::Reflex => Some("on"),
+            Self::Reflex | Self::RayTracing => Some("on"),
             Self::FrameGeneration => Some("2x"),
             Self::ConsoleProfile => Some("series-x"),
             Self::TextureDetail => Some("full"),
@@ -232,6 +258,93 @@ const fn res_opt(text: LabelStr, w: u32, h: u32) -> OptionChoice {
     }
 }
 
+const WARP_BACKEND_CHOICES: &[OptionChoice] =
+    &[opt("auto", 0.0), opt("native", 1.0), opt("nvidia", 2.0)];
+const WARP_DRAW_AHEAD_CHOICES: &[OptionChoice] = &[
+    opt("0.00", 0.00),
+    opt("0.05", 0.05),
+    opt("0.10", 0.10),
+    opt("0.15", 0.15),
+    opt("0.20", 0.20),
+    opt("0.25", 0.25),
+    opt("0.30", 0.30),
+    opt("0.35", 0.35),
+    opt("0.40", 0.40),
+    opt("0.45", 0.45),
+    opt("0.50", 0.50),
+    opt("0.55", 0.55),
+    opt("0.60", 0.60),
+    opt("0.65", 0.65),
+    opt("0.70", 0.70),
+    opt("0.75", 0.75),
+    opt("0.80", 0.80),
+    opt("0.85", 0.85),
+    opt("0.90", 0.90),
+    opt("0.95", 0.95),
+    opt("1.00", 1.00),
+];
+const WARP_INPUT_DELAY_CHOICES: &[OptionChoice] = &[
+    opt("0.0 ms", 0.0),
+    opt("0.5 ms", 0.5),
+    opt("1.0 ms", 1.0),
+    opt("1.5 ms", 1.5),
+    opt("2.0 ms", 2.0),
+    opt("2.5 ms", 2.5),
+    opt("3.0 ms", 3.0),
+    opt("3.5 ms", 3.5),
+    opt("4.0 ms", 4.0),
+    opt("4.5 ms", 4.5),
+    opt("5.0 ms", 5.0),
+    opt("5.5 ms", 5.5),
+    opt("6.0 ms", 6.0),
+    opt("6.5 ms", 6.5),
+    opt("7.0 ms", 7.0),
+    opt("7.5 ms", 7.5),
+    opt("8.0 ms", 8.0),
+    opt("8.5 ms", 8.5),
+    opt("9.0 ms", 9.0),
+    opt("9.5 ms", 9.5),
+    opt("10.0 ms", 10.0),
+];
+const WARP_SENSITIVITY_CHOICES: &[OptionChoice] = &[
+    opt("0.25", 0.25),
+    opt("0.30", 0.30),
+    opt("0.35", 0.35),
+    opt("0.40", 0.40),
+    opt("0.45", 0.45),
+    opt("0.50", 0.50),
+    opt("0.55", 0.55),
+    opt("0.60", 0.60),
+    opt("0.65", 0.65),
+    opt("0.70", 0.70),
+    opt("0.75", 0.75),
+    opt("0.80", 0.80),
+    opt("0.85", 0.85),
+    opt("0.90", 0.90),
+    opt("0.95", 0.95),
+    opt("1.00", 1.00),
+    opt("1.05", 1.05),
+    opt("1.10", 1.10),
+    opt("1.15", 1.15),
+    opt("1.20", 1.20),
+    opt("1.25", 1.25),
+    opt("1.30", 1.30),
+    opt("1.35", 1.35),
+    opt("1.40", 1.40),
+    opt("1.45", 1.45),
+    opt("1.50", 1.50),
+    opt("1.55", 1.55),
+    opt("1.60", 1.60),
+    opt("1.65", 1.65),
+    opt("1.70", 1.70),
+    opt("1.75", 1.75),
+    opt("1.80", 1.80),
+    opt("1.85", 1.85),
+    opt("1.90", 1.90),
+    opt("1.95", 1.95),
+    opt("2.00", 2.00),
+];
+
 const TOGGLE_CHOICES: &[OptionChoice] = &[opt("off", 0.0), opt("on", 1.0)];
 const TIER_CHOICES: &[OptionChoice] = &[
     opt("low", 0.0),
@@ -270,6 +383,29 @@ const IMPOSTER_CHOICES: &[OptionChoice] = &[opt("low", 0.0), opt("high", 2.0), o
 /// Verified three-tier terrain virtual texture cache (`0x1407A2A60`: `16x16`, `22x22`, `32x32` tiles).
 const TERRAIN_VT_CHOICES: &[OptionChoice] =
     &[opt("low", 0.0), opt("medium", 1.0), opt("high", 2.0)];
+/// Verified four-tier global illumination choices (`0x140CD3B40`), with clean-room
+/// 4-part `GI Ultra` (`ultra = 3`) unlocked (Q3 `.data` config fix, `SR_UPSCALE` bypass,
+/// `SR_DESTROY` alias-safe dedup, and dual-heap `1M`/`2M` full-res denoiser shaders).
+const GI_TIER_CHOICES: &[OptionChoice] = &[
+    opt("low", 0.0),
+    opt("medium", 1.0),
+    opt("high", 2.0),
+    opt("ultra", 3.0),
+];
+/// Clean-room High-Res CSM resolution override choices (`CSM_GetRes` detour + `OPTI_cascades_low_resolution` block).
+const CSM_RESOLUTION_CHOICES: &[OptionChoice] = &[
+    opt("stock", 0.0),
+    opt("2048", 2048.0),
+    opt("3072", 3072.0),
+    opt("4096", 4096.0),
+];
+/// Clean-room PSSM cascade split lambda choices (`ApplyPssmSplitLambda` detour; `0.0` = Stock passthrough).
+const CSM_CASCADE_LAMBDA_CHOICES: &[OptionChoice] =
+    &[opt("stock", 0.0), opt("0.78", 0.78), opt("0.85", 0.85)];
+/// Verified three-tier water lighting quality (`+0x5EC`): retail native Series X / PS5 Pro
+/// value is `2` (`high`); `off = 0`, `medium = 1`, `high = 2`.
+const WATER_LIGHTING_CHOICES: &[OptionChoice] =
+    &[opt("off", 0.0), opt("medium", 1.0), opt("high", 2.0)];
 /// Verified five-tier BVH quality switch (`0x145C137B0`, jump table `0x146756BF4`: cases `0..=4`).
 const BVH_TIER_CHOICES: &[OptionChoice] = &[
     opt("low", 0.0),
@@ -301,6 +437,8 @@ pub const LEGACY_IGNORED_KEYS: &[&str] = &[
     "water_reflection_ssr",
     "map_msaa",
     "full_rt",
+    "disable_local_exposure",
+    "tree_tessellation_enabled",
 ];
 
 /// Returns `true` when `key` is a retired zero-backing placebo key kept only for
@@ -311,20 +449,26 @@ pub fn is_legacy_ignored_key(key: &str) -> bool {
         .any(|legacy| legacy.eq_ignore_ascii_case(key))
 }
 
-/// PS5 Pro (0xCAFEBABE) graphics differences from Series X (0xBEEFBABE).
-/// Use the title's enum encodings. The retired rt_lod_light_shadows has no reader.
+/// PS5 Pro (0xCAFEBABE) purified graphics differences from Series X (0xBEEFBABE).
+/// Uses the title's verified enum encodings: keeps high-FPS flicker-free raster local
+/// shadows + full-res 2048 CSM (with hair tile shadows decoupled independently via
+/// `0x1403B10A5`), 256px reflections, 0.50 unclamped volumetrics, and native High water
+/// lighting (`2`).
 pub const PS5_PRO_BASE_DIALS: &[(&str, f64)] = &[
-    ("bvh_quality", 3.0),
-    ("global_illumination_quality", 2.0),
-    ("shadow_alpha_shadow_quality", 2.0), // Full
-    ("rt_directional_shadows", 1.0),      // On
-    ("rt_local_shadows", 1.0),            // On
-    ("directional_shadow_quality", 1.0),  // Low = 1280, raw 0 selects 1536
-    ("local_shadow_quality", 0.0),
+    ("bvh_quality", 3.0),                               // Ultra
+    ("global_illumination_quality", 2.0),               // High
+    ("shadow_alpha_shadow_quality", 2.0),               // Full
+    ("rt_directional_shadows", 0.0),                    // Off (avoids 1024x4096 CSM halving)
+    ("rt_local_shadows", 0.0), // Off (hair tile shadows decoupled via 0x1403B10A5)
+    ("directional_shadow_quality", 2.0), // 2048
+    ("local_shadow_quality", 2.0), // High (512)
+    ("reflection_quality", 1.0), // High (256px)
+    ("volumetrics_raymarch_resolution_unclamped", 1.0), // On (0.50 volumetric scale)
+    ("water_lighting_quality", 2.0), // High (retail native 2)
 ];
 
-/// Only used when both motion blur controls are at default.
-pub const PS5_PRO_MOTION_BLUR_SCALE: f64 = 1.5;
+/// Standard motion blur scale when both motion blur controls remain at default.
+pub const PS5_PRO_MOTION_BLUR_SCALE: f64 = 1.0;
 
 /// Safe world entity LOD distance multipliers (`0.25x..=2.0x`): values above `2.0x` push HD
 /// entity swaps beyond RAGE's fixed streaming bubble, causing parent SLOD bridges/roads to hide
@@ -774,6 +918,16 @@ pub const SETTINGS: &[OptionSpec] = &[
     ),
     make_opt(
         MenuTab::Display,
+        "raw_reflections",
+        "Raw Reflections (DLSS-RR)",
+        "Feeds raw pre-denoiser RT reflections & linear hit distance straight into DLSS Ray Reconstruction, suppressing redundant console spatial/temporal reflection blurs. Active only when DLSS-RR is On.",
+        SettingTarget::RawReflections,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_RAW_REFL"),
+    ),
+    make_opt(
+        MenuTab::Display,
         "reflex",
         "NVIDIA Reflex",
         "Low-latency frame pacing on NVIDIA GPUs. Boost also holds higher GPU clocks for minimum input lag.",
@@ -781,6 +935,56 @@ pub const SETTINGS: &[OptionSpec] = &[
         &[opt("off", 0.0), opt("on", 1.0), opt("boost", 2.0)],
         ApplyTiming::Now,
         Some("PEGASUS_REFLEX"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "frame_warp",
+        "Frame Warp (Reflex 2)",
+        "Pre-UI 3D rotation reprojection cuts mouse turn latency on all GPUs; zero HUD warp, Multi-FG safe. Off by default.",
+        SettingTarget::FrameWarp,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_FRAME_WARP"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "warp_backend",
+        "Warp Backend",
+        "Auto uses Native SM 6.6 on all GPUs and with 2x-6x Multi-FG; optionally verifies signed nvngx_latewarp.dll.",
+        SettingTarget::WarpBackend,
+        WARP_BACKEND_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_WARP_BACKEND"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "warp_draw_ahead",
+        "Warp Draw Ahead",
+        "Predictive mouse turn lead (0.00 to 1.00, default 0.50) clamped smoothly for zero flick overshoot.",
+        SettingTarget::WarpDrawAhead,
+        WARP_DRAW_AHEAD_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_WARP_DRAW_AHEAD"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "warp_input_delay",
+        "Warp Input Delay",
+        "8 kHz input ring lookback (0.0 to 10.0 ms, default 0.0 ms) to suppress micro-jitter edge artifacts.",
+        SettingTarget::WarpInputDelay,
+        WARP_INPUT_DELAY_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_WARP_INPUT_DELAY_MS"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "warp_sensitivity",
+        "Warp Sensitivity",
+        "Fine-tunes Frame Warp angular rotation scale against camera sensitivity (0.25 to 2.00, default 1.00).",
+        SettingTarget::WarpSensitivity,
+        WARP_SENSITIVITY_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_WARP_SENSITIVITY"),
     ),
     make_opt(
         MenuTab::Display,
@@ -1040,6 +1244,16 @@ pub const SETTINGS: &[OptionSpec] = &[
     ),
     make_opt(
         MenuTab::Overlay,
+        "visual_sentinel",
+        "Visual Sentinel",
+        "Augur Sentinel live tracer: detects flicker, exposure flashes, shadow drops, pop-ins, and draw errors and writes post-game telemetry dumps to captures\\sentinel_*\\. Off by default (0 ms / 0 B overhead on low/mid-end PCs).",
+        SettingTarget::VisualSentinel,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_SENTINEL"),
+    ),
+    make_opt(
+        MenuTab::Overlay,
         "overlay_style",
         "HUD style",
         "Performance HUD layout (F2): Simple pill, Medium card, or Extended telemetry with sparklines. Shift+F2 cycles live.",
@@ -1118,13 +1332,13 @@ pub const SETTINGS: &[OptionSpec] = &[
     ),
     make_opt(
         MenuTab::Graphics,
-        "disable_local_exposure",
-        "Disable local exposure",
-        "Skip local brightness adjustments during color grading. Global exposure stays active.",
-        SettingTarget::DisableLocalExposure,
+        "ray_tracing",
+        "Hardware Ray Tracing",
+        "Master DXR 1.1 ray tracing toggle (on is console default; turn off on constrained GPUs to skip BVH builds and ray queries).",
+        SettingTarget::RayTracing,
         TOGGLE_CHOICES,
-        ApplyTiming::Start(START_BOOT_RESOURCES),
-        None,
+        ApplyTiming::Start("the title rebuilds these resources only on launch"),
+        Some("PEGASUS_RAY_TRACING"),
     ),
     make_opt(
         MenuTab::Graphics,
@@ -1173,10 +1387,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     gfx_field(
         "global_illumination_quality",
         "Global illumination quality",
-        "Quality of the global illumination. Ultra traces at full resolution and smears in motion; High, at half, is the clean maximum.",
+        "Quality of global illumination (Low, Medium, High, Ultra). Ultra unlocks clean-room full-res GI with 4-part engine and denoiser fixes.",
         0x4A8,
         FieldKind::I32,
-        TIER_CHOICES,
+        GI_TIER_CHOICES,
         ApplyTiming::Reset,
     ),
     gfx_field(
@@ -1205,6 +1419,26 @@ pub const SETTINGS: &[OptionSpec] = &[
         FieldKind::I32,
         SUN_SHADOW_CHOICES,
         ApplyTiming::Reset,
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "csm_resolution",
+        "High-Res CSM override",
+        "Clean-room CSM atlas override (Stock, 2048x8192, 3072x12288, 4096x16384) with exact texel-size propagation and OPTI_cascades_low_resolution downgrade protection.",
+        SettingTarget::CsmResolution,
+        CSM_RESOLUTION_CHOICES,
+        ApplyTiming::Reset,
+        Some("PEGASUS_CSM_RESOLUTION"),
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "csm_cascade_lambda",
+        "CSM cascade split lambda",
+        "Tightens PSSM near-camera cascade 0 split distance (Stock passthrough, 0.78 ~11.5m C0, 0.85 ~8.5m C0) for razor-sharp close shadows.",
+        SettingTarget::CsmCascadeLambda,
+        CSM_CASCADE_LAMBDA_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_CSM_CASCADE_LAMBDA"),
     ),
     gfx_field(
         "local_shadow_quality",
@@ -1263,10 +1497,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     gfx_field(
         "water_lighting_quality",
         "Water lighting quality",
-        "Enables full surface lighting and shading on water (Off or On).",
+        "Surface lighting and shading detail on water (Off, Medium, High; console native is High).",
         0x5EC,
         FieldKind::I32,
-        TOGGLE_CHOICES,
+        WATER_LIGHTING_CHOICES,
         ApplyTiming::Reset,
     ),
     gfx_field(
@@ -1507,15 +1741,6 @@ pub const SETTINGS: &[OptionSpec] = &[
         0x61C,
         FieldKind::I32,
         TIER_CHOICES,
-        ApplyTiming::Now,
-    ),
-    adv_field(
-        "tree_tessellation_enabled",
-        "Tree tessellation",
-        "Geometric tessellation on tree trunks and branches.",
-        0x5CC,
-        FieldKind::Bool,
-        TOGGLE_CHOICES,
         ApplyTiming::Now,
     ),
     adv_field(
@@ -2116,24 +2341,26 @@ mod tests {
     #[test]
     fn ps5_pro_dials_match_title_fields_and_choices() {
         let expected = [
-            ("bvh_quality", 0x4F8, "ultra"),
-            ("global_illumination_quality", 0x4A8, "high"),
-            ("shadow_alpha_shadow_quality", 0x59C, "full"),
-            ("rt_directional_shadows", 0x588, "on"),
-            ("rt_local_shadows", 0x58C, "on"),
-            ("directional_shadow_quality", 0x4A0, "1280"),
-            ("local_shadow_quality", 0x4B8, "low"),
+            ("bvh_quality", 0x4F8, FieldKind::I32, "ultra"),
+            ("global_illumination_quality", 0x4A8, FieldKind::I32, "high"),
+            ("shadow_alpha_shadow_quality", 0x59C, FieldKind::I32, "full"),
+            ("rt_directional_shadows", 0x588, FieldKind::I32, "off"),
+            ("rt_local_shadows", 0x58C, FieldKind::I32, "off"),
+            ("directional_shadow_quality", 0x4A0, FieldKind::I32, "2048"),
+            ("local_shadow_quality", 0x4B8, FieldKind::I32, "high"),
+            ("reflection_quality", 0x4C4, FieldKind::I32, "high"),
+            (
+                "volumetrics_raymarch_resolution_unclamped",
+                0x5E8,
+                FieldKind::Bool,
+                "on",
+            ),
+            ("water_lighting_quality", 0x5EC, FieldKind::I32, "high"),
         ];
         assert_eq!(PS5_PRO_BASE_DIALS.len(), expected.len());
-        for (key, at, text) in expected {
+        for (key, at, kind, text) in expected {
             let spec = find_setting(key);
-            assert_eq!(
-                spec.target,
-                SettingTarget::Field {
-                    at,
-                    kind: FieldKind::I32
-                }
-            );
+            assert_eq!(spec.target, SettingTarget::Field { at, kind }, "{key}");
             let raw = spec.choices.iter().find(|c| c.text == text).unwrap().value;
             assert!(PS5_PRO_BASE_DIALS.contains(&(key, raw)), "{key}");
         }
@@ -2145,12 +2372,10 @@ mod tests {
                 kind: FieldKind::F32
             }
         );
-        assert!(
-            scale
-                .choices
-                .contains(&opt("1.5", PS5_PRO_MOTION_BLUR_SCALE))
-        );
+        assert!(scale.choices.contains(&opt("1", PS5_PRO_MOTION_BLUR_SCALE)));
         assert!(is_legacy_ignored_key("rt_lod_light_shadows"));
+        assert!(is_legacy_ignored_key("disable_local_exposure"));
+        assert!(is_legacy_ignored_key("tree_tessellation_enabled"));
     }
 
     #[test]
@@ -2196,7 +2421,6 @@ mod tests {
         for bool_enum in [
             "alpha_transmission",
             "shadow_grass_shadows",
-            "water_lighting_quality",
             "rt_directional_shadows",
             "rt_local_shadows",
         ] {
@@ -2204,6 +2428,48 @@ mod tests {
             let pairs: Vec<(&str, f64)> = spec.choices.iter().map(|c| (c.text, c.value)).collect();
             assert_eq!(pairs, [("off", 0.0), ("on", 1.0)], "{bool_enum}");
         }
+
+        let water_light = find_setting("water_lighting_quality");
+        let water_pairs: Vec<(&str, f64)> = water_light
+            .choices
+            .iter()
+            .map(|c| (c.text, c.value))
+            .collect();
+        assert_eq!(water_pairs, [("off", 0.0), ("medium", 1.0), ("high", 2.0)]);
+
+        let gi = find_setting("global_illumination_quality");
+        let gi_pairs: Vec<(&str, f64)> = gi.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(
+            gi_pairs,
+            [("low", 0.0), ("medium", 1.0), ("high", 2.0), ("ultra", 3.0)]
+        );
+
+        let csm_res = find_setting("csm_resolution");
+        let csm_res_pairs: Vec<(&str, f64)> =
+            csm_res.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(
+            csm_res_pairs,
+            [
+                ("stock", 0.0),
+                ("2048", 2048.0),
+                ("3072", 3072.0),
+                ("4096", 4096.0)
+            ]
+        );
+        assert_eq!(csm_res.target.layer_default(), Some("stock"));
+
+        let csm_lam = find_setting("csm_cascade_lambda");
+        let csm_lam_pairs: Vec<(&str, f64)> =
+            csm_lam.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(
+            csm_lam_pairs,
+            [("stock", 0.0), ("0.78", 0.78), ("0.85", 0.85)]
+        );
+        assert_eq!(csm_lam.target.layer_default(), Some("stock"));
+
+        let raw_refl = find_setting("raw_reflections");
+        assert_eq!(raw_refl.target, SettingTarget::RawReflections);
+        assert_eq!(raw_refl.target.layer_default(), Some("on"));
 
         let imposter = find_setting("imposter_quality");
         assert_eq!(
@@ -2238,8 +2504,10 @@ mod tests {
             assert_eq!(spec.choices.len(), count, "{key}");
         }
 
-        assert_eq!(LEGACY_IGNORED_KEYS.len(), 16);
+        assert_eq!(LEGACY_IGNORED_KEYS.len(), 18);
         assert!(is_legacy_ignored_key("full_rt"));
+        assert!(is_legacy_ignored_key("disable_local_exposure"));
+        assert!(is_legacy_ignored_key("tree_tessellation_enabled"));
         for retired in LEGACY_IGNORED_KEYS {
             assert!(is_legacy_ignored_key(retired));
             assert!(
@@ -2254,7 +2522,6 @@ mod tests {
         for start_key in [
             "resolution",
             "console_profile",
-            "disable_local_exposure",
             "vrs_enabled",
             "bvh_quality",
             "rt_directional_shadows",

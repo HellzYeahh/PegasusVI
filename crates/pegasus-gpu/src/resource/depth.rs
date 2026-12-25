@@ -6,8 +6,8 @@
 //! write instead ([`Twin`]).
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
@@ -151,6 +151,11 @@ pub(crate) struct Twin {
     /// plane's bits, so nothing is copied; a pass of ours draws this twin
     /// into the plane instead.
     pub(crate) plane: Option<Arc<HostTexture>>,
+    /// Always-compiled defense-in-depth flag: true only after a shader UAV
+    /// actually requested `TwinPart::DepthPlane` (`twin_plane_resource`).
+    /// Gates `HostList::twin_out`'s `record_plane_pass` so stencil-only UAVs
+    /// can never overwrite live depth with an untouched zeroed `plane` twin.
+    pub(crate) plane_uav_used: AtomicBool,
     /// Diagnostics: whether `colour` and `plane` were ever handed out, for
     /// an unordered access view or barrier ([`twin_resource`],
     /// [`twin_plane_resource`]); that is how shaders reach a twin. The
@@ -184,6 +189,9 @@ fn twin_part<'a>(this: This, part: TwinPart) -> Option<&'a ID3D12Resource> {
         TwinPart::Colour => Some(&twin.colour),
         TwinPart::DepthPlane => twin.plane.as_ref(),
     }?;
+    if matches!(part, TwinPart::DepthPlane) {
+        twin.plane_uav_used.store(true, Release);
+    }
     #[cfg(feature = "diagnostics")]
     twin.asked[part as usize].store(true, Relaxed);
     // SAFETY: the twin lives as long as the host copy, which a depth
@@ -348,6 +356,7 @@ pub(super) fn twin_texture(desc: &ResourceDesc, depth: &ID3D12Resource) -> Optio
         through,
         through_rows: stencil_rows,
         plane,
+        plane_uav_used: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         asked: [const { std::sync::atomic::AtomicBool::new(false) }; 2],
     }))

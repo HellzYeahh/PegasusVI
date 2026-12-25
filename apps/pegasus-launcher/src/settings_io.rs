@@ -61,7 +61,7 @@ impl ConsoleProfile {
                 "4K out · 1440p internal (2/3) · High BVH/Shadows/Pop · Med GI/Trees · 13.5 GiB pool"
             }
             Self::Ps5Pro => {
-                "4K out · 1440p internal (2/3) · Ultra BVH · High GI · RT Sun+Local Shadows · Full Alpha · 1.5x Blur"
+                "4K out · 1440p internal (2/3) · Ultra BVH · High GI · 2048 Sun / High Local / Hair Shadows · 256px Refl · Full Volumetrics"
             }
         }
     }
@@ -123,15 +123,18 @@ pub fn is_console_fidelity_setting(spec: &OptionSpec) -> bool {
         | SettingTarget::RenderResolution
         | SettingTarget::UpscalerScale
         | SettingTarget::RayReconstruction
+        | SettingTarget::RawReflections
+        | SettingTarget::CsmResolution
+        | SettingTarget::CsmCascadeLambda
         | SettingTarget::DlssNr
         | SettingTarget::DlssNrPreset
         | SettingTarget::DlssNrScale
         | SettingTarget::DlssNrStyle
         | SettingTarget::DlssNrIntensity
-        | SettingTarget::DisableLocalExposure
         | SettingTarget::Sharpening
         | SettingTarget::Exposure
         | SettingTarget::TextureDetail
+        | SettingTarget::RayTracing
         | SettingTarget::FgRtWater
         | SettingTarget::FgRtLights
         | SettingTarget::Timecycle(_) => true,
@@ -143,12 +146,18 @@ pub fn is_console_fidelity_setting(spec: &OptionSpec) -> bool {
         | SettingTarget::FrameGenerationEnabled
         | SettingTarget::FrameGeneration
         | SettingTarget::Reflex
+        | SettingTarget::FrameWarp
+        | SettingTarget::WarpBackend
+        | SettingTarget::WarpDrawAhead
+        | SettingTarget::WarpInputDelay
+        | SettingTarget::WarpSensitivity
         | SettingTarget::HighVramResident
         | SettingTarget::Hdr10
         | SettingTarget::HdrPaperWhite
         | SettingTarget::HdrPeakNits
         | SettingTarget::PerfOverlay
         | SettingTarget::OverlayStyle
+        | SettingTarget::VisualSentinel
         | SettingTarget::MenuTransparency
         | SettingTarget::HudTransparency
         | SettingTarget::Language
@@ -187,11 +196,15 @@ fn is_fidelity_value_untouched(spec: &OptionSpec, raw: &str, dlss_nr_active: boo
         SettingTarget::RenderResolution => {
             matches!(lower.as_str(), "auto" | "auto (upscaler)" | "0")
         }
+        SettingTarget::RayTracing => is_bool_on(&lower),
         SettingTarget::RayReconstruction
         | SettingTarget::DlssNr
-        | SettingTarget::DisableLocalExposure
         | SettingTarget::FgRtWater
         | SettingTarget::FgRtLights => is_bool_off(&lower),
+        SettingTarget::RawReflections => is_bool_on(&lower),
+        SettingTarget::CsmResolution | SettingTarget::CsmCascadeLambda => {
+            lower == "stock" || is_zero_number(trimmed)
+        }
         SettingTarget::DlssNrPreset => {
             !dlss_nr_active
                 || matches!(
@@ -387,6 +400,7 @@ pub struct QuickSettings {
     pub frame_generator: Provider,
     pub frame_gen: FrameGenPreset,
     pub hud_mode: HudMode,
+    pub visual_sentinel: bool,
     pub menu_transparency: u8,
     pub hud_transparency: u8,
 }
@@ -413,6 +427,7 @@ impl Default for QuickSettings {
             frame_generator: Provider::Auto,
             frame_gen: FrameGenPreset::Off,
             hud_mode: HudMode::Off,
+            visual_sentinel: false,
             menu_transparency: DEFAULT_TRANSPARENCY,
             hud_transparency: DEFAULT_TRANSPARENCY,
         }
@@ -432,6 +447,7 @@ pub enum QuickEdit {
     Generator(Provider),
     FrameGen(FrameGenPreset),
     Resident(bool),
+    VisualSentinel(bool),
     Hud(HudMode),
     MenuTransparency(u8),
     HudTransparency(u8),
@@ -589,6 +605,9 @@ impl LosslessIni {
             self.get("frame_generation"),
         );
         let hud_mode = HudMode::from_ini(self.get("perf_overlay"), self.get("overlay_style"));
+        let visual_sentinel = self
+            .get("visual_sentinel")
+            .is_some_and(|v| is_bool_on(&v.trim().to_ascii_lowercase()));
 
         QuickSettings {
             high_vram_resident,
@@ -599,6 +618,7 @@ impl LosslessIni {
             frame_generator,
             frame_gen,
             hud_mode,
+            visual_sentinel,
             menu_transparency: self
                 .get("menu_transparency")
                 .and_then(|value| value.parse().ok())
@@ -650,6 +670,10 @@ impl LosslessIni {
                     "high_vram_resident",
                     if on { "on" } else { "off" },
                 );
+                0
+            }
+            QuickEdit::VisualSentinel(on) => {
+                self.set("overlay", "visual_sentinel", if on { "on" } else { "off" });
                 0
             }
             QuickEdit::MenuTransparency(value) => {
@@ -732,6 +756,51 @@ pub fn save_quick_setting(ini_path: &Path, edit: QuickEdit) -> Result<QuickEditR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_sentinel_defaults_off_and_round_trips_losslessly() {
+        assert!(!QuickSettings::default().visual_sentinel);
+
+        let mut doc = LosslessIni::parse("[overlay]\r\nperf_overlay = off ; user note\r\n");
+        assert!(!doc.to_quick_settings().visual_sentinel);
+        assert!(doc.to_quick_settings().is_console_parity());
+
+        doc.apply_edit(QuickEdit::VisualSentinel(true));
+        let serialized_on = doc.serialize();
+        assert!(serialized_on.contains("visual_sentinel = on"));
+        assert!(serialized_on.contains("; user note"));
+        let qs_on = LosslessIni::parse(&serialized_on).to_quick_settings();
+        assert!(qs_on.visual_sentinel);
+        assert!(
+            qs_on.is_console_parity(),
+            "Visual Sentinel is a diagnostic overlay setting and must not break 1:1 console parity"
+        );
+
+        doc.apply_edit(QuickEdit::VisualSentinel(false));
+        let serialized_off = doc.serialize();
+        assert!(serialized_off.contains("visual_sentinel = off"));
+        assert!(
+            !LosslessIni::parse(&serialized_off)
+                .to_quick_settings()
+                .visual_sentinel
+        );
+
+        // Full disk round-trip via `save_quick_setting` / `load_quick_settings`.
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus-launcher-sentinel-ini-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ini = dir.join("settings.ini");
+        assert!(!load_quick_settings(&ini).visual_sentinel);
+        let res = save_quick_setting(&ini, QuickEdit::VisualSentinel(true)).unwrap();
+        assert!(res.settings.visual_sentinel);
+        assert!(load_quick_settings(&ini).visual_sentinel);
+        let res = save_quick_setting(&ini, QuickEdit::VisualSentinel(false)).unwrap();
+        assert!(!res.settings.visual_sentinel);
+        assert!(!load_quick_settings(&ini).visual_sentinel);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn transparency_edits_only_its_numeric_overlay_value() {
@@ -908,12 +977,11 @@ language = en
 [graphics]
 ; Keep graphics comment
 console_profile = series-x
-disable_local_exposure = on
 texture_detail = 1 level down
 high_vram_resident = on
 fg_rt_water = on
 fg_rt_lights = on
-global_illumination_quality = ultra
+global_illumination_quality = high
 tree_quality = high
 lod_scale = 2
 tc_crystal_water = ultra
@@ -928,7 +996,7 @@ tc_rt_bvh_distance = high
         let before = doc.to_quick_settings();
         assert_eq!(before.console_profile, ConsoleProfile::SeriesX);
         assert!(!before.is_console_parity());
-        assert_eq!(before.fidelity_override_count(), 22);
+        assert_eq!(before.fidelity_override_count(), 21);
         for expected_key in [
             "resolution",
             "render_resolution",
@@ -940,7 +1008,6 @@ tc_rt_bvh_distance = high
             "dlss_nr",
             "dlss_nr_style",
             "tc_film_grain",
-            "disable_local_exposure",
             "texture_detail",
             "fg_rt_water",
             "fg_rt_lights",
@@ -991,7 +1058,6 @@ tc_rt_bvh_distance = high
             "dlss_nr",
             "dlss_nr_style",
             "tc_film_grain",
-            "disable_local_exposure",
             "texture_detail",
             "fg_rt_water",
             "fg_rt_lights",
@@ -1050,7 +1116,7 @@ tc_rt_bvh_distance = high
 
         let mut custom = LosslessIni::parse(
             "[display]\nupscaler = fsr\nupscaler_mode = balanced\nframe_generation_enabled = on\nframe_generation = 2x\n\n\
-             [graphics]\nconsole_profile = ps5-pro\nglobal_illumination_quality = ultra\n\n\
+             [graphics]\nconsole_profile = ps5-pro\nglobal_illumination_quality = high\n\n\
              [advanced]\nbvh_quality = low\n",
         );
         let qs_before = custom.to_quick_settings();
@@ -1083,15 +1149,18 @@ tc_rt_bvh_distance = high
                 | SettingTarget::RenderResolution
                 | SettingTarget::UpscalerScale
                 | SettingTarget::RayReconstruction
+                | SettingTarget::RawReflections
+                | SettingTarget::CsmResolution
+                | SettingTarget::CsmCascadeLambda
                 | SettingTarget::DlssNr
                 | SettingTarget::DlssNrPreset
                 | SettingTarget::DlssNrScale
                 | SettingTarget::DlssNrStyle
                 | SettingTarget::DlssNrIntensity
-                | SettingTarget::DisableLocalExposure
                 | SettingTarget::Sharpening
                 | SettingTarget::Exposure
                 | SettingTarget::TextureDetail
+                | SettingTarget::RayTracing
                 | SettingTarget::FgRtWater
                 | SettingTarget::FgRtLights
                 | SettingTarget::Timecycle(_) => true,
@@ -1115,17 +1184,26 @@ tc_rt_bvh_distance = high
              dlss_nr = off\n\
              dlss_nr_style = vivid\n\
              ray_reconstruction = off\n\
+             raw_reflections = on\n\
              tc_film_grain = console_default\n\
              [graphics]\n\
              console_profile = series-s\n\
-             disable_local_exposure = off\n\
              texture_detail = full\n\
+             ray_tracing = on\n\
+             csm_resolution = stock\n\
+             csm_cascade_lambda = stock\n\
              fg_rt_water = off\n\
              fg_rt_lights = off\n\
              tc_crystal_water = off\n\
              bvh_quality = default\n",
         );
         assert_eq!(clean.to_quick_settings().fidelity_override_count(), 0);
+
+        let mut rt_off = LosslessIni::parse("[graphics]\nray_tracing = off\n");
+        assert_eq!(rt_off.to_quick_settings().fidelity_override_count(), 1);
+        assert_eq!(rt_off.apply_edit(QuickEdit::RestoreConsoleParity), 1);
+        assert_eq!(rt_off.get("ray_tracing"), Some("default"));
+        assert_eq!(rt_off.to_quick_settings().fidelity_override_count(), 0);
 
         // Duplicate fidelity entries follow last-wins semantics and clear cleanly.
         let mut dup = LosslessIni::parse(

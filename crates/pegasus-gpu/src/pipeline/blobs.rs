@@ -106,6 +106,7 @@ impl LatencyStats {
 struct StoreMetrics {
     cache_miss: AtomicU64,
     corrupt_entries: AtomicU64,
+    rejected_blobs: AtomicU64,
     disk_written: AtomicU64,
     disk_written_bytes: AtomicU64,
     disk_write_errors: AtomicU64,
@@ -118,11 +119,13 @@ struct StoreMetrics {
     hit_latency: [LatencyStats; 3],
     miss_latency: [LatencyStats; 3],
     loaded_bytes: [AtomicU64; 3],
+    compiled_bytes: [AtomicU64; 3],
 }
 
 static METRICS: StoreMetrics = StoreMetrics {
     cache_miss: AtomicU64::new(0),
     corrupt_entries: AtomicU64::new(0),
+    rejected_blobs: AtomicU64::new(0),
     disk_written: AtomicU64::new(0),
     disk_written_bytes: AtomicU64::new(0),
     disk_write_errors: AtomicU64::new(0),
@@ -135,6 +138,7 @@ static METRICS: StoreMetrics = StoreMetrics {
     hit_latency: [const { LatencyStats::zero() }; 3],
     miss_latency: [const { LatencyStats::zero() }; 3],
     loaded_bytes: [const { AtomicU64::new(0) }; 3],
+    compiled_bytes: [const { AtomicU64::new(0) }; 3],
 };
 
 static REJECTED_HRESULTS: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
@@ -152,6 +156,57 @@ thread_local! {
     static THREAD_PIPELINE_LABEL: RefCell<String> = const { RefCell::new(String::new()) };
     static WARM_SKIP_STATE: Cell<(bool, bool)> = const { Cell::new((false, false)) };
     static LAST_REQUESTED_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LAST_PSO_BLOB_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Lock-free per-category PSO blob telemetry snapshot for the Extended F2 HUD.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BlobHudMetrics {
+    pub(crate) gfx_ready: u64,
+    pub(crate) cmp_ready: u64,
+    pub(crate) misses: u64,
+    pub(crate) recompiled: u64,
+    pub(crate) gfx_blob_bytes: u64,
+    pub(crate) cmp_blob_bytes: u64,
+}
+
+/// Returns lock-free per-category PSO counts and cached/compiled driver blob bytes.
+#[inline]
+pub(crate) fn hud_metrics() -> BlobHudMetrics {
+    let cmp_slot = PsoCategory::Compute.slot();
+    let gfx_slot = PsoCategory::Graphics.slot();
+    let mesh_slot = PsoCategory::Mesh.slot();
+    let gfx_ready = METRICS.hit_latency[gfx_slot].samples_taken()
+        + METRICS.miss_latency[gfx_slot].samples_taken()
+        + METRICS.hit_latency[mesh_slot].samples_taken()
+        + METRICS.miss_latency[mesh_slot].samples_taken();
+    let cmp_ready = METRICS.hit_latency[cmp_slot].samples_taken()
+        + METRICS.miss_latency[cmp_slot].samples_taken();
+    let gfx_blob_bytes = METRICS.loaded_bytes[gfx_slot]
+        .load(Ordering::Relaxed)
+        .saturating_add(METRICS.loaded_bytes[mesh_slot].load(Ordering::Relaxed))
+        .saturating_add(METRICS.compiled_bytes[gfx_slot].load(Ordering::Relaxed))
+        .saturating_add(METRICS.compiled_bytes[mesh_slot].load(Ordering::Relaxed));
+    let cmp_blob_bytes = METRICS.loaded_bytes[cmp_slot]
+        .load(Ordering::Relaxed)
+        .saturating_add(METRICS.compiled_bytes[cmp_slot].load(Ordering::Relaxed));
+    BlobHudMetrics {
+        gfx_ready,
+        cmp_ready,
+        misses: METRICS.cache_miss.load(Ordering::Relaxed),
+        recompiled: METRICS
+            .corrupt_entries
+            .load(Ordering::Relaxed)
+            .saturating_add(METRICS.rejected_blobs.load(Ordering::Relaxed)),
+        gfx_blob_bytes,
+        cmp_blob_bytes,
+    }
+}
+
+/// Takes and clears the most recent PSO driver blob byte size observed on this thread.
+#[inline]
+pub(crate) fn take_last_blob_bytes() -> u64 {
+    LAST_PSO_BLOB_BYTES.replace(0)
 }
 
 /// Configures the directory root holding cached PSO blobs and pipeline creation catalogs.
@@ -526,6 +581,7 @@ pub(crate) fn pipeline(
     create_fn: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     LAST_REQUESTED_KEY.with(|slot| *slot.borrow_mut() = Some(blob_key.to_owned()));
+    LAST_PSO_BLOB_BYTES.set(0);
 
     if WARM_SKIP_STATE.get().0 && kind_tag != "compute" && on_disk(blob_key) {
         WARM_SKIP_STATE.set((true, true));
@@ -544,14 +600,16 @@ pub(crate) fn pipeline(
             };
             match attempt {
                 Ok(pso) => {
+                    let blob_len = cached_bytes.len() as u64;
                     METRICS.hit_latency[category.slot()].observe(api_start.elapsed());
-                    METRICS.loaded_bytes[category.slot()]
-                        .fetch_add(cached_bytes.len() as u64, Ordering::Relaxed);
+                    METRICS.loaded_bytes[category.slot()].fetch_add(blob_len, Ordering::Relaxed);
+                    LAST_PSO_BLOB_BYTES.set(blob_len);
                     LOADED.fetch_add(1, Ordering::Relaxed);
                     trail_pipeline(total_start, None);
                     return Ok(pso);
                 }
                 Err(err) => {
+                    METRICS.rejected_blobs.fetch_add(1, Ordering::Relaxed);
                     let is_first = {
                         let mut codes = REJECTED_HRESULTS.lock().unwrap_or_else(|p| p.into_inner());
                         let first = codes.is_empty();
@@ -613,7 +671,12 @@ pub(crate) fn pipeline(
     METRICS.extract_latency.observe(extract_start.elapsed());
 
     match extracted {
-        Ok(bytes) if !bytes.is_empty() => enqueue_blob_write(blob_key, bytes, overwrite_disk),
+        Ok(bytes) if !bytes.is_empty() => {
+            let blob_len = bytes.len() as u64;
+            METRICS.compiled_bytes[category.slot()].fetch_add(blob_len, Ordering::Relaxed);
+            LAST_PSO_BLOB_BYTES.set(blob_len);
+            enqueue_blob_write(blob_key, bytes, overwrite_disk);
+        }
         Ok(_) => {
             METRICS.get_blob_errors.fetch_add(1, Ordering::Relaxed);
         }

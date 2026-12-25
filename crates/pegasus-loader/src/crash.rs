@@ -65,6 +65,13 @@ fn is_first_chance_fatal(code: i32) -> bool {
 
 static CRASH_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 static MIRROR_CRASH_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+static BLACKBOX_HOOK: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Registers an optional black-box flush hook (e.g. Augur Sentinel `CRASH_BLACKBOX.json`)
+/// invoked safely whenever a panic or unhandled exception record is persisted.
+pub fn register_blackbox_hook(cb: fn(&str)) {
+    let _ = BLACKBOX_HOOK.set(cb);
+}
 /// Serializes multi-thread crash record appends (for example when 8 worker threads hit
 /// `DXGI_ERROR_DEVICE_HUNG` simultaneously) so neither `logs\crashes.log`,
 /// `data\7952987A\crashes.log`, nor stderr ever interleave bytes across records.
@@ -248,6 +255,10 @@ fn write_record_to_path(path: &std::path::Path, record: &str) {
 }
 
 fn persist_crash_record_locked(payload: &str) {
+    if let Some(hook) = BLACKBOX_HOOK.get() {
+        let first_line = payload.lines().next().unwrap_or("unhandled crash");
+        let _ = std::panic::catch_unwind(|| hook(first_line));
+    }
     let primary = CRASH_LOG_FILE.get();
     let mirror = MIRROR_CRASH_LOG_FILE.get();
     if primary.is_none() && mirror.is_none() {

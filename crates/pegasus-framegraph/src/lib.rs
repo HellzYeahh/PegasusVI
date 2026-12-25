@@ -188,28 +188,43 @@ pub fn dag_enabled() -> bool {
     )
 }
 
-/// Phase 3C: Exact per-dispatch UAV/SRV/CBV hazard capture and barrier-free SM wave
-/// packing across redundant pure-buffer global barriers (`PEGASUS_FG_DAG_WAVE_PACK`,
-/// default OFF; opt-in via `=1` when `PEGASUS_FG_DAG` is ON).
-///
-/// Live RTX 5090 Scene B matched-PGO A/B verified `0` D3D12 errors and spotless visuals
-/// with `=1` (`~620/f` compute dispatches tracked, `opaque_fences` reduced by `~600/f`),
-/// but ~80% of title compute shaders read raw memory / trace RTAS / walk bindless sites /
-/// use `SLOT_STRIDES` or override HLSL, leaving only `+1.8/f` net barriers pruned out of
-/// `~1,538/f` while costing `+0.18 ms` `not_sent` / `+0.55 ms` median with `0.00 ms` GPU
-/// savings; kept default OFF and cleanly opt-in for future RAGE shader/workload passes.
+/// Phase 3C / AegisDAG 2.0: Exact per-dispatch UAV/SRV/CBV hazard capture and
+/// barrier-free SM wave packing across disjoint compute dispatches and pure-buffer
+/// global barriers (`PEGASUS_DAG_WAVEPACK=0` opts out; default ON on this lab branch
+/// when `PEGASUS_FG_DAG` is ON; also honors explicit `PEGASUS_FG_DAG_WAVE_PACK=0/1`
+/// if `PEGASUS_DAG_WAVEPACK` is unset).
+#[inline]
+fn resolve_dag_wave_pack(
+    dag_on: bool,
+    primary_raw: Option<&OsStr>,
+    legacy_raw: Option<&OsStr>,
+) -> bool {
+    if !dag_on {
+        return false;
+    }
+    if let Some(explicit) = parse_explicit_env(primary_raw) {
+        return explicit;
+    }
+    if let Some(legacy) = parse_explicit_env(legacy_raw) {
+        return legacy;
+    }
+    true
+}
+
 #[inline]
 pub fn dag_wave_pack_enabled() -> bool {
     static STATE: OnceLock<bool> = OnceLock::new();
     *STATE.get_or_init(|| {
         let dag_on = dag_enabled();
-        let raw = pegasus_core::env::var_os("PEGASUS_FG_DAG_WAVE_PACK");
-        let enabled = evaluate_sub_toggle(dag_on, raw.as_deref(), DefaultState::Off);
+        let primary = pegasus_core::env::var_os("PEGASUS_DAG_WAVEPACK");
+        let legacy = pegasus_core::env::var_os("PEGASUS_FG_DAG_WAVE_PACK");
+        let enabled = resolve_dag_wave_pack(dag_on, primary.as_deref(), legacy.as_deref());
         tracing::info!(
-            flag = "PEGASUS_FG_DAG_WAVE_PACK",
+            subsystem = DAG_IDENTITY,
+            flag = "PEGASUS_DAG_WAVEPACK",
             enabled,
             dag = dag_on,
-            description = "exact per-dispatch hazard capture & SM wave packing across pure-buffer global barriers (Phase 3C, opt-in)",
+            description = "AegisDAG 2.0 disjoint-UAV compute wave packing & pure-buffer global barrier elision (default ON)",
             "pegasus-framegraph toggle"
         );
         enabled
@@ -277,6 +292,7 @@ pub struct TelemetrySnapshot {
     pub dag_opaque_fences: u64,
     pub dag_compute_nodes_tracked: u64,
     pub dag_buffer_globals_pruned: u64,
+    pub dag_uav_barriers_elided: u64,
     pub parallel_replay_batches: u64,
     pub parallel_replay_lists: u64,
     pub async_passes_dispatched: u64,
@@ -305,6 +321,7 @@ pub struct TelemetryCounters {
     pub dag_opaque_fences: AtomicU64,
     pub dag_compute_nodes_tracked: AtomicU64,
     pub dag_buffer_globals_pruned: AtomicU64,
+    pub dag_uav_barriers_elided: AtomicU64,
     pub parallel_replay_batches: AtomicU64,
     pub parallel_replay_lists: AtomicU64,
     pub async_passes_dispatched: AtomicU64,
@@ -338,6 +355,7 @@ impl TelemetryCounters {
             dag_opaque_fences: AtomicU64::new(0),
             dag_compute_nodes_tracked: AtomicU64::new(0),
             dag_buffer_globals_pruned: AtomicU64::new(0),
+            dag_uav_barriers_elided: AtomicU64::new(0),
             parallel_replay_batches: AtomicU64::new(0),
             parallel_replay_lists: AtomicU64::new(0),
             async_passes_dispatched: AtomicU64::new(0),
@@ -366,6 +384,7 @@ impl TelemetryCounters {
             dag_opaque_fences: self.dag_opaque_fences.load(Ordering::Relaxed),
             dag_compute_nodes_tracked: self.dag_compute_nodes_tracked.load(Ordering::Relaxed),
             dag_buffer_globals_pruned: self.dag_buffer_globals_pruned.load(Ordering::Relaxed),
+            dag_uav_barriers_elided: self.dag_uav_barriers_elided.load(Ordering::Relaxed),
             parallel_replay_batches: self.parallel_replay_batches.load(Ordering::Relaxed),
             parallel_replay_lists: self.parallel_replay_lists.load(Ordering::Relaxed),
             async_passes_dispatched: self.async_passes_dispatched.load(Ordering::Relaxed),
@@ -394,6 +413,7 @@ impl TelemetryCounters {
             dag_opaque_fences: self.dag_opaque_fences.swap(0, Ordering::Relaxed),
             dag_compute_nodes_tracked: self.dag_compute_nodes_tracked.swap(0, Ordering::Relaxed),
             dag_buffer_globals_pruned: self.dag_buffer_globals_pruned.swap(0, Ordering::Relaxed),
+            dag_uav_barriers_elided: self.dag_uav_barriers_elided.swap(0, Ordering::Relaxed),
             parallel_replay_batches: self.parallel_replay_batches.swap(0, Ordering::Relaxed),
             parallel_replay_lists: self.parallel_replay_lists.swap(0, Ordering::Relaxed),
             async_passes_dispatched: self.async_passes_dispatched.swap(0, Ordering::Relaxed),
@@ -548,6 +568,16 @@ pub fn record_dag_wave_pack(compute_nodes_tracked: u64, buffer_globals_pruned: u
     );
 }
 
+/// Records AegisDAG 2.0 disjoint-UAV barriers elided across concurrently wave-packed compute bursts.
+#[inline]
+pub fn record_dag_uav_elided(uav_barriers_elided: u64) {
+    bump_both(
+        &WINDOW.dag_uav_barriers_elided,
+        &CUMULATIVE.dag_uav_barriers_elided,
+        uav_barriers_elided,
+    );
+}
+
 /// Records one parallel `DeferredClose` replay fan-out batch covering `lists` command lists.
 #[inline]
 pub fn record_parallel_replay(lists: u64) {
@@ -680,6 +710,29 @@ mod tests {
             Some(OsStr::new("1")),
             true
         ));
+    }
+
+    #[test]
+    fn aegisdag_v2_wavepack_env_knob_defaults_on_and_honors_opt_out() {
+        // Default ON when DAG is active.
+        assert!(resolve_dag_wave_pack(true, None, None));
+        // Primary opt-out PEGASUS_DAG_WAVEPACK=0 disables cleanly.
+        assert!(!resolve_dag_wave_pack(true, Some(OsStr::new("0")), None));
+        assert!(!resolve_dag_wave_pack(
+            true,
+            Some(OsStr::new("off")),
+            Some(OsStr::new("1"))
+        ));
+        // Primary explicit =1 overrides legacy =0.
+        assert!(resolve_dag_wave_pack(
+            true,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("0"))
+        ));
+        // Legacy PEGASUS_FG_DAG_WAVE_PACK=0 still honored when primary unset.
+        assert!(!resolve_dag_wave_pack(true, None, Some(OsStr::new("0"))));
+        // Master / DAG OFF force-disables regardless of env.
+        assert!(!resolve_dag_wave_pack(false, Some(OsStr::new("1")), None));
     }
 
     #[test]

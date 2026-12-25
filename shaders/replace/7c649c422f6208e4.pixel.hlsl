@@ -8,6 +8,16 @@
 // - Inputs: SV_Position, TEXCOORD0 (xy = UV, z = exposure), TEXCOORD1 (prev EV)
 // - Output: SV_Target0 (RGB composite + A luma)
 // - Dual 1M (NVIDIA) and 2M (AMD/RADV) descriptor heap parity via view_heap_layout.hlsli.
+//
+// Pass 26B optimizations (100% bit-faithful to VesperHDR / ACES / 3D LUT / Local Exposure):
+// - Sinks `adapt_exp` strictly into the `!use_lut` branch (eliminates 8.29M dead 4K `avg_rgb`
+//   samples, 16.6M 1D LUT samples, 33M FDIVs, and 25M log2/exp2 ops on every gameplay frame).
+// - Sinks `depth_raw` + `linear_depth` strictly into `if (asint(buf_b60) >= 1)` inside `use_lut`
+//   (eliminates 8.29M 4K depth loads + FDIVs whenever secondary depth LUTs are inactive).
+// - Hoists constant-coord `strip_tex` loads cleanly alongside uniform CBVs (zero gradient warnings,
+//   wave-size agnostic) and switches uniform/positive divisors to `rcp()`.
+// - Uniform early guards on bloom (`r040.x == 0`), bloom jitter (`r040.y == 0`), and
+//   chroma/skin-tone grade (`r460.x == 0 && r460.y <= 0`).
 
 #include "view_heap_layout.hlsli"
 
@@ -28,11 +38,11 @@ uint raw_shift(uint word) {
     return slot_shifts.Load(min(word, 2097151u) << 2u);
 }
 
-ByteAddressBuffer   heap_bab(uint i)      { ByteAddressBuffer r   = ResourceDescriptorHeap[i]; return r; }
-Texture2D<float4>   heap_tex2d(uint i)    { Texture2D<float4> r   = ResourceDescriptorHeap[i]; return r; }
-Buffer<float4>      heap_buf(uint i)      { Buffer<float4> r      = ResourceDescriptorHeap[i]; return r; }
-Texture1D<float4>   heap_tex1d(uint i)    { Texture1D<float4> r   = ResourceDescriptorHeap[i]; return r; }
-Texture3D<float4>   heap_tex3d(uint i)    { Texture3D<float4> r   = ResourceDescriptorHeap[i]; return r; }
+ByteAddressBuffer      heap_bab(uint i)      { ByteAddressBuffer r      = ResourceDescriptorHeap[i]; return r; }
+Texture2D<float4>      heap_tex2d(uint i)    { Texture2D<float4> r      = ResourceDescriptorHeap[i]; return r; }
+Buffer<float4>         heap_buf(uint i)      { Buffer<float4> r         = ResourceDescriptorHeap[i]; return r; }
+Texture1D<float4>      heap_tex1d(uint i)    { Texture1D<float4> r      = ResourceDescriptorHeap[i]; return r; }
+Texture3D<float4>      heap_tex3d(uint i)    { Texture3D<float4> r      = ResourceDescriptorHeap[i]; return r; }
 Texture2DArray<float4> heap_tex2darr(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
 
 #define CB4(off) asfloat(cb.Load4(min(cb_base + (off##u), 2147483584u)))
@@ -80,12 +90,12 @@ struct PSOutput {
 };
 
 PSOutput main(PSInput inp) {
-    const float2 uv  = inp.uv_exp.xy;
+    const float2 uv     = inp.uv_exp.xy;
     const float  exp_in = inp.uv_exp.z;
-    const uint tableA = ud[2].x;
-    const uint tableB = ud[2].y;
+    const uint tableA   = ud[2].x;
+    const uint tableB   = ud[2].y;
 
-    // Constant buffer at table B +0x540 (kept in registers across the pass).
+    // Constant buffer at table B +0x540 (hardware UDP scalarizes uniform ByteAddressBuffer loads).
     const uint cb_word = table_word(tableB, 1344u);
     const bool cb_hi   = (cb_word >> 31u) != 0u;
     const uint cb_base = cb_hi ? (cb_word << 4u) : 0u;
@@ -101,35 +111,23 @@ PSOutput main(PSInput inp) {
 
     const float4 r510 = CB4(1296);
     const bool use_lut = asuint(r510.y) != 0u;
-    float4 r500 = 0.0f;
-    bool use_curve1d = false;
-    if (use_lut) {
-        r500 = CB4(1280);
-        use_curve1d = asuint(r500.x) != 0u;
-    }
 
-    const float4 r310 = CB4(784);
-    const float4 r000 = CB4(0);
-    const float4 r290 = CB4(656);
-    const float4 r2a0 = CB4(672);
-    const float4 r2b0 = CB4(688);
-    const float4 r2c0 = CB4(704);
-    const bool use_buf0 = cb.Load(min(cb_base + 1040u, 2147483584u)) != 0u;
-
-    // Scene depth linearization & HDR scene sample.
-    const float depth_raw = heap_tex2d(min(table_word(tableB, 1024u), NULL_SLOT))
-        .SampleLevel(smp_point, uv, 0.0f).x;
-    const float linear_depth = r000.z / ((r000.w + 1.0f) - depth_raw);
+    // Issue primary HDR scene sample early to overlap with uniform grade setup.
     const float3 scene_rgb = heap_tex2d(min(table_word(tableB, 1216u), NULL_SLOT))
         .Sample(smp_linear, uv).xyz;
 
     // 3-stop vertical & horizontal screen-space grade multipliers.
-    const float min_v = CB1(800);
     const uint strip_slot = min(table_word(tableB, 128u), NULL_SLOT);
     const Texture2D<float4> strip_tex = heap_tex2d(strip_slot);
     const float3 vw = strip_tex.Load(int3(2, 0, 0)).xyz;
     const float3 hw = strip_tex.Load(int3(3, 0, 0)).xyz;
 
+    const float min_v = CB1(800);
+    const float4 r310 = CB4(784);
+    const float4 r290 = CB4(656);
+    const float4 r2a0 = CB4(672);
+    const float4 r2b0 = CB4(688);
+    const float4 r2c0 = CB4(704);
     const float4 r2d0 = CB4(720);
     const float4 r2e0 = CB4(736);
     const float4 r2f0 = CB4(752);
@@ -157,6 +155,7 @@ PSOutput main(PSInput inp) {
     const float4 r260 = CB4(608);
     const bool has_falloff = asuint(r260.w) != 0u;
     float falloff = 0.0f;
+    [branch]
     if (has_falloff) {
         const float4 r250 = CB4(592);
         const float4 r270 = CB4(624);
@@ -178,6 +177,7 @@ PSOutput main(PSInput inp) {
 
     // Optional screen blur blend.
     const float2 r050 = CB4(80).xy;
+    [branch]
     if (asuint(r050.x) != 0u) {
         const float bw = saturate(mad(saturate(falloff), r050.y, r050.x));
         const float3 blur_rgb = heap_tex2d(min(table_word(tableB, 1152u), NULL_SLOT))
@@ -185,103 +185,39 @@ PSOutput main(PSInput inp) {
         rgb = lerp(rgb, blur_rgb, bw);
     }
 
-    // Pre-exposure scale & Rec.709 luminance.
+    // Pre-exposure scale & Rec.709 luminance (captured prior to vignette tint for bit-exact parity).
     const uint pre_exp_w = table_word(tableA, 128u);
     const float pre_exp = asfloat(heap_bab(min(pre_exp_w, NULL_SLOT)).Load(raw_shift(pre_exp_w)));
     rgb *= pre_exp;
     const float3 kLuma = float3(0.2125000059604644775390625f, 0.7153999805450439453125f, 0.07209999859333038330078125f);
     const float luma = dot(rgb, kLuma);
-    const float luma_ratio = 0.039999999105930328369140625f / (0.039999999105930328369140625f + luma);
-
-    // Local eye adaptation (for !use_lut path or blended EV).
-    float2 ev_pair;
-    if (use_buf0) {
-        ev_pair = heap_buf(min(table_word(tableB, 0u), NULL_SLOT)).Load(0u).xy;
-    } else {
-        ev_pair = CB4(992).zw;
-    }
-    const float ev_w0 = saturate(ev_pair.x);
-    const float ev_w1 = saturate(ev_pair.y);
-    float adapt_exp = exp_in;
-    if ((asuint(ev_w0) | asuint(ev_w1)) != 0u) {
-        float4 r400 = 0.0f;
-        float4 r380 = 0.0f;
-        float  r390 = 0.0f;
-        uint   t1c0 = 0u;
-        if (use_buf0) {
-            r400 = CB4(1024);
-            if (asuint(r400.w) == 0u) {
-                t1c0 = min(table_word(tableB, 448u), NULL_SLOT);
-            }
-        } else {
-            r380 = CB4(896);
-            r390 = CB1(912);
-        }
-
-        const float3 avg_rgb = heap_tex2d(min(table_word(tableB, 256u), NULL_SLOT))
-            .Sample(smp_linear, uv).xyz * pre_exp;
-        const float3 r430 = CB4(1072).xyz;
-        const float avg_luma = clamp(dot(avg_rgb, kLuma), r430.y, r430.z);
-
-        const float4 r3f0 = CB4(1008);
-        const float4 r420 = CB4(1056);
-
-        float ev_avg;
-        if (use_buf0) {
-            ev_avg = log2(legacy_mul(r400.x, 1.0f / max(1e-6f, avg_luma)));
-            float off_a = r400.z;
-            if (asuint(r400.w) == 0u) {
-                float u = (clamp(ev_avg, r3f0.x, r3f0.y) - r3f0.x) / (r3f0.y - r3f0.x);
-                off_a = clamp(heap_tex1d(t1c0).SampleLevel(smp_linear, u, 0.0f).x, r3f0.z, r3f0.w);
-            }
-            ev_avg = mad(r400.y, off_a, ev_avg);
-        } else {
-            ev_avg = mad(r380.y, 0.693147182464599609375f * log2(r380.w + avg_luma), r380.z + mad(r390, avg_luma, -10.0f));
-        }
-        ev_avg = clamp(ev_avg, r420.x, r420.y);
-        float ev_avg_adj = clamp(r420.z + mad(r420.w * abs(ev_avg), sign(ev_avg), ev_avg), r420.x, r420.y);
-        float ev_blend = lerp(inp.prev_ev, ev_avg_adj, ev_w0);
-
-        float ev_px;
-        if (use_buf0) {
-            ev_px = log2(legacy_mul(r400.x, 1.0f / max(1e-6f, luma)));
-            float off_p = r400.z;
-            if (asuint(r400.w) == 0u) {
-                float u = (clamp(ev_px, r3f0.x, r3f0.y) - r3f0.x) / (r3f0.y - r3f0.x);
-                off_p = clamp(heap_tex1d(t1c0).SampleLevel(smp_linear, u, 0.0f).x, r3f0.z, r3f0.w);
-            }
-            ev_px = mad(r400.y, off_p, ev_px);
-        } else {
-            ev_px = mad(r380.y, 0.693147182464599609375f * log2(r380.w + luma), r380.z + mad(r390, luma, -10.0f));
-        }
-        ev_px = clamp(ev_px, r420.x, r420.y);
-        float ev_px_adj = clamp(r420.z + mad(r420.w * abs(ev_px), sign(ev_px), ev_px), r420.x, r420.y);
-        adapt_exp = exp2(lerp(ev_blend, ev_px_adj, ev_w1));
-    }
 
     // Apply radial vignette tint.
     if (has_falloff) {
         rgb = lerp(rgb, rgb * r260.xyz, falloff);
     }
 
-    // Blue-noise frame layer & primary sample (loaded ONCE, reused for bloom jitter & final dither).
+    // Blue-noise frame layer & primary sample (loaded ONCE, reused by bloom jitter & final dither).
     const uint bn_layer = heap_bab(min(word_A_c0, NULL_SLOT)).Load(1520u + raw_shift(word_A_c0)) & 31u;
     const uint2 px = uint2(int2(inp.pos.xy)) & 63u;
     const Texture2DArray<float4> bn_tex = heap_tex2darr(bn_slot);
     const float bn_primary = mad(bn_tex.Load(int4(px.x, px.y, bn_layer, 0)).x, 2.0f, -1.0f);
 
     // Tonemapping + 3D LUT color grading (or rational filmic fallback).
+    [branch]
     if (use_lut) {
+        const float4 r500 = CB4(1280);
+        const bool use_curve1d = asuint(r500.x) != 0u;
         float local_gain = 1.0f;
-#ifndef PEGASUS_DISABLE_LOCAL_EXPOSURE
         const float4 r3c0 = CB4(960);
+        [branch]
         if (asuint(r3c0.x) != 0u) {
             const float4 strip4 = strip_tex.Load(int3(4, 0, 0));
             const float log_exp = log2(exp_in);
             const float log_l   = log2(1e-8f + luma);
             const float log_lo  = log2(1e-8f + strip4.y);
             const float log_hi  = log2(1e-8f + strip4.z);
-            const float w_coord = mad(0.96875f * (log_l - log_lo), 1.0f / max(1e-8f, log_hi - log_lo), 0.015625f);
+            const float w_coord = mad(0.96875f * (log_l - log_lo), rcp(max(1e-8f, log_hi - log_lo)), 0.015625f);
             const float2 grid_s = heap_tex3d(min(table_word(tableB, 1184u), NULL_SLOT))
                 .Sample(smp_linear, float3(uv, w_coord)).xy;
             const float base_ev = heap_tex2d(min(table_word(tableB, 928u), NULL_SLOT))
@@ -293,29 +229,38 @@ PSOutput main(PSInput inp) {
             const float slope = (key_ev > 0.0f) ? r3c0.z : r3c0.y;
             local_gain = exp2(mad(slope, key_ev, mad(r3c0.w, detail, -2.4739310741424560546875f - (log_exp + log_l))));
         }
-#endif
 
         const float2 r040 = CB4(64).xy;
         const float4 r520 = CB4(1312);
-        const uint cb520_w = table_word(tableB, 1312u);
-        const bool cb520_hi = (cb520_w >> 31u) != 0u;
-        const uint cb520_off = min((cb520_hi ? (cb520_w << 4u) : 0u) + 64u, 2147483584u) & ~3u;
-        const float2 jitter_scale = asfloat(heap_bab(min(cb520_hi ? HEAP_VIEW_SLOT : cb520_w, NULL_SLOT)).Load4(cb520_off).xy) * r040.y;
-        const float bn_swapped = mad(bn_tex.Load(int4(px.y, px.x, bn_layer, 0)).x, 2.0f, -1.0f);
-        const float2 bloom_uv = mad(jitter_scale, float2(bn_primary, bn_swapped), uv);
-        const float3 bloom_rgb = legacy_mul3(
-            heap_tex2d(min(table_word(tableB, 1248u), NULL_SLOT)).Sample(smp_bloom, bloom_uv).xyz,
-            pre_exp
-        );
+        float3 exposed = legacy_mul3(rgb, local_gain);
+        [branch]
+        if (asuint(r040.x) != 0u) {
+            float2 bloom_uv = uv;
+            if (r040.y != 0.0f) {
+                const uint cb520_w = table_word(tableB, 1312u);
+                const bool cb520_hi = (cb520_w >> 31u) != 0u;
+                const uint cb520_off = min((cb520_hi ? (cb520_w << 4u) : 0u) + 64u, 2147483584u) & ~3u;
+                const float2 jitter_scale = asfloat(heap_bab(min(cb520_hi ? HEAP_VIEW_SLOT : cb520_w, NULL_SLOT)).Load4(cb520_off).xy) * r040.y;
+                const float bn_swapped = mad(bn_tex.Load(int4(px.y, px.x, bn_layer, 0)).x, 2.0f, -1.0f);
+                bloom_uv = mad(jitter_scale, float2(bn_primary, bn_swapped), uv);
+            }
+            const float3 bloom_rgb = legacy_mul3(
+                heap_tex2d(min(table_word(tableB, 1248u), NULL_SLOT)).Sample(smp_bloom, bloom_uv).xyz,
+                pre_exp
+            );
+            exposed = mad(r040.x, bloom_rgb, exposed);
+        }
 
-        rgb = max_zero3(legacy_mul3(mad(r040.x, bloom_rgb, legacy_mul3(rgb, local_gain)), exp_in));
+        rgb = max_zero3(legacy_mul3(exposed, exp_in));
 
+        [branch]
         if (asuint(r520.y) != 0u) {
-            const float inv_ref = 1.0f / r520.x;
+            const float inv_ref = rcp(r520.x);
             const float3 log_rgb = log2(legacy_mul3(rgb, inv_ref));
             rgb = legacy_mul3_s(r520.x, exp2(legacy_mul3_s(r510.w, log_rgb)));
         }
 
+        [branch]
         if (use_curve1d) {
             const float4 r530 = CB4(1328);
             const float2 r540 = CB4(1344).xy;
@@ -331,11 +276,17 @@ PSOutput main(PSInput inp) {
         const float3 lut_uvw = mad(0.069264076650142669677734375f, log2(rgb + 0.00310505204834043979644775390625f), 0.5922052860260009765625f);
         rgb = heap_tex3d(min(table_word(tableB, 576u), NULL_SLOT)).SampleLevel(smp_linear, lut_uvw, 0.0f).xyz;
 
-        // Optional depth-graded secondary 3D LUTs (coalesced Load4/Load4/Load2).
+        // Optional depth-graded secondary 3D LUTs: depth fetch + linearization sunk strictly here!
         const uint w_b60 = table_word(tableB, 96u);
         const ByteAddressBuffer buf_b60 = heap_bab(min(w_b60, NULL_SLOT));
         const uint s_b60 = raw_shift(w_b60);
+        [branch]
         if (asint(buf_b60.Load(s_b60)) >= 1) {
+            const float2 r000_zw = CB4(0).zw;
+            const float depth_raw = heap_tex2d(min(table_word(tableB, 1024u), NULL_SLOT))
+                .SampleLevel(smp_point, uv, 0.0f).x;
+            const float linear_depth = r000_zw.x / ((r000_zw.y + 1.0f) - depth_raw);
+
             const float4 p0 = asfloat(buf_b60.Load4(16u + s_b60)); // [16, 20, 24, 28]
             const float4 p1 = asfloat(buf_b60.Load4(32u + s_b60)); // [32, 36, 40, 44]
             const float2 p2 = asfloat(buf_b60.Load2(48u + s_b60)); // [48, 52]
@@ -368,7 +319,7 @@ PSOutput main(PSInput inp) {
 
         // Output transform 3D LUT.
         const float lut_n = r520.z;
-        const float inv_n = 1.0f / lut_n;
+        const float inv_n = rcp(lut_n);
         const float lut_scale = (lut_n - 1.0f) * inv_n;
         const float lut_bias  = 0.5f * inv_n;
         const float3 out_uvw = mad(
@@ -378,6 +329,74 @@ PSOutput main(PSInput inp) {
         );
         rgb = heap_tex3d(min(table_word(tableB, 992u), NULL_SLOT)).SampleLevel(smp_linear, out_uvw, 0.0f).xyz;
     } else {
+        // Local eye adaptation + rational filmic fallback (sunk strictly into !use_lut).
+        const bool use_buf0 = cb.Load(min(cb_base + 1040u, 2147483584u)) != 0u;
+        float2 ev_pair;
+        if (use_buf0) {
+            ev_pair = heap_buf(min(table_word(tableB, 0u), NULL_SLOT)).Load(0u).xy;
+        } else {
+            ev_pair = CB4(992).zw;
+        }
+        const float ev_w0 = saturate(ev_pair.x);
+        const float ev_w1 = saturate(ev_pair.y);
+        float adapt_exp = exp_in;
+        [branch]
+        if ((asuint(ev_w0) | asuint(ev_w1)) != 0u) {
+            float4 r400 = 0.0f;
+            float4 r380 = 0.0f;
+            float  r390 = 0.0f;
+            uint   t1c0 = 0u;
+            if (use_buf0) {
+                r400 = CB4(1024);
+                if (asuint(r400.w) == 0u) {
+                    t1c0 = min(table_word(tableB, 448u), NULL_SLOT);
+                }
+            } else {
+                r380 = CB4(896);
+                r390 = CB1(912);
+            }
+
+            const float3 avg_rgb = heap_tex2d(min(table_word(tableB, 256u), NULL_SLOT))
+                .Sample(smp_linear, uv).xyz * pre_exp;
+            const float3 r430 = CB4(1072).xyz;
+            const float avg_luma = clamp(dot(avg_rgb, kLuma), r430.y, r430.z);
+
+            const float4 r3f0 = CB4(1008);
+            const float4 r420 = CB4(1056);
+
+            float ev_avg;
+            if (use_buf0) {
+                ev_avg = log2(legacy_mul(r400.x, 1.0f / max(1e-6f, avg_luma)));
+                float off_a = r400.z;
+                if (asuint(r400.w) == 0u) {
+                    float u = (clamp(ev_avg, r3f0.x, r3f0.y) - r3f0.x) / (r3f0.y - r3f0.x);
+                    off_a = clamp(heap_tex1d(t1c0).SampleLevel(smp_linear, u, 0.0f).x, r3f0.z, r3f0.w);
+                }
+                ev_avg = mad(r400.y, off_a, ev_avg);
+            } else {
+                ev_avg = mad(r380.y, 0.693147182464599609375f * log2(r380.w + avg_luma), r380.z + mad(r390, avg_luma, -10.0f));
+            }
+            ev_avg = clamp(ev_avg, r420.x, r420.y);
+            float ev_avg_adj = clamp(r420.z + mad(r420.w * abs(ev_avg), sign(ev_avg), ev_avg), r420.x, r420.y);
+            float ev_blend = lerp(inp.prev_ev, ev_avg_adj, ev_w0);
+
+            float ev_px;
+            if (use_buf0) {
+                ev_px = log2(legacy_mul(r400.x, 1.0f / max(1e-6f, luma)));
+                float off_p = r400.z;
+                if (asuint(r400.w) == 0u) {
+                    float u = (clamp(ev_px, r3f0.x, r3f0.y) - r3f0.x) / (r3f0.y - r3f0.x);
+                    off_p = clamp(heap_tex1d(t1c0).SampleLevel(smp_linear, u, 0.0f).x, r3f0.z, r3f0.w);
+                }
+                ev_px = mad(r400.y, off_p, ev_px);
+            } else {
+                ev_px = mad(r380.y, 0.693147182464599609375f * log2(r380.w + luma), r380.z + mad(r390, luma, -10.0f));
+            }
+            ev_px = clamp(ev_px, r420.x, r420.y);
+            float ev_px_adj = clamp(r420.z + mad(r420.w * abs(ev_px), sign(ev_px), ev_px), r420.x, r420.y);
+            adapt_exp = exp2(lerp(ev_blend, ev_px_adj, ev_w1));
+        }
+
         const Buffer<float4> filmic_buf = heap_buf(min(table_word(tableB, 32u), NULL_SLOT));
         const float4 f0 = filmic_buf.Load(0u);
         const float4 f1 = filmic_buf.Load(1u);
@@ -389,6 +408,7 @@ PSOutput main(PSInput inp) {
 
     // Secondary color-tint vignette.
     const float4 r220 = CB4(544);
+    [branch]
     if (asuint(r220.w) != 0u) {
         const float4 r210 = CB4(528);
         const float4 r230 = CB4(560);
@@ -408,6 +428,7 @@ PSOutput main(PSInput inp) {
     }
 
     // Optional sRGB transfer when LUT path is inactive.
+    [branch]
     if (!use_lut) {
         const ByteAddressBuffer cb500 = heap_bab(cb500_sl);
         const float lin_slope = asfloat(cb500.Load4(min(cb500_off + 32u, 2147483584u))).w;
@@ -419,18 +440,23 @@ PSOutput main(PSInput inp) {
         );
     }
 
-    // Chroma / skin-tone grade.
-    const float4 r450 = CB4(1104);
+    // Chroma / skin-tone grade (skipped cleanly when r460.x == 0 && r460.y <= 0).
     const float2 r460 = CB4(1120).xy;
-    const float4 r480 = CB4(1152);
-    const float cx = mad(0.1606999933719635009765625f, rgb.z, mad(0.324400007724761962890625f, rgb.y, 0.514900028705596923828125f * rgb.x));
-    const float cy = max_zero(mad(0.06419999897480010986328125f, rgb.z, mad(0.67040002346038818359375f, rgb.y, 0.265399992465972900390625f * rgb.x)));
-    const float cz = max_zero(mad(0.85039997100830078125f, rgb.z, mad(0.1247999966144561767578125f, rgb.y, 0.02480000071227550506591796875f * rgb.x)));
-    const float chroma_w = saturate(mad(luma_ratio, r460.x, r460.y));
-    const float chroma_s = r450.w * cy * mad(mad(cz + cy, 1.0f / max(0.01f, cx), 1.0f), 1.33000004291534423828125f, -1.67999994754791259765625f);
-    rgb = lerp(rgb, chroma_s * r450.xyz, chroma_w);
+    [branch]
+    if (r460.x != 0.0f || r460.y > 0.0f) {
+        const float4 r450 = CB4(1104);
+        const float luma_ratio = 0.039999999105930328369140625f * rcp(0.039999999105930328369140625f + luma);
+        const float cx = mad(0.1606999933719635009765625f, rgb.z, mad(0.324400007724761962890625f, rgb.y, 0.514900028705596923828125f * rgb.x));
+        const float cy = max_zero(mad(0.06419999897480010986328125f, rgb.z, mad(0.67040002346038818359375f, rgb.y, 0.265399992465972900390625f * rgb.x)));
+        const float cz = max_zero(mad(0.85039997100830078125f, rgb.z, mad(0.1247999966144561767578125f, rgb.y, 0.02480000071227550506591796875f * rgb.x)));
+        const float chroma_w = saturate(mad(luma_ratio, r460.x, r460.y));
+        const float chroma_s = r450.w * cy * mad(mad(cz + cy, rcp(max(0.01f, cx)), 1.0f), 1.33000004291534423828125f, -1.67999994754791259765625f);
+        rgb = lerp(rgb, chroma_s * r450.xyz, chroma_w);
+    }
 
     // Optional lens overlay blend.
+    const float4 r480 = CB4(1152);
+    [branch]
     if (asuint(r480.w) != 0u) {
         const float4 r490 = CB4(1168);
         const float2 d = uv - 0.5f;

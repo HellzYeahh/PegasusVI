@@ -2,7 +2,7 @@
 
 use super::{
     ACCENT_MID, Bitmap, FontRole, GRAPH_BG, HEADER_BG, Line, Piece, PillSegment, RULE, Rect,
-    RowStyle, Shade, draw_sparkline, fill_rounded_rect, font, tone_rgb,
+    RowStyle, Shade, StageLegendItem, draw_sparkline, fill_rounded_rect, font, tone_rgb,
 };
 use font::RasterRun;
 
@@ -295,6 +295,62 @@ pub(super) fn type_sizes(scale: f32) -> (u32, u32) {
         (13.0 * scale).round().max(10.0) as u32,
         (14.0 * scale).round().max(11.0) as u32,
     )
+}
+
+/// Renders a compact 2x3 color-coded stage legend (colored swatch + short stage tag + ms readout)
+/// directly beneath the Extended HUD stacked pipeline latency meter.
+pub(super) fn stage_legend(pic: &mut Bitmap, row: Rect, items: &[StageLegendItem], scale: f32) {
+    if items.is_empty() || row.w <= 12 || row.h <= 6 {
+        return;
+    }
+    const COLS: usize = 3;
+    let lines = if items.len() > COLS { 2 } else { 1 };
+    let line_h = (row.h / lines as i32).max(6);
+    let col_w = row.w / COLS as i32;
+    let gutter = (8.0 * scale).round().max(4.0) as i32;
+    let swatch = (5.0 * scale).round().max(3.0) as i32;
+    let swatch_gap = (4.0 * scale).round().max(2.0) as i32;
+    let label_px = (10.5 * scale).round().max(8.0) as u32;
+    let value_px = (11.0 * scale).round().max(8.0) as u32;
+
+    for (idx, item) in items.iter().take(COLS * lines).enumerate() {
+        let r = (idx / COLS) as i32;
+        let c = (idx % COLS) as i32;
+        let cell_x = row.x + c * col_w;
+        let cell_right = if c + 1 == COLS as i32 {
+            row.right()
+        } else {
+            cell_x + col_w - gutter
+        };
+        let cell_w = (cell_right - cell_x).max(swatch + 4);
+        let mid_y = row.y + r * line_h + line_h / 2;
+
+        let dot = Rect::new(cell_x, mid_y - swatch / 2, swatch, swatch);
+        fill_rounded_rect(
+            &mut pic.texels,
+            pic.width,
+            pic.height,
+            dot,
+            (1.4 * scale).max(0.8),
+            item.colour,
+            1.0,
+        );
+
+        let val_limit = (cell_w / 2).max(10);
+        let val_run = fit(FontRole::MonoSemibold, value_px, &item.value, val_limit);
+        let val_x = (cell_right - val_run.width as i32).max(cell_x + swatch + swatch_gap);
+        let val_color = if item.value == "-" {
+            tone_rgb(Shade::Dim)
+        } else {
+            tone_rgb(Shade::Heading)
+        };
+        ink(pic, val_x, mid_y, &val_run, val_color);
+
+        let lbl_x = cell_x + swatch + swatch_gap;
+        let lbl_room = (val_x - lbl_x - 2).max(8);
+        let lbl_run = fit(FontRole::UiSemibold, label_px, &item.label, lbl_room);
+        ink(pic, lbl_x, mid_y, &lbl_run, tone_rgb(Shade::Dim));
+    }
 }
 
 pub(super) fn graph(

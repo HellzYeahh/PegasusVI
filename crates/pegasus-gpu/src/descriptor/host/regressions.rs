@@ -32,7 +32,7 @@ fn null_for_uav(standing_for: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 
 /// Ring bookkeeping with these taken flags and the search starting at 0.
 fn taken_flags(slots: Vec<bool>) -> Mutex<Taken> {
-    Mutex::new(Taken { cursor: 0, slots })
+    Mutex::new(Taken::from_flags(&slots))
 }
 
 /// Whether `null` is a raw buffer view, after checking it is well formed:
@@ -132,7 +132,7 @@ fn reclaimed_slot_keeps_its_new_owners_resource() {
             for round in 0..ROUND_COUNT {
                 // Claimed, holding this round's old resource (an even id).
                 *cells[0].lock().unwrap() = Some(2 * round);
-                ring.lock().unwrap().slots[0] = true;
+                ring.lock().unwrap().set_taken(0);
                 sync.wait();
                 let mut freed = 0u32;
                 gone.extend(give_back(&ring, &cells, 0, 1, 0, 1, |n| freed = n));
@@ -151,9 +151,9 @@ fn reclaimed_slot_keeps_its_new_owners_resource() {
         // (an odd id).
         while !{
             let mut flags = ring.lock().unwrap();
-            let is_free = !flags.slots[0];
+            let is_free = !flags.is_taken(0);
             if is_free {
-                flags.slots[0] = true;
+                flags.set_taken(0);
             }
             is_free
         } {
@@ -193,7 +193,7 @@ fn give_back_clears_and_counts_taken_slots_only() {
         Some(3),
         "a free slot keeps what it had"
     );
-    assert_eq!(ring.lock().unwrap().slots, [false, false, false, true]);
+    assert_eq!(ring.lock().unwrap().to_flags(), [false, false, false, true]);
     let out = give_back(&ring, &cells, 2, 4, 3, u32::MAX, |n| freed = n);
     assert_eq!((freed, out), (1, vec![5]));
     let out = give_back(&ring, &cells, 2, 4, 9, 1, |_| {

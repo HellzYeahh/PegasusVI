@@ -540,7 +540,13 @@ impl Module {
         Ok((prefix, [lane_lo, lane_hi], [flat_lo, flat_hi]))
     }
 
-    fn declare_dx_op(&mut self, suffix: &str, attr: Attr, ret: Ty, extra_params: &[Ty]) -> u32 {
+    pub(super) fn declare_dx_op(
+        &mut self,
+        suffix: &str,
+        attr: Attr,
+        ret: Ty,
+        extra_params: &[Ty],
+    ) -> u32 {
         let ty_i32 = self.int(32);
         let mut sig_params = Vec::with_capacity(1 + extra_params.len());
         sig_params.push(ty_i32);

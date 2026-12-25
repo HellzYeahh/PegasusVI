@@ -347,8 +347,7 @@ impl Frame {
         // A live provider switch must retire every reference in the old pacer
         // before a proxy can own this HWND, even if the requested probe failed.
         if active_provider().is_some_and(|p| p != FgProvider::Xess) {
-            let mut guard = lock_unpoison(&SESSION_LOCK);
-            guard = super::drain_pacer_under_lock(guard);
+            let (mut guard, _) = super::drain_pacer_under_lock(lock_unpoison(&SESSION_LOCK));
             if let Some(session) = guard.as_mut() {
                 session.drain_gpu();
                 // A timed-out legacy fence still owns its lists and back buffers.
@@ -362,6 +361,8 @@ impl Frame {
                 }
             }
             *guard = None;
+            drop(guard);
+            *lock_unpoison(&INPUT_CACHE) = None;
             crate::reflex::set_fg_active(false);
             publish(0);
         }
@@ -639,9 +640,9 @@ impl Session {
             jitter: input.jitter_px,
             scale: input.mv_scale,
             reset: u32::from(reset),
-            frame_ms: self
-                .last
-                .map_or(0.0, |t| now.duration_since(t).as_secs_f32() * 1000.0),
+            frame_ms: self.last.map_or(0.0, |t| {
+                clamp_xess_frame_ms(now.duration_since(t).as_secs_f32() * 1000.0)
+            }),
         };
         for (kind, texture) in [(1, &input.surfaces.depth), (2, &input.surfaces.vectors)] {
             let resource = abi::Resource {
@@ -824,6 +825,17 @@ impl Session {
     }
 }
 
+/// Clamps inter-frame delta milliseconds passed to `xefgSwapChainTagFrameConstants`
+/// so debugger breaks or alt-tab pauses cannot feed multi-second spikes into XeSS-FG.
+#[inline]
+fn clamp_xess_frame_ms(raw_ms: f32) -> f32 {
+    if raw_ms.is_finite() && raw_ms > 0.0 {
+        raw_ms.clamp(0.1, 1000.0)
+    } else {
+        16.666_666
+    }
+}
+
 // Positive codes include expected history warm-up. Never infer a multiplier
 // from configuration, or a successful display from a warning.
 fn measured(rc: i32, status: &abi::Status, cap: u32, attempted: bool) -> Result<u32, String> {
@@ -930,5 +942,14 @@ mod tests {
     fn hdr10_allowed_scrgb_rejected() {
         assert!(supported(dxgi::DXGI_FORMAT_R10G10B10A2_UNORM));
         assert!(!supported(dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT));
+    }
+
+    #[test]
+    fn xess_frame_ms_clamps_pauses_and_invalid_values() {
+        assert!((clamp_xess_frame_ms(16.666) - 16.666).abs() < 1e-4);
+        assert_eq!(clamp_xess_frame_ms(0.01), 0.1);
+        assert_eq!(clamp_xess_frame_ms(120_000.0), 1000.0);
+        assert!((clamp_xess_frame_ms(0.0) - 16.666_666).abs() < 1e-4);
+        assert!((clamp_xess_frame_ms(f32::NAN) - 16.666_666).abs() < 1e-4);
     }
 }

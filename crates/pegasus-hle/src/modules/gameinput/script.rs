@@ -12,12 +12,16 @@
 //! - `trigger <l|r> <v>`: override trigger in `[0.0, 1.0]` (`0` restores host).
 //! - `prompts <auto|pc|xbox|playstation>`: switch live button prompt preference.
 //! - `device <kbm|xbox|playstation>`: simulate active input device for `Auto` prompt mode.
+//! - `mouse <dx_cps> <dy_cps>`: continuous synthetic 1 kHz mouse look sweep (`0 0` stops).
+//! - `menu <open|frame_warp|close>`: open/close F1 Settings Menu for automated verification.
 //!
 //! Directives that come due at the same poll run in file order.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -85,6 +89,87 @@ impl DeviceKind {
     }
 }
 
+static SYNTH_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SYNTH_RATE_X_BITS: AtomicU32 = AtomicU32::new(0);
+static SYNTH_RATE_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static SYNTH_PUMP_ONCE: Once = Once::new();
+
+/// Returns `true` while an active `PEGASUS_INPUT_SCRIPT` `mouse` sweep directive is running.
+#[inline]
+pub(crate) fn synth_mouse_active() -> bool {
+    SYNTH_MOUSE_ACTIVE.load(Ordering::Acquire)
+}
+
+fn ensure_synth_mouse_pump() {
+    SYNTH_PUMP_ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("pegasus-script-mouse".into())
+            .spawn(|| {
+                let mut frac_x = 0.0_f64;
+                let mut frac_y = 0.0_f64;
+                let mut prev = Instant::now();
+                loop {
+                    if !SYNTH_MOUSE_ACTIVE.load(Ordering::Acquire) {
+                        frac_x = 0.0;
+                        frac_y = 0.0;
+                        std::thread::sleep(Duration::from_millis(10));
+                        prev = Instant::now();
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    let now = Instant::now();
+                    let dt = now.duration_since(prev).as_secs_f64().min(0.05);
+                    prev = now;
+                    if !pegasus_core::warp_input::is_gameplay_camera_active() {
+                        frac_x = 0.0;
+                        frac_y = 0.0;
+                        continue;
+                    }
+                    let rx = f64::from(f32::from_bits(SYNTH_RATE_X_BITS.load(Ordering::Relaxed)));
+                    let ry = f64::from(f32::from_bits(SYNTH_RATE_Y_BITS.load(Ordering::Relaxed)));
+                    frac_x += rx * dt;
+                    frac_y += ry * dt;
+                    let ix = frac_x.trunc() as i64;
+                    let iy = frac_y.trunc() as i64;
+                    frac_x -= ix as f64;
+                    frac_y -= iy as f64;
+                    if (ix | iy) != 0 {
+                        pegasus_core::warp_input::push_raw_mouse_delta(ix, iy);
+                        crate::mousehook::add_motion_i64(ix, iy);
+                    }
+                }
+            });
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuActionMode {
+    Open,
+    FrameWarp,
+    Close,
+}
+
+impl MenuActionMode {
+    fn from_token(token: &str) -> Result<Self, String> {
+        match token.to_ascii_lowercase().as_str() {
+            "open" | "display" => Ok(Self::Open),
+            "frame_warp" | "warp" => Ok(Self::FrameWarp),
+            "close" | "hide" => Ok(Self::Close),
+            _ => Err(format!(
+                "invalid menu mode `{token}` (expected `open`, `frame_warp`, or `close`)"
+            )),
+        }
+    }
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::FrameWarp => "frame_warp",
+            Self::Close => "close",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ScriptAction {
     Pulse { mask: u32, hold: Duration },
@@ -94,6 +179,8 @@ enum ScriptAction {
     Trigger { side: HandSide, value: f32 },
     SetPrompts(pegasus_game::prompts::PromptPreference),
     SetDevice(DeviceKind),
+    MouseSweep { dx_cps: f32, dy_cps: f32 },
+    SetMenu(MenuActionMode),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -171,6 +258,8 @@ impl fmt::Display for ScriptAction {
             Self::Trigger { side, value } => write!(f, "trigger {} {value}", side.tag()),
             Self::SetPrompts(pref) => write!(f, "prompts {}", pref.as_str()),
             Self::SetDevice(dev) => write!(f, "device {}", dev.tag()),
+            Self::MouseSweep { dx_cps, dy_cps } => write!(f, "mouse {dx_cps} {dy_cps}"),
+            Self::SetMenu(mode) => write!(f, "menu {}", mode.tag()),
         }
     }
 }
@@ -235,8 +324,21 @@ fn parse_action_tokens(tokens: &[&str]) -> Result<ScriptAction, String> {
                 format!("invalid prompts mode `{mode}` (expected auto, pc, xbox, or playstation)")
             }),
         ["device", dev] => Ok(ScriptAction::SetDevice(DeviceKind::from_token(dev)?)),
+        ["mouse", dx, dy] => {
+            let parse_rate = |tok: &str| -> Result<f32, String> {
+                tok.parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && v.abs() <= 50_000.0)
+                    .ok_or_else(|| format!("mouse rate `{tok}` outside [-50000, 50000] counts/sec"))
+            };
+            Ok(ScriptAction::MouseSweep {
+                dx_cps: parse_rate(dx)?,
+                dy_cps: parse_rate(dy)?,
+            })
+        }
+        ["menu", mode] => Ok(ScriptAction::SetMenu(MenuActionMode::from_token(mode)?)),
         _ => Err(String::from(
-            "unknown directive (supported: press, down, up, stick, trigger, prompts, device)",
+            "unknown directive (supported: press, down, up, stick, trigger, prompts, device, mouse, menu)",
         )),
     }
 }
@@ -423,6 +525,23 @@ impl ScriptTimeline {
                 #[cfg(not(windows))]
                 let _ = dev;
             }
+            ScriptAction::MouseSweep { dx_cps, dy_cps } => {
+                let active = dx_cps.abs() > 0.0 || dy_cps.abs() > 0.0;
+                SYNTH_RATE_X_BITS.store(dx_cps.to_bits(), Ordering::Relaxed);
+                SYNTH_RATE_Y_BITS.store(dy_cps.to_bits(), Ordering::Relaxed);
+                SYNTH_MOUSE_ACTIVE.store(active, Ordering::Release);
+                if active {
+                    ensure_synth_mouse_pump();
+                }
+            }
+            ScriptAction::SetMenu(mode) => {
+                let target = match mode {
+                    MenuActionMode::Open => Some(false),
+                    MenuActionMode::FrameWarp => Some(true),
+                    MenuActionMode::Close => None,
+                };
+                crate::settings::set_script_menu_view(target);
+            }
         }
     }
 
@@ -597,9 +716,12 @@ mod script_unit_tests {
             2s down left_shoulder\n\
             3s up LEFT_SHOULDER\n\
             f20 stick L -0.5 0.75\n\
-            f30 trigger R 0.9\n";
+            f30 trigger R 0.9\n\
+            4s mouse 1200 -50\n\
+            5s menu frame_warp\n\
+            6s menu close\n";
         let entries = parse_script(text).expect("valid script");
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 9);
         assert_eq!(
             entries[0],
             ScriptEntry {

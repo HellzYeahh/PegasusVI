@@ -8,8 +8,8 @@
   .\bin\pegasus.exe nv-profile --mb 2048
   ```
   *(Use `--mb 1024` on 8 GB GPUs.)*
-- **Global Illumination:** `global_illumination_quality = ultra` is the heaviest setting; if the device is removed with it, lower `global_illumination_quality` to **`high`**.
-- **Smeared reflections, dark trails behind moving edges or square blocks beside glass while the camera moves:** that is `global_illumination_quality = ultra` (the title's filters at a size its console build never selects). Set it to **`high`**.
+- **Global Illumination:** `global_illumination_quality = ultra` is the heaviest setting (full-resolution traced lighting); if VRAM or GPU headroom is tight, lower `global_illumination_quality` to **`high`**.
+- **Visual Anomaly Diagnostics (`Augur Sentinel`):** Enable `visual_sentinel = on` in the Launcher or `F1` menu to record zero-stall forensic telemetry and `CRASH_BLACKBOX.json` (press `Shift + F10` in-game to mark an anomaly). Leave off for normal play (`0` overhead).
 - **8–12 GB VRAM GPUs:** Switch to `series-s` in `options.ini` (or `PEGASUS_CONSOLE=series-s`) and lower `texture_detail` to `1 level down` in the `F1` menu (`Graphics` tab).
 
 ### `exit -1073740791` (Out of VRAM or Wrong GPU Selected)

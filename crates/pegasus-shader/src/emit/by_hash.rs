@@ -959,4 +959,103 @@ mod tests {
         assert_eq!(code_key(b"foobar"), 0x8594_4171_f739_67e8);
         assert_eq!(rules_for(&[]), NO_RULES);
     }
+
+    #[test]
+    fn volumetrics_022eb453_bounds_guard_decodes_cleanly_and_blocks_odd_grid_overflow() {
+        let patch = CODE
+            .iter()
+            .find(|p| p.len == 2240 && p.fnv == 0x344d_95a2_00f6_26b7)
+            .expect("022eb4531da1421b patch present");
+        assert_eq!(patch.from, 0x0700);
+        assert_eq!(patch.to, 0x07b8);
+        assert!(patch.every_host);
+        assert_eq!(patch.words.len() * 4, patch.to - patch.from);
+
+        // Decode the patched GFX10 tail directly with the crate's decoder to prove every
+        // instruction encoding, operand, and branch offset is valid.
+        let raw_tail: Vec<u8> = patch.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let decoded = crate::gfx10::decode(&raw_tail).expect("patched tail decodes cleanly");
+        let disasm: Vec<String> = decoded.iter().map(|i| i.text(false)).collect();
+        assert!(
+            disasm
+                .iter()
+                .any(|s| s.contains("v_cmpx_gt_u32") && s.contains("s4") && s.contains("v0")),
+            "missing tile_x < tiles_x guard in {disasm:?}"
+        );
+        assert!(
+            disasm
+                .iter()
+                .any(|s| s.contains("v_cmpx_gt_u32") && s.contains("s5") && s.contains("v5")),
+            "missing tile_y < tiles_y guard in {disasm:?}"
+        );
+        assert_eq!(
+            decoded.last().map(|i| i.offset),
+            Some(0x00b4),
+            "s_endpgm must land at 0x07b4 (rel +0xb4)"
+        );
+
+        // Verify the exact tile-emission count for odd-grid PS5 Pro 2224x1248 (`[53, 30, 1]`
+        // over `105x59` recon tiles) vs even-grid (`[60, 34, 1]` over `120x68` recon tiles).
+        let simulate_emitted =
+            |groups_x: u32, groups_y: u32, tiles_x: u32, tiles_y: u32, guarded: bool| {
+                let mut emitted = 0u32;
+                let mut oob = 0u32;
+                for gx in 0..groups_x {
+                    for gy in 0..groups_y {
+                        for sub_x in 0..2u32 {
+                            for sub_y in 0..2u32 {
+                                let tx = gx * 2 + sub_x;
+                                let ty = gy * 2 + sub_y;
+                                let in_bounds = tx < tiles_x && ty < tiles_y;
+                                if !guarded || in_bounds {
+                                    emitted += 1;
+                                    if !in_bounds {
+                                        oob += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (emitted, oob)
+            };
+
+        // Odd grid [53, 30, 1] with 105x59 recon tiles: stock overflows by 165 entries (6,360 vs 6,195).
+        assert_eq!(simulate_emitted(53, 30, 105, 59, false), (6_360, 165));
+        assert_eq!(simulate_emitted(53, 30, 105, 59, true), (6_195, 0));
+
+        // Even grid [60, 34, 1] with 120x68 recon tiles: 100% identical (8,160 writes, 0 OOB).
+        assert_eq!(simulate_emitted(60, 34, 120, 68, false), (8_160, 0));
+        assert_eq!(simulate_emitted(60, 34, 120, 68, true), (8_160, 0));
+
+        // Optional end-to-end dual-heap (1M NVIDIA Wave32 + 2M AMD Wave64 & Wave32) dxil.dll
+        // validation when `PEGASUS_TEST_022EB453_CDXIL` points to the extracted retail container.
+        if let Ok(path) = std::env::var("PEGASUS_TEST_022EB453_CDXIL") {
+            let bytes = std::fs::read(&path).expect("read 022eb453 cdxil");
+            let dxil_path = std::env::var_os("PEGASUS_DXIL").map(std::path::PathBuf::from);
+            let mut validator = crate::emit::validator::Validator::load(dxil_path.as_deref())
+                .expect("load dxil.dll");
+            let configs = [
+                ("1M_NVIDIA_W32", true, 32u32, 999_999u32, 1_000_000u32),
+                ("2M_AMD_W64", false, 64u32, 2_097_151u32, 2_097_152u32),
+                ("2M_AMD_W32", false, 32u32, 2_097_151u32, 2_097_152u32),
+            ];
+            for (tag, is_nv, wave, null_slot, heap_size) in configs {
+                crate::emit::set_host_nvidia(is_nv);
+                crate::emit::set_host_max_wave(wave);
+                crate::emit::set_host_native_16bit(true);
+                crate::emit::set_view_heap_limit(null_slot);
+                crate::emit::set_view_title_limit(heap_size - (131_072 + 262_144 + 2));
+                let mut host = crate::emit::translate(&bytes)
+                    .unwrap_or_else(|e| panic!("{tag} translate failed: {e:?}"));
+                validator
+                    .validate(&mut host.dxil)
+                    .unwrap_or_else(|e| panic!("{tag} dxil validate failed: {e:?}"));
+                if let Ok(dump_dir) = std::env::var("PEGASUS_TEST_022EB453_DUMP_DIR") {
+                    let out = std::path::Path::new(&dump_dir).join(format!("022eb453_{tag}.dxil"));
+                    std::fs::write(&out, &host.dxil).expect("write validated dxil");
+                }
+            }
+        }
+    }
 }

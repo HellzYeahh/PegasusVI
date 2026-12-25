@@ -67,9 +67,10 @@ fn resolve_git_dir(repo: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 fn emit_git_sha() {
-    let manifest_repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..");
+    let manifest_dir = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo provides CARGO_MANIFEST_DIR"),
+    );
+    let manifest_repo = manifest_dir.join("..").join("..");
     let repo = std::path::absolute(&manifest_repo).unwrap_or(manifest_repo);
     if let Some(git_dir) = resolve_git_dir(&repo) {
         let head = git_dir.join("HEAD");

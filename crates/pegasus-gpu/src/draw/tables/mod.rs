@@ -334,8 +334,8 @@ pub(super) const SPARE_LISTS: usize = 8;
 const MAX_CACHED_STAGE_TABLES: usize = 8;
 /// Maximum persistent (`TableSource::Global`) tables tracked per cached stage entry.
 const MAX_CACHED_STAGE_GLOBALS: usize = 4;
-/// Inline 4-slot stage-table cache depth (covers VS+PS / multi-material alternation with zero alloc).
-const STAGE_CACHE_SLOTS: usize = 4;
+/// Inline 8-slot stage-table cache depth (covers VS/MS+PS multi-material alternation with zero alloc).
+const STAGE_CACHE_SLOTS: usize = 8;
 
 /// Stack-POD cached output of [`State::lay_out_stage`] for a stage whose tables all stood
 /// clean in-place in one scratch chunk with `owed == 0` (`PEGASUS_BIND_OPT=1`).
@@ -428,6 +428,9 @@ impl StageTablesCache {
         mut global_writes: impl FnMut(u32) -> u64,
     ) -> Option<(u64, &[(u8, u32)], u64)> {
         for entry in &self.entries {
+            if entry.plan_ptr != plan_ptr {
+                continue;
+            }
             if entry.matches(
                 plan_ptr,
                 pipeline,
@@ -834,6 +837,9 @@ impl State {
         self.alive.clear();
         self.root_uav_slots.clear();
         self.promoted_tables.clear();
+        self.promoted_cbvs.clear();
+        self.promoted_cbv_fast_len = 0;
+        self.promoted_cbv_fast_cursor = 0;
         self.promoted_slots_used = 0;
         self.tables.give_back();
         self.tables_gone = true;

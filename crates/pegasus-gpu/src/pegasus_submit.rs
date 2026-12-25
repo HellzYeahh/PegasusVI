@@ -625,6 +625,9 @@ impl<T: Send + 'static> FifoWorker<T> {
         let started = builder.spawn(move || {
             host::mark_frame_thread();
             if elevate_priority {
+                let _ = pegasus_core::topology::apply_current_thread(
+                    pegasus_core::topology::ThreadRole::PegasusSubmit,
+                );
                 elevate_submit_thread_priority();
             }
             let slice_ticks = SLICE_US.saturating_mul(wait_cfg.tsc_per_us);
@@ -972,6 +975,10 @@ mod tests {
     fn fifo_worker_reports_after_idle_on_empty_wait_and_false_on_queued_backlog() {
         let log = Arc::new(Mutex::new(Vec::<(u32, bool)>::new()));
         let log_w = log.clone();
+        let entered_one = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_one_w = entered_one.clone();
+        let release_one = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_one_w = release_one.clone();
         let w = FifoWorker::spawn(
             "test-submit-idle-flag",
             8,
@@ -979,24 +986,42 @@ mod tests {
             move |id: u32, after_idle| {
                 log_w.lock().unwrap().push((id, after_idle));
                 if id == 1 {
-                    // Hold the worker long enough for packets 2 and 3 to queue up behind it.
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    {
+                        let mut started = entered_one_w.0.lock().unwrap();
+                        *started = true;
+                        entered_one_w.1.notify_all();
+                    }
+                    let mut done = release_one_w.0.lock().unwrap();
+                    while !*done {
+                        done = release_one_w.1.wait(done).unwrap();
+                    }
                 }
             },
         )
         .expect("spawn idle-flag worker");
 
-        // Let the worker park on empty queue first.
-        std::thread::sleep(std::time::Duration::from_millis(4));
+        // Let the freshly spawned worker reach the empty-queue park reliably even under CPU load.
+        std::thread::sleep(std::time::Duration::from_millis(40));
         w.enqueue(1, 8);
-        // Enqueue 2 and 3 while packet 1 is executing so they hit the immediate-pop backlog path.
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        // Wait until packet 1 is actively executing, then enqueue 2 and 3 so they deterministically
+        // hit the immediate-pop backlog path.
+        {
+            let mut started = entered_one.0.lock().unwrap();
+            while !*started {
+                started = entered_one.1.wait(started).unwrap();
+            }
+        }
         w.enqueue(2, 8);
         w.enqueue(3, 8);
+        {
+            let mut done = release_one.0.lock().unwrap();
+            *done = true;
+            release_one.1.notify_all();
+        }
         w.drain();
 
-        // After draining and waiting briefly for the worker to park again, packet 4 wakes from idle.
-        std::thread::sleep(std::time::Duration::from_millis(4));
+        // After draining and waiting for the worker to park again, packet 4 wakes from idle.
+        std::thread::sleep(std::time::Duration::from_millis(40));
         w.enqueue(4, 8);
         w.drain();
 

@@ -54,6 +54,7 @@ const COMPILER_SOURCES: &[&str] = register_compiler_sources![
     "dxil.rs",
     "emit/alike.rs",
     "emit/bitcode.rs",
+    "emit/bitcode/compiler4.rs",
     "emit/bitcode/opt.rs",
     "emit/bitcode/pairs.rs",
     "emit/bitcode/pegasus_opt.rs",
@@ -105,6 +106,7 @@ pub fn sources() -> &'static [&'static str] {
 /// the persistent translation cache fingerprint.
 pub const SWITCHES: &[&str] = &[
     "PEGASUS_BIND_SKIP",
+    "PEGASUS_C4_OPT",
     "PEGASUS_LOOP_REPORT",
     "PEGASUS_MESH_EDGE_FLAGS",
     "PEGASUS_MS_DYNAMIC_COUNTS",

@@ -249,6 +249,7 @@ pub(crate) fn mark(list: &HostList, tag_key: u64, make_label: impl FnOnce() -> C
             list.card_zones.dedup_key.store(combined, Ordering::Relaxed);
             return;
         }
+        list.flush_native_barriers_pending();
         emit_mark(
             list.raw_d3d_list(),
             &list.card_zones,
@@ -259,6 +260,7 @@ pub(crate) fn mark(list: &HostList, tag_key: u64, make_label: impl FnOnce() -> C
         return;
     }
 
+    list.flush_native_barriers_pending();
     emit_mark(
         list.raw_d3d_list(),
         &list.card_zones,
@@ -1229,12 +1231,19 @@ pub(crate) fn emit_card_times_report() {
 
         if queue_idx == crate::queues::MAIN {
             let unsent_ms = to_ms(gaps.unsent_idle.sum_ticks) / frames;
+            let queued_wait_ms = to_ms(gaps.queued_wait.sum_ticks) / frames;
             let all_gaps_ms = to_ms(gaps.all_gaps.sum_ticks) / frames;
             let gpu_active_ms = (queue_total_ms - all_gaps_ms).max(0.0);
             CHRONOS_MAIN_UNSENT_BITS.store(unsent_ms.to_bits(), Ordering::Relaxed);
             CHRONOS_MAIN_GAPS_BITS.store(all_gaps_ms.to_bits(), Ordering::Relaxed);
             CHRONOS_MAIN_ACTIVE_BITS.store(gpu_active_ms.to_bits(), Ordering::Relaxed);
             CHRONOS_MAIN_PUBLISHED.store(true, Ordering::Release);
+            crate::hud_telemetry::publish_card_times(
+                unsent_ms,
+                queued_wait_ms,
+                all_gaps_ms,
+                gpu_active_ms,
+            );
 
             let mut predecessors: Vec<(String, SpanAccumulator)> =
                 gaps.after_zone.into_iter().collect();

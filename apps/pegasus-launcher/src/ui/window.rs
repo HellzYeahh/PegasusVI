@@ -622,6 +622,18 @@ impl WindowApp {
                 }
                 self.invalidate();
             }
+            ActionId::ToggleVisualSentinel => {
+                let on = !self.state.quick_settings.visual_sentinel;
+                self.persist_quick_setting(
+                    QuickEdit::VisualSentinel(on),
+                    if on {
+                        "Visual Sentinel ON"
+                    } else {
+                        "Visual Sentinel OFF"
+                    },
+                );
+                self.invalidate();
+            }
             ActionId::SetHudMode(mode) => {
                 self.persist_quick_setting(
                     QuickEdit::Hud(mode),
@@ -826,9 +838,10 @@ impl WindowApp {
                 }
             }
             ActionId::RescanCrashLogs => {
-                self.state.doctor = crash_doctor::analyze_runtime_logs(
+                self.state.doctor = crash_doctor::analyze_runtime_logs_for_vendor(
                     &self.state.runtime_root,
                     self.state.config.game_dir.as_deref(),
+                    Some(self.state.hardware.gpu_vendor),
                 );
                 self.state.set_toast(
                     ToastTone::Info,
@@ -837,6 +850,36 @@ impl WindowApp {
                         self.state.doctor.inspected_logs.len()
                     ),
                 );
+                self.invalidate();
+            }
+            ActionId::ClearCrashHistory => {
+                match crash_doctor::clear_crash_history(&self.state.runtime_root) {
+                    Ok(res) => {
+                        self.state.doctor = crash_doctor::analyze_runtime_logs_for_vendor(
+                            &self.state.runtime_root,
+                            self.state.config.game_dir.as_deref(),
+                            Some(self.state.hardware.gpu_vendor),
+                        );
+                        if res.cleared_files.is_empty() {
+                            self.state
+                                .set_toast(ToastTone::Info, "Crash history is already clean.");
+                        } else {
+                            self.state.set_toast(
+                                ToastTone::Success,
+                                format!(
+                                    "Cleared {} crash log(s) — Crash Doctor refreshed.",
+                                    res.cleared_files.len()
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.state.set_toast(
+                            ToastTone::Error,
+                            format!("Could not clear crash history: {e}"),
+                        );
+                    }
+                }
                 self.invalidate();
             }
             ActionId::CopySafeReport => {

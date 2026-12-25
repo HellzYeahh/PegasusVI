@@ -22,8 +22,8 @@
 //!    alloc) when no [`crate::hooks::FgPassHook`] is registered.
 
 use crate::hazard::{
-    BufferBarrierDesc, access, is_read_access, is_write_access, merge_same_resource_barrier,
-    sanitize_buffer_barrier, sync,
+    BufferBarrierDesc, access, is_read_access, is_redundant_same_domain_rar, is_write_access,
+    merge_same_resource_barrier, sanitize_buffer_barrier, sync, sync_covers,
 };
 use crate::hooks::{FgCustomDispatch, HookAction};
 use crate::scene::FgSceneHandles;
@@ -297,11 +297,20 @@ pub struct CompileOptions {
     /// `true` when compiling for a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
     pub compute_queue: bool,
     /// `true` to absorb pure-buffer `GlobalBarrier`s carrying complete target `res_id` spans
-    /// into compute wave packing (Phase 3C, controlled by `PEGASUS_FG_DAG_WAVE_PACK`).
+    /// into compute wave packing (Phase 3C / AegisDAG 2.0, controlled by `PEGASUS_DAG_WAVEPACK`).
     pub allow_buffer_global_wave_pack: bool,
+    /// `true` to activate AegisDAG 2.0 Disjoint-UAV Compute Wave-Packing: absorbs untagged
+    /// pure-compute UAV/SRV global barriers inside complete compute bursts preceded by a
+    /// covering synchronization barrier, eliding intervening UAV drains whenever consecutive
+    /// dispatches have provably disjoint RAW/WAR/WAW resource footprints.
+    pub allow_disjoint_uav_wave_pack: bool,
     /// `true` to emit coalesced `GlobalBarrier`s at wave boundaries instead of per-resource
     /// `D3D12_BUFFER_BARRIER`s (NVIDIA optimal path when `PEGASUS_FG_SCOPED_BARRIERS` is OFF).
     pub prefer_global_wave_barriers: bool,
+    /// Optional dominating global barrier `(sync_before, sync_after, access_before, access_after)`
+    /// already active with zero intervening GPU work before node 0 (e.g. from a preceding
+    /// `ReplaySegment::Barriers` or previous segment's trailing barrier).
+    pub initial_global_dom: Option<(u32, u32, u32, u32)>,
 }
 
 impl Default for CompileOptions {
@@ -310,7 +319,9 @@ impl Default for CompileOptions {
             allow_reorder: true,
             compute_queue: false,
             allow_buffer_global_wave_pack: false,
+            allow_disjoint_uav_wave_pack: false,
             prefer_global_wave_barriers: false,
+            initial_global_dom: None,
         }
     }
 }
@@ -328,6 +339,9 @@ pub struct CompileStats {
     pub compute_nodes_tracked: u32,
     /// Phase 3C: pure-buffer global barriers pruned or fused across independent compute waves.
     pub buffer_globals_pruned: u32,
+    /// AegisDAG 2.0: untagged pure-compute UAV barriers elided/fused across provably disjoint
+    /// compute dispatches inside wave-packed bursts.
+    pub uav_barriers_elided: u32,
 }
 
 /// Compiled output view borrowed from [`FgGraph`] (zero allocations; reused next frame).
@@ -495,6 +509,9 @@ struct AbsorbedBarrier {
     node_idx: u32,
     barrier_wave: u32,
     done: bool,
+    /// `true` for an AegisDAG 2.0 untagged pure-compute UAV barrier promoted under
+    /// pre-region barrier dominance; triggers strictly on RAW/WAR/WAW resource overlap.
+    is_disjoint_uav: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -521,6 +538,9 @@ pub struct FgGraph {
     region_work: Vec<u32>,
     region_barriers: Vec<u32>,
     absorbed_barriers: Vec<AbsorbedBarrier>,
+    /// Flat per-region ledger of `(assigned_wave, access)` entries for exact sub-range
+    /// RAW/WAR/WAW disjointness proofs in AegisDAG 2.0 (reused across frames, zero alloc).
+    wave_accesses: Vec<(u32, FgResAccess)>,
     wave_counts: Vec<u32>,
     wave_offsets: Vec<u32>,
     sorted_work: Vec<u32>,
@@ -552,6 +572,7 @@ impl FgGraph {
             region_work: Vec::with_capacity(64),
             region_barriers: Vec::with_capacity(32),
             absorbed_barriers: Vec::with_capacity(32),
+            wave_accesses: Vec::with_capacity(128),
             wave_counts: Vec::with_capacity(16),
             wave_offsets: Vec::with_capacity(16),
             sorted_work: Vec::with_capacity(64),
@@ -574,6 +595,7 @@ impl FgGraph {
         self.region_work.clear();
         self.region_barriers.clear();
         self.absorbed_barriers.clear();
+        self.wave_accesses.clear();
         self.wave_counts.clear();
         self.wave_offsets.clear();
         self.sorted_work.clear();
@@ -872,27 +894,48 @@ impl FgGraph {
                 allow_reorder: false,
                 compute_queue,
                 allow_buffer_global_wave_pack: false,
+                allow_disjoint_uav_wave_pack: false,
                 prefer_global_wave_barriers: false,
+                initial_global_dom: None,
             },
             &scene,
         )
     }
 
-    /// Compiles the recorded graph using Phase 3C in-order SM wave packing with configurable
-    /// pure-buffer global barrier absorption and wave-barrier emission preference.
+    /// Compiles the recorded graph using Phase 3C / AegisDAG 2.0 in-order SM wave packing
+    /// with configurable pure-buffer global & disjoint-UAV barrier absorption.
     pub fn compile_in_order_wave_pack(
         &mut self,
         compute_queue: bool,
         allow_buffer_global_wave_pack: bool,
         prefer_global_wave_barriers: bool,
     ) -> CompiledPlan<'_> {
+        self.compile_in_order_aegis_v2(
+            compute_queue,
+            allow_buffer_global_wave_pack,
+            prefer_global_wave_barriers,
+            None,
+        )
+    }
+
+    /// Compiles the recorded graph using AegisDAG 2.0 in-order SM wave packing, optionally
+    /// seeded with a dominating cross-segment global barrier (`initial_global_dom`).
+    pub fn compile_in_order_aegis_v2(
+        &mut self,
+        compute_queue: bool,
+        allow_wave_pack: bool,
+        prefer_global_wave_barriers: bool,
+        initial_global_dom: Option<(u32, u32, u32, u32)>,
+    ) -> CompiledPlan<'_> {
         let scene = FgSceneHandles::default();
         self.compile_with_options(
             CompileOptions {
                 allow_reorder: false,
                 compute_queue,
-                allow_buffer_global_wave_pack,
+                allow_buffer_global_wave_pack: allow_wave_pack,
+                allow_disjoint_uav_wave_pack: allow_wave_pack,
                 prefer_global_wave_barriers,
+                initial_global_dom,
             },
             &scene,
         )
@@ -931,6 +974,17 @@ impl FgGraph {
 
         // ---- Pass 2 + Pass 3: Region Partitioning, Wave Packing, & Hook Dispatch ----
         let has_hooks = crate::hooks::has_hooks();
+        let mut pre_region_dom = match opts.initial_global_dom {
+            Some((sb, sa, ab, aa)) => GlobalDom {
+                active: true,
+                no_work_since: true,
+                sync_before: sb,
+                sync_after: sa,
+                access_before: ab,
+                access_after: aa,
+            },
+            None => GlobalDom::default(),
+        };
         let mut i = 0usize;
         while i < n {
             if self.pruned[i] {
@@ -943,6 +997,23 @@ impl FgGraph {
                     stats.opaque_fences += 1;
                 }
                 self.emit_single_node(i as u32, has_hooks, scene);
+                // Track dominating full global barriers across hard walls so an immediately
+                // following disjoint compute burst knows all pre-burst writes are visible.
+                if node.kind == FgNodeKind::BarrierOnly
+                    && node.barrier_is_global
+                    && !node.has_layout_transition
+                    && is_prunable_barrier(&node)
+                {
+                    record_dom_global(
+                        &mut pre_region_dom,
+                        node.barrier_sync_before,
+                        node.barrier_sync_after,
+                        node.barrier_access_before,
+                        node.barrier_access_after,
+                    );
+                } else {
+                    pre_region_dom.active = false;
+                }
                 i += 1;
                 continue;
             }
@@ -962,6 +1033,18 @@ impl FgGraph {
                     }
                     let cur = self.nodes[i];
                     if cur.kind == FgNodeKind::BarrierOnly && !cur.is_hard_wall() {
+                        if cur.barrier_is_global
+                            && !cur.barrier_is_buffer_global
+                            && is_prunable_barrier(&cur)
+                        {
+                            record_dom_global(
+                                &mut pre_region_dom,
+                                cur.barrier_sync_before,
+                                cur.barrier_sync_after,
+                                cur.barrier_access_before,
+                                cur.barrier_access_after,
+                            );
+                        }
                         self.region_barriers.push(i as u32);
                         i += 1;
                     } else {
@@ -973,10 +1056,10 @@ impl FgGraph {
             }
 
             // Gather maximal contiguous packable work region up to the next hard wall or
-            // non-absorbable barrier. Scoped buffer barriers and (when Phase 3C wave packing
-            // is enabled) pure-buffer global barriers with complete target resource spans are
-            // absorbed in program order; per-barrier pending-wave tracking guarantees a barrier
-            // is never sunk past any downstream consumer of its target resources.
+            // non-absorbable barrier. Scoped buffer barriers, tagged pure-buffer global barriers,
+            // and (under AegisDAG 2.0 `allow_disjoint_uav_wave_pack`) untagged pure-compute
+            // UAV barriers strictly covered by `region_entry_dom` are absorbed in program order.
+            let region_entry_dom = pre_region_dom;
             let mut region_all_complete = true;
             while i < n {
                 if self.pruned[i] {
@@ -1008,7 +1091,23 @@ impl FgGraph {
                     let absorbable_buf_global = opts.allow_buffer_global_wave_pack
                         && cur.barrier_is_buffer_global
                         && acc_len > 0;
-                    if !(region_all_complete && (absorbable_scoped || absorbable_buf_global)) {
+                    let absorbable_disjoint_uav = opts.allow_disjoint_uav_wave_pack
+                        && is_disjoint_uav_barrier_eligible(&cur)
+                        && region_entry_dom.active
+                        && barrier_dominates(
+                            region_entry_dom.sync_before,
+                            region_entry_dom.sync_after,
+                            region_entry_dom.access_before,
+                            region_entry_dom.access_after,
+                            true,
+                            cur.barrier_sync_before,
+                            cur.barrier_sync_after,
+                            cur.barrier_access_before,
+                            cur.barrier_access_after,
+                        );
+                    if !(region_all_complete
+                        && (absorbable_scoped || absorbable_buf_global || absorbable_disjoint_uav))
+                    {
                         break;
                     }
                     self.region_barriers.push(i as u32);
@@ -1019,7 +1118,27 @@ impl FgGraph {
                 i += 1;
             }
 
+            let ops_before = self.plan_ops.len();
             self.compile_packable_region(opts, has_hooks, scene, &mut stats);
+            // Update `pre_region_dom` from the final emitted op of the compiled region.
+            pre_region_dom.active = false;
+            if self.plan_ops.len() > ops_before
+                && let Some(&FgPlanOp::WaveBarrier { start, len }) = self.plan_ops.last()
+            {
+                let bs = start as usize;
+                let be = bs + len as usize;
+                for eb in &self.plan_barriers[bs..be] {
+                    if eb.res_id == 0 {
+                        record_dom_global(
+                            &mut pre_region_dom,
+                            eb.sync_before,
+                            eb.sync_after,
+                            eb.access_before,
+                            eb.access_after,
+                        );
+                    }
+                }
+            }
         }
 
         CompiledPlan {
@@ -1045,6 +1164,21 @@ impl FgGraph {
                         // Layout transition / discard / split / NONE / NO_ACCESS: invalidate dominance.
                         global_dom.active = false;
                         self.bump_pass1_epoch();
+                        continue;
+                    }
+                    // Strictly same-domain, covered-stage Read-After-Read non-layout barrier:
+                    // zero writes, no new read cache domain, and no new consumer stage.
+                    if is_redundant_same_domain_rar(
+                        node.barrier_sync_before,
+                        node.barrier_sync_after,
+                        node.barrier_access_before,
+                        node.barrier_access_after,
+                    ) {
+                        self.pruned[idx] = true;
+                        stats.barriers_pruned += 1;
+                        if node.barrier_is_buffer_global {
+                            stats.buffer_globals_pruned += 1;
+                        }
                         continue;
                     }
                     let acc_start = node.access_start as usize;
@@ -1285,16 +1419,17 @@ impl FgGraph {
         let mut region_last_untracked_write_wave = u32::MAX;
         let mut region_last_opaque_read_wave = u32::MAX;
         let mut latest_absorbed_barrier_wave = u32::MAX;
+        let mut latest_disjoint_uav_wave = u32::MAX;
         let mut cur_wave = 0u32;
         let mut max_wave = 0u32;
         self.absorbed_barriers.clear();
+        self.wave_accesses.clear();
 
         // 1. O(N + E) program-order wave leveling with exact per-barrier pending-wave tracking.
         //    - Under `allow_reorder == true`: full Kahn leveling over RAW/WAR/WAW + pending barriers.
         //    - Under `allow_reorder == false` (in-order CmdStream): monotonic greedy wave packing
-        //      driven by active absorbed barriers and `INDIRECT_ARGUMENT` RAW hazards — never
-        //      synthesizing phantom barriers where the title intentionally ran two dispatches
-        //      concurrently with zero barrier between them.
+        //      driven by active absorbed barriers, exact RAW/WAR/WAW sub-range conflicts for
+        //      AegisDAG 2.0 disjoint-UAV barriers, and `INDIRECT_ARGUMENT` RAW hazards.
         let items_len = self.region_items.len();
         for ii in 0..items_len {
             match self.region_items[ii] {
@@ -1302,22 +1437,31 @@ impl FgGraph {
                     let b_node = self.nodes[bar_idx as usize];
                     let acc_start = b_node.access_start as usize;
                     let acc_len = b_node.access_len as usize;
+                    let is_disjoint_uav = b_node.barrier_is_global
+                        && !b_node.barrier_is_buffer_global
+                        && acc_len == 0;
 
                     let barrier_wave = if opts.allow_reorder {
                         let mut bw = 0u32;
-                        for k in 0..acc_len {
-                            let acc = self.accesses[acc_start + k];
-                            if acc.res_id == 0 {
-                                continue;
+                        if is_disjoint_uav {
+                            if region_last_write_wave != u32::MAX {
+                                bw = bw.max(region_last_write_wave);
                             }
-                            if let Some(slot) = self.slots.get(acc.res_id) {
-                                let tr = self.tracks[slot as usize];
-                                if tr.wave_gen == cur_gen {
-                                    if tr.last_write_wave != u32::MAX {
-                                        bw = bw.max(tr.last_write_wave);
-                                    }
-                                    if tr.last_read_wave != u32::MAX {
-                                        bw = bw.max(tr.last_read_wave);
+                        } else {
+                            for k in 0..acc_len {
+                                let acc = self.accesses[acc_start + k];
+                                if acc.res_id == 0 {
+                                    continue;
+                                }
+                                if let Some(slot) = self.slots.get(acc.res_id) {
+                                    let tr = self.tracks[slot as usize];
+                                    if tr.wave_gen == cur_gen {
+                                        if tr.last_write_wave != u32::MAX {
+                                            bw = bw.max(tr.last_write_wave);
+                                        }
+                                        if tr.last_read_wave != u32::MAX {
+                                            bw = bw.max(tr.last_read_wave);
+                                        }
                                     }
                                 }
                             }
@@ -1331,12 +1475,20 @@ impl FgGraph {
                         node_idx: bar_idx,
                         barrier_wave,
                         done: false,
+                        is_disjoint_uav,
                     });
                     latest_absorbed_barrier_wave = if latest_absorbed_barrier_wave == u32::MAX {
                         barrier_wave
                     } else {
                         latest_absorbed_barrier_wave.max(barrier_wave)
                     };
+                    if is_disjoint_uav {
+                        latest_disjoint_uav_wave = if latest_disjoint_uav_wave == u32::MAX {
+                            barrier_wave
+                        } else {
+                            latest_disjoint_uav_wave.max(barrier_wave)
+                        };
+                    }
 
                     for k in 0..acc_len {
                         let acc = self.accesses[acc_start + k];
@@ -1382,6 +1534,9 @@ impl FgGraph {
                                     dep_wave = dep_wave.max(tr.pending_barrier_wave + 1);
                                 } else {
                                     for ab in &self.absorbed_barriers {
+                                        if ab.is_disjoint_uav {
+                                            continue;
+                                        }
                                         let bn = self.nodes[ab.node_idx as usize];
                                         let bs = bn.access_start as usize;
                                         let bl = bn.access_len as usize;
@@ -1396,6 +1551,23 @@ impl FgGraph {
                                                 break;
                                             }
                                         }
+                                    }
+                                }
+                            }
+                            // AegisDAG 2.0 exact RAW/WAR/WAW sub-range disjointness check across
+                            // any active absorbed disjoint-UAV compute barrier.
+                            if latest_disjoint_uav_wave != u32::MAX
+                                && (tr.last_write_wave != u32::MAX
+                                    || (acc.is_write && tr.last_read_wave != u32::MAX))
+                            {
+                                for &(pw, pa) in &self.wave_accesses {
+                                    if pw <= latest_disjoint_uav_wave
+                                        && pa.res_id == acc.res_id
+                                        && (pa.is_write || acc.is_write)
+                                        && ranges_overlap(pa.offset, pa.size, acc.offset, acc.size)
+                                    {
+                                        dep_wave = dep_wave.max(latest_disjoint_uav_wave + 1);
+                                        break;
                                     }
                                 }
                             }
@@ -1456,6 +1628,7 @@ impl FgGraph {
                         if acc.res_id == 0 {
                             continue;
                         }
+                        self.wave_accesses.push((assigned, acc));
                         let slot = self.ensure_slot(acc.res_id) as usize;
                         let tr = &mut self.tracks[slot];
                         if tr.wave_gen != cur_gen {
@@ -1569,23 +1742,44 @@ impl FgGraph {
                     let bn = self.nodes[ab.node_idx as usize];
                     let b_start = bn.access_start as usize;
                     let b_len = bn.access_len as usize;
-                    let triggered = wave_has_opaque_read
-                        || (start..end).any(|pos| {
-                            let wn = self.nodes[self.sorted_work[pos] as usize];
-                            let w_start = wn.access_start as usize;
-                            let w_len = wn.access_len as usize;
-                            (0..w_len).any(|wk| {
-                                let wa = self.accesses[w_start + wk];
-                                wa.res_id != 0
-                                    && (0..b_len).any(|bk| {
-                                        let ba = self.accesses[b_start + bk];
-                                        ba.res_id == wa.res_id
-                                            && ranges_overlap(
-                                                ba.offset, ba.size, wa.offset, wa.size,
-                                            )
-                                    })
+                    let triggered = if ab.is_disjoint_uav {
+                        wave_has_opaque_read
+                            || (start..end).any(|pos| {
+                                let wn = self.nodes[self.sorted_work[pos] as usize];
+                                let w_start = wn.access_start as usize;
+                                let w_len = wn.access_len as usize;
+                                (0..w_len).any(|wk| {
+                                    let wa = self.accesses[w_start + wk];
+                                    wa.res_id != 0
+                                        && self.wave_accesses.iter().any(|&(pw, pa)| {
+                                            pw <= ab.barrier_wave
+                                                && pa.res_id == wa.res_id
+                                                && (pa.is_write || wa.is_write)
+                                                && ranges_overlap(
+                                                    pa.offset, pa.size, wa.offset, wa.size,
+                                                )
+                                        })
+                                })
                             })
-                        });
+                    } else {
+                        wave_has_opaque_read
+                            || (start..end).any(|pos| {
+                                let wn = self.nodes[self.sorted_work[pos] as usize];
+                                let w_start = wn.access_start as usize;
+                                let w_len = wn.access_len as usize;
+                                (0..w_len).any(|wk| {
+                                    let wa = self.accesses[w_start + wk];
+                                    wa.res_id != 0
+                                        && (0..b_len).any(|bk| {
+                                            let ba = self.accesses[b_start + bk];
+                                            ba.res_id == wa.res_id
+                                                && ranges_overlap(
+                                                    ba.offset, ba.size, wa.offset, wa.size,
+                                                )
+                                        })
+                                })
+                            })
+                    };
                     if !triggered {
                         continue;
                     }
@@ -1602,12 +1796,8 @@ impl FgGraph {
                     let covers_indirect = !wave_has_indirect
                         || ((bn.barrier_access_after & access::INDIRECT_ARGUMENT) != 0
                             || bn.barrier_access_after == access::COMMON);
-                    for bk in 0..b_len {
-                        let ba = self.accesses[b_start + bk];
-                        if ba.res_id == 0 {
-                            continue;
-                        }
-                        if let Some(slot) = self.slots.get(ba.res_id) {
+                    if ab.is_disjoint_uav {
+                        for &slot in &self.dirty_slots {
                             let tr = &mut self.tracks[slot as usize];
                             if tr.wave_gen == emit_gen {
                                 if covers_indirect && tr.last_write_wave != u32::MAX {
@@ -1615,6 +1805,24 @@ impl FgGraph {
                                 }
                                 if tr.last_read_wave != u32::MAX {
                                     tr.flushed_read_wave = tr.last_read_wave;
+                                }
+                            }
+                        }
+                    } else {
+                        for bk in 0..b_len {
+                            let ba = self.accesses[b_start + bk];
+                            if ba.res_id == 0 {
+                                continue;
+                            }
+                            if let Some(slot) = self.slots.get(ba.res_id) {
+                                let tr = &mut self.tracks[slot as usize];
+                                if tr.wave_gen == emit_gen {
+                                    if covers_indirect && tr.last_write_wave != u32::MAX {
+                                        tr.flushed_write_wave = tr.last_write_wave;
+                                    }
+                                    if tr.last_read_wave != u32::MAX {
+                                        tr.flushed_read_wave = tr.last_read_wave;
+                                    }
                                 }
                             }
                         }
@@ -1847,8 +2055,14 @@ impl FgGraph {
                     .iter()
                     .filter(|ab| self.nodes[ab.node_idx as usize].barrier_is_buffer_global)
                     .count() as u32;
+                let orig_uav_count = self
+                    .absorbed_barriers
+                    .iter()
+                    .filter(|ab| ab.is_disjoint_uav)
+                    .count() as u32;
                 stats.barriers_pruned += pruned;
                 stats.buffer_globals_pruned += pruned.min(orig_bg_count);
+                stats.uav_barriers_elided += pruned.min(orig_uav_count);
             }
         }
     }
@@ -1935,18 +2149,53 @@ const fn is_prunable_barrier(node: &FgNode) -> bool {
     true
 }
 
+/// Returns `true` iff `node` is an untagged pure-compute/buffer UAV/SRV global barrier
+/// eligible for AegisDAG 2.0 Disjoint-UAV Wave-Packing when preceded by a covering barrier.
 #[inline]
-const fn sync_covers(outer: u32, inner: u32) -> bool {
-    if outer == sync::NONE || inner == sync::NONE {
-        return false;
+const fn is_disjoint_uav_barrier_eligible(node: &FgNode) -> bool {
+    const ELIGIBLE_SYNCS: u32 = sync::COMPUTE_SHADING
+        | sync::ALL_SHADING
+        | sync::NON_PIXEL_SHADING
+        | sync::COPY
+        | sync::EXECUTE_INDIRECT;
+    const ELIGIBLE_ACCESSES: u32 = access::UNORDERED_ACCESS
+        | access::SHADER_RESOURCE
+        | access::CONSTANT_BUFFER
+        | access::COPY_SOURCE
+        | access::COPY_DEST
+        | access::INDIRECT_ARGUMENT;
+
+    matches!(node.kind, FgNodeKind::BarrierOnly)
+        && node.barrier_is_global
+        && !node.barrier_is_buffer_global
+        && !node.has_layout_transition
+        && node.access_len == 0
+        && is_prunable_barrier(node)
+        && (node.barrier_sync_before & !ELIGIBLE_SYNCS) == 0
+        && (node.barrier_sync_after & !ELIGIBLE_SYNCS) == 0
+        && node.barrier_access_before != access::COMMON
+        && node.barrier_access_after != access::COMMON
+        && (node.barrier_access_before & !ELIGIBLE_ACCESSES) == 0
+        && (node.barrier_access_after & !ELIGIBLE_ACCESSES) == 0
+}
+
+#[inline]
+fn record_dom_global(dom: &mut GlobalDom, sb: u32, sa: u32, ab: u32, aa: u32) {
+    if dom.active && dom.no_work_since {
+        dom.sync_before = join_sync(dom.sync_before, sb);
+        dom.sync_after = join_sync(dom.sync_after, sa);
+        dom.access_before = join_access_safe(dom.access_before, ab);
+        dom.access_after = join_access_safe(dom.access_after, aa);
+    } else {
+        *dom = GlobalDom {
+            active: true,
+            no_work_since: true,
+            sync_before: sb,
+            sync_after: sa,
+            access_before: ab,
+            access_after: aa,
+        };
     }
-    if outer == sync::ALL {
-        return true;
-    }
-    if inner == sync::ALL {
-        return false;
-    }
-    (inner & !outer) == 0
 }
 
 #[inline]
@@ -2959,6 +3208,9 @@ mod tests {
 
     #[test]
     fn phase3c_independent_dispatches_pack_across_pure_buffer_global_barriers_on_nvidia() {
+        let _guard = crate::hooks::TEST_GLOBAL_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // Two independent tracked compute dispatches separated by pure-buffer GlobalBarriers
         // pack into 1 barrier-free SM wave, fusing both barriers into ONE trailing GlobalBarrier
         // (and when followed by a consumer of both, fusing into ONE wave-boundary GlobalBarrier!).
@@ -3521,5 +3773,361 @@ mod tests {
             ]
         );
         let _ = (b0, b1);
+    }
+
+    #[test]
+    fn pass1_prunes_pure_rar_barriers_and_composite_sync_dominated_globals() {
+        const ALL_SH: u32 = sync::ALL_SHADING;
+        const CS: u32 = sync::COMPUTE_SHADING;
+        const UAV: u32 = access::UNORDERED_ACCESS;
+        const SRV: u32 = access::SHADER_RESOURCE;
+        const CBV: u32 = access::CONSTANT_BUFFER;
+
+        let mut g = FgGraph::new();
+        // 1. ALL_SHADING UAV->SRV strictly dominates a following COMPUTE_SHADING UAV->SRV
+        //    with zero intervening work.
+        let b_outer = g.push_barrier(true, ALL_SH, ALL_SH, UAV, SRV, false, 0, 1, &[]);
+        let _b_inner = g.push_barrier(true, CS, CS, UAV, SRV, false, 1, 1, &[]);
+        // 2. Same-domain narrower-stage pure-RAR (ALL_SHADING/SRV -> CS/SRV) is pruned even after work.
+        let d0 = g.push_node_classified(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            true,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer(0x100, true, CS, UAV)],
+        );
+        let _b_same_domain_rar = g.push_buffer_global_barrier(
+            ALL_SH,
+            CS,
+            SRV | CBV,
+            SRV,
+            3,
+            1,
+            &[FgResAccess::buffer(0x200, false, CS, SRV)],
+        );
+        // 3. Cross-cache RAR (CS/SRV -> ALL_SHADING/CBV) MUST survive to invalidate K$/stage caches!
+        let _b_cross_cache_rar = g.push_buffer_global_barrier(
+            CS,
+            ALL_SH,
+            SRV,
+            CBV,
+            4,
+            1,
+            &[FgResAccess::buffer(0x300, false, ALL_SH, CBV)],
+        );
+        // 4. Real RAW barrier (UAV -> SRV) after d0 MUST survive!
+        let _b_real = g.push_barrier(true, CS, CS, UAV, SRV, false, 5, 1, &[]);
+
+        let plan = g.compile_in_order(false);
+        // 2 barriers pruned in Pass 1 (`_b_inner` + `_b_same_domain_rar`) + 1 call fused by
+        // `emit_standalone_region_barriers` batching surviving `_b_cross_cache_rar` & `_b_real`
+        // into one `WaveBarrier { start: 1, len: 2 }` while preserving BOTH barriers verbatim.
+        assert_eq!(plan.stats.barriers_pruned, 3);
+        assert_eq!(plan.stats.buffer_globals_pruned, 2);
+        assert_eq!(
+            plan.ops,
+            &[
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+                FgPlanOp::Node(d0),
+                FgPlanOp::WaveBarrier { start: 1, len: 2 },
+            ]
+        );
+        assert_eq!(plan.barriers[1].sync_before, CS);
+        assert_eq!(plan.barriers[1].sync_after, ALL_SH);
+        assert_eq!(plan.barriers[1].access_before, SRV);
+        assert_eq!(plan.barriers[1].access_after, CBV);
+        assert_eq!(plan.barriers[2].access_before, UAV);
+        assert_eq!(plan.barriers[2].access_after, SRV);
+        let _ = b_outer;
+    }
+
+    #[test]
+    fn aegisdag_v2_disjoint_uav_burst_packs_into_one_sm_wave_and_elides_intervening_drains() {
+        const CS: u32 = sync::COMPUTE_SHADING;
+        const UAV: u32 = access::UNORDERED_ACCESS;
+        const SRV: u32 = access::SHADER_RESOURCE;
+
+        // Classic late-frame SM starvation cavity pattern:
+        // [Pre-burst barrier B0] -> D1(write A) -> B_uav -> D2(write B) -> B_uav -> D3(write C) -> B_uav
+        let mut g = FgGraph::new();
+        let _b0 = g.push_barrier(
+            true,
+            sync::ALL,
+            sync::ALL,
+            access::COMMON,
+            access::COMMON,
+            false,
+            0,
+            1,
+            &[],
+        );
+        let d1 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            1,
+            1,
+            &[FgResAccess::buffer(0xA001, true, CS, UAV)],
+        );
+        let _b1 = g.push_barrier(true, CS, CS, UAV, UAV | SRV, false, 2, 1, &[]);
+        let d2 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            3,
+            1,
+            &[FgResAccess::buffer(0xB002, true, CS, UAV)],
+        );
+        let _b2 = g.push_barrier(true, CS, CS, UAV, UAV | SRV, false, 4, 1, &[]);
+        let d3 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            5,
+            1,
+            &[FgResAccess::buffer(0xC003, true, CS, UAV)],
+        );
+        let _b3 = g.push_barrier(true, CS, CS, UAV, UAV | SRV, false, 6, 1, &[]);
+
+        let plan = g.compile_in_order_aegis_v2(false, true, true, None);
+        assert_eq!(plan.stats.waves_packed, 1);
+        assert_eq!(plan.stats.uav_barriers_elided, 2);
+        assert_eq!(plan.stats.barriers_pruned, 2);
+        assert_eq!(
+            plan.ops,
+            &[
+                FgPlanOp::Node(0), // B0
+                FgPlanOp::Node(d1),
+                FgPlanOp::Node(d2),
+                FgPlanOp::Node(d3),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+            ]
+        );
+
+        // Now add D4 reading BOTH A and B: D1/D2/D3 stay in Wave 0, ONE fused WaveBarrier
+        // flushes A/B/C, then D4 executes in Wave 1!
+        let d4 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            7,
+            1,
+            &[
+                FgResAccess::buffer(0xA001, false, CS, SRV),
+                FgResAccess::buffer(0xB002, false, CS, SRV),
+            ],
+        );
+        let plan_join = g.compile_in_order_aegis_v2(false, true, true, None);
+        assert_eq!(plan_join.stats.waves_packed, 2);
+        assert_eq!(plan_join.stats.uav_barriers_elided, 2);
+        assert_eq!(
+            plan_join.ops,
+            &[
+                FgPlanOp::Node(0),
+                FgPlanOp::Node(d1),
+                FgPlanOp::Node(d2),
+                FgPlanOp::Node(d3),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+                FgPlanOp::Node(d4),
+            ]
+        );
+
+        // Opt-out (`allow_wave_pack = false`, i.e. PEGASUS_DAG_WAVEPACK=0) MUST keep every barrier!
+        let plan_off = g.compile_in_order_aegis_v2(false, false, true, None);
+        assert_eq!(plan_off.stats.uav_barriers_elided, 0);
+        assert_eq!(plan_off.stats.waves_packed, 4);
+    }
+
+    #[test]
+    fn aegisdag_v2_never_elides_raw_war_waw_aliased_or_uncovered_uav_barriers() {
+        const CS: u32 = sync::COMPUTE_SHADING;
+        const UAV: u32 = access::UNORDERED_ACCESS;
+        const SRV: u32 = access::SHADER_RESOURCE;
+        let dom = Some((sync::ALL, sync::ALL, access::COMMON, access::COMMON));
+
+        // 1. Overlapping WAW on same UAV handle -> NEVER elided!
+        let mut g_waw = FgGraph::new();
+        let w0 = g_waw.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer(0x1000, true, CS, UAV)],
+        );
+        let _b = g_waw.push_barrier(true, CS, CS, UAV, UAV, false, 1, 1, &[]);
+        let w1 = g_waw.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer(0x1000, true, CS, UAV)],
+        );
+        let p_waw = g_waw.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(p_waw.stats.waves_packed, 2);
+        assert_eq!(p_waw.stats.uav_barriers_elided, 0);
+        assert_eq!(
+            p_waw.ops,
+            &[
+                FgPlanOp::Node(w0),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+                FgPlanOp::Node(w1),
+            ]
+        );
+
+        // 2. Overlapping RAW -> NEVER elided!
+        let mut g_raw = FgGraph::new();
+        g_raw.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer(0x2000, true, CS, UAV)],
+        );
+        g_raw.push_barrier(true, CS, CS, UAV, SRV, false, 1, 1, &[]);
+        g_raw.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer(0x2000, false, CS, SRV)],
+        );
+        let p_raw = g_raw.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(p_raw.stats.waves_packed, 2);
+        assert_eq!(p_raw.stats.uav_barriers_elided, 0);
+
+        // 3. Overlapping WAR -> NEVER elided!
+        let mut g_war = FgGraph::new();
+        g_war.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer(0x3000, false, CS, SRV)],
+        );
+        g_war.push_barrier(true, CS, CS, SRV, UAV, false, 1, 1, &[]);
+        g_war.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer(0x3000, true, CS, UAV)],
+        );
+        let p_war = g_war.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(p_war.stats.waves_packed, 2);
+        assert_eq!(p_war.stats.uav_barriers_elided, 0);
+
+        // 4. Shared heapfeed sub-ranges: disjoint packs, overlapping NEVER elided, whole-resource NEVER elided!
+        let mut g_sub_ok = FgGraph::new();
+        g_sub_ok.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer_range(0xFEED, 0, 4096, true, CS, UAV)],
+        );
+        g_sub_ok.push_barrier(true, CS, CS, UAV, UAV, false, 1, 1, &[]);
+        g_sub_ok.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer_range(0xFEED, 4096, 4096, true, CS, UAV)],
+        );
+        let p_sub_ok = g_sub_ok.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(p_sub_ok.stats.waves_packed, 1);
+
+        let mut g_sub_ov = FgGraph::new();
+        g_sub_ov.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer_range(0xFEED, 0, 4096, true, CS, UAV)],
+        );
+        g_sub_ov.push_barrier(true, CS, CS, UAV, UAV, false, 1, 1, &[]);
+        g_sub_ov.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer_range(0xFEED, 2048, 4096, true, CS, UAV)],
+        );
+        let p_sub_ov = g_sub_ov.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(p_sub_ov.stats.waves_packed, 2);
+        assert_eq!(p_sub_ov.stats.uav_barriers_elided, 0);
+
+        // 5. Missing pre-region covering barrier (initial_global_dom = None) -> fail closed!
+        let p_nocov = g_sub_ok.compile_in_order_aegis_v2(false, true, true, None);
+        assert_eq!(p_nocov.stats.waves_packed, 2);
+        assert_eq!(p_nocov.stats.uav_barriers_elided, 0);
+
+        // 6. Aliased / incomplete access tracking (`accesses_complete = false`) -> NEVER elided!
+        let mut g_alias = FgGraph::new();
+        g_alias.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            false, // incomplete (e.g. pool_placed / aliased heap!)
+            0,
+            1,
+            &[FgResAccess::buffer(0xA001, true, CS, UAV)],
+        );
+        g_alias.push_barrier(true, CS, CS, UAV, UAV, false, 1, 1, &[]);
+        g_alias.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer(0xB002, true, CS, UAV)],
+        );
+        let p_alias = g_alias.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(p_alias.stats.waves_packed, 2);
+        assert_eq!(p_alias.stats.uav_barriers_elided, 0);
     }
 }

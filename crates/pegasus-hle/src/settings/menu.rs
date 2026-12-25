@@ -361,18 +361,21 @@ fn is_toggle_setting(def: &Setting) -> bool {
     matches!(
         def.target,
         Target::PerfOverlay
+            | Target::VisualSentinel
             | Target::Field {
                 kind: Kind::Bool,
                 ..
             }
             | Target::FrameGenerationEnabled
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::DlssNr
-            | Target::DisableLocalExposure
             | Target::Hdr10
+            | Target::RayTracing
             | Target::HighVramResident
             | Target::FgRtWater
             | Target::FgRtLights
+            | Target::FrameWarp
     )
 }
 
@@ -382,14 +385,18 @@ fn toggle_is_on(opt: &SettingSlot) -> bool {
     }
     match opt.spec.target {
         Target::PerfOverlay => pegasus_gpu::overlay::perf::is_shown(),
+        Target::VisualSentinel => pegasus_gpu::sentinel::is_enabled(),
+        Target::RayTracing | Target::RawReflections => {
+            opt.saved.is_none_or(|i| opt.spec.choices[i].value >= 0.5)
+        }
         Target::FrameGenerationEnabled
         | Target::RayReconstruction
         | Target::DlssNr
-        | Target::DisableLocalExposure
         | Target::Hdr10
         | Target::HighVramResident
         | Target::FgRtWater
-        | Target::FgRtLights => opt.saved.is_some_and(|i| opt.spec.choices[i].value >= 0.5),
+        | Target::FgRtLights
+        | Target::FrameWarp => opt.saved.is_some_and(|i| opt.spec.choices[i].value >= 0.5),
         _ => match opt.saved {
             Some(i) => opt.spec.choices[i].value != 0.0,
             None => opt.default_value().is_some_and(|v| v != 0.0),
@@ -904,7 +911,7 @@ fn close_menu(rt: &mut SettingsRuntime) {
 }
 
 /// Optional automated startup open hook for headless/live visual verification
-/// (`PEGASUS_START_MENU=1|dropdown|controls|controls_dropdown|controls_rebind`).
+/// (`PEGASUS_START_MENU=1|dropdown|frame_warp|controls|controls_dropdown|controls_rebind`).
 pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
     let Ok(val) = pegasus_core::env::var("PEGASUS_START_MENU") else {
         return;
@@ -918,6 +925,9 @@ pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
     rt.menu.tab = 0;
     MENU_VISIBLE_FLAG.store(true, Ordering::Release);
     match mode.as_str() {
+        "frame_warp" | "warp" => {
+            scroll_display_to_frame_warp(rt);
+        }
         "dropdown" => {
             let list = on_tab(rt, 0);
             if let Some(pos) = list
@@ -974,6 +984,41 @@ pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
 pub(super) fn refresh_if_open(rt: &SettingsRuntime) {
     if rt.menu.visible {
         present_menu(rt);
+    }
+}
+
+fn scroll_display_to_frame_warp(rt: &mut SettingsRuntime) {
+    rt.menu.tab = 0;
+    let list = on_tab(rt, 0);
+    if let Some(pos) = list
+        .iter()
+        .position(|&i| rt.slots[i].spec.key == "frame_warp")
+    {
+        let max_top = list.len().saturating_sub(VISIBLE_ROWS);
+        rt.menu.cursor[0] = pos;
+        rt.menu.top[0] = pos.saturating_sub(2).min(max_top);
+    }
+}
+
+/// Programmatic F1 Settings Menu view helper used by automated `PEGASUS_INPUT_SCRIPT`
+/// directives (`None` closes menu; `Some(false)` opens Display; `Some(true)` opens
+/// Display scrolled directly onto the 5 Frame Warp rows).
+pub(crate) fn set_script_menu_view(open_frame_warp: Option<bool>) {
+    let mut guard = lock_runtime();
+    let Some(rt) = guard.as_mut() else { return };
+    match open_frame_warp {
+        None => {
+            if rt.menu.visible {
+                close_menu(rt);
+            }
+        }
+        Some(focus_warp) => {
+            rt.menu.tab = 0;
+            if focus_warp {
+                scroll_display_to_frame_warp(rt);
+            }
+            open_menu(rt);
+        }
     }
 }
 

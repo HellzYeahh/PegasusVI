@@ -182,6 +182,8 @@ pub(crate) struct SuperBatchSnapshot {
     pub(crate) flushes_out: u64,
     pub(crate) blases_total: u64,
     pub(crate) blases_fused: u64,
+    pub(crate) tlases_total: u64,
+    pub(crate) tlases_fused: u64,
     pub(crate) scratch_barriers_absorbed: u64,
 }
 
@@ -320,6 +322,8 @@ pub(crate) fn superbatch_telemetry_snapshot() -> SuperBatchSnapshot {
         flushes_out: CUMULATIVE_STATS.flushes_out.load(Ordering::Relaxed),
         blases_total: CUMULATIVE_STATS.blases_total.load(Ordering::Relaxed),
         blases_fused: CUMULATIVE_STATS.blases_fused.load(Ordering::Relaxed),
+        tlases_total: CUMULATIVE_STATS.tlases_total.load(Ordering::Relaxed),
+        tlases_fused: CUMULATIVE_STATS.tlases_fused.load(Ordering::Relaxed),
         scratch_barriers_absorbed: CUMULATIVE_STATS
             .scratch_barriers_absorbed
             .load(Ordering::Relaxed),

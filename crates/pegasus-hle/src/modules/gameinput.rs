@@ -35,7 +35,7 @@ pub mod mouse;
 mod playstation;
 mod ps5_trigger;
 pub(crate) mod raw_mouse;
-mod script;
+pub(crate) mod script;
 mod sdl;
 mod stats;
 mod taps;
@@ -450,17 +450,21 @@ pub(crate) const PERF_HUD_HOTKEY_VK: u8 = 0x71; // VK_F2
 pub(crate) const SETTINGS_RESTART_HOTKEY_VK: u8 = 0x72; // VK_F3
 pub(crate) const DIAG_SNAPSHOT_HOTKEY_VK: u8 = 0x79; // VK_F10
 
-/// Pure rising-edge filter for `F10` forensic snapshot capture:
+/// Pure rising-edge filter for `F10` forensic snapshot capture and `Shift+F10`
+/// (`MARK ANOMALY`):
 /// - When `capturing_rebind` is true, passes all keys through untouched so `F1 -> Controls`
 ///   keybind capture stays unobstructed.
-/// - Otherwise triggers `on_trigger` once per rising edge of `VK_F10` and strips `VK_F10`
-///   from the key vector delivered to the title.
+/// - Otherwise triggers `on_trigger(shift_held)` once per rising edge of `VK_F10` and strips
+///   `VK_F10` from the key vector delivered to the title.
 fn filter_snapshot_hotkey_with(
     mut held_keys: Vec<KeyState>,
     prev_down: &AtomicBool,
     capturing_rebind: bool,
-    on_trigger: impl FnOnce(),
+    on_trigger: impl FnOnce(bool),
 ) -> Vec<KeyState> {
+    const VK_SHIFT: u8 = 0x10;
+    const VK_LSHIFT: u8 = 0xA0;
+    const VK_RSHIFT: u8 = 0xA1;
     if capturing_rebind {
         prev_down.store(false, Ordering::Relaxed);
         return held_keys;
@@ -470,20 +474,32 @@ fn filter_snapshot_hotkey_with(
         .any(|k| k.virtual_key == DIAG_SNAPSHOT_HOTKEY_VK);
     let was_down = prev_down.swap(is_down, Ordering::Relaxed);
     if is_down && !was_down {
-        on_trigger();
+        let shift_held = held_keys
+            .iter()
+            .any(|k| matches!(k.virtual_key, VK_SHIFT | VK_LSHIFT | VK_RSHIFT));
+        on_trigger(shift_held);
     }
     held_keys.retain(|k| k.virtual_key != DIAG_SNAPSHOT_HOTKEY_VK);
     held_keys
 }
 
-/// Intercepts `F10` (1-Key Black-Box Forensic Snapshot) unconditionally in release &
-/// diagnostic builds, swallowing the key from title visibility unless `F1 -> Controls`
-/// is actively capturing a keybind.
+/// Intercepts `F10` (1-Key Black-Box Forensic Snapshot) and `Shift+F10` (`MARK ANOMALY`)
+/// unconditionally in release & diagnostic builds, swallowing `VK_F10` from title
+/// visibility unless `F1 -> Controls` is actively capturing a keybind.
 fn filter_snapshot_hotkey(held_keys: Vec<KeyState>) -> Vec<KeyState> {
     static F10_DOWN: AtomicBool = AtomicBool::new(false);
-    filter_snapshot_hotkey_with(held_keys, &F10_DOWN, mouse::is_capturing_rebind(), || {
-        let _ = pegasus_gpu::diag_snapshot::on_key();
-    })
+    filter_snapshot_hotkey_with(
+        held_keys,
+        &F10_DOWN,
+        mouse::is_capturing_rebind(),
+        |shift_held| {
+            if shift_held {
+                let _ = pegasus_gpu::diag_snapshot::on_mark_anomaly_key();
+            } else {
+                let _ = pegasus_gpu::diag_snapshot::on_key();
+            }
+        },
+    )
 }
 
 /// Intercepts `F2` (toggle Perf HUD) and `Shift+F2` (cycle HUD detail level)
@@ -3216,13 +3232,20 @@ mod gameinput_unit_tests {
 
         // Rising edge triggers once and swallows VK_F10 while preserving other keys.
         let mut triggers = 0u32;
+        let mut marked = 0u32;
         let out = super::filter_snapshot_hotkey_with(
             vec![key(b'W'), key(super::DIAG_SNAPSHOT_HOTKEY_VK)],
             &state,
             false,
-            || triggers += 1,
+            |shift| {
+                triggers += 1;
+                if shift {
+                    marked += 1;
+                }
+            },
         );
         assert_eq!(triggers, 1);
+        assert_eq!(marked, 0);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].virtual_key, b'W');
 
@@ -3231,27 +3254,35 @@ mod gameinput_unit_tests {
             vec![key(super::DIAG_SNAPSHOT_HOTKEY_VK)],
             &state,
             false,
-            || triggers += 1,
+            |_| triggers += 1,
         );
         assert_eq!(triggers, 1);
         assert!(out.is_empty());
 
-        // Release resets latch; next press triggers again.
-        let _ = super::filter_snapshot_hotkey_with(vec![], &state, false, || triggers += 1);
-        let _ = super::filter_snapshot_hotkey_with(
-            vec![key(super::DIAG_SNAPSHOT_HOTKEY_VK)],
+        // Release resets latch; Shift+F10 triggers with shift=true (MARK ANOMALY) while keeping Shift for title.
+        let _ = super::filter_snapshot_hotkey_with(vec![], &state, false, |_| triggers += 1);
+        let out = super::filter_snapshot_hotkey_with(
+            vec![key(0xA0), key(super::DIAG_SNAPSHOT_HOTKEY_VK)],
             &state,
             false,
-            || triggers += 1,
+            |shift| {
+                triggers += 1;
+                if shift {
+                    marked += 1;
+                }
+            },
         );
         assert_eq!(triggers, 2);
+        assert_eq!(marked, 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].virtual_key, 0xA0);
 
         // During F1 -> Controls rebind capture, VK_F10 passes through untouched without triggering.
         let out = super::filter_snapshot_hotkey_with(
             vec![key(super::DIAG_SNAPSHOT_HOTKEY_VK)],
             &state,
             true,
-            || triggers += 1,
+            |_| triggers += 1,
         );
         assert_eq!(triggers, 2);
         assert_eq!(out.len(), 1);

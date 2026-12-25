@@ -13,9 +13,11 @@ mod retail;
 
 pub use crate::mip_catalog::DirectCallSite as CallSite;
 pub use gameplay::{
-    AudioMixUnlockSpec as AudioMixUnlock, RainHeightSpec as RainHeightRange,
-    SettingsMgrSpec as SettingsManager, SharpenMirrorSpec as SharpenMirror,
-    SpeechDiagSpec as Speech, TimecycleHookSpec as Timecycle,
+    AudioMixUnlockSpec as AudioMixUnlock, CsmQualitySpec as CsmQuality,
+    GiUltraFixSpec as GiUltraFix, HairTileShadowsSpec as HairTileShadows,
+    RainHeightSpec as RainHeightRange, SettingsMgrSpec as SettingsManager,
+    SharpenMirrorSpec as SharpenMirror, SpeechDiagSpec as Speech, TimecycleHookSpec as Timecycle,
+    TreeLodClampSpec as TreeLodClamp,
 };
 pub use memory::{
     BufferPiecesCalls as PiecesCalls, BufferPiecesGlobals as PiecesGlobals,
@@ -125,6 +127,10 @@ pub struct BuildHookCatalog {
     pub audio_mix_unlock: Option<gameplay::AudioMixUnlockSpec>,
     pub sphere_cull: Option<DetourTarget>,
     pub timecycle: Option<gameplay::TimecycleHookSpec>,
+    pub hair_tile_shadows: Option<gameplay::HairTileShadowsSpec>,
+    pub tree_lod_clamp: Option<gameplay::TreeLodClampSpec>,
+    pub csm_quality: Option<gameplay::CsmQualitySpec>,
+    pub gi_ultra_fix: Option<gameplay::GiUltraFixSpec>,
     pub constant_alignments: IndexSlice,
 }
 
@@ -249,6 +255,47 @@ mod tests {
             tc.copy_verify_rva as i64 + 11 + dst_disp,
             tc.render_frame_rva as i64
         );
+
+        let hair = cat.hair_tile_shadows.expect("hair_tile_shadows");
+        assert_eq!(hair.rva, 0x003B_10A5);
+        assert_eq!(hair.orig_bytes.len(), 40);
+        let patched = hair.patched();
+        assert_eq!(&patched[0..3], &[0x8B, 0x45, 0xF0]);
+        assert_eq!(&patched[3..8], &[0xB9, 0x00, 0x00, 0x00, 0x10]);
+        assert_eq!(&patched[8..10], &[0xEB, 0x1E]);
+        assert_eq!(10 + i32::from(patched[9] as i8), 40);
+        assert!(patched[10..].iter().all(|&b| b == 0x90));
+
+        let tree = cat.tree_lod_clamp.expect("tree_lod_clamp");
+        verify_detour_target(tree.frame_update);
+        verify_detour_target(tree.switch_dist_fn);
+        assert_eq!(tree.scale_mul_verify_bytes.len(), 8);
+        let mul_disp =
+            i32::from_le_bytes(tree.scale_mul_verify_bytes[4..8].try_into().unwrap()) as i64;
+        assert_eq!(
+            tree.scale_mul_verify_rva as i64 + 8 + mul_disp,
+            tree.tree_lod_scale_rva as i64
+        );
+        assert_eq!(tree.mult_store_verify_bytes.len(), 8);
+        let store_disp =
+            i32::from_le_bytes(tree.mult_store_verify_bytes[4..8].try_into().unwrap()) as i64;
+        assert_eq!(
+            tree.mult_store_verify_rva as i64 + 8 + store_disp,
+            tree.scaled_dist_mult_rva as i64
+        );
+        assert_eq!(tree.far_dist_verify_bytes.len(), 24);
+        assert_eq!(
+            tree.far_dist_verify_bytes[8] as usize,
+            tree.arch_imposter_slot_at
+        );
+        assert_eq!(
+            tree.far_dist_verify_bytes[14] as usize,
+            tree.arch_has_imposter_at
+        );
+        assert_eq!(
+            tree.far_dist_verify_bytes[22] as usize,
+            tree.arch_imposter_far_at
+        );
         assert_eq!(
             tc.copy_verify_rva as i64 + 18 + src_disp,
             tc.update_frame_rva as i64
@@ -273,5 +320,61 @@ mod tests {
             tc.refl_rough_store_verify_rva as i64 + 8 + store_disp,
             tc.refl_rough_cap_rva as i64
         );
+
+        let csm = cat.csm_quality.expect("csm_quality");
+        verify_detour_target(csm.get_res_fn);
+        verify_detour_target(csm.pssm_split_fn);
+        assert_eq!(csm.texel_scale_call_bytes.len(), 5);
+        assert_eq!(csm.texel_scale_call_bytes[0], 0xE8);
+        let csm_call_disp =
+            i32::from_le_bytes(csm.texel_scale_call_bytes[1..5].try_into().unwrap()) as i64;
+        assert_eq!(
+            csm.texel_scale_call_rva as i64 + 5 + csm_call_disp,
+            csm.get_res_fn.rva as i64
+        );
+        assert_eq!(csm.pssm_call_verify_bytes.len(), 5);
+        assert_eq!(csm.pssm_call_verify_bytes[0], 0xE8);
+        let pssm_call_disp =
+            i32::from_le_bytes(csm.pssm_call_verify_bytes[1..5].try_into().unwrap()) as i64;
+        assert_eq!(
+            csm.pssm_call_verify_rva as i64 + 5 + pssm_call_disp,
+            csm.pssm_split_fn.rva as i64
+        );
+        assert_eq!(csm.res_lut_expected_bytes.len(), 16);
+        let lut: [u32; 4] = std::array::from_fn(|i| {
+            u32::from_le_bytes(
+                csm.res_lut_expected_bytes[i * 4..(i + 1) * 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        });
+        assert_eq!(lut, [1536, 1280, 2048, 4096]);
+
+        let giu = cat.gi_ultra_fix.expect("gi_ultra_fix");
+        verify_detour_target(giu.sr_create);
+        verify_detour_target(giu.sr_destroy);
+        verify_detour_target(giu.sr_upscale_update);
+        assert_eq!(giu.q3_config_rva - giu.q2_config_rva, 0x100);
+        assert_eq!(giu.sr_upscale_get_verify_bytes.len(), 7);
+        let up_disp =
+            i32::from_le_bytes(giu.sr_upscale_get_verify_bytes[2..6].try_into().unwrap()) as i64;
+        assert_eq!(
+            giu.sr_upscale_get_verify_rva as i64 + 6 + up_disp,
+            giu.sr_upscale_rva as i64
+        );
+        assert_eq!(giu.sr_create_flags_verify_bytes.len(), 14);
+        let sa_disp =
+            i32::from_le_bytes(giu.sr_create_flags_verify_bytes[2..6].try_into().unwrap()) as i64;
+        assert_eq!(
+            giu.sr_create_flags_verify_rva as i64 + 6 + sa_disp,
+            giu.sr_spatial_alpha_rva as i64
+        );
+        let te_disp =
+            i32::from_le_bytes(giu.sr_create_flags_verify_bytes[8..12].try_into().unwrap()) as i64;
+        assert_eq!(
+            giu.sr_create_flags_verify_rva as i64 + 12 + te_disp,
+            giu.sr_temporal_enable_rva as i64
+        );
+        assert!(giu.sr_destroy_slot_arrays.len() >= 4);
     }
 }

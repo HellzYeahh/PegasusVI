@@ -65,8 +65,8 @@ if (-not (Test-Path -LiteralPath $shaderReplaceDir -PathType Container)) {
     throw "Missing staged shader-replace directory: $shaderReplaceDir"
 }
 $dxilCount = @(Get-ChildItem -LiteralPath $shaderReplaceDir -Filter "*.dxil" -Recurse).Count
-if ($dxilCount -lt 48) {
-    throw "Expected at least 48 compiled .dxil shaders in '$shaderReplaceDir', found $dxilCount."
+if ($dxilCount -lt 52) {
+    throw "Expected at least 52 compiled .dxil shaders in '$shaderReplaceDir', found $dxilCount."
 }
 
 $recipesSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $stagingRoot "bin\prepare.recipes")).Hash.ToLowerInvariant()

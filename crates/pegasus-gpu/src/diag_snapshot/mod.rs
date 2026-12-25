@@ -22,7 +22,7 @@ pub(crate) mod targets;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,7 @@ static STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
 static TARGET_PRESENT_FRAME: AtomicU64 = AtomicU64::new(0);
 static CSM_SKIPPED_BEFORE_FRAME: AtomicU64 = AtomicU64::new(0);
 static LAST_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
+static PENDING_MARK_ANOMALY: AtomicBool = AtomicBool::new(false);
 
 /// Double-tap cooldown for `F10` in milliseconds (1.5 s).
 const COOLDOWN_MS: u64 = 1_500;
@@ -278,7 +279,22 @@ fn monotonic_ms() -> u64 {
 /// Applies a 1.5-second cooldown against accidental double-taps and returns `true`
 /// if armed.
 pub fn on_key() -> bool {
+    PENDING_MARK_ANOMALY.store(false, Ordering::Release);
     trigger_with_source("F10")
+}
+
+/// `Shift+F10` (`MARK ANOMALY` hotkey): triggers BOTH an enhanced F10 forensic capture
+/// tagged `"USER_MARKED_ANOMALY"` AND immediately dumps Sentinel's 30-frame rolling ring
+/// even if Sentinel's auto-detectors did not cross threshold.
+pub fn on_mark_anomaly_key() -> bool {
+    let presented = crate::queue::presented();
+    crate::sentinel::dump_marked_ring_30("USER_MARKED_ANOMALY", presented);
+    PENDING_MARK_ANOMALY.store(true, Ordering::Release);
+    let armed = trigger_with_source("Shift+F10");
+    if !armed {
+        PENDING_MARK_ANOMALY.store(false, Ordering::Release);
+    }
+    armed
 }
 
 fn trigger_with_source(source: &'static str) -> bool {
@@ -362,6 +378,7 @@ struct ActiveCapture {
     bundle_name: String,
     bundle_dir: PathBuf,
     pix_wpix: Option<String>,
+    anomaly_tag: Option<String>,
 }
 
 static ACTIVE_CAPTURE: Mutex<Option<ActiveCapture>> = Mutex::new(None);
@@ -413,10 +430,14 @@ pub(crate) fn on_present_completed(present_frame: u64) {
                 csm_now.skipped_c2.saturating_add(csm_now.skipped_c3),
                 Ordering::Relaxed,
             );
+            let anomaly_tag = PENDING_MARK_ANOMALY
+                .swap(false, Ordering::AcqRel)
+                .then(|| String::from("USER_MARKED_ANOMALY"));
             *ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveCapture {
                 bundle_name,
                 bundle_dir,
                 pix_wpix,
+                anomaly_tag,
             });
             TARGET_PRESENT_FRAME.store(next_present, Ordering::Release);
             STATE.store(STATE_RECORDING, Ordering::Release);
@@ -424,6 +445,26 @@ pub(crate) fn on_present_completed(present_frame: u64) {
                 target_frame = next_present,
                 "diag_snapshot: recording 1-frame X-Ray (timestamps + passes + targets + 4K PNG)"
             );
+        }
+        STATE_RECORDING => {
+            // Bounded frame watchdog: if Present skipped or device reset prevented
+            // `finalize_present` from matching `TARGET_PRESENT_FRAME`, recover cleanly
+            // back to IDLE so future F10 presses are never wedged.
+            let target = TARGET_PRESENT_FRAME.load(Ordering::Relaxed);
+            if target != 0 && present_frame > target.saturating_add(16) {
+                tracing::warn!(
+                    present_frame,
+                    target,
+                    "diag_snapshot: recording watchdog reset stale capture state back to IDLE"
+                );
+                let _ = ACTIVE_CAPTURE
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+                passes::clear();
+                targets::clear();
+                STATE.store(STATE_IDLE, Ordering::Release);
+            }
         }
         _ => {}
     }
@@ -546,7 +587,7 @@ pub(crate) fn finalize_present(
         omm_force_opaque: omm_pol.force_opaque_enabled,
     };
 
-    let state = state::capture_state(frame_idx, active.pix_wpix);
+    let state = state::capture_state(frame_idx, active.pix_wpix, active.anomaly_tag);
     let frametimes = snapshot_frametimes();
     let tail_log = pegasus_core::logging::tail_lines();
 
@@ -737,7 +778,12 @@ fn write_bundle(job: WriteJob) {
     let mut wrote_frame = false;
     if let Some(bb) = &job.backbuffer {
         frame_dims = (bb.width, bb.height);
-        if let Some(png) = encode_native_backbuffer_png(bb) {
+        let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            encode_native_backbuffer_png(bb)
+        }))
+        .ok()
+        .flatten();
+        if let Some(png) = encoded {
             wrote_frame = write_file_logged(&job.bundle_dir.join("frame_4k.png"), &png);
         }
     }
@@ -749,34 +795,115 @@ fn write_bundle(job: WriteJob) {
     write_file_logged(&job.bundle_dir.join("passes.txt"), passes_txt.as_bytes());
 
     // 3. Intermediate render target previews (`targets/*.png` + `targets_manifest.json`)
-    let mut manifest = Vec::with_capacity(job.captured_targets.len() + job.skipped_targets.len());
+    //    Each target decode is panic-isolated so one malformed/transitioning target never
+    //    corrupts or aborts the rest of the forensic bundle.
+    let mut manifest =
+        Vec::with_capacity(job.captured_targets.len() + job.skipped_targets.len() + 1);
     let mut targets_written = 0usize;
     for target in &job.captured_targets {
         let rel = format!("targets/{}.png", target.name);
         let full = targets_dir.join(format!("{}.png", target.name));
-        if let Some(png) = targets::encode_target_preview_png(target)
-            && write_file_logged(&full, &png)
-        {
-            targets_written += 1;
-            manifest.push(targets::TargetManifestEntry {
-                name: target.name.to_owned(),
-                file: Some(rel),
-                format: Some(target.format_name.clone()),
-                width: target.width,
-                height: target.height,
-                status: "captured",
-                reason: None,
-            });
-        } else {
-            manifest.push(targets::TargetManifestEntry {
-                name: target.name.to_owned(),
-                file: None,
-                format: Some(target.format_name.clone()),
-                width: target.width,
-                height: target.height,
-                status: "skipped",
-                reason: Some(String::from("preview_encode_unsupported_format")),
-            });
+        let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            targets::encode_target_preview_png(target)
+        }));
+        match encoded {
+            Ok(Some(png)) => {
+                if write_file_logged(&full, &png) {
+                    targets_written += 1;
+                    manifest.push(targets::TargetManifestEntry {
+                        name: target.name.to_owned(),
+                        file: Some(rel),
+                        format: Some(target.format_name.clone()),
+                        width: target.width,
+                        height: target.height,
+                        status: "captured",
+                        reason: None,
+                    });
+                } else {
+                    manifest.push(targets::TargetManifestEntry {
+                        name: target.name.to_owned(),
+                        file: None,
+                        format: Some(target.format_name.clone()),
+                        width: target.width,
+                        height: target.height,
+                        status: "skipped",
+                        reason: Some(String::from("file_write_failed")),
+                    });
+                }
+            }
+            Ok(None) => {
+                manifest.push(targets::TargetManifestEntry {
+                    name: target.name.to_owned(),
+                    file: None,
+                    format: Some(target.format_name.clone()),
+                    width: target.width,
+                    height: target.height,
+                    status: "skipped",
+                    reason: Some(String::from("preview_encode_unsupported_format")),
+                });
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target = target.name,
+                    "diag_snapshot: isolated panic during target preview encode"
+                );
+                manifest.push(targets::TargetManifestEntry {
+                    name: target.name.to_owned(),
+                    file: None,
+                    format: Some(target.format_name.clone()),
+                    width: target.width,
+                    height: target.height,
+                    status: "skipped",
+                    reason: Some(String::from("preview_encode_panicked")),
+                });
+            }
+        }
+
+        // Alongside raw `targets/pre_upscale_color.png`, save an auto-exposed Reinhard/log
+        // preview (`targets/pre_upscale_preview.png`) so nighttime linear FP16 captures are
+        // immediately readable to human & AI eyes.
+        if target.name == "pre_upscale_color" {
+            let preview_rel = String::from("targets/pre_upscale_preview.png");
+            let preview_full = targets_dir.join("pre_upscale_preview.png");
+            let preview_enc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                targets::encode_pre_upscale_preview_png(target)
+            }));
+            match preview_enc {
+                Ok(Some(png)) if write_file_logged(&preview_full, &png) => {
+                    targets_written += 1;
+                    manifest.push(targets::TargetManifestEntry {
+                        name: String::from("pre_upscale_preview"),
+                        file: Some(preview_rel),
+                        format: Some(target.format_name.clone()),
+                        width: target.width,
+                        height: target.height,
+                        status: "captured",
+                        reason: None,
+                    });
+                }
+                Ok(_) => {
+                    manifest.push(targets::TargetManifestEntry {
+                        name: String::from("pre_upscale_preview"),
+                        file: None,
+                        format: Some(target.format_name.clone()),
+                        width: target.width,
+                        height: target.height,
+                        status: "skipped",
+                        reason: Some(String::from("preview_encode_unavailable")),
+                    });
+                }
+                Err(_) => {
+                    manifest.push(targets::TargetManifestEntry {
+                        name: String::from("pre_upscale_preview"),
+                        file: None,
+                        format: Some(target.format_name.clone()),
+                        width: target.width,
+                        height: target.height,
+                        status: "skipped",
+                        reason: Some(String::from("preview_encode_panicked")),
+                    });
+                }
+            }
         }
     }
     manifest.extend(job.skipped_targets);
@@ -807,17 +934,18 @@ fn write_bundle(job: WriteJob) {
     } else {
         "PNG".to_owned()
     };
+    let toast_title = if job.state.anomaly_tag.is_some() {
+        "ANOMALY MARKED + SNAPSHOT SAVED"
+    } else {
+        "DIAGNOSTIC SNAPSHOT SAVED"
+    };
     let toast_detail = format!(
         "{} ({res_tag} + {} passes + {} targets)",
         job.bundle_name,
         job.passes.len(),
         targets_written
     );
-    crate::overlay::show_toast(
-        "DIAGNOSTIC SNAPSHOT SAVED",
-        &toast_detail,
-        Duration::from_secs(3),
-    );
+    crate::overlay::show_toast(toast_title, &toast_detail, Duration::from_secs(3));
 
     tracing::info!(
         bundle = %job.bundle_name,
@@ -996,5 +1124,27 @@ mod tests {
         let snap = ring.snapshot();
         assert_eq!(snap.len(), DRAW_RING_CAP);
         assert!((compute_draw_sawtooth_sd(&snap) - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shift_f10_mark_anomaly_arms_and_prevents_double_arm_collision() {
+        STATE.store(STATE_IDLE, Ordering::Release);
+        LAST_TRIGGER_MS.store(0, Ordering::Release);
+        PENDING_MARK_ANOMALY.store(false, Ordering::Release);
+
+        assert!(on_mark_anomaly_key(), "Shift+F10 must arm capture");
+        assert_eq!(STATE.load(Ordering::Acquire), STATE_ARMED);
+        assert!(
+            PENDING_MARK_ANOMALY.load(Ordering::Acquire),
+            "Shift+F10 must latch USER_MARKED_ANOMALY tag"
+        );
+        // Immediate second arm must be rejected cleanly (double-arm + cooldown guard).
+        assert!(!on_key());
+        assert!(!on_mark_anomaly_key());
+
+        // Clean up global test state.
+        STATE.store(STATE_IDLE, Ordering::Release);
+        LAST_TRIGGER_MS.store(0, Ordering::Release);
+        PENDING_MARK_ANOMALY.store(false, Ordering::Release);
     }
 }

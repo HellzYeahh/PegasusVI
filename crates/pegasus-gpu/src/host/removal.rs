@@ -178,6 +178,7 @@ pub(crate) fn log_removal_context() {
     if DONE.swap(true, Ordering::Relaxed) {
         return;
     }
+    crate::sentinel::flush_crash_blackbox("D3D12 device removal");
     let context = removal_context();
     tracing::error!("device removal: {context}");
     let queued = match LINE.try_lock() {

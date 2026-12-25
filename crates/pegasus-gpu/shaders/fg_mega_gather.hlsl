@@ -1,4 +1,4 @@
-// Clean-room PegasusVI Frame Graph Phase 4 — GPU MegaIndirect Argument Gather.
+// Clean-room PegasusVI PegasusVI Frame Graph Phase 4 — GPU MegaIndirect Argument Gather.
 //
 // Packs CPU-authored per-draw root prefixes (8-byte Root CBVs, 8-byte varying Root SRVs,
 // and 4-byte stage b0 32-bit root constants) together with GPU-written indirect draw/mesh

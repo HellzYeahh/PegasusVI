@@ -9,6 +9,7 @@
 
 /// Xbox BCPack GPU texture decompression.
 pub mod bcpack;
+mod bcpack_archive;
 /// Scaleform GFx container codec and vector shape builder.
 pub mod gfx;
 /// GFX10.3 / RDNA2 tiled surface layout calculator and CPU detiler.

@@ -37,6 +37,7 @@ mod tallies;
 pub(crate) mod vault;
 
 // --- Public & Crate-Visible API Surface ---
+pub use self::device::{is_user_disabled, set_user_disabled, user_status_text};
 pub use self::omm::{pair_bvh_geometry, record_hit_record_tls, register_hit_record_table};
 
 pub(crate) use self::build::{built, copied, prebuild, rehydrated};
@@ -102,6 +103,22 @@ mod flag_and_shader_tests {
         assert!(!super::parse_phase78_opt_env(Some(OsStr::new("0"))));
         assert!(!super::parse_phase78_opt_env(Some(OsStr::new("off"))));
         assert!(!super::parse_phase78_opt_env(Some(OsStr::new("FALSE"))));
+    }
+
+    #[test]
+    fn disable_rt_env_defaults_none_and_honors_both_env_names() {
+        use super::device::parse_disable_rt_env;
+        assert_eq!(parse_disable_rt_env(None, None), None);
+        assert_eq!(parse_disable_rt_env(Some("1"), None), Some(true));
+        assert_eq!(parse_disable_rt_env(Some("on"), None), Some(true));
+        assert_eq!(parse_disable_rt_env(Some("0"), None), Some(false));
+        assert_eq!(parse_disable_rt_env(None, Some("off")), Some(true));
+        assert_eq!(parse_disable_rt_env(None, Some("0")), Some(true));
+        assert_eq!(parse_disable_rt_env(None, Some("on")), Some(false));
+        assert_eq!(parse_disable_rt_env(None, Some("1")), Some(false));
+        // Explicit PEGASUS_DISABLE_RT takes precedence over PEGASUS_RAY_TRACING.
+        assert_eq!(parse_disable_rt_env(Some("1"), Some("on")), Some(true));
+        assert_eq!(parse_disable_rt_env(Some("0"), Some("off")), Some(false));
     }
 
     #[test]

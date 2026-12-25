@@ -7,9 +7,13 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod compiler4;
 pub mod opt;
 pub(super) mod pairs;
 mod pegasus_opt;
+
+#[cfg(test)]
+pub(crate) use compiler4::C4Forensics;
 
 /// Fast deterministic 64-bit mixer for internal lookup tables whose iteration
 /// order never affects emitted bitcode.
@@ -435,6 +439,10 @@ pub(crate) struct Module {
     pub(crate) opt_vgpr_diet_off: bool,
     /// Pass 24B Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`).
     pub(crate) opt_p24_mask: u32,
+    /// Compiler 4.0 optimization bitmask (`PEGASUS_C4_OPT`).
+    pub(crate) opt_c4_mask: u32,
+    /// Host supports SM 6.2 native 16-bit shader ops (`half` / `i16`).
+    pub(crate) opt_native_16bit: bool,
     /// Host view-heap null slot limit (`view_heap_limit()`, `0` = unknown/unclamped).
     pub(crate) opt_view_heap_limit: u32,
     /// Whether wide multi-lane `rawBufferLoad` coalescing is preferred (`host_float_bits() != 0`).

@@ -21,6 +21,7 @@ use crate::{
 pub struct HleStateSnapshot {
     pub settings: Vec<(String, String)>,
     pub controls: Vec<(String, String)>,
+    pub timecycle_overrides: Vec<(String, f32)>,
     pub prompt_preference: String,
     pub prompt_context: String,
     pub prompt_active_style: String,
@@ -55,6 +56,7 @@ pub fn register_app_provider(cb: fn() -> AppStateSnapshot) {
 pub(crate) struct CapturedState {
     pub(crate) frame_idx: u64,
     pub(crate) timestamp_utc: String,
+    pub(crate) anomaly_tag: Option<String>,
     pub(crate) pix_wpix: Option<String>,
     pub(crate) console: &'static str,
     pub(crate) anvilsim: pegasus_core::sim::SimEnvelope,
@@ -141,6 +143,16 @@ pub(crate) struct CapturedState {
     pub(crate) draw_sawtooth_sd: f64,
     pub(crate) commit_spare_gib: Option<f64>,
     pub(crate) rr_hit_dist_pct: Option<f64>,
+    pub(crate) warpforge: crate::latewarp::WarpStatusSnapshot,
+    pub(crate) warp_auto_cal_locked: (bool, bool),
+    pub(crate) warp_rad_per_count: (f64, f64),
+    pub(crate) shadow_atlas_counts: (u64, u64, u64),
+    pub(crate) barriers_zero_work: (u64, u64, u64),
+    pub(crate) async_rt_counts: (u64, u64, u64),
+    pub(crate) blas_vault: rt::vault::VaultTelemetry,
+    pub(crate) hud_stages_ms: [f32; 6],
+    pub(crate) sentinel_enabled: bool,
+    pub(crate) sentinel_ring_30: Vec<crate::sentinel::FrameRecord>,
     pub(crate) hle: HleStateSnapshot,
     pub(crate) app: AppStateSnapshot,
 }
@@ -197,7 +209,11 @@ fn format_rt_tier(tier: u64) -> &'static str {
 }
 
 /// Captures live runtime telemetry on the render thread right after Present settles.
-pub(crate) fn capture_state(frame_idx: u64, pix_wpix: Option<String>) -> CapturedState {
+pub(crate) fn capture_state(
+    frame_idx: u64,
+    pix_wpix: Option<String>,
+    anomaly_tag: Option<String>,
+) -> CapturedState {
     let specs = overlay::specs_snapshot();
     let (ram_total_bytes, ram_avail_bytes) = query_sys_ram();
     let game_ram_bytes = host::resident_private_bytes();
@@ -296,10 +312,25 @@ pub(crate) fn capture_state(frame_idx: u64, pix_wpix: Option<String>) -> Capture
     let low1_pct_of_median = super::compute_low1_pct_of_median(&frametimes);
     let draw_sawtooth_sd = super::snapshot_draw_sawtooth_sd();
     let commit_spare_gib = host::commit_status().map(|c| c.spare as f64 / 1_073_741_824.0);
+    let warpforge = crate::latewarp::status_snapshot();
+    let (warp_auto_cal_locked, warp_rad_per_count) =
+        pegasus_core::warp_input::calibration_telemetry();
+    let shadow_atlas_counts = crate::shadow_atlas::counters_snapshot();
+    let barriers_zero_work = crate::barriers::zero_work_counters();
+    let async_rt_counts = crate::pegasus_async::counters_snapshot();
+    let blas_vault = rt::vault_telemetry();
+    let hud_stages_ms = crate::hud_telemetry::latest_latency_snapshot().stages_ms;
+    let sentinel_enabled = crate::sentinel::is_enabled();
+    let sentinel_ring_30 = if sentinel_enabled {
+        crate::sentinel::snapshot_last_n_frames(30)
+    } else {
+        Vec::new()
+    };
 
     CapturedState {
         frame_idx,
         timestamp_utc: format_utc_iso_now(),
+        anomaly_tag,
         pix_wpix,
         console,
         anvilsim: pegasus_core::sim::envelope(),
@@ -386,6 +417,16 @@ pub(crate) fn capture_state(frame_idx: u64, pix_wpix: Option<String>) -> Capture
         draw_sawtooth_sd,
         commit_spare_gib,
         rr_hit_dist_pct,
+        warpforge,
+        warp_auto_cal_locked,
+        warp_rad_per_count,
+        shadow_atlas_counts,
+        barriers_zero_work,
+        async_rt_counts,
+        blas_vault,
+        hud_stages_ms,
+        sentinel_enabled,
+        sentinel_ring_30,
         hle,
         app,
     }
@@ -399,6 +440,7 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     w.key_str("git_sha", env!("PEGASUS_GIT_SHA"));
     w.key_str("timestamp_utc", &st.timestamp_utc);
     w.key_u64("frame_idx", st.frame_idx);
+    w.key_opt_str("anomaly_tag", st.anomaly_tag.as_deref());
     w.key_str("console_profile", st.console);
     w.key_opt_str("pix_wpix", st.pix_wpix.as_deref());
 
@@ -757,9 +799,93 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
         st.framegraph_rt_superbatch_stats.blases_fused,
     );
     w.key_u64(
+        "rt_superbatch_tlases_total",
+        st.framegraph_rt_superbatch_stats.tlases_total,
+    );
+    w.key_u64(
+        "rt_superbatch_tlases_fused",
+        st.framegraph_rt_superbatch_stats.tlases_fused,
+    );
+    w.key_u64(
         "rt_superbatch_scratch_barriers_absorbed",
         st.framegraph_rt_superbatch_stats.scratch_barriers_absorbed,
     );
+    w.end_object();
+
+    w.key_object("warpforge");
+    w.key_bool("enabled", st.warpforge.enabled);
+    w.key_str("requested_backend", st.warpforge.requested_backend.as_str());
+    w.key_str(
+        "effective_backend",
+        st.warpforge.effective_backend.hud_tag(),
+    );
+    w.key_f64("turn_latency_ms", f64::from(st.warpforge.turn_latency_ms));
+    w.key_f64("last_delta_deg", f64::from(st.warpforge.last_delta_deg));
+    w.key_str("bypass", st.warpforge.bypass.hud_tag());
+    w.key_f64("draw_ahead", f64::from(st.warpforge.draw_ahead));
+    w.key_f64("input_delay_ms", f64::from(st.warpforge.input_delay_ms));
+    w.key_f64("sensitivity", f64::from(st.warpforge.sensitivity));
+    w.key_u64("warped_frames", st.warpforge.warped_frames);
+    w.key_u64(
+        "warped_generated_frames",
+        st.warpforge.warped_generated_frames,
+    );
+    w.key_u64("bypassed_frames", st.warpforge.bypassed_frames);
+    w.key_u64("zero_motion_skips", st.warpforge.zero_motion_skips);
+    w.key_bool("auto_cal_locked_x", st.warp_auto_cal_locked.0);
+    w.key_bool("auto_cal_locked_y", st.warp_auto_cal_locked.1);
+    w.key_f64("rad_per_count_x", st.warp_rad_per_count.0);
+    w.key_f64("rad_per_count_y", st.warp_rad_per_count.1);
+    w.end_object();
+
+    w.key_object("shadow_atlas");
+    w.key_u64("backups", st.shadow_atlas_counts.0);
+    w.key_u64("unpacks", st.shadow_atlas_counts.1);
+    w.key_u64("restores", st.shadow_atlas_counts.2);
+    w.end_object();
+
+    w.key_object("zero_work_barriers");
+    w.key_u64("pruned_globals", st.barriers_zero_work.0);
+    w.key_u64("pruned_noop", st.barriers_zero_work.1);
+    w.key_u64("merged_calls", st.barriers_zero_work.2);
+    w.end_object();
+
+    w.key_object("async_rt");
+    w.key_u64("batches", st.async_rt_counts.0);
+    w.key_u64("dxr_builds", st.async_rt_counts.1);
+    w.key_u64("splits", st.async_rt_counts.2);
+    w.end_object();
+
+    w.key_object("blas_vault");
+    w.key_u64("hits", st.blas_vault.hits);
+    w.key_u64("misses", st.blas_vault.misses);
+    w.key_u64("parks", st.blas_vault.parks);
+    w.key_u64("evictions", st.blas_vault.evictions);
+    w.key_u64("compactions", st.blas_vault.compactions);
+    w.key_f64(
+        "compacted_saved_mb",
+        st.blas_vault.compacted_saved_bytes as f64 / 1_048_576.0,
+    );
+    w.key_f64("parked_mb", st.blas_vault.parked_bytes as f64 / 1_048_576.0);
+    w.key_u64("parked_count", st.blas_vault.parked_count);
+    w.key_f64("cap_mb", st.blas_vault.cap_bytes as f64 / 1_048_576.0);
+    w.key_u64("refit_decimated", st.blas_vault.refit_decimated);
+    w.key_u64("refit_full", st.blas_vault.refit_full);
+    w.end_object();
+
+    w.key_object("hud_telemetry");
+    w.key_f64("sim_ms", f64::from(st.hud_stages_ms[0]));
+    w.key_f64("sub_ms", f64::from(st.hud_stages_ms[1]));
+    w.key_f64("prs_ms", f64::from(st.hud_stages_ms[2]));
+    w.key_f64("drv_ms", f64::from(st.hud_stages_ms[3]));
+    w.key_f64("que_ms", f64::from(st.hud_stages_ms[4]));
+    w.key_f64("gpu_ms", f64::from(st.hud_stages_ms[5]));
+    w.end_object();
+
+    w.key_object("timecycle_overrides");
+    for (k, v) in &st.hle.timecycle_overrides {
+        w.key_f64(k, f64::from(*v));
+    }
     w.end_object();
 
     w.key_object("framegraph_rt_plugins");
@@ -919,6 +1045,15 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     }
     w.end_object();
 
+    w.key_bool("sentinel_enabled", st.sentinel_enabled);
+    if !st.sentinel_ring_30.is_empty() {
+        w.key_array("sentinel_ring_30");
+        for fr in &st.sentinel_ring_30 {
+            fr.write_json(&mut w);
+        }
+        w.end_array();
+    }
+
     w.end_object();
     let mut out = w.into_string();
     out.push('\n');
@@ -931,9 +1066,18 @@ mod tests {
 
     #[test]
     fn state_json_exports_cumulative_fg_telemetry_under_upscaling() {
-        let mut st = capture_state(42, None);
+        let mut st = capture_state(42, None, Some(String::from("USER_MARKED_ANOMALY")));
         st.fg_provider = Some("DLSS");
         st.fg_extra_frames = 3;
+        st.hle
+            .timecycle_overrides
+            .push((String::from("fog_density"), 0.5));
+        st.sentinel_enabled = true;
+        st.sentinel_ring_30.push(crate::sentinel::FrameRecord {
+            frame_seq: 42,
+            frame_ms: 14.5,
+            ..Default::default()
+        });
         st.fg_stats = dlssfg::FgTelemetrySnapshot {
             native_frames: 1200,
             gen_frames: 3600,
@@ -1034,6 +1178,20 @@ mod tests {
             "\"transitions\":",
             "\"ema_unsent_ms\":",
             "\"ema_gpu_active_ms\":",
+            "\"anomaly_tag\": \"USER_MARKED_ANOMALY\"",
+            "\"warpforge\": {",
+            "\"turn_latency_ms\":",
+            "\"shadow_atlas\": {",
+            "\"unpacks\":",
+            "\"zero_work_barriers\": {",
+            "\"async_rt\": {",
+            "\"blas_vault\": {",
+            "\"hud_telemetry\": {",
+            "\"sim_ms\":",
+            "\"timecycle_overrides\": {",
+            "\"fog_density\": 0.5000",
+            "\"sentinel_enabled\": true",
+            "\"sentinel_ring_30\": [",
         ] {
             assert!(json.contains(needle), "missing {needle} in:\n{json}");
         }

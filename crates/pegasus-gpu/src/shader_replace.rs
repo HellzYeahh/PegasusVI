@@ -9,7 +9,7 @@
 //! - `.interface`: standalone binding layout for untranslatable console shaders.
 //! - Variant folders: `heap-2097152/` (AMD / uncapped 2M view heap),
 //!   `nvidia-od/` (Blackwell `ptxas` OOM fallback), `full-rt/`, `counts/`,
-//!   `var-lds/`, and `no-local-exposure/`, plus their `heap-2097152/` twins.
+//!   and `var-lds/`, plus their `heap-2097152/` twins.
 //!
 //! Fail-closed heap policy: when the host probes a `2,097,152`-view heap
 //! (AMD Windows / Linux RADV), [`pick_heap_variant`] requires the matching
@@ -62,7 +62,7 @@ const STAGE_TABLE: [StageDescriptor; 4] = [
 ];
 
 /// Every directory scanned when fingerprinting the replacement folder and loading variants.
-const VARIANT_FOLDERS: [&str; 12] = [
+const VARIANT_FOLDERS: [&str; 10] = [
     "",
     "heap-2097152",
     "nvidia-od",
@@ -73,15 +73,12 @@ const VARIANT_FOLDERS: [&str; 12] = [
     "counts/heap-2097152",
     "var-lds",
     "var-lds/heap-2097152",
-    "no-local-exposure",
-    "no-local-exposure/heap-2097152",
 ];
 
 const NULL_SLOT_1M: u32 = crate::descriptor::host::PORTABLE_VIEWS - 1;
 const NULL_SLOT_2M: u32 = crate::descriptor::host::UNCAPPED_VIEWS - 1;
 const PSV_RTAS_KIND: u32 = 16;
 const SHADOW_CASCADES_DIGEST: &str = "191ecaed66eea3b1";
-const LOCAL_EXPOSURE_FILENAME: &str = "7c649c422f6208e4.pixel.dxil";
 
 /// Maps a hardware shader stage to its replacement filename stage segment.
 pub fn stage_name(hw_stage: HwStage) -> Option<&'static str> {
@@ -236,7 +233,7 @@ pub(crate) fn replacements_digest() -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn hash_replacement_tree(root: &Path, skip_local_exposure: bool) -> [u8; 32] {
+fn hash_replacement_tree(root: &Path) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     let mut write_lp = |chunk: &[u8]| {
         hasher.update(&(chunk.len() as u64).to_le_bytes());
@@ -244,9 +241,6 @@ fn hash_replacement_tree(root: &Path, skip_local_exposure: bool) -> [u8; 32] {
     };
 
     write_lp(root.as_os_str().as_encoded_bytes());
-    if skip_local_exposure {
-        write_lp(b"no-local-exposure");
-    }
 
     for folder in VARIANT_FOLDERS {
         let dir_path = if folder.is_empty() {
@@ -329,14 +323,7 @@ fn locate_replace_root() -> Result<PathBuf, String> {
 }
 
 /// Loads and validates the shader replacement catalog once per process.
-#[inline]
 pub fn load_overrides() -> Result<(), String> {
-    load_title_overrides(false)
-}
-
-/// Loads the shader replacement catalog once per process, applying the title's
-/// restart-only local exposure toggle consistently with `pipeline::manifest`.
-pub fn load_title_overrides(disable_local_exposure: bool) -> Result<(), String> {
     let state = OVERRIDE_CATALOG.get_or_init(|| {
         if is_disabled_by_env() {
             tracing::info!(
@@ -345,8 +332,8 @@ pub fn load_title_overrides(disable_local_exposure: bool) -> Result<(), String> 
             return Ok(OverrideTable::new());
         }
         let root = locate_replace_root()?;
-        let _ = FOLDER_FINGERPRINT.set(hash_replacement_tree(&root, disable_local_exposure));
-        scan_catalog(&root, disable_local_exposure)
+        let _ = FOLDER_FINGERPRINT.set(hash_replacement_tree(&root));
+        scan_catalog(&root)
     });
     match state {
         Ok(_) => Ok(()),
@@ -387,8 +374,8 @@ struct CatalogScanOutcome {
     retired_ignored: u64,
 }
 
-fn scan_catalog(root: &Path, disable_local_exposure: bool) -> Result<OverrideTable, String> {
-    let outcome = scan_catalog_dir(root, disable_local_exposure)?;
+fn scan_catalog(root: &Path) -> Result<OverrideTable, String> {
+    let outcome = scan_catalog_dir(root)?;
     COUNT_REFUSED.fetch_add(outcome.refused, Ordering::Relaxed);
     if outcome.retired_ignored > 0 {
         tracing::info!(
@@ -400,10 +387,7 @@ fn scan_catalog(root: &Path, disable_local_exposure: bool) -> Result<OverrideTab
     Ok(outcome.entries)
 }
 
-fn scan_catalog_dir(
-    root: &Path,
-    disable_local_exposure: bool,
-) -> Result<CatalogScanOutcome, String> {
+fn scan_catalog_dir(root: &Path) -> Result<CatalogScanOutcome, String> {
     let rd = std::fs::read_dir(root).map_err(|err| {
         format!(
             "failed reading shader-replace directory {}: {err}",
@@ -447,16 +431,7 @@ fn scan_catalog_dir(
                     .file_name()
                     .expect("verified file has basename")
                     .to_owned();
-                let mut primary = load_heap_pair(root, "", &fname, bin_1m, &mut refused);
-                if disable_local_exposure && fname == LOCAL_EXPOSURE_FILENAME {
-                    if let Some(alt) =
-                        load_mode_pair(root, "no-local-exposure", &fname, &mut refused)
-                    {
-                        primary = alt;
-                    } else {
-                        tracing::warn!("local exposure override unavailable, keeping stock");
-                    }
-                }
+                let primary = load_heap_pair(root, "", &fname, bin_1m, &mut refused);
                 let nvidia_od = load_mode_pair(root, "nvidia-od", &fname, &mut refused);
                 let full_rt = load_mode_pair(root, "full-rt", &fname, &mut refused);
                 let rt_counts = load_mode_pair(root, "counts", &fname, &mut refused);
@@ -1140,7 +1115,7 @@ pub(crate) fn apply_full_rt_variant(
                 file_path = %pair.heap_1m.source_path.display(),
                 probed_limit = limit,
                 reason = %reason,
-                "framegraph rt plugin: refused full-rt variant for host heap layout; keeping stock"
+                "rt_plugins: refused full-rt variant for host heap layout; keeping stock"
             );
             return None;
         }
@@ -1152,7 +1127,7 @@ pub(crate) fn apply_full_rt_variant(
             stage = stage_tag,
             file_path = %binary.source_path.display(),
             reason = %reason,
-            "framegraph rt plugin: refused full-rt variant; keeping stock"
+            "rt_plugins: refused full-rt variant; keeping stock"
         );
         return None;
     }
@@ -1163,7 +1138,7 @@ pub(crate) fn apply_full_rt_variant(
         file_path = %binary.source_path.display(),
         heap_variant = heap_tag,
         bytes = binary.container_bytes.len(),
-        "framegraph rt plugin: bound live full-rt dual-heap variant"
+        "rt_plugins: bound live full-rt dual-heap variant"
     );
     Some(binary.source_path.as_path())
 }
@@ -1649,10 +1624,6 @@ mod shader_replace_unit_tests {
             fake_pair("full-rt/base.dxil", Some("full-rt/heap-2097152/base.dxil")),
             fake_pair("counts/base.dxil", Some("counts/heap-2097152/base.dxil")),
             fake_pair(
-                "no-local-exposure/base.dxil",
-                Some("no-local-exposure/heap-2097152/base.dxil"),
-            ),
-            fake_pair(
                 "nvidia-od/base.dxil",
                 Some("nvidia-od/heap-2097152/base.dxil"),
             ),
@@ -1694,20 +1665,18 @@ mod shader_replace_unit_tests {
     #[test]
     fn directory_fingerprint_sensitive_to_all_heap_2m_subdirs() {
         let scratch = TempScratchDir::create("fp_test");
-        let mut prev_fp = hash_replacement_tree(&scratch.0, false);
-        assert_ne!(prev_fp, hash_replacement_tree(&scratch.0, true));
+        let mut prev_fp = hash_replacement_tree(&scratch.0);
 
         for subdir in [
             "heap-2097152",
             "nvidia-od/heap-2097152",
             "full-rt/heap-2097152",
             "counts/heap-2097152",
-            "no-local-exposure/heap-2097152",
         ] {
             let sub = scratch.0.join(subdir);
             std::fs::create_dir_all(&sub).unwrap();
             std::fs::write(sub.join("0000000000000001.compute.dxil"), subdir.as_bytes()).unwrap();
-            let cur_fp = hash_replacement_tree(&scratch.0, false);
+            let cur_fp = hash_replacement_tree(&scratch.0);
             assert_ne!(cur_fp, prev_fp, "fingerprint missed change in {subdir}");
             prev_fp = cur_fp;
         }
@@ -1937,7 +1906,7 @@ mod shader_replace_unit_tests {
         if built_dir.join("002e93a6cc2aa355.compute.dxil").is_file() {
             mirror_dir(&built_dir, root);
         } else {
-            const V300_BUNDLES: [(&str, &str, bool); 21] = [
+            const V300_BUNDLES: [(&str, &str, bool); 24] = [
                 ("002e93a6cc2aa355", "compute", true),
                 ("02384a60fda6f2d0", "compute", false),
                 ("07c93bfb77fecebb", "compute", true),
@@ -1947,10 +1916,13 @@ mod shader_replace_unit_tests {
                 ("2620618869072a85", "compute", false),
                 ("31d703207b51549a", "compute", false),
                 ("34fb51b8a0312e82", "compute", false),
+                ("4031c6c05fa7ec48", "compute", false),
                 ("4e9b58cc637d9272", "compute", false),
                 ("65de113e23fa4fdd", "compute", false),
                 ("67353810417f6c19", "compute", false),
+                ("71883e40620a567a", "compute", false),
                 ("7c649c422f6208e4", "pixel", false),
+                ("81c535cf85fd9fd5", "compute", false),
                 ("96ccb14ef981fd85", "compute", true),
                 ("a1bf269d5b19f025", "compute", false),
                 ("b1eb5db361c10621", "compute", false),
@@ -1972,7 +1944,7 @@ mod shader_replace_unit_tests {
             }
         }
 
-        let baseline_fp = hash_replacement_tree(root, false);
+        let baseline_fp = hash_replacement_tree(root);
 
         let retired_files: [(&str, &[u8]); 10] = [
             ("02737aba304c298a.compute.dxil", &cs_dxil),
@@ -2002,10 +1974,10 @@ mod shader_replace_unit_tests {
         )
         .unwrap();
 
-        assert_eq!(hash_replacement_tree(root, false), baseline_fp);
+        assert_eq!(hash_replacement_tree(root), baseline_fp);
 
-        let clean = scan_catalog_dir(root, false).unwrap();
-        assert_eq!(clean.entries.len(), 21);
+        let clean = scan_catalog_dir(root).unwrap();
+        assert_eq!(clean.entries.len(), 24);
         assert_eq!(clean.refused, 0);
         assert_eq!(clean.retired_ignored, retired_files.len() as u64);
         assert_eq!(
@@ -2014,7 +1986,7 @@ mod shader_replace_unit_tests {
                 .values()
                 .filter(|e| e.primary.heap_2m.is_some())
                 .count(),
-            21
+            24
         );
         assert_eq!(
             clean
@@ -2042,8 +2014,8 @@ mod shader_replace_unit_tests {
 
         std::fs::write(root.join("deadbeefcafebabe.compute.dxil"), &cs_dxil).unwrap();
         std::fs::write(heap_2m.join("deadbeefcafebabe.compute.dxil"), &cs_dxil).unwrap();
-        let with_mod = scan_catalog_dir(root, false).unwrap();
-        assert_eq!(with_mod.entries.len(), 22);
+        let with_mod = scan_catalog_dir(root).unwrap();
+        assert_eq!(with_mod.entries.len(), 25);
         assert_eq!(with_mod.refused, 0);
         assert_eq!(with_mod.retired_ignored, retired_files.len() as u64);
         assert!(
@@ -2138,5 +2110,241 @@ mod shader_replace_unit_tests {
                 "240cb516 {pc} missing output modifier {expected_scale}: {line}"
             );
         }
+    }
+
+    #[test]
+    fn pass26b_poisson_denoise_atlas_divmod_is_exact_without_udiv() {
+        // Mirrors `mulhi_u32` + `make_atlas_divisor` + `divmod_atlas` in
+        // `b1eb5db361c10621.compute.hlsl` and `c07823591d4c66c0.compute.hlsl`.
+        fn mulhi_u32(a: u32, b: u32) -> u32 {
+            let al = a & 0xFFFF;
+            let ah = a >> 16;
+            let bl = b & 0xFFFF;
+            let bh = b >> 16;
+            let p0 = al * bl;
+            let p1 = al * bh;
+            let p2 = ah * bl;
+            let p3 = ah * bh;
+            let mid = (p0 >> 16) + (p1 & 0xFFFF) + (p2 & 0xFFFF);
+            p3 + (p1 >> 16) + (p2 >> 16) + (mid >> 16)
+        }
+
+        fn divmod_atlas(n: u32, d: u32) -> (u32, u32) {
+            let is_pow2 = (d & d.wrapping_sub(1)) == 0;
+            let shift = d.trailing_zeros();
+            let mask = d.wrapping_sub(1);
+            let mut m = 1u32;
+            if !is_pow2 && d < 0x8000_0000 {
+                let approx = (1.0f32 / (d as f32)) * 4294967295.0f32;
+                m = if approx >= 4294967295.0f32 {
+                    u32::MAX
+                } else {
+                    approx as u32
+                };
+                for _ in 0..2 {
+                    let hi = mulhi_u32(m, d);
+                    let lo = m.wrapping_mul(d);
+                    if hi != 0 {
+                        m = m.wrapping_sub(mulhi_u32(lo, m).wrapping_add(1));
+                    } else {
+                        m = m.wrapping_add(mulhi_u32(0u32.wrapping_sub(lo), m));
+                    }
+                }
+                if mulhi_u32(m, d) != 0 {
+                    m = m.wrapping_sub(1);
+                }
+                if mulhi_u32(m.wrapping_add(1), d) == 0 {
+                    m = m.wrapping_add(1);
+                }
+            }
+            if is_pow2 {
+                (n >> shift, n & mask)
+            } else {
+                let mut q = mulhi_u32(n, m);
+                let mut r = n.wrapping_sub(q.wrapping_mul(d));
+                if r >= d {
+                    q = q.wrapping_add(1);
+                    r = r.wrapping_sub(d);
+                }
+                (q, r)
+            }
+        }
+
+        let test_divisors: Vec<u32> = (1..=1025)
+            .chain([
+                1536,
+                2047,
+                2048,
+                2049,
+                4095,
+                4096,
+                4097,
+                8191,
+                8192,
+                65535,
+                65536,
+                65537,
+                1_000_000,
+                16_777_215,
+                16_777_216,
+                0x7FFF_FFFF,
+                0x8000_0000,
+                0x8000_0001,
+                0xFFFF_FFFE,
+                0xFFFF_FFFF,
+            ])
+            .collect();
+        let edge_numerators = [
+            0u32,
+            1,
+            2,
+            3,
+            255,
+            256,
+            511,
+            512,
+            1023,
+            1024,
+            4095,
+            4096,
+            65535,
+            65536,
+            131071,
+            262143,
+            1_048_575,
+            0x00FF_FFFF,
+            0x7FFF_FFFF,
+            0xFFFF_FFFE,
+            0xFFFF_FFFF,
+        ];
+        for &d in &test_divisors {
+            for &n in &edge_numerators {
+                let (q, r) = divmod_atlas(n, d);
+                assert_eq!((q, r), (n / d, n % d), "divmod mismatch for n={n}, d={d}");
+            }
+            for k in 0..=4u32 {
+                if let Some(base) = d.checked_mul(k) {
+                    for delta in [0u32, 1] {
+                        if let Some(n) = base.checked_sub(delta) {
+                            assert_eq!(divmod_atlas(n, d), (n / d, n % d));
+                        }
+                        if let Some(n) = base.checked_add(delta) {
+                            assert_eq!(divmod_atlas(n, d), (n / d, n % d));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pass26b_poisson_denoise_algebraic_depth_compare_matches_linear_z() {
+        // Verifies exact algebraic equivalence of:
+        //   old: |1.0 - center_z / tap_z|,  z = |c0| / |c1 + 1 - raw|
+        //   new: |1.0 - |c1 + 1 - tap_raw| * (1.0 / |c1 + 1 - center_raw|)|
+        let c0_abs = 0.1f32;
+        for c1_p1 in [0.0f32, 1.0f32, -0.0005f32, 1.0002f32] {
+            for &center_raw in &[0.0001f32, 0.005f32, 0.05f32, 0.25f32, 0.75f32, 0.999f32] {
+                if (c1_p1 - center_raw).abs() < 1e-7 {
+                    continue;
+                }
+                let center_z = c0_abs / (c1_p1 - center_raw).abs();
+                let inv_center_denom = 1.0f32 / (c1_p1 - center_raw).abs();
+                for &tap_raw in &[
+                    center_raw,
+                    center_raw * 0.999,
+                    center_raw * 1.001,
+                    center_raw * 0.95,
+                    center_raw * 1.05,
+                    0.5f32,
+                    c1_p1, // skybox infinity edge case
+                ] {
+                    let old_rel = {
+                        let tap_z = c0_abs / (c1_p1 - tap_raw).abs();
+                        (1.0f32 - center_z / tap_z).abs()
+                    };
+                    let new_rel = (1.0f32 - (c1_p1 - tap_raw).abs() * inv_center_denom).abs();
+                    assert!(
+                        (old_rel - new_rel).abs() <= 1e-5 * old_rel.max(1.0),
+                        "depth mismatch c1_p1={c1_p1} center={center_raw} tap={tap_raw}: old={old_rel} new={new_rel}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pass26b_replacement_shader_invariants() {
+        let replace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let files = [
+            "b1eb5db361c10621.compute.hlsl",
+            "c07823591d4c66c0.compute.hlsl",
+            "7c649c422f6208e4.pixel.hlsl",
+        ];
+        for file in files {
+            let src = std::fs::read_to_string(replace_root.join(file))
+                .unwrap_or_else(|e| panic!("failed to read {file}: {e}"));
+            assert!(
+                src.contains("#include \"view_heap_layout.hlsli\""),
+                "{file}: must include view_heap_layout.hlsli for dual 1M/2M heap safety"
+            );
+            assert!(
+                !src.contains("[WaveSize("),
+                "{file}: must remain wave-size agnostic (no [WaveSize(N)] lock)"
+            );
+            for forbidden in ["999999u", "606783u", "606782u"] {
+                assert!(
+                    !src.contains(forbidden),
+                    "{file}: must not hardcode 1M heap constant {forbidden}"
+                );
+            }
+        }
+
+        // Detour 7 + Pass 26B invariants on Poisson shadow denoisers.
+        for file in [
+            "b1eb5db361c10621.compute.hlsl",
+            "c07823591d4c66c0.compute.hlsl",
+        ] {
+            let src = std::fs::read_to_string(replace_root.join(file)).unwrap();
+            assert!(
+                src.contains("box_sum * (1.0f / 9.0f)"),
+                "{file}: missing Detour 7 1/9 norm"
+            );
+            assert!(
+                src.contains("min(63u,"),
+                "{file}: missing 6-bit shadow clamp"
+            );
+            assert!(src.contains("min(3u,"), "{file}: missing 2-bit class clamp");
+            assert!(
+                src.contains("divmod_atlas("),
+                "{file}: missing UDIV-free divmod_atlas"
+            );
+            assert!(
+                src.contains("inv_center_denom"),
+                "{file}: missing algebraic depth compare"
+            );
+        }
+
+        // PS_Composite invariants: local exposure stays unconditionally enabled (no disable-local-exposure
+        // compile-out footgun), adapt_exp sunk into !use_lut, depth sunk into b60 >= 1.
+        let comp =
+            std::fs::read_to_string(replace_root.join("7c649c422f6208e4.pixel.hlsl")).unwrap();
+        assert!(!comp.contains("PEGASUS_DISABLE_LOCAL_EXPOSURE"));
+        assert!(comp.contains("local_gain = exp2("));
+        let pos_use_lut = comp.find("if (use_lut)").expect("if (use_lut)");
+        let pos_b60 = comp
+            .find("if (asint(buf_b60.Load(s_b60)) >= 1)")
+            .expect("buf_b60 guard");
+        let pos_depth = comp.find("const float depth_raw").expect("depth_raw");
+        let pos_else = comp[pos_use_lut..].find("} else {").expect("use_lut else") + pos_use_lut;
+        let pos_adapt = comp.find("float adapt_exp = exp_in;").expect("adapt_exp");
+        assert!(
+            pos_depth > pos_b60 && pos_depth < pos_else,
+            "depth_raw must stay sunk inside buf_b60 >= 1"
+        );
+        assert!(
+            pos_adapt > pos_else,
+            "adapt_exp must stay sunk inside !use_lut else branch"
+        );
     }
 }

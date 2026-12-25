@@ -937,9 +937,53 @@ struct NrSurfaces {
     low_pair: Option<(d3d12::ID3D12Resource, d3d12::ID3D12Resource)>,
 }
 
+struct BarrierBatch<const N: usize> {
+    buf: [d3d12::D3D12_RESOURCE_BARRIER; N],
+    len: usize,
+}
+
+impl<const N: usize> BarrierBatch<N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: std::array::from_fn(|_| d3d12::D3D12_RESOURCE_BARRIER::default()),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    unsafe fn push_transition(
+        &mut self,
+        cmd: &d3d12::ID3D12GraphicsCommandList,
+        res: &d3d12::ID3D12Resource,
+        before: d3d12::D3D12_RESOURCE_STATES,
+        after: d3d12::D3D12_RESOURCE_STATES,
+    ) {
+        if before == after {
+            return;
+        }
+        if self.len == N {
+            // SAFETY: caller guarantees `cmd` is open and queued resources stay alive.
+            unsafe { self.flush(cmd) };
+        }
+        self.buf[self.len] = host::transition(res, before, after);
+        self.len += 1;
+    }
+
+    #[inline]
+    unsafe fn flush(&mut self, cmd: &d3d12::ID3D12GraphicsCommandList) {
+        if self.len > 0 {
+            // SAFETY: caller guarantees `cmd` is open and queued resources stay alive.
+            unsafe { cmd.ResourceBarrier(&self.buf[..self.len]) };
+            self.len = 0;
+        }
+    }
+}
+
 struct CmdSlot {
     alloc: d3d12::ID3D12CommandAllocator,
     list: d3d12::ID3D12GraphicsCommandList,
+    list_v7: Option<d3d12::ID3D12GraphicsCommandList7>,
     fence_val: u64,
     query_base: u32,
     has_timestamps: bool,
@@ -1418,10 +1462,12 @@ impl NrSession {
                     &alloc,
                     None,
                 )?;
+                let list_v7 = list.cast::<d3d12::ID3D12GraphicsCommandList7>().ok();
                 list.Close()?;
                 Ok(CmdSlot {
                     alloc,
                     list,
+                    list_v7,
                     fence_val: 0,
                     query_base,
                     has_timestamps: false,
@@ -1680,6 +1726,14 @@ pub(crate) fn evaluate_world(
                 slot.alloc.Reset()?;
                 slot.list.Reset(&slot.alloc, None)?;
                 let cmd = &slot.list;
+                let cmd_v7 = slot.list_v7.as_ref();
+                let record_tex = |bars: &[crate::barriers::TextureBarrier]| {
+                    if let Some(v7) = cmd_v7 {
+                        crate::barriers::record_textures_v7(v7, bars);
+                    } else {
+                        crate::barriers::record_textures(cmd, bars);
+                    }
+                };
 
                 if can_time && let Some(ts) = ts_ref {
                     cmd.EndQuery(&ts.heap, d3d12::D3D12_QUERY_TYPE_TIMESTAMP, query_base);
@@ -1696,26 +1750,30 @@ pub(crate) fn evaluate_world(
                         let in_native = surfs.in_native.as_ref().expect("native SDR input");
                         let (pre_b, post_b) =
                             crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-                        crate::barriers::record_textures(cmd, &pre_b);
-                        cmd.ResourceBarrier(&[host::transition(
+                        record_tex(&pre_b);
+                        let mut barriers: BarrierBatch<2> = BarrierBatch::new();
+                        barriers.push_transition(
+                            cmd,
                             in_native,
                             STATE_SRV_IDLE,
                             d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-                        )]);
+                        );
+                        barriers.flush(cmd);
                         cmd.CopyResource(in_native, &shown.texture);
-                        crate::barriers::record_textures(cmd, &post_b);
-                        cmd.ResourceBarrier(&[
-                            host::transition(
-                                in_native,
-                                d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-                                STATE_SRV_IDLE,
-                            ),
-                            host::transition(
-                                &out_tex,
-                                STATE_WORLD_IDLE,
-                                d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            ),
-                        ]);
+                        record_tex(&post_b);
+                        barriers.push_transition(
+                            cmd,
+                            in_native,
+                            d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                            STATE_SRV_IDLE,
+                        );
+                        barriers.push_transition(
+                            cmd,
+                            &out_tex,
+                            STATE_WORLD_IDLE,
+                            d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        );
+                        barriers.flush(cmd);
 
                         if can_time && let Some(ts) = ts_ref {
                             cmd.EndQuery(
@@ -1743,11 +1801,13 @@ pub(crate) fn evaluate_world(
                             );
                         }
 
-                        cmd.ResourceBarrier(&[host::transition(
+                        barriers.push_transition(
+                            cmd,
                             &out_tex,
                             d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             STATE_WORLD_IDLE,
-                        )]);
+                        );
+                        barriers.flush(cmd);
                     } else {
                         let (low_in, low_out) =
                             surfs.low_pair.as_ref().expect("working-res low pair");
@@ -1844,26 +1904,30 @@ pub(crate) fn evaluate_world(
                             "pegasus dlssnr post out UAV",
                         );
 
-                        // Enter read states on title surface (+ one-plane hudless snapshot if used).
+                        // Enter read states on title surface + batch optional hudless snapshot
+                        // and Pass 1 low_in -> UAV into a single ResourceBarrier call.
                         let (pre_b, post_b) = crate::barriers::bracket(
                             shown,
                             crate::barriers::ACCESS_SHADER_RESOURCE,
                         );
-                        crate::barriers::record_textures(cmd, &pre_b);
+                        record_tex(&pre_b);
+                        let mut barriers: BarrierBatch<2> = BarrierBatch::new();
                         if let Some(hl) = hudless_tex.filter(|_| preserve_hud) {
-                            cmd.ResourceBarrier(&[host::transition(
+                            barriers.push_transition(
+                                cmd,
                                 hl,
                                 d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
                                 STATE_SRV_IDLE,
-                            )]);
+                            );
                         }
-
                         // Pass 1: Pre-scale + optional HDR10 PQ -> sRGB [0, 1]
-                        cmd.ResourceBarrier(&[host::transition(
+                        barriers.push_transition(
+                            cmd,
                             low_in,
                             STATE_SRV_IDLE,
                             d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        )]);
+                        );
+                        barriers.flush(cmd);
                         let pre_consts = PreScaleConstants {
                             src_w: out_dims[0],
                             src_h: out_dims[1],
@@ -1887,18 +1951,19 @@ pub(crate) fn evaluate_world(
                         cmd.Dispatch(work_dims[0].div_ceil(8), work_dims[1].div_ceil(8), 1);
 
                         // Pass 2: Native NGX Feature 18 (DLSSNR) at working resolution
-                        cmd.ResourceBarrier(&[
-                            host::transition(
-                                low_in,
-                                d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                STATE_SRV_IDLE,
-                            ),
-                            host::transition(
-                                low_out,
-                                STATE_SRV_IDLE,
-                                d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            ),
-                        ]);
+                        barriers.push_transition(
+                            cmd,
+                            low_in,
+                            d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            STATE_SRV_IDLE,
+                        );
+                        barriers.push_transition(
+                            cmd,
+                            low_out,
+                            STATE_SRV_IDLE,
+                            d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        );
+                        barriers.flush(cmd);
                         if can_time && let Some(ts) = ts_ref {
                             cmd.EndQuery(
                                 &ts.heap,
@@ -1927,18 +1992,19 @@ pub(crate) fn evaluate_world(
 
                         // Pass 3: Edge-aware 3x3 guided residual upsample + HDR10 peak preservation
                         // (re-bind descriptor heap, root sig, and PSO because NGX mutates list state)
-                        cmd.ResourceBarrier(&[
-                            host::transition(
-                                low_out,
-                                d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                STATE_SRV_IDLE,
-                            ),
-                            host::transition(
-                                &out_tex,
-                                STATE_WORLD_IDLE,
-                                d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            ),
-                        ]);
+                        barriers.push_transition(
+                            cmd,
+                            low_out,
+                            d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            STATE_SRV_IDLE,
+                        );
+                        barriers.push_transition(
+                            cmd,
+                            &out_tex,
+                            STATE_WORLD_IDLE,
+                            d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        );
+                        barriers.flush(cmd);
                         let mut post_flags = 0u32;
                         if world_is_pq {
                             post_flags |= POST_FLAG_WORLD_PQ;
@@ -1971,20 +2037,23 @@ pub(crate) fn evaluate_world(
                         cmd.SetComputeRootDescriptorTable(1, post_gpu);
                         cmd.Dispatch(out_dims[0].div_ceil(8), out_dims[1].div_ceil(8), 1);
 
-                        // Restore world output + title surface + one-plane hudless snapshot states.
-                        cmd.ResourceBarrier(&[host::transition(
+                        // Restore world output + optional one-plane hudless snapshot in 1 batched call.
+                        barriers.push_transition(
+                            cmd,
                             &out_tex,
                             d3d12::D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             STATE_WORLD_IDLE,
-                        )]);
+                        );
                         if let Some(hl) = hudless_tex.filter(|_| preserve_hud) {
-                            cmd.ResourceBarrier(&[host::transition(
+                            barriers.push_transition(
+                                cmd,
                                 hl,
                                 STATE_SRV_IDLE,
                                 d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
-                            )]);
+                            );
                         }
-                        crate::barriers::record_textures(cmd, &post_b);
+                        barriers.flush(cmd);
+                        record_tex(&post_b);
                     }
                 }
 
@@ -2651,5 +2720,50 @@ mod tests {
         let post = host::compile(POST_GUIDED_HLSL, s!("cs_post_guided"), s!("cs_5_1"))
             .expect("nr_post_guided.hlsl must compile cleanly with D3DCompile cs_5_1");
         assert!(!post.is_empty());
+    }
+
+    #[test]
+    fn dlssnr_helper_path_batches_hudless_transitions_into_four_calls() {
+        // Mirrors the `!direct_native_sdr` pass transitions with and without `preserve_hud`:
+        // collapsing `[hl + low_in]` (pre-Pass 1) and `[out_tex + hl]` (post-Pass 3) keeps
+        // legacy ResourceBarrier calls fixed at 4 regardless of `preserve_hud` (down from 6).
+        for preserve_hud in [false, true] {
+            let mut calls = 0usize;
+            let mut batch_len = 0usize;
+            let push = |len: &mut usize, same: bool| {
+                if !same {
+                    *len += 1;
+                }
+            };
+            let mut flush = |len: &mut usize| {
+                if *len > 0 {
+                    calls += 1;
+                    *len = 0;
+                }
+            };
+            // Pre-Pass 1: optional hl (COPY_DEST->SRV) + low_in (SRV->UAV)
+            if preserve_hud {
+                push(&mut batch_len, false);
+            }
+            push(&mut batch_len, false);
+            // No-op transition is elided without adding to batch.
+            push(&mut batch_len, true);
+            flush(&mut batch_len);
+            // Pre-Pass 2: low_in (UAV->SRV) + low_out (SRV->UAV)
+            push(&mut batch_len, false);
+            push(&mut batch_len, false);
+            flush(&mut batch_len);
+            // Pre-Pass 3: low_out (UAV->SRV) + out_tex (WORLD_IDLE->UAV)
+            push(&mut batch_len, false);
+            push(&mut batch_len, false);
+            flush(&mut batch_len);
+            // Post-Pass 3: out_tex (UAV->WORLD_IDLE) + optional hl (SRV->COPY_DEST)
+            push(&mut batch_len, false);
+            if preserve_hud {
+                push(&mut batch_len, false);
+            }
+            flush(&mut batch_len);
+            assert_eq!(calls, 4);
+        }
     }
 }

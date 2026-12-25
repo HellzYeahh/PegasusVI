@@ -1,5 +1,5 @@
 //! Build script for `pegasus-launcher`:
-//! Embeds `assets/pegasus.ico` (when present), Windows `VERSIONINFO` (`3.2.0.0`),
+//! Embeds `assets/pegasus.ico` (when present), Windows `VERSIONINFO` (`3.4.1.0`),
 //! and a PerMonitorV2 DPI + Windows 10/11 compatibility manifest on MSVC targets.
 
 use std::path::{Path, PathBuf};
@@ -98,7 +98,7 @@ fn locate_resource_compiler() -> Option<PathBuf> {
 fn manifest_xml() -> &'static str {
     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="3.2.0.0" processorArchitecture="*" name="PegasusVI.Launcher" type="win32"/>
+  <assemblyIdentity version="3.4.1.0" processorArchitecture="*" name="PegasusVI.Launcher" type="win32"/>
   <description>PegasusVI Native Launcher</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
@@ -131,8 +131,8 @@ fn render_rc_script(icon_path: Option<&Path>, manifest_path: &Path) -> String {
     script.push_str(&format!("1 24 \"{manifest_escaped}\"\n\n"));
     script.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 3,2,0,0
-PRODUCTVERSION 3,2,0,0
+FILEVERSION 3,4,1,0
+PRODUCTVERSION 3,4,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -144,12 +144,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI Launcher v3.2.0"
-            VALUE "FileVersion", "3.2.0.0"
+            VALUE "FileDescription", "PegasusVI Launcher v3.4.1"
+            VALUE "FileVersion", "3.4.1.0"
             VALUE "InternalName", "PegasusVI Launcher"
             VALUE "OriginalFilename", "pegasus-launcher.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "3.2.0.0"
+            VALUE "ProductVersion", "3.4.1.0"
         END
     END
     BLOCK "VarFileInfo"

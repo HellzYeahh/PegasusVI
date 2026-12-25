@@ -2,14 +2,18 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-use crate::hardware::HardwareProfile;
+use anyhow::{Context, Result, bail};
+
+use crate::hardware::{GpuVendor, HardwareProfile};
 use crate::health::HealthReport;
 use crate::settings_io::QuickSettings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosisSeverity {
     Healthy,
+    Historical,
     Warning,
     Critical,
 }
@@ -18,6 +22,7 @@ impl DiagnosisSeverity {
     pub fn label(self) -> &'static str {
         match self {
             Self::Healthy => "HEALTHY",
+            Self::Historical => "HISTORICAL CRASH (RESOLVED SINCE LAST CLEAN RUN)",
             Self::Warning => "ADVISORY",
             Self::Critical => "CRASH FOUND",
         }
@@ -66,8 +71,246 @@ pub struct DoctorReport {
     pub raw_tail_sanitized: String,
 }
 
+/// Result of safely clearing `logs\crashes.log` and `data\7952987A\crashes.log`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClearCrashResult {
+    pub cleared_files: Vec<String>,
+}
+
+/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as human-readable local time
+/// (`YYYY-MM-DD HH:MM`) using Win32 local-timezone conversion (zero external dependencies).
+pub fn format_unix_local_datetime(unix_secs: u64) -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct RawFileTime {
+            low: u32,
+            high: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct RawSystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn FileTimeToLocalFileTime(
+                lp_file_time: *const RawFileTime,
+                lp_local_file_time: *mut RawFileTime,
+            ) -> i32;
+            fn FileTimeToSystemTime(
+                lp_file_time: *const RawFileTime,
+                lp_system_time: *mut RawSystemTime,
+            ) -> i32;
+        }
+
+        // Windows FILETIME epoch is 1601-01-01 (11644473600 seconds before 1970-01-01) in 100ns ticks.
+        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+        if let Some(ticks) = unix_secs
+            .checked_add(EPOCH_DIFF_SECS)
+            .and_then(|s| s.checked_mul(10_000_000))
+        {
+            let utc_ft = RawFileTime {
+                low: (ticks & 0xFFFF_FFFF) as u32,
+                high: (ticks >> 32) as u32,
+            };
+            let mut local_ft = RawFileTime { low: 0, high: 0 };
+            let mut st = RawSystemTime::default();
+            // SAFETY: Plain POD pointers to kernel32 time conversion routines.
+            unsafe {
+                if FileTimeToLocalFileTime(&utc_ft, &mut local_ft) != 0
+                    && FileTimeToSystemTime(&local_ft, &mut st) != 0
+                {
+                    return format!(
+                        "{:04}-{:02}-{:02} {:02}:{:02}",
+                        st.year, st.month, st.day, st.hour, st.minute
+                    );
+                }
+            }
+        }
+    }
+    let (y, mo, d, h, mi, _) = pegasus_core::logging::unix_secs_to_utc(unix_secs);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+}
+
+/// Replaces raw `unix time <digits>` markers in crash log text with human-readable
+/// local timestamps (`YYYY-MM-DD HH:MM`).
+pub fn format_unix_timestamps_in_text(input: &str) -> String {
+    const NEEDLE: &str = "unix time ";
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut cursor = 0usize;
+    let bytes = input.as_bytes();
+    while cursor < bytes.len() {
+        if let Some(rel) = input[cursor..].find(NEEDLE) {
+            let match_start = cursor + rel;
+            out.push_str(&input[cursor..match_start]);
+            let num_start = match_start + NEEDLE.len();
+            let mut num_end = num_start;
+            while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
+                num_end += 1;
+            }
+            if num_end > num_start
+                && let Ok(ts) = input[num_start..num_end].parse::<u64>()
+                && ts >= 1_000_000_000
+            {
+                out.push_str(&format_unix_local_datetime(ts));
+                cursor = num_end;
+            } else {
+                out.push_str(NEEDLE);
+                cursor = num_start;
+            }
+        } else {
+            out.push_str(&input[cursor..]);
+            break;
+        }
+    }
+    out
+}
+
+/// Extracts the most recent `unix time <ts>` integer from a crash log, if present.
+fn extract_latest_unix_time(text: &str) -> Option<u64> {
+    const NEEDLE: &str = "unix time ";
+    let tail = text.rsplit(NEEDLE).next()?;
+    if tail.len() == text.len() {
+        return None;
+    }
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok().filter(|&ts| ts >= 1_000_000_000)
+}
+
+fn file_mtime_unix_secs(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Safely clears `logs\crashes.log` and `data\7952987A\crashes.log` strictly inside
+/// `runtime_root`, refusing symlinks, Windows reparse points/junctions, or paths
+/// escaping the install directory.
+pub fn clear_crash_history(runtime_root: &Path) -> Result<ClearCrashResult> {
+    let canon_root = fs::canonicalize(runtime_root)
+        .with_context(|| format!("resolving runtime root {}", runtime_root.display()))?;
+
+    let targets: [(&str, &[&str]); 2] = [
+        ("logs\\crashes.log", &["logs", "crashes.log"]),
+        (
+            "data\\7952987A\\crashes.log",
+            &["data", "7952987A", "crashes.log"],
+        ),
+    ];
+
+    let mut cleared_files = Vec::new();
+    for (label, components) in targets {
+        let mut cur = runtime_root.to_path_buf();
+        let mut missing = false;
+        for &seg in components {
+            cur.push(seg);
+            if fs::symlink_metadata(&cur).is_err() {
+                missing = true;
+                break;
+            }
+            if is_symlink_or_reparse_point(&cur) {
+                bail!("refusing to clear symlink or reparse point at {label}");
+            }
+        }
+        if missing {
+            continue;
+        }
+        let meta =
+            fs::symlink_metadata(&cur).with_context(|| format!("inspecting {}", cur.display()))?;
+        if !meta.file_type().is_file() {
+            bail!("refusing to clear non-regular file at {label}");
+        }
+        let canon_target =
+            fs::canonicalize(&cur).with_context(|| format!("canonicalizing {}", cur.display()))?;
+        if !canon_target.starts_with(&canon_root) {
+            bail!("refusing to clear path outside install root: {label}");
+        }
+        fs::remove_file(&cur).with_context(|| format!("clearing {}", cur.display()))?;
+        cleared_files.push(label.to_owned());
+    }
+
+    Ok(ClearCrashResult { cleared_files })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectiveVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Generic,
+}
+
+fn resolve_vendor(gpu_vendor: Option<GpuVendor>, latest_lower: &str) -> EffectiveVendor {
+    match gpu_vendor {
+        Some(GpuVendor::Nvidia) => EffectiveVendor::Nvidia,
+        Some(GpuVendor::Amd) => EffectiveVendor::Amd,
+        Some(GpuVendor::Intel) => EffectiveVendor::Intel,
+        Some(GpuVendor::Other(_)) | None => {
+            if latest_lower.contains("nvidia")
+                || latest_lower.contains("geforce")
+                || latest_lower.contains("rtx ")
+                || latest_lower.contains("nvlddmkm")
+            {
+                EffectiveVendor::Nvidia
+            } else if latest_lower.contains("amd")
+                || latest_lower.contains("radeon")
+                || latest_lower.contains("amdxc64")
+            {
+                EffectiveVendor::Amd
+            } else if latest_lower.contains("intel")
+                || latest_lower.contains("arc ")
+                || latest_lower.contains("igd12")
+            {
+                EffectiveVendor::Intel
+            } else {
+                EffectiveVendor::Generic
+            }
+        }
+    }
+}
+
 /// Diagnoses raw crash / runtime log text into structured plain-English findings (10+ real failure modes).
+#[cfg(test)]
 pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
+    diagnose_log_text_for_vendor(source_name, text, None)
+}
+
+/// GPU-vendor-aware log diagnosis so NVIDIA RTX users never receive AMD Adrenalin advice
+/// (and AMD/Intel users never receive NVIDIA 512 MiB shader heap advice).
+pub fn diagnose_log_text_for_vendor(
+    source_name: &str,
+    text: &str,
+    gpu_vendor: Option<GpuVendor>,
+) -> Vec<CrashDiagnosis> {
     let mut found = Vec::new();
     let lower = text.to_ascii_lowercase();
 
@@ -84,9 +327,10 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
         })
         .unwrap_or_else(|| text.to_owned());
     let latest_lower = latest_slice.to_ascii_lowercase();
+    let recorded_when = extract_latest_unix_time(&latest_slice).map(format_unix_local_datetime);
 
     let snippet_matching = |needle: &str| -> String {
-        latest_slice
+        let raw: String = latest_slice
             .lines()
             .rev()
             .find(|l| l.to_ascii_lowercase().contains(needle))
@@ -96,12 +340,25 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
                     .find(|l| l.to_ascii_lowercase().contains(needle))
             })
             .map(|s| s.trim().chars().take(130).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let formatted = format_unix_timestamps_in_text(&raw);
+        if let Some(when) = &recorded_when
+            && !formatted.contains(when.as_str())
+        {
+            if formatted.is_empty() {
+                format!("Recorded {when}")
+            } else {
+                format!("[{when}] {formatted}")
+            }
+        } else {
+            formatted
+        }
     };
 
-    let is_amd_context = latest_lower.contains("amd")
-        || latest_lower.contains("radeon")
-        || latest_lower.contains("amdxc64");
+    let vendor = resolve_vendor(gpu_vendor, &latest_lower);
+    let is_amd_context = vendor == EffectiveVendor::Amd;
+    let is_nvidia_context = vendor == EffectiveVendor::Nvidia;
+    let is_intel_context = vendor == EffectiveVendor::Intel;
 
     // 0. Launcher-synthesized silent exit (`[SILENT_EXIT]`) when `pegasus.exe` died before
     //    writing an unhandled-exception log entry (e.g. driver AV, `__fastfail`, TDR kill).
@@ -153,18 +410,24 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
                 if is_amd_context {
                     "Windows reset your AMD GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe cleanly without a CPU exception. Common causes are stale pipeline caches, VRAM pressure, or unstable GPU clocks/undervolts."
                         .to_owned()
+                } else if is_intel_context {
+                    "Windows reset your Intel GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe. Common causes are stale shader caches, VRAM pressure, or outdated Intel Graphics drivers."
+                        .to_owned()
                 } else {
-                    "Windows reset your GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe. Common causes are NVIDIA's 512 MiB shader heap limit, VRAM pressure, or unstable GPU overclocks."
+                    "Windows reset your NVIDIA GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe. Common causes are NVIDIA's default 512 MiB shader heap limit, VRAM pressure, or unstable GPU overclocks/undervolts."
                         .to_owned()
                 },
                 if is_amd_context {
-                    "Clear the shader cache, revert any Adrenalin undervolt/OC to stock, and lower Ray Tracing or Texture quality if VRAM is tight."
+                    "Clear the shader cache, revert any AMD Adrenalin undervolt/OC to stock, update AMD drivers, and lower Ray Tracing or Texture quality if VRAM is tight."
+                        .to_owned()
+                } else if is_intel_context {
+                    "Clear the shader cache, update Intel Arc Graphics drivers, and lower Ray Tracing or Texture quality if VRAM is tight."
                         .to_owned()
                 } else {
-                    "Click 'Fix: Set 2048 MiB Heap' once (Admin UAC), revert GPU overclocks, or clear the shader cache."
+                    "Click 'Fix: Set 2048 MiB Heap' once (Admin UAC), revert NVIDIA GPU overclocks/undervolts, update NVIDIA Game Ready drivers, or clear the shader cache."
                         .to_owned()
                 },
-                Some(if is_amd_context {
+                Some(if is_amd_context || is_intel_context {
                     DoctorAction::ClearShaderCache
                 } else {
                     DoctorAction::ApplyNvShaderHeap
@@ -180,8 +443,19 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
                 "GPU Driver Timed Out (Windows TDR Reset)".to_owned(),
                 "A GPU workload exceeded Windows' 2-second timeout and triggered a driver reset (DXGI_ERROR_DEVICE_HUNG)."
                     .to_owned(),
-                "Clear the shader cache, reset GPU clocks/undervolts to stock, and update GPU drivers."
-                    .to_owned(),
+                if is_nvidia_context {
+                    "Revert NVIDIA GPU overclocks/undervolts to stock, update NVIDIA Game Ready drivers, clear the shader cache, and check Ray Tracing settings."
+                        .to_owned()
+                } else if is_amd_context {
+                    "Revert any AMD Adrenalin undervolt/OC to stock, update AMD Adrenalin drivers, clear the shader cache, and check Ray Tracing settings."
+                        .to_owned()
+                } else if is_intel_context {
+                    "Update Intel Arc Graphics drivers, revert GPU tuning to stock, clear the shader cache, and check Ray Tracing settings."
+                        .to_owned()
+                } else {
+                    "Clear the shader cache, reset GPU clocks/undervolts to stock, and update GPU drivers."
+                        .to_owned()
+                },
                 Some(DoctorAction::ClearShaderCache),
             )
         } else if latest_lower.contains("0xc00000fd")
@@ -278,7 +552,7 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
             && (l.contains("0x887a0005") || l.contains("dxgi_error_device_removed"))
     });
     if has_real_device_removed {
-        let ev = latest_slice
+        let ev: String = latest_slice
             .lines()
             .rev()
             .find(|line| {
@@ -295,20 +569,26 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
             plain_english: if is_amd_context {
                 "Windows reset your AMD GPU driver mid-session (DXGI_ERROR_DEVICE_REMOVED). Common causes are stale pipeline caches, VRAM exhaustion, or an unstable GPU undervolt/overclock."
                     .to_owned()
+            } else if is_intel_context {
+                "Windows reset your Intel GPU driver mid-session (DXGI_ERROR_DEVICE_REMOVED). Common causes are stale shader caches, VRAM exhaustion, or outdated Intel Graphics drivers."
+                    .to_owned()
             } else {
-                "Windows reset your GPU driver mid-session. On NVIDIA GPUs, this is most commonly triggered by the default 512 MiB driver shader heap filling up or an unstable GPU overclock."
+                "Windows reset your NVIDIA GPU driver mid-session. On NVIDIA GPUs, this is most commonly triggered by the default 512 MiB driver shader heap filling up or an unstable GPU overclock/undervolt."
                     .to_owned()
             },
             recommendation: if is_amd_context {
-                "Clear the shader cache, revert Adrenalin undervolt/OC to stock, update AMD drivers, or lower Ray Tracing quality."
+                "Clear the shader cache, revert AMD Adrenalin undervolt/OC to stock, update AMD drivers, or lower Ray Tracing quality."
+                    .to_owned()
+            } else if is_intel_context {
+                "Clear the shader cache, update Intel Arc Graphics drivers, or lower Ray Tracing quality."
                     .to_owned()
             } else {
-                "Click 'Set 2048 MiB Heap' once (Admin UAC), remove aggressive GPU undervolt/OC, or lower Ray Tracing settings."
+                "Click 'Set 2048 MiB Heap' once (Admin UAC), revert NVIDIA GPU overclocks/undervolts, update NVIDIA Game Ready drivers, or lower Ray Tracing settings."
                     .to_owned()
             },
-            evidence: ev,
+            evidence: format_unix_timestamps_in_text(&ev),
             source_file: source_name.to_owned(),
-            action: Some(if is_amd_context {
+            action: Some(if is_amd_context || is_intel_context {
                 DoctorAction::ClearShaderCache
             } else {
                 DoctorAction::ApplyNvShaderHeap
@@ -328,8 +608,19 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
             title: "GPU Timed Out (Windows TDR Reset)".to_owned(),
             plain_english: "A GPU command took longer than Windows' 2-second driver timeout and was reset. Often caused by unstable overclocks, VRAM pressure, or stale cached shaders."
                 .to_owned(),
-            recommendation: "Revert GPU overclocks to stock, clear shader cache, or lower shadow/RT settings."
-                .to_owned(),
+            recommendation: if is_nvidia_context {
+                "Revert NVIDIA GPU overclocks/undervolts to stock, update NVIDIA Game Ready drivers, clear the shader cache, or lower shadow/RT settings."
+                    .to_owned()
+            } else if is_amd_context {
+                "Revert AMD Adrenalin undervolt/OC to stock, update AMD Adrenalin drivers, clear the shader cache, or lower shadow/RT settings."
+                    .to_owned()
+            } else if is_intel_context {
+                "Update Intel Arc Graphics drivers, revert GPU tuning to stock, clear the shader cache, or lower shadow/RT settings."
+                    .to_owned()
+            } else {
+                "Revert GPU overclocks to stock, clear shader cache, or lower shadow/RT settings."
+                    .to_owned()
+            },
             evidence: snippet_matching("887a000"),
             source_file: source_name.to_owned(),
             action: Some(DoctorAction::ClearShaderCache),
@@ -493,6 +784,23 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
         });
     }
 
+    // 11b. Title Xbox FSR4 fallback (`FFX FSR4 ACO: DeserializeComputePipelineStateX FAILED`)
+    // when Series S (or FSR mode) runs without host `bin\fsr\amd_fidelityfx_loader_dx12.dll`.
+    if latest_lower.contains("ffx fsr4 aco: deserializecomputepipelinestatex failed") {
+        found.push(CrashDiagnosis {
+            severity: DiagnosisSeverity::Warning,
+            code_tag: "MISSING HOST AMD FSR PACK".to_owned(),
+            title: "Xbox Series S FSR4 Fallback Without Host FSR DLLs".to_owned(),
+            plain_english: "The title fell back to its internal Xbox FSR4 DLL (`FFX_FSR4_PASS_*` deserialization failed) because the host AMD FSR pack (`bin\\fsr\\amd_fidelityfx_loader_dx12.dll`) is not installed. Without a host upscaler, resolution scaling stays locked at 2160p and Series S can reset the GPU."
+                .to_owned(),
+            recommendation: "Open PC Health and install the official AMD FSR pack (or switch Console Profile to Series X / Upscaler to Intel XeSS or Native TAA2)."
+                .to_owned(),
+            evidence: snippet_matching("ffx fsr4 aco"),
+            source_file: source_name.to_owned(),
+            action: Some(DoctorAction::OpenHealthTab),
+        });
+    }
+
     // 12. Standalone fast-fail / stack overflow / heap corruption (when not already covered by `[SILENT_EXIT]`)
     if !latest_lower.contains("[silent_exit]") {
         if latest_lower.contains("0xc0000409")
@@ -563,7 +871,19 @@ pub fn diagnose_log_text(source_name: &str, text: &str) -> Vec<CrashDiagnosis> {
 
 /// Scans runtime logs (`logs\crashes.log`, `data\7952987A\crashes.log`, `logs\play.log`,
 /// `logs\pegasus.log`, `pegasus.log`, and `*.dmp`) and produces a structured plain-English `DoctorReport`.
+#[cfg(test)]
 pub fn analyze_runtime_logs(runtime_root: &Path, game_dir: Option<&Path>) -> DoctorReport {
+    analyze_runtime_logs_for_vendor(runtime_root, game_dir, None)
+}
+
+/// GPU-vendor-aware runtime log analyzer that formats `unix time <ts>` into local
+/// `YYYY-MM-DD HH:MM`, downgrades stale historical crashes when a newer `logs\play.log`
+/// completed cleanly, and tailors GPU TDR advice to the user's actual GPU vendor.
+pub fn analyze_runtime_logs_for_vendor(
+    runtime_root: &Path,
+    game_dir: Option<&Path>,
+    gpu_vendor: Option<GpuVendor>,
+) -> DoctorReport {
     // Wait briefly if a game process just exited so any launcher-synthesized `[SILENT_EXIT]`
     // entry is flushed to `logs\crashes.log` before scanning.
     crate::runtime::wait_for_exited_game_report(std::time::Duration::from_millis(500));
@@ -591,22 +911,68 @@ pub fn analyze_runtime_logs(runtime_root: &Path, game_dir: Option<&Path>) -> Doc
     let mut inspected_logs = Vec::new();
     let mut diagnoses = Vec::new();
     let mut tail_snippets = Vec::new();
+    let mut crash_timestamps: Vec<(String, u64)> = Vec::new();
+    let mut latest_clean_play_ts: Option<u64> = None;
 
     for (label, path) in &candidates {
         let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
+        if content.trim().is_empty() {
+            continue;
+        }
         inspected_logs.push((*label).to_owned());
-        diagnoses.extend(diagnose_log_text(label, &content));
+        let file_diags = diagnose_log_text_for_vendor(label, &content, gpu_vendor);
+
+        let is_crash_log = label.ends_with("crashes.log");
+        if is_crash_log {
+            if let Some(ts) =
+                extract_latest_unix_time(&content).or_else(|| file_mtime_unix_secs(path))
+            {
+                crash_timestamps.push(((*label).to_owned(), ts));
+            }
+        } else if *label == "logs\\play.log" {
+            let play_has_critical = file_diags
+                .iter()
+                .any(|d| d.severity == DiagnosisSeverity::Critical);
+            if !play_has_critical
+                && let Some(ts) =
+                    extract_latest_unix_time(&content).or_else(|| file_mtime_unix_secs(path))
+            {
+                latest_clean_play_ts = Some(ts);
+            }
+        }
+
+        diagnoses.extend(file_diags);
 
         let last_lines: Vec<&str> = content.lines().rev().take(12).collect();
         if !last_lines.is_empty() {
             let mut block = format!("--- {label} (latest lines) ---\n");
             for line in last_lines.into_iter().rev() {
-                block.push_str(line);
+                block.push_str(&format_unix_timestamps_in_text(line));
                 block.push('\n');
             }
             tail_snippets.push(block);
+        }
+    }
+
+    // Downgrade historical `crashes.log` entries when a newer `logs\play.log` session ran cleanly!
+    if let Some(clean_ts) = latest_clean_play_ts {
+        for diag in &mut diagnoses {
+            if diag.severity == DiagnosisSeverity::Critical
+                && diag.source_file.ends_with("crashes.log")
+                && let Some((_, crash_ts)) = crash_timestamps
+                    .iter()
+                    .find(|(src, _)| src == &diag.source_file)
+                && clean_ts > *crash_ts
+            {
+                diag.severity = DiagnosisSeverity::Historical;
+                let when = format_unix_local_datetime(*crash_ts);
+                diag.plain_english = format!(
+                    "Historical crash from {when} — a newer PegasusVI session in logs\\play.log ran cleanly since this event. {}",
+                    diag.plain_english
+                );
+            }
         }
     }
 
@@ -630,11 +996,12 @@ pub fn analyze_runtime_logs(runtime_root: &Path, game_dir: Option<&Path>) -> Doc
         }
     }
 
-    // Sort Critical findings ahead of Warning findings, deduplicating by code_tag.
+    // Sort active Critical ahead of Warning ahead of Historical ahead of Healthy, deduplicating by code_tag.
     diagnoses.sort_by_key(|d| match d.severity {
         DiagnosisSeverity::Critical => 0,
         DiagnosisSeverity::Warning => 1,
-        DiagnosisSeverity::Healthy => 2,
+        DiagnosisSeverity::Historical => 2,
+        DiagnosisSeverity::Healthy => 3,
     });
     let mut deduped: Vec<CrashDiagnosis> = Vec::new();
     for d in diagnoses {
@@ -989,5 +1356,183 @@ mod tests {
                 .any(|l| l == "logs\\crashes.log")
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vendor_aware_tdr_advice_never_gives_amd_adrenalin_advice_to_nvidia_users() {
+        // Even if an old log mentioned AMD somewhere or is generic, explicit NVIDIA hardware
+        // must get NVIDIA advice and NEVER AMD Adrenalin advice.
+        let tdr_log = "unix time 1750000300, process 9003\n\
+             [SILENT_EXIT] pegasus.exe exited unexpectedly with code 0x887a0006 (DXGI_ERROR_DEVICE_HUNG — TDR)\n\
+             DXGI_ERROR_DEVICE_REMOVED (0x887A0005)\n";
+
+        let nv =
+            diagnose_log_text_for_vendor("logs\\crashes.log", tdr_log, Some(GpuVendor::Nvidia));
+        assert!(!nv.is_empty());
+        for d in &nv {
+            let combined = format!("{} {}", d.plain_english, d.recommendation).to_ascii_lowercase();
+            assert!(
+                !combined.contains("adrenalin") && !combined.contains("amd "),
+                "NVIDIA user must NEVER see AMD/Adrenalin advice: {combined}"
+            );
+            assert!(
+                combined.contains("nvidia"),
+                "NVIDIA user should get NVIDIA-specific advice: {combined}"
+            );
+        }
+
+        let amd = diagnose_log_text_for_vendor("logs\\crashes.log", tdr_log, Some(GpuVendor::Amd));
+        assert!(
+            amd.iter()
+                .any(|d| d.recommendation.to_ascii_lowercase().contains("adrenalin"))
+        );
+
+        let intel =
+            diagnose_log_text_for_vendor("logs\\crashes.log", tdr_log, Some(GpuVendor::Intel));
+        for d in &intel {
+            let combined = format!("{} {}", d.plain_english, d.recommendation).to_ascii_lowercase();
+            assert!(!combined.contains("adrenalin"));
+            assert!(combined.contains("intel"));
+        }
+    }
+
+    #[test]
+    fn formats_unix_time_to_human_local_datetime_and_demotes_historical_crashes() {
+        let formatted = format_unix_timestamps_in_text("unix time 1750000500, process 777");
+        assert!(
+            !formatted.contains("unix time 1750000500"),
+            "raw unix time must be converted: {formatted}"
+        );
+        assert!(
+            formatted.len() >= 16
+                && formatted.as_bytes()[4] == b'-'
+                && formatted.as_bytes()[7] == b'-',
+            "expected YYYY-MM-DD HH:MM prefix: {formatted}"
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "pegasus-doctor-historical-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("logs")).unwrap();
+        // Old crash at unix time 1700000000 (2023)
+        fs::write(
+            base.join("logs").join("crashes.log"),
+            "unix time 1700000000, process 100\n\
+             [SILENT_EXIT] pegasus.exe exited unexpectedly with code 0x887a0006 (DXGI_ERROR_DEVICE_HUNG)\n",
+        )
+        .unwrap();
+        // Clean session in logs\play.log written NOW (mtime > 1700000000) with zero crashes
+        fs::write(
+            base.join("logs").join("play.log"),
+            "PegasusVI startup complete\npresented 2400 frames cleanly\n",
+        )
+        .unwrap();
+
+        let report = analyze_runtime_logs_for_vendor(&base, None, Some(GpuVendor::Nvidia));
+        assert_eq!(report.primary.severity, DiagnosisSeverity::Historical);
+        assert_eq!(
+            report.primary.severity.label(),
+            "HISTORICAL CRASH (RESOLVED SINCE LAST CLEAN RUN)"
+        );
+        assert!(!report.raw_tail_sanitized.contains("unix time 1700000000"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_crash_history_removes_regular_logs_and_refuses_reparse_points() {
+        let base =
+            std::env::temp_dir().join(format!("pegasus-doctor-clear-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("logs")).unwrap();
+        fs::create_dir_all(base.join("data").join("7952987A")).unwrap();
+        fs::write(
+            base.join("logs").join("crashes.log"),
+            "unix time 1750000500\nDXGI_ERROR_DEVICE_HUNG (0x887A0006)\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("data").join("7952987A").join("crashes.log"),
+            "unix time 1750000500\nunhandled exception 0xc0000005\n",
+        )
+        .unwrap();
+
+        let cleared = clear_crash_history(&base).expect("clear regular crash logs");
+        assert_eq!(cleared.cleared_files.len(), 2);
+        assert!(!base.join("logs").join("crashes.log").exists());
+        assert!(
+            !base
+                .join("data")
+                .join("7952987A")
+                .join("crashes.log")
+                .exists()
+        );
+
+        let report = analyze_runtime_logs_for_vendor(&base, None, Some(GpuVendor::Nvidia));
+        assert_eq!(report.primary.severity, DiagnosisSeverity::Healthy);
+
+        // Verify directory-junction / reparse-point refusal (`mklink /J` works unprivileged on Windows).
+        #[cfg(windows)]
+        {
+            let outside = std::env::temp_dir().join(format!(
+                "pegasus-doctor-outside-target-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&outside);
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("crashes.log"), "DO NOT DELETE").unwrap();
+            let _ = fs::remove_dir_all(base.join("logs"));
+            let junction = base.join("logs");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction.to_string_lossy(),
+                    &outside.to_string_lossy(),
+                ])
+                .output();
+            if status.is_ok_and(|o| o.status.success()) {
+                let err =
+                    clear_crash_history(&base).expect_err("junction in logs\\ must be refused");
+                assert!(
+                    err.to_string().contains("reparse") || err.to_string().contains("symlink"),
+                    "unexpected error: {err}"
+                );
+                assert!(
+                    outside.join("crashes.log").exists(),
+                    "target outside install root must remain untouched"
+                );
+                let _ = fs::remove_dir(&junction);
+            }
+            let _ = fs::remove_dir_all(&outside);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue4_amd_rdna2_series_s_missing_fsr_never_suggests_nvidia_heap_and_flags_fsr_pack() {
+        let log = "\
+unix time 1797960612, process 14288
+pegasus: host GPU failure: host command list failed to reset (0x887A0005); device removed: (0x887A0006)
+  title said: FFX FSR4 ACO: DeserializeComputePipelineStateX FAILED hr=0x80004001 for 'FFX_FSR4_PASS_21' -- falling back to NewBE
+  title said: FFX FSR4 ACO: DeserializeComputePipelineStateX FAILED hr=0x80004001 for 'FFX_FSR4_RCAS_PASS' -- falling back to NewBE
+";
+        let diags = diagnose_log_text_for_vendor("logs\\crashes.log", log, Some(GpuVendor::Amd));
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.action != Some(DoctorAction::ApplyNvShaderHeap)),
+            "AMD GPU must never be shown NVIDIA 2048 MiB shader heap action: {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code_tag == "MISSING HOST AMD FSR PACK"
+                    && d.action == Some(DoctorAction::OpenHealthTab)),
+            "missing host FSR pack under Series S fallback must be flagged: {diags:?}"
+        );
     }
 }

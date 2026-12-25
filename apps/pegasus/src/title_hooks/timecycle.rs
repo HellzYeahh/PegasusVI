@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use pegasus_game::hooks::Timecycle as TimecycleHookSpec;
 use pegasus_game::timecycle::{
-    TC_VAR_INFO_STRIDE, TIMECYCLE_VAR_COUNT, TIMECYCLE_VARS, apply_frame_overrides,
+    CSM_TIMECYCLE_VARS, TC_VAR_INFO_STRIDE, TIMECYCLE_VAR_COUNT, TIMECYCLE_VARS,
+    apply_csm_timecycle_overrides, apply_frame_overrides,
 };
 use pegasus_hle::timecycle::ReflRoughCapSync;
 
@@ -118,6 +119,27 @@ unsafe fn verify_timecycle_image(img: TitleImage, cfg: &TimecycleHookSpec) -> Re
         }
     }
 
+    for spec in CSM_TIMECYCLE_VARS {
+        let id = usize::from(spec.id);
+        if id >= cfg.var_count {
+            return Err(format!("csm var {} id {} out of range", spec.name, spec.id));
+        }
+        let entry_addr = img.rva(cfg.var_info_table_rva + id * TC_VAR_INFO_STRIDE);
+        // SAFETY: `.rdata` `tcVarInfo` table has `cfg.var_count` 24-byte entries.
+        let (live_id, live_hash) = unsafe {
+            (
+                TitleImage::read::<u32>(entry_addr),
+                TitleImage::read::<u32>(entry_addr + 4),
+            )
+        };
+        if live_id != u32::from(spec.id) || live_hash != spec.hash {
+            return Err(format!(
+                "tcVarInfo[{}] mismatch for `{}`: got (id={}, hash={:#010X}), expected (id={}, hash={:#010X})",
+                spec.id, spec.name, live_id, live_hash, spec.id, spec.hash
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -129,13 +151,14 @@ extern "system" fn hook_timecycle_apply_modifiers() {
     orig();
 
     let active = pegasus_hle::timecycle::has_active_overrides();
+    let csm_res = pegasus_hle::settings::csm_resolution_override();
     let need_cap_restore = REFL_CAP_SYNC.is_overriding();
-    if !active && !need_cap_restore {
+    if !active && csm_res < 2048 && !need_cap_restore {
         return;
     }
 
     let cfg = pegasus_hle::timecycle::snapshot();
-    if active {
+    if active || csm_res >= 2048 {
         let frame_addr = TC_UPDATE_ADDR.load(Ordering::Acquire);
         let count = TC_VAR_COUNT.load(Ordering::Acquire);
         if frame_addr != 0 && count > 0 {
@@ -143,7 +166,12 @@ extern "system" fn hook_timecycle_apply_modifiers() {
             // owned by the update thread during `TC_ApplyAllModifiers`, 4-byte aligned,
             // and covers `count` `f32` slots (`count * 4 <= 0x16C0`).
             let frame = unsafe { std::slice::from_raw_parts_mut(frame_addr as *mut f32, count) };
-            let _ = apply_frame_overrides(frame, &cfg);
+            if active {
+                let _ = apply_frame_overrides(frame, &cfg);
+            }
+            if csm_res >= 2048 {
+                let _ = apply_csm_timecycle_overrides(frame, csm_res);
+            }
         }
     }
 
@@ -253,6 +281,12 @@ mod tests {
         buf[STORE_RVA..STORE_RVA + store_bytes.len()].copy_from_slice(store_bytes);
 
         for spec in TIMECYCLE_VARS {
+            let off = TABLE_RVA + usize::from(spec.id) * TC_VAR_INFO_STRIDE;
+            buf[off..off + 4].copy_from_slice(&u32::from(spec.id).to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&spec.hash.to_le_bytes());
+            buf[off + 8..off + 12].copy_from_slice(&spec.stock_default.to_le_bytes());
+        }
+        for spec in CSM_TIMECYCLE_VARS {
             let off = TABLE_RVA + usize::from(spec.id) * TC_VAR_INFO_STRIDE;
             buf[off..off + 4].copy_from_slice(&u32::from(spec.id).to_le_bytes());
             buf[off + 4..off + 8].copy_from_slice(&spec.hash.to_le_bytes());
