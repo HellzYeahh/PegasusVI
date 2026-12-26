@@ -70,6 +70,7 @@ impl Shadow {
             buffer_object,
             copyback,
             slab_place,
+            clwb: None,
         }
     }
 

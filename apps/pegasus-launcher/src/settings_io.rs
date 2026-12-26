@@ -1,7 +1,7 @@
 //! Lossless comment-preserving `settings.ini` editor for `data\7952987A\settings.ini`.
 //!
 //! Reads and updates launcher quick-control keys in place while preserving every
-//! user comment, blank line, section ordering, and all Pass 8 graphics/advanced dials.
+//! user comment, blank line, section ordering, and all graphics/advanced dials.
 
 use std::fs;
 use std::path::Path;
@@ -137,7 +137,14 @@ pub fn is_console_fidelity_setting(spec: &OptionSpec) -> bool {
         | SettingTarget::RayTracing
         | SettingTarget::FgRtWater
         | SettingTarget::FgRtLights
-        | SettingTarget::Timecycle(_) => true,
+        | SettingTarget::Timecycle(_)
+        | SettingTarget::UpscalerMipScale
+        | SettingTarget::FastDriveMipPopIn
+        | SettingTarget::PostFxVignette
+        | SettingTarget::PostFxDarkEdges
+        | SettingTarget::PostFxLensFlare
+        | SettingTarget::PostFxHeatHaze
+        | SettingTarget::CutsceneBlackBars => true,
         // Preserved PC UX, upscaler/FG provider, display/HDR, overlay, and profile preferences.
         SettingTarget::ConsoleProfile
         | SettingTarget::Upscaler
@@ -196,11 +203,18 @@ fn is_fidelity_value_untouched(spec: &OptionSpec, raw: &str, dlss_nr_active: boo
         SettingTarget::RenderResolution => {
             matches!(lower.as_str(), "auto" | "auto (upscaler)" | "0")
         }
-        SettingTarget::RayTracing => is_bool_on(&lower),
+        SettingTarget::RayTracing
+        | SettingTarget::PostFxVignette
+        | SettingTarget::PostFxDarkEdges
+        | SettingTarget::PostFxLensFlare
+        | SettingTarget::PostFxHeatHaze
+        | SettingTarget::CutsceneBlackBars => is_bool_on(&lower),
         SettingTarget::RayReconstruction
         | SettingTarget::DlssNr
         | SettingTarget::FgRtWater
-        | SettingTarget::FgRtLights => is_bool_off(&lower),
+        | SettingTarget::FgRtLights
+        | SettingTarget::UpscalerMipScale
+        | SettingTarget::FastDriveMipPopIn => is_bool_off(&lower),
         SettingTarget::RawReflections => is_bool_on(&lower),
         SettingTarget::CsmResolution | SettingTarget::CsmCascadeLambda => {
             lower == "stock" || is_zero_number(trimmed)
@@ -1163,6 +1177,13 @@ tc_rt_bvh_distance = high
                 | SettingTarget::RayTracing
                 | SettingTarget::FgRtWater
                 | SettingTarget::FgRtLights
+                | SettingTarget::UpscalerMipScale
+                | SettingTarget::FastDriveMipPopIn
+                | SettingTarget::PostFxVignette
+                | SettingTarget::PostFxDarkEdges
+                | SettingTarget::PostFxLensFlare
+                | SettingTarget::PostFxHeatHaze
+                | SettingTarget::CutsceneBlackBars
                 | SettingTarget::Timecycle(_) => true,
                 _ => false,
             };
@@ -1194,6 +1215,13 @@ tc_rt_bvh_distance = high
              csm_cascade_lambda = stock\n\
              fg_rt_water = off\n\
              fg_rt_lights = off\n\
+             upscaler_mip_scale = off\n\
+             fast_drive_mip_popin = off\n\
+             postfx_vignette = on\n\
+             postfx_dark_edges = on\n\
+             postfx_lens_flare = on\n\
+             postfx_heat_haze = on\n\
+             cutscene_black_bars = on\n\
              tc_crystal_water = off\n\
              bvh_quality = default\n",
         );
@@ -1377,7 +1405,7 @@ global_illumination_quality = high
 full_rt = on
 
 [advanced]
-; Keep Pass 8 hidden dials intact
+; Keep hidden dials intact
 bvh_quality = high
 rt_directional_shadows = high
 tree_tessellation_enabled = on
@@ -1399,7 +1427,7 @@ sharpen_intensity = 0.5
         let serialized = doc.serialize();
 
         assert!(serialized.contains("; Header comment stays verbatim"));
-        assert!(serialized.contains("; Keep Pass 8 hidden dials intact"));
+        assert!(serialized.contains("; Keep hidden dials intact"));
         assert!(serialized.contains("upscaler_model = transformer"));
         assert!(serialized.contains("reflex = boost"));
         assert!(serialized.contains("bvh_quality = high"));

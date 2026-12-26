@@ -39,7 +39,7 @@ const ENTRY_BYTES: usize = 32;
 /// Our environment variables, named after their `PEGASUS_` prefix, that
 /// change only scheduling, logging or the interface: never translated DXIL,
 /// root signatures or cached pipeline blob names.
-const RUNTIME_ONLY_KNOBS: [&str; 87] = [
+const RUNTIME_ONLY_KNOBS: &[&str] = &[
     "PRELOAD",
     "KEEP_GRAPHICS_PIPELINES",
     "KEEP_DRAWN_PIPELINES",
@@ -124,9 +124,21 @@ const RUNTIME_ONLY_KNOBS: [&str; 87] = [
     "PHASE78_OPT",
     "EARLY_REPLAY",
     "BIND_OPT",
+    "CLWB_LEDGER",
+    "CLWB_VERIFY",
+    "DIRECT_TEX_HANDLES",
     "MAX_FRAMES_IN_FLIGHT",
     "FG_PACE_MADE",
     "FG_SINGLE_SLOT",
+    "DIRECT_RAGE",
+    "RR2_GUIDES",
+    "FG_LEAD_PACER",
+    "TEXHEAP_COMPACT",
+    "RESIDENCY_PRIORITY",
+    "CRASH_SHIELDS",
+    "CPU_TURBO",
+    "XBL_STUB",
+    "LPT_PRIORITY_BOOST",
 ];
 
 /// Families of such variables, by what follows `PEGASUS_`.
@@ -814,7 +826,10 @@ mod tests {
             );
         }
 
-        for knob in RUNTIME_ONLY_KNOBS.map(|name| format!("PEGASUS_{name}")) {
+        for knob in RUNTIME_ONLY_KNOBS
+            .iter()
+            .map(|name| format!("PEGASUS_{name}"))
+        {
             assert!(
                 !env_key_affects_pso_blobs(OsStr::new(&knob)),
                 "{knob} must not invalidate manifest"
@@ -1156,7 +1171,7 @@ mod tests {
     }
 
     #[test]
-    fn pass22_runtime_knobs_never_invalidate_manifest() {
+    fn indirect_and_barrier_runtime_knobs_never_invalidate_manifest() {
         for var in [
             "PEGASUS_EARLY_KICK",
             "PEGASUS_FAST_INDIRECT",
@@ -1182,7 +1197,7 @@ mod tests {
     }
 
     #[test]
-    fn pass23_runtime_knobs_never_invalidate_manifest() {
+    fn scheduler_runtime_knobs_never_invalidate_manifest() {
         for var in [
             "PEGASUS_CPU_PRIO_FIX",
             "PEGASUS_JOB_POOL_TRIM",
@@ -1218,5 +1233,34 @@ mod tests {
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         );
         assert_eq!(base_env, with_pass23);
+    }
+
+    #[test]
+    fn clwb_runtime_knobs_never_invalidate_manifest() {
+        for var in [
+            "PEGASUS_CLWB_LEDGER",
+            "PEGASUS_CLWB_VERIFY",
+            "PEGASUS_DIRECT_TEX_HANDLES",
+        ] {
+            assert!(
+                runtime_only(var),
+                "{var} must be classified as runtime_only"
+            );
+            assert!(
+                !env_key_affects_pso_blobs(OsStr::new(var)),
+                "{var} must never invalidate PEGMAN02"
+            );
+        }
+        let base_env = collect_blob_affecting_env(std::iter::empty());
+        let with_p29c1 = collect_blob_affecting_env(
+            [
+                ("PEGASUS_CLWB_LEDGER", "0"),
+                ("PEGASUS_CLWB_VERIFY", "1"),
+                ("PEGASUS_DIRECT_TEX_HANDLES", "0"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        assert_eq!(base_env, with_p29c1);
     }
 }

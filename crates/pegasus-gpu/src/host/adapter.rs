@@ -213,12 +213,18 @@ pub(super) fn init_gpu_family(desc: Option<&DXGI_ADAPTER_DESC1>) {
             family,
         )
     });
+    let is_amd_rdna2 = family == GpuFamily::AmdRdna2;
+    let is_radv = on_wine() && vendor_id == AMD;
+    pegasus_shader::emit::set_host_amd_rdna2(is_amd_rdna2);
+    pegasus_shader::emit::set_host_radv(is_radv);
     tracing::info!(
         gpu_family = family.label(),
         vendor_id = format_args!("{vendor_id:#06x}"),
         device_id = format_args!("{device_id:#06x}"),
         adapter = %name,
         rdna2_rt_safe,
+        amd_rdna2_shader_safe = is_amd_rdna2,
+        host_radv = is_radv,
         "host adapter: GPU family detected"
     );
 }

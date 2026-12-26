@@ -4,6 +4,29 @@ All notable changes to **PegasusVI** are documented in this file.
 
 ---
 
+## [v3.5.0] — 2026-12-26
+
+### Native PE Mode, Engine Pipeline & Instant Shader Pack
+- **Non-Destructive Native PE Mode (`bin\pegasus_runtime.dll`):** Runs the title natively on Windows with zero modification to retail game files, delivering faster startup and lower per-frame overhead automatically whenever `pegasus_runtime.dll` is present beside `pegasus.exe`, with instant `--classic-loader` fallback available anytime.
+- **Direct Engine Pipeline & Lock-Free Draw State:** Cuts per-frame CPU overhead across draw recording, resource tracking, and GPU upload paths by eliminating hot lock contention.
+- **Instant Memory-Mapped Shader Pack:** Upgrades **Prepare Game** with a dual-heap memory-mapped shader pack covering the entire game's shaders for near-instant launches and zero in-world shader compile stutters.
+
+### Compiler 4.1, Ray Reconstruction 2.0 Guides & Frame Pacing
+- **`Compiler 4.1` Native Shader Optimizer:** Adds Wave32 mesh shader optimization and cross-vendor hardening across NVIDIA RTX, AMD Radeon RX 6000 / 7000 / 9000, Intel Arc, and Linux/Proton RADV.
+- **DLSS Ray Reconstruction 2.0 Guides:** Upgraded denoiser guides deliver sharper moving-object reflections, cleaner glass and water translucency, firefly suppression, and vendor-agnostic Ray Regeneration readiness.
+- **Frame Generation Latency Lead Pacer:** Smooths generated frame pacing and lowers frame-delivery jitter across multi-frame generation modes.
+- **DirectStorage Request Coalescing & Smart VRAM Compaction:** Batches streaming storage reads and compacts texture memory automatically to cut traversal hitching and VRAM fragmentation.
+
+### Visual Hardening, Stability Shields & Player Controls
+- **4K / Ultrawide `GI Ultra` Hardening & `4` Runtime Stability Shields:** Eliminates high-resolution `GI Ultra` probe-limit artifacts and live quality-downgrade glitches while adding four automatic runtime stability shields preventing rare memory and streaming crashes.
+- **Windows 10 ReBAR Support & Zero-Spin CPU Sync:** Extends ReBAR acceleration to Windows 10 systems and replaces idle CPU spin loops during GPU fence waits with low-overhead OS synchronization.
+- **Sharper High-Speed Mip Streaming & `5` Zero-Cost Post-Processing Toggles:** Adds opt-in **Upscaler Mip Scale** and **Fast-Drive Mip Pop-In Fix** for sharper roads and surfaces at high speed, plus five zero-cost post-processing toggles (**CPU Vignette**, **Screen Dark Edges**, **Optical Lens Flare**, **Atmospheric Heat Haze**, and **Cutscene Letterbox Bars**) across all `7` languages (`en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW`), keeping pure Xbox Series X stock defaults unchanged.
+
+### Packaging & Verification
+- **Updated Core Portable Bundle & SLSA Provenance:** Bundles `bin\pegasus_runtime.dll` alongside `bin\pegasus.exe` in the plug-and-play Core archive, updates CI and Release workflows with leak checks and SLSA provenance attestations for all four compiled binaries, and supports seamless in-place Launcher updates and atomic rollbacks.
+
+---
+
 ## [v3.4.2] — 2026-12-25
 
 ### Reflection Quality & Upgrade Safety Hotfix

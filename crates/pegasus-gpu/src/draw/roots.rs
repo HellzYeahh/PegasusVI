@@ -405,6 +405,8 @@ impl State {
         match kind {
             // Written between the slices of a wide dispatch (`group_base`).
             emit::USER_GROUP_BASE => 0,
+            // Runtime-zero offset for NVIDIA mesh-pipeline pixel-shader CBV guard (`USER_ZERO`).
+            emit::USER_ZERO => 0,
             // The quad pixels the draw enables ([`State::quad_pipeline`]).
             emit::USER_QUAD_MASK => self.quad.bits(),
             emit::USER_MEMORY_BASE => memory.map_or(0, |ready| ready.base),
@@ -454,5 +456,17 @@ impl State {
             );
         }
         address
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_word_handles_user_zero_for_graphics_and_compute() {
+        let state = State::default();
+        assert_eq!(state.host_word(false, emit::USER_ZERO, 0, 0, None), 0);
+        assert_eq!(state.host_word(true, emit::USER_ZERO, 0, 0, None), 0);
     }
 }

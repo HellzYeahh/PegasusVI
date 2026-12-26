@@ -590,7 +590,7 @@ impl Translation {
         list.truncate(distinct);
     }
 
-    /// Pass 22C / Pass 26A (`PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`): drops provably
+    /// Redundant barrier pruning (`PEGASUS_PRUNE_REDUNDANT_BARRIERS=1`): drops provably
     /// zero-effect same-domain Read-After-Read (`is_pure_rar_noop`) and `SYNC_NONE -> SYNC_NONE`
     /// barriers across globals, buffers, and textures (compacting `self.tells` and
     /// `self.buffer_hosts` in strict 1:1 lockstep), collapses consecutive zero-work

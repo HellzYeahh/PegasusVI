@@ -317,9 +317,8 @@ fn made_at(at: u64, key: &[u32; 14]) -> Option<This> {
 /// Whether a texture placed_one of the title's at `at`, whose events are
 /// followed, takes at least the memory of `placed_one`.
 fn over_evented_object(at: u64, made: This) -> bool {
-    let at_address = super::ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
-    let objects = at_address.get(&at).map(Vec::as_slice).unwrap_or_default();
-    objects.iter().map(|&o| o as This).any(|o| {
+    super::any_addressed_at(at, |obj| {
+        let o = obj as This;
         super::evented(o)
             && footprint(&resource(o).desc).is_some_and(|taken| super::within(made, taken.size))
     })

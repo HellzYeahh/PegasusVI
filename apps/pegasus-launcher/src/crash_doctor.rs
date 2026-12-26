@@ -535,7 +535,7 @@ pub fn diagnose_log_text_for_vendor(
             severity: DiagnosisSeverity::Critical,
             code_tag: "AMD PSO CRASH (0xC0000005)".to_owned(),
             title: "AMD Driver Pipeline Compiler Crash (amdxc64.dll)".to_owned(),
-            plain_english: "The AMD D3D12 shader compiler crashed while building a graphics pipeline. PegasusVI Pass 9 includes an automatic SEH PSO guard for this."
+            plain_english: "The AMD D3D12 shader compiler crashed while building a graphics pipeline. PegasusVI includes an automatic SEH PSO guard for this."
                 .to_owned(),
             recommendation: "Update AMD Adrenalin drivers, clear the shader cache, and verify PEGASUS_PSO_SEH_GUARD is not disabled."
                 .to_owned(),
@@ -655,7 +655,7 @@ pub fn diagnose_log_text_for_vendor(
             title: "CPU Instruction Not Supported (CLZERO / AVX)".to_owned(),
             plain_english: "The Xbox Series binary executed an AMD Zen-specific `CLZERO` instruction on a CPU without hardware support."
                 .to_owned(),
-            recommendation: "Ensure PEGASUS_PATCH_CLZERO is NOT set to 'off' (Pass 9 auto-patches CLZERO on Intel CPUs)."
+            recommendation: "Ensure PEGASUS_PATCH_CLZERO is NOT set to 'off' (PegasusVI auto-patches CLZERO on Intel CPUs)."
                 .to_owned(),
             evidence: snippet_matching("c000001d"),
             source_file: source_name.to_owned(),

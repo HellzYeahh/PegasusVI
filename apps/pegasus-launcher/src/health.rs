@@ -627,7 +627,7 @@ pub fn run_health_checks(
             title: "GPU Driver Shader Heap & PSO Guard".to_owned(),
             status: HealthStatus::Ok,
             summary: format!(
-                "{} adapter — Pass 9 PSO SEH Guard auto-active",
+                "{} adapter — PSO SEH Guard auto-active",
                 hw.gpu_vendor.label()
             ),
             detail: "NVIDIA 0x001ABC0F heap override not required on non-NVIDIA GPUs.".to_owned(),
@@ -653,7 +653,7 @@ pub fn run_health_checks(
             title: "CPU Instruction Set (CLZERO / AVX)".to_owned(),
             status: HealthStatus::Ok,
             summary: format!(
-                "Intel/Non-CLZERO CPU — Pass 9 Auto-Patcher Enabled ({} threads)",
+                "Intel/Non-CLZERO CPU — CLZERO Auto-Patcher Enabled ({} threads)",
                 hw.cpu_threads
             ),
             detail: format!(

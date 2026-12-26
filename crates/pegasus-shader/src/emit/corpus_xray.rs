@@ -698,7 +698,7 @@ fn corpus_wave64_amd_audit() {
     }
 }
 
-/// Pass 24B Top-13 Tray 12 hot-shader forensic DXIL profiler & dual-mode validator.
+/// Hot-shader forensic DXIL profiler & dual-mode validator.
 const P24B_TOP13: &[(&str, &str, &str)] = &[
     ("5d31643ffcd84085", "CS", "#1 CS_Gather_Classified_27"),
     ("e5008781a83e9e6d", "CS", "#2 CS_Gather_Classified_26"),
@@ -720,7 +720,7 @@ const P24B_TOP13: &[(&str, &str, &str)] = &[
 ];
 
 #[test]
-#[ignore = "Pass 24B Top-13 Tray 12 forensic DXIL & liveness profiler"]
+#[ignore = "Hot-shader forensic DXIL & liveness profiler"]
 fn p24b_xray_top13() {
     use std::collections::{BTreeMap, HashSet};
 
@@ -997,7 +997,7 @@ const TRAY12_TOP60: &[&str] = &[
 ];
 
 #[test]
-#[ignore = "Pass 24B mandatory dual-mode Wave32 (1M) + Wave64 (2M) dxil.dll validation on Tray 12 Top-60 + BEFORE/AFTER table"]
+#[ignore = "Dual-mode Wave32 (1M) + Wave64 (2M) dxil.dll validation on Top-60 hot shaders"]
 fn p24b_validate_tray12_dual_mode() {
     use std::collections::HashSet;
     let want: HashSet<&str> = TRAY12_TOP60.iter().copied().collect();
@@ -1260,7 +1260,7 @@ fn p24b_validate_tray12_dual_mode() {
 }
 
 #[test]
-#[ignore = "Pass 24B per-bit ablation table on Top-13 hot shaders"]
+#[ignore = "Per-bit optimizer ablation table on Top-13 hot shaders"]
 fn p24b_ablation_top13() {
     use std::collections::HashSet;
     set_host_nvidia(true);
@@ -2221,4 +2221,553 @@ fn c4_corpus_benchmark_and_validate() {
     assert_eq!(w64_tray60_fail.load(Ordering::Relaxed), 0);
     assert_eq!(w32_hot42_fail.load(Ordering::Relaxed), 0);
     assert_eq!(w64_hot42_fail.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+#[ignore = "Compiler 4.1 full-corpus dual-mode (1M W32 + 2M W64) benchmark & dxil.dll validation"]
+fn c41_corpus_benchmark_and_validate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bin_path =
+        std::env::var("PEGASUS_CORPUS_BIN").expect("set PEGASUS_CORPUS_BIN to created-shaders.bin");
+    let val_path = Validator::default_path().expect("dxil.dll required");
+    let bytes = std::fs::read(&bin_path).expect("read corpus");
+    assert!(bytes.starts_with(b"VICPSHD1"));
+
+    let mut slices: Vec<(String, &[u8])> = Vec::new();
+    let mut mesh_over_32k_indices: Vec<usize> = Vec::new();
+    let mut radv_anim_idx: Option<usize> = None;
+    let mut rest = &bytes[8..];
+    while let Some((hdr, after_hdr)) = rest.split_at_checked(4) {
+        let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        let Some((slice, tail)) = after_hdr.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        let hash = blake3::hash(slice).to_hex()[..16].to_owned();
+        let idx = slices.len();
+        if hash == "0aa7934094794dbf" {
+            radv_anim_idx = Some(idx);
+        }
+        if let Ok(c) = Container::parse(slice)
+            && let Some(dxil_part) = c.part(crate::FourCC::DXIL)
+            && let Ok(progs) = native_programs(dxil_part.data)
+            && let Some(nat) = progs.into_iter().find(|p| p.stage == HwStage::Ms)
+            && let crate::native::StageIo::Ms(ms) = &nat.io
+            && let Ok(osg) = c
+                .part(crate::FourCC::OSG1)
+                .map_or_else(|| Ok(Vec::new()), |p| super::signature(p.data))
+        {
+            let psg = c
+                .part(crate::FourCC::PSG1)
+                .map_or_else(|| Ok(Vec::new()), |p| super::signature(p.data))
+                .unwrap_or_default();
+            if super::container::mesh_output_bytes(&osg, &psg, ms.max_vertices, ms.max_primitives)
+                > super::container::MESH_OUTPUT_LIMIT
+            {
+                mesh_over_32k_indices.push(idx);
+            }
+        }
+        slices.push((hash, slice));
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    println!(
+        "=== Compiler 4.1 Dual-Mode Corpus Gate ({} containers, {} threads) ===",
+        slices.len(),
+        n_threads
+    );
+
+    // -------------------------------------------------------------------------
+    // PHASE 1: NVIDIA Wave32 (1M `heap-1000000`) — C41=0 vs C41=C41_ALL A/B + dxil.dll
+    // -------------------------------------------------------------------------
+    set_host_nvidia(true);
+    set_host_max_wave(32);
+    crate::emit::set_host_amd_rdna2(false);
+    crate::emit::set_host_radv(false);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(999_999);
+    crate::emit::set_view_title_limit(1_000_000 - (131_072 + 262_144 + 2));
+
+    let w32_ok = AtomicUsize::new(0);
+    let w32_fail = AtomicUsize::new(0);
+    let w32_fail_new = AtomicUsize::new(0);
+    let w32_mesh_folded = AtomicUsize::new(0);
+    let w32_mesh_total = AtomicUsize::new(0);
+    let w32_insts_off = AtomicUsize::new(0);
+    let w32_insts_on = AtomicUsize::new(0);
+    let w32_blks_off = AtomicUsize::new(0);
+    let w32_blks_on = AtomicUsize::new(0);
+    let w32_sels_off = AtomicUsize::new(0);
+    let w32_sels_on = AtomicUsize::new(0);
+    let w32_wave_skips = AtomicUsize::new(0);
+    let w32_bytes_off = AtomicUsize::new(0);
+    let w32_bytes_on = AtomicUsize::new(0);
+    let w32_user_zero_ps = AtomicUsize::new(0);
+    let w32_fails = std::sync::Mutex::new(Vec::<String>::new());
+    let next32 = AtomicUsize::new(0);
+
+    std::thread::scope(|sc| {
+        for _ in 0..n_threads {
+            let slices_ref = &slices;
+            let next_ref = &next32;
+            let val_path_ref = &val_path;
+            let w32_ok = &w32_ok;
+            let w32_fail = &w32_fail;
+            let w32_fail_new = &w32_fail_new;
+            let w32_mesh_folded = &w32_mesh_folded;
+            let w32_mesh_total = &w32_mesh_total;
+            let w32_insts_off = &w32_insts_off;
+            let w32_insts_on = &w32_insts_on;
+            let w32_blks_off = &w32_blks_off;
+            let w32_blks_on = &w32_blks_on;
+            let w32_sels_off = &w32_sels_off;
+            let w32_sels_on = &w32_sels_on;
+            let w32_wave_skips = &w32_wave_skips;
+            let w32_bytes_off = &w32_bytes_off;
+            let w32_bytes_on = &w32_bytes_on;
+            let w32_user_zero_ps = &w32_user_zero_ps;
+            let w32_fails = &w32_fails;
+
+            sc.spawn(move || {
+                let mut validator = Validator::load(Some(val_path_ref)).expect("load dxil.dll");
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= slices_ref.len() {
+                        break;
+                    }
+                    let (ref hash, slice) = slices_ref[i];
+                    let (((res_on, (icnt_on, ops_on), _), diag_on), threads_on) =
+                        super::with_c41_opt(super::C41_ALL, || {
+                            shader::capturing_threads(|| {
+                                shader::capturing_c4_forensics(|| {
+                                    shader::capturing_op_stats(|| translate(slice))
+                                })
+                            })
+                        });
+                    let mut hs_on = match res_on {
+                        Ok(h) => h,
+                        Err(_) => continue,
+                    };
+                    let (((res_off, (icnt_off, ops_off), _), diag_off), threads_off) =
+                        super::with_c41_opt(0, || {
+                            shader::capturing_threads(|| {
+                                shader::capturing_c4_forensics(|| {
+                                    shader::capturing_op_stats(|| translate(slice))
+                                })
+                            })
+                        });
+                    let Ok(mut hs_off) = res_off else {
+                        continue;
+                    };
+
+                    w32_insts_off.fetch_add(icnt_off, Ordering::Relaxed);
+                    w32_insts_on.fetch_add(icnt_on, Ordering::Relaxed);
+                    w32_blks_off.fetch_add(diag_off.blocks_reached, Ordering::Relaxed);
+                    w32_blks_on.fetch_add(diag_on.blocks_reached, Ordering::Relaxed);
+                    w32_bytes_off.fetch_add(hs_off.dxil.len(), Ordering::Relaxed);
+                    w32_bytes_on.fetch_add(hs_on.dxil.len(), Ordering::Relaxed);
+                    let count_selects = |ops: &HashMap<String, usize>| -> usize {
+                        ops.iter()
+                            .filter(|(k, _)| k.starts_with("select"))
+                            .map(|(_, &v)| v)
+                            .sum()
+                    };
+                    w32_sels_off.fetch_add(count_selects(&ops_off), Ordering::Relaxed);
+                    w32_sels_on.fetch_add(count_selects(&ops_on), Ordering::Relaxed);
+                    let wa_off = ops_off
+                        .get("call:dx.op.waveAnyTrue#113")
+                        .copied()
+                        .unwrap_or(0);
+                    let wa_on = ops_on
+                        .get("call:dx.op.waveAnyTrue#113")
+                        .copied()
+                        .unwrap_or(0);
+                    w32_wave_skips.fetch_add(wa_on.saturating_sub(wa_off), Ordering::Relaxed);
+
+                    if hs_on.stage == HwStage::Ms {
+                        w32_mesh_total.fetch_add(1, Ordering::Relaxed);
+                        if threads_off != Some([32, 1, 1]) && threads_on == Some([32, 1, 1]) {
+                            w32_mesh_folded.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if hs_on.stage == HwStage::Ps
+                        && hs_on
+                            .user_data
+                            .iter()
+                            .any(|u| u.root == crate::RootType::Other(super::USER_ZERO))
+                    {
+                        w32_user_zero_ps.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    match validator.validate(&mut hs_on.dxil) {
+                        Ok(()) => {
+                            w32_ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            w32_fail.fetch_add(1, Ordering::Relaxed);
+                            if validator.validate(&mut hs_off.dxil).is_ok() {
+                                w32_fail_new.fetch_add(1, Ordering::Relaxed);
+                                let mut g = w32_fails.lock().unwrap();
+                                if g.len() < 25 {
+                                    g.push(format!(
+                                        "[W32 NEW FAIL] {hash} ({:?}): {e}",
+                                        hs_on.stage
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let i_off = w32_insts_off.load(Ordering::Relaxed);
+    let i_on = w32_insts_on.load(Ordering::Relaxed);
+    let b_off = w32_blks_off.load(Ordering::Relaxed);
+    let b_on = w32_blks_on.load(Ordering::Relaxed);
+    let s_off = w32_sels_off.load(Ordering::Relaxed);
+    let s_on = w32_sels_on.load(Ordering::Relaxed);
+    let by_off = w32_bytes_off.load(Ordering::Relaxed);
+    let by_on = w32_bytes_on.load(Ordering::Relaxed);
+    let pct = |a: usize, b: usize| -> f64 {
+        if a == 0 {
+            0.0
+        } else {
+            (b as f64 - a as f64) * 100.0 / (a as f64)
+        }
+    };
+    println!(
+        "[NV Wave32 1M] PASS={} FAIL_TOTAL={} FAIL_NEW={}",
+        w32_ok.load(Ordering::Relaxed),
+        w32_fail.load(Ordering::Relaxed),
+        w32_fail_new.load(Ordering::Relaxed),
+    );
+    println!(
+        "  insts: {i_off} -> {i_on} ({:+.2}%) | blocks: {b_off} -> {b_on} ({:+.2}%) | selects: {s_off} -> {s_on} ({:+.2}%) | dxil_bytes: {by_off} -> {by_on} ({:+.2}%)",
+        pct(i_off, i_on),
+        pct(b_off, b_on),
+        pct(s_off, s_on),
+        pct(by_off, by_on),
+    );
+    println!(
+        "  mesh_folded_w32: {}/{} | wave_skip_branches_added: {} | ps_user_zero_guarded: {}",
+        w32_mesh_folded.load(Ordering::Relaxed),
+        w32_mesh_total.load(Ordering::Relaxed),
+        w32_wave_skips.load(Ordering::Relaxed),
+        w32_user_zero_ps.load(Ordering::Relaxed),
+    );
+    for msg in w32_fails.into_inner().unwrap() {
+        println!("  {msg}");
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE 2: AMD Wave64 (2M `heap-2097152`) + RDNA 2 safe + RADV anim cache
+    // -------------------------------------------------------------------------
+    set_host_nvidia(false);
+    set_host_max_wave(64);
+    crate::emit::set_host_amd_rdna2(true);
+    crate::emit::set_host_radv(true);
+    crate::emit::set_host_native_16bit(true);
+    crate::emit::set_view_heap_limit(2_097_151);
+    crate::emit::set_view_title_limit(2_097_152 - (131_072 + 262_144 + 2));
+
+    let w64_ok = AtomicUsize::new(0);
+    let w64_fail = AtomicUsize::new(0);
+    let w64_fail_new = AtomicUsize::new(0);
+    let w64_mesh_folded = AtomicUsize::new(0);
+    let w64_ps_readfirst = AtomicUsize::new(0);
+    let w64_fails = std::sync::Mutex::new(Vec::<String>::new());
+    let next64 = AtomicUsize::new(0);
+
+    std::thread::scope(|sc| {
+        for _ in 0..n_threads {
+            let slices_ref = &slices;
+            let next_ref = &next64;
+            let val_path_ref = &val_path;
+            let w64_ok = &w64_ok;
+            let w64_fail = &w64_fail;
+            let w64_fail_new = &w64_fail_new;
+            let w64_mesh_folded = &w64_mesh_folded;
+            let w64_ps_readfirst = &w64_ps_readfirst;
+            let w64_fails = &w64_fails;
+
+            sc.spawn(move || {
+                let mut validator = Validator::load(Some(val_path_ref)).expect("load dxil.dll");
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= slices_ref.len() {
+                        break;
+                    }
+                    let (ref hash, slice) = slices_ref[i];
+                    let ((res_on, (_, ops_on), _), threads_on) =
+                        super::with_c41_opt(super::C41_ALL, || {
+                            shader::capturing_threads(|| {
+                                shader::capturing_op_stats(|| translate(slice))
+                            })
+                        });
+                    let mut hs_on = match res_on {
+                        Ok(h) => h,
+                        Err(_) => continue,
+                    };
+                    if hs_on.stage == HwStage::Ms && threads_on == Some([32, 1, 1]) {
+                        w64_mesh_folded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if hs_on.stage == HwStage::Ps
+                        && ops_on
+                            .get("call:dx.op.waveReadLaneFirst.i32#118")
+                            .copied()
+                            .unwrap_or(0)
+                            > 0
+                    {
+                        w64_ps_readfirst.fetch_add(1, Ordering::Relaxed);
+                    }
+                    match validator.validate(&mut hs_on.dxil) {
+                        Ok(()) => {
+                            w64_ok.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            w64_fail.fetch_add(1, Ordering::Relaxed);
+                            let base_ok = super::with_c41_opt(0, || {
+                                super::lower::with_amd_rdna2_safe(false, || {
+                                    super::lower::with_radv_anim_cache(false, || translate(slice))
+                                })
+                            })
+                            .ok()
+                            .is_some_and(|mut hb| validator.validate(&mut hb.dxil).is_ok());
+                            if base_ok {
+                                w64_fail_new.fetch_add(1, Ordering::Relaxed);
+                                let mut g = w64_fails.lock().unwrap();
+                                if g.len() < 25 {
+                                    g.push(format!(
+                                        "[W64 NEW FAIL] {hash} ({:?}): {e}",
+                                        hs_on.stage
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    println!(
+        "[AMD Wave64 2M] PASS={} FAIL_TOTAL={} FAIL_NEW={} mesh_folded_w64={} ps_rdna2_readfirst={}",
+        w64_ok.load(Ordering::Relaxed),
+        w64_fail.load(Ordering::Relaxed),
+        w64_fail_new.load(Ordering::Relaxed),
+        w64_mesh_folded.load(Ordering::Relaxed),
+        w64_ps_readfirst.load(Ordering::Relaxed),
+    );
+    for msg in w64_fails.into_inner().unwrap() {
+        println!("  {msg}");
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE 3: Real `0aa7934094794dbf` RADV LDS cache & 50 >32KB paired mesh trim
+    // -------------------------------------------------------------------------
+    let mut val = Validator::load(Some(&val_path)).expect("load dxil.dll");
+    if let Some(idx) = radv_anim_idx {
+        let (_, slice) = slices[idx];
+        let mut radv_hs = super::with_c41_opt(super::C41_ALL, || translate(slice))
+            .expect("0aa7934094794dbf must translate on AMD/RADV");
+        val.validate(&mut radv_hs.dxil)
+            .expect("0aa7934094794dbf RADV cache must pass dxil.dll");
+        assert_eq!(
+            radv_hs.lds_allocated_bytes,
+            4096 * 4,
+            "0aa7934094794dbf must allocate 16 KiB (4,096 dwords) LDS on RADV/AMD"
+        );
+        println!(
+            "[RADV 0aa7934094794dbf] PASS dxil.dll | lds_allocated_bytes={}",
+            radv_hs.lds_allocated_bytes
+        );
+    }
+
+    let empty_ps_mask = super::PixelInputMask::default();
+    let mut trim_w32_pass = 0usize;
+    let mut trim_w64_pass = 0usize;
+    let mut trim_bytes_before = 0usize;
+    let mut trim_bytes_after = 0usize;
+    for &idx in &mesh_over_32k_indices {
+        let (ref hash, slice) = slices[idx];
+        set_host_nvidia(true);
+        set_host_max_wave(32);
+        crate::emit::set_view_heap_limit(999_999);
+        let untrimmed = translate(slice).expect("untrimmed >32KB mesh");
+        let mut trimmed_w32 = super::translate_paired_mesh(slice, &empty_ps_mask)
+            .unwrap_or_else(|e| panic!("paired mesh W32 failed on {hash}: {e}"));
+        val.validate(&mut trimmed_w32.dxil)
+            .unwrap_or_else(|e| panic!("paired mesh W32 dxil.dll failed on {hash}: {e}"));
+        trim_bytes_before += untrimmed.dxil.len();
+        trim_bytes_after += trimmed_w32.dxil.len();
+        trim_w32_pass += 1;
+
+        set_host_nvidia(false);
+        set_host_max_wave(64);
+        crate::emit::set_view_heap_limit(2_097_151);
+        let mut trimmed_w64 = super::translate_paired_mesh(slice, &empty_ps_mask)
+            .unwrap_or_else(|e| panic!("paired mesh W64 failed on {hash}: {e}"));
+        val.validate(&mut trimmed_w64.dxil)
+            .unwrap_or_else(|e| panic!("paired mesh W64 dxil.dll failed on {hash}: {e}"));
+        trim_w64_pass += 1;
+    }
+    println!(
+        "[Paired Mesh Trim (>32KB corpus)] count={} | W32_PASS={trim_w32_pass} | W64_PASS={trim_w64_pass} | dxil_bytes: {trim_bytes_before} -> {trim_bytes_after} ({:+.2}%)",
+        mesh_over_32k_indices.len(),
+        pct(trim_bytes_before, trim_bytes_after),
+    );
+
+    assert_eq!(
+        w32_fail_new.load(Ordering::Relaxed),
+        0,
+        "NV Wave32 1M had NEW dxil.dll failures!"
+    );
+    assert_eq!(
+        w64_fail_new.load(Ordering::Relaxed),
+        0,
+        "AMD Wave64 2M had NEW dxil.dll failures!"
+    );
+    assert_eq!(
+        w64_mesh_folded.load(Ordering::Relaxed),
+        0,
+        "Wave64 AMD MUST NOT fold mesh shaders!"
+    );
+}
+
+#[test]
+#[ignore = "parallel dual-mode (1M W32 + 2M W64) dxil.dll validation of all 6,685 mesh shaders with fold_mesh_wave32"]
+fn c41_mesh_fold_full_corpus_validate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bin_path =
+        std::env::var("PEGASUS_CORPUS_BIN").expect("set PEGASUS_CORPUS_BIN to created-shaders.bin");
+    let val_path = Validator::default_path().expect("dxil.dll");
+    let bytes = std::fs::read(&bin_path).expect("read corpus");
+    let mut mesh_slices: Vec<(String, &[u8])> = Vec::new();
+    let mut rest = &bytes[8..];
+    while let Some((hdr, after_hdr)) = rest.split_at_checked(4) {
+        let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        let Some((slice, tail)) = after_hdr.split_at_checked(len) else {
+            break;
+        };
+        rest = tail;
+        let Ok(c) = Container::parse(slice) else {
+            continue;
+        };
+        let Some(dxil_part) = c.part(crate::FourCC::DXIL) else {
+            continue;
+        };
+        let Ok(progs) = native_programs(dxil_part.data) else {
+            continue;
+        };
+        if progs.iter().any(|p| p.stage == HwStage::Ms) {
+            let hash = blake3::hash(slice).to_hex()[..16].to_owned();
+            mesh_slices.push((hash, slice));
+        }
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+
+    set_host_nvidia(true);
+    set_host_max_wave(32);
+    crate::emit::set_host_amd_rdna2(false);
+    crate::emit::set_host_radv(false);
+    crate::emit::set_view_heap_limit(999_999);
+    crate::emit::set_view_title_limit(1_000_000 - (131_072 + 262_144 + 2));
+
+    let next = AtomicUsize::new(0);
+    let ok_n = AtomicUsize::new(0);
+    let fail_total = AtomicUsize::new(0);
+    let fail_new = AtomicUsize::new(0);
+    let folded_n = AtomicUsize::new(0);
+    let reasons_mu =
+        std::sync::Mutex::new(std::collections::BTreeMap::<&'static str, usize>::new());
+    let fails_mu = std::sync::Mutex::new(Vec::<String>::new());
+
+    std::thread::scope(|sc| {
+        for _ in 0..n_threads {
+            let slices_ref = &mesh_slices;
+            let next_ref = &next;
+            let val_path_ref = &val_path;
+            let ok_n = &ok_n;
+            let fail_total = &fail_total;
+            let fail_new = &fail_new;
+            let folded_n = &folded_n;
+            let reasons_mu = &reasons_mu;
+            let fails_mu = &fails_mu;
+            sc.spawn(move || {
+                let mut validator = Validator::load(Some(val_path_ref)).expect("load dxil.dll");
+                let mut local_reasons: std::collections::BTreeMap<&'static str, usize> =
+                    std::collections::BTreeMap::new();
+                loop {
+                    let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if i >= slices_ref.len() {
+                        break;
+                    }
+                    let (ref hash, slice) = slices_ref[i];
+                    super::bitcode::compiler41::LAST_MESH_FOLD_REASON
+                        .with(|r| *r.borrow_mut() = "not_called");
+                    let (res_on, threads_on) = super::with_c41_opt(super::C41_ALL, || {
+                        shader::capturing_threads(|| translate(slice))
+                    });
+                    let reason =
+                        super::bitcode::compiler41::LAST_MESH_FOLD_REASON.with(|r| *r.borrow());
+                    *local_reasons.entry(reason).or_insert(0) += 1;
+                    let Ok(mut hs_on) = res_on else {
+                        continue;
+                    };
+                    if threads_on == Some([32, 1, 1]) {
+                        folded_n.fetch_add(1, Ordering::Relaxed);
+                    }
+                    match validator.validate(&mut hs_on.dxil) {
+                        Ok(()) => {
+                            ok_n.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            fail_total.fetch_add(1, Ordering::Relaxed);
+                            let base_ok = super::with_c41_opt(0, || translate(slice))
+                                .ok()
+                                .is_some_and(|mut hb| validator.validate(&mut hb.dxil).is_ok());
+                            if base_ok {
+                                fail_new.fetch_add(1, Ordering::Relaxed);
+                                let mut g = fails_mu.lock().unwrap();
+                                if g.len() < 20 {
+                                    g.push(format!("[MESH W32 NEW FAIL] {hash} ({reason}): {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut rg = reasons_mu.lock().unwrap();
+                for (k, v) in local_reasons {
+                    *rg.entry(k).or_insert(0) += v;
+                }
+            });
+        }
+    });
+
+    println!(
+        "[ALL {} MESH SHADERS NV Wave32 1M] PASS={} FAIL_TOTAL={} FAIL_NEW={} FOLDED={}/{} ({:.2}%)",
+        mesh_slices.len(),
+        ok_n.load(Ordering::Relaxed),
+        fail_total.load(Ordering::Relaxed),
+        fail_new.load(Ordering::Relaxed),
+        folded_n.load(Ordering::Relaxed),
+        mesh_slices.len(),
+        folded_n.load(Ordering::Relaxed) as f64 * 100.0 / mesh_slices.len().max(1) as f64,
+    );
+    println!("  reasons: {:#?}", reasons_mu.into_inner().unwrap());
+    for msg in fails_mu.into_inner().unwrap() {
+        println!("  {msg}");
+    }
+    assert_eq!(
+        fail_new.load(Ordering::Relaxed),
+        0,
+        "NV Wave32 1M mesh folding had NEW dxil.dll validation failures!"
+    );
 }

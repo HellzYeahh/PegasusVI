@@ -660,7 +660,7 @@ impl Host {
 }
 
 #[cfg(test)]
-mod pass26a_queue_sends_tests {
+mod queue_sends_batch_tests {
     use super::*;
 
     #[derive(Clone)]

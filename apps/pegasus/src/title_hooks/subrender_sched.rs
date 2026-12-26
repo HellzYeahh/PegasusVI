@@ -48,6 +48,18 @@ const BATCH_HOLD_MAX_COUNT: u32 = 96;
 /// Hard upper bound (in microseconds) an LPT worker will spin waiting for the ~90 µs
 /// batch-push loop to reach `DL_END_DRAW` sentinel push.
 const BATCH_HOLD_TIMEOUT_US: u64 = 250;
+/// Lookahead window (µs) when comparing `batch_elapsed_us` against a phase's learned
+/// visibility `ready_at` offset so critical phases launch right as visibility finishes.
+const READY_AT_LOOKAHEAD_US: u64 = 250;
+/// Maximum tracked `ready_at` offset (µs) from batch start (guards against pause/stall outliers).
+const MAX_READY_AT_US: u64 = 12_000;
+/// Minimum stall gap (`elapsed - min_active`, µs) indicating a phase waited on visibility.
+const READY_WAIT_DETECT_US: u64 = 500;
+/// Retail `type_id` for the critical-path `lighting` subrender phase.
+const LIGHTING_PHASE_TYPE_ID: u32 = 1;
+/// EWMA duration threshold (µs) above which a critical-path subrender phase receives
+/// a scoped `THREAD_PRIORITY_HIGHEST` boost to prevent preemption by background job workers.
+const CRITICAL_PHASE_BOOST_US: u64 = 8_000;
 
 /// Frame-1 initial priority priors (microseconds) derived from live Scene B + PS5 Pro
 /// traces so heavy late phases are promoted on the very first frame before live EWMA
@@ -88,14 +100,24 @@ static BATCH_START_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Per-`type_id` EWMA duration in microseconds (bit 63 = live measured).
 static PHASE_EWMA: [AtomicU64; MAX_PHASE_TYPES] = [const { AtomicU64::new(0) }; MAX_PHASE_TYPES];
+/// Per-`type_id` decaying minimum unblocked active duration (µs) used to infer visibility
+/// readiness offset (`ready_at`) cleanly without dereferencing opaque node fields.
+static PHASE_MIN_ACTIVE: [AtomicU64; MAX_PHASE_TYPES] =
+    [const { AtomicU64::new(0) }; MAX_PHASE_TYPES];
+/// Per-`type_id` learned visibility readiness offset (`ready_at`, µs since `BATCH_START_NS`).
+static PHASE_READY_AT: [AtomicU64; MAX_PHASE_TYPES] =
+    [const { AtomicU64::new(0) }; MAX_PHASE_TYPES];
 
 /// Lock-free telemetry counters for diagnostics and A/B verification.
 static STAT_SWEEPER_POPS: AtomicU64 = AtomicU64::new(0);
 static STAT_LPT_POPS: AtomicU64 = AtomicU64::new(0);
 static STAT_REORDERED_POPS: AtomicU64 = AtomicU64::new(0);
+static STAT_READY_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static STAT_PRIORITY_BOOSTS: AtomicU64 = AtomicU64::new(0);
 static STAT_BATCH_WAITS: AtomicU64 = AtomicU64::new(0);
 static STAT_BATCH_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_INSTALL_BASE: AtomicUsize = AtomicUsize::new(0);
+static PRIORITY_BOOST_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Parses `PEGASUS_LPT_DISPATCH` (`1`/unset = ON, `0`/`off`/`false` = OFF).
 #[must_use]
@@ -178,6 +200,128 @@ pub(crate) fn ring_slot_index(read_idx: u32, offset_from_head: usize, capacity: 
     (head + offset_from_head) % capacity
 }
 
+/// Returns the learned visibility `ready_at` offset (µs since `BATCH_START_NS`) for `type_id`.
+#[inline]
+fn phase_ready_at_us(table: &[AtomicU64; MAX_PHASE_TYPES], type_id: u32) -> u64 {
+    let idx = type_id as usize;
+    if idx < MAX_PHASE_TYPES {
+        table[idx].load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// Updates the adaptive `(min_active, ready_at)` visibility readiness model for `type_id`
+/// from an observed execution window `[start_offset_us, end_offset_us]` relative to
+/// `BATCH_START_NS`.
+fn update_phase_readiness(
+    min_active_tbl: &[AtomicU64; MAX_PHASE_TYPES],
+    ready_at_tbl: &[AtomicU64; MAX_PHASE_TYPES],
+    type_id: u32,
+    start_offset_us: u64,
+    elapsed_us: u64,
+) {
+    let idx = type_id as usize;
+    if idx >= MAX_PHASE_TYPES || elapsed_us == 0 {
+        return;
+    }
+    let prev_min = min_active_tbl[idx].load(Ordering::Relaxed);
+    let next_min = if prev_min == 0 || elapsed_us < prev_min {
+        elapsed_us
+    } else {
+        // Slowly relax minimum upward (+1/64 per frame) so heavier scenes adapt smoothly.
+        prev_min.saturating_add((elapsed_us - prev_min) >> 6)
+    };
+    min_active_tbl[idx].store(next_min, Ordering::Relaxed);
+
+    let prev_ready = ready_at_tbl[idx].load(Ordering::Relaxed);
+    let next_ready = if elapsed_us > next_min.saturating_add(READY_WAIT_DETECT_US) {
+        // Phase waited on upstream visibility; estimate actual release time as `end - active`.
+        let wait_us = elapsed_us - next_min;
+        let implied_ready = start_offset_us.saturating_add(wait_us).min(MAX_READY_AT_US);
+        if prev_ready == 0 {
+            implied_ready
+        } else {
+            (prev_ready.saturating_mul(3).saturating_add(implied_ready)) >> 2
+        }
+    } else if start_offset_us < prev_ready {
+        // Phase ran unblocked before `prev_ready`; decay `ready_at` downward toward `start_offset_us`.
+        (prev_ready.saturating_mul(3).saturating_add(start_offset_us)) >> 2
+    } else {
+        prev_ready
+    };
+    ready_at_tbl[idx].store(next_ready, Ordering::Relaxed);
+}
+
+/// Returns `true` when `type_id` is the critical-path `lighting` phase or has an EWMA
+/// duration warranting a scoped thread-priority boost over background RAGE job workers.
+#[inline]
+pub(crate) const fn should_boost_phase_priority(type_id: u32, ewma_us: u64) -> bool {
+    type_id == LIGHTING_PHASE_TYPE_ID || ewma_us >= CRITICAL_PHASE_BOOST_US
+}
+
+/// Unwind-safe RAII guard temporarily elevating the active subrender worker thread to
+/// `THREAD_PRIORITY_HIGHEST` while executing `lighting` or critical-path heavy phases.
+struct ThreadPriorityBoostGuard {
+    #[cfg(windows)]
+    prev_priority: Option<i32>,
+}
+
+impl ThreadPriorityBoostGuard {
+    #[inline]
+    fn enter(boost: bool) -> Self {
+        #[cfg(windows)]
+        {
+            if !boost || !PRIORITY_BOOST_ENABLED.load(Ordering::Relaxed) {
+                return Self {
+                    prev_priority: None,
+                };
+            }
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+            };
+            // Win32 `THREAD_PRIORITY_ERROR_RETURN == MAXLONG (0x7FFF_FFFF)`.
+            const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+            // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle for this thread.
+            let prev = unsafe {
+                let h = GetCurrentThread();
+                let cur = GetThreadPriority(h);
+                if cur != THREAD_PRIORITY_ERROR_RETURN
+                    && cur < THREAD_PRIORITY_HIGHEST
+                    && SetThreadPriority(h, THREAD_PRIORITY_HIGHEST) != 0
+                {
+                    STAT_PRIORITY_BOOSTS.fetch_add(1, Ordering::Relaxed);
+                    Some(cur)
+                } else {
+                    None
+                }
+            };
+            Self {
+                prev_priority: prev,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = boost;
+            Self {}
+        }
+    }
+}
+
+impl Drop for ThreadPriorityBoostGuard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(prev) = self.prev_priority {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            // SAFETY: Restores the exact thread priority recorded on `enter`.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), prev);
+            }
+        }
+    }
+}
+
 /// Pure ring selection kernel shared by the live hook and offline unit tests.
 ///
 /// Scans the `live` active items `[head .. head + live) mod cap` and returns the
@@ -185,15 +329,19 @@ pub(crate) fn ring_slot_index(read_idx: u32, offset_from_head: usize, capacity: 
 /// - `is_sweeper == true` (Worker 0): strict FIFO head-of-line sweeper; chooses the
 ///   non-null slot with the minimum slot address, guaranteeing deadlock freedom.
 /// - `is_sweeper == false` (Workers `1..W-1`): chooses the non-null slot maximizing
-///   `(priority_us(type_id), Reverse(slot_ptr))`.
+///   `(is_ready_now, priority_us(type_id), Reverse(slot_ptr))` so phases whose
+///   visibility prerequisites are already ready run ahead of phases that would stall.
 /// - Never chooses a `NULL` sentinel (`0`) while any non-null slot remains in the ring.
+#[allow(clippy::too_many_arguments)]
 fn select_ring_entry<F>(
     ring: &[usize],
     read_idx: u32,
     live_count: usize,
     is_sweeper: bool,
+    batch_elapsed_us: u64,
     mut type_id_of: F,
     ewma: &[AtomicU64; MAX_PHASE_TYPES],
+    ready_at: &[AtomicU64; MAX_PHASE_TYPES],
 ) -> usize
 where
     F: FnMut(usize) -> Option<u32>,
@@ -207,7 +355,9 @@ where
 
     let mut best_ring_idx: Option<usize> = None;
     let mut best_slot_ptr: usize = usize::MAX;
+    let mut best_ready = false;
     let mut best_priority: u64 = 0;
+    let ready_horizon_us = batch_elapsed_us.saturating_add(READY_AT_LOOKAHEAD_US);
 
     for offset in 0..live {
         let idx = (head + offset) % cap;
@@ -221,14 +371,23 @@ where
                 best_slot_ptr = ptr;
             }
         } else {
-            let prio = type_id_of(ptr).map_or(0, |tid| phase_priority_us(ewma, tid));
+            let (ready, prio) = type_id_of(ptr).map_or((true, 0), |tid| {
+                let is_ready = phase_ready_at_us(ready_at, tid) <= ready_horizon_us;
+                (is_ready, phase_priority_us(ewma, tid))
+            });
             let better = match best_ring_idx {
                 None => true,
-                Some(_) => prio > best_priority || (prio == best_priority && ptr < best_slot_ptr),
+                Some(_) => {
+                    (ready && !best_ready)
+                        || (ready == best_ready
+                            && (prio > best_priority
+                                || (prio == best_priority && ptr < best_slot_ptr)))
+                }
             };
             if better {
                 best_ring_idx = Some(idx);
                 best_slot_ptr = ptr;
+                best_ready = ready;
                 best_priority = prio;
             }
         }
@@ -327,11 +486,14 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
             STAT_LPT_POPS.fetch_add(1, Ordering::Relaxed);
         }
         if count > 1 {
+            let batch_elapsed_us =
+                now_ns().saturating_sub(BATCH_START_NS.load(Ordering::Relaxed)) / 1_000;
             let best_idx = select_ring_entry(
                 ring,
                 read_idx,
                 count,
                 sweeper,
+                batch_elapsed_us,
                 |slot_ptr| {
                     if slot_ptr >= sched.slot_table_lo && slot_ptr < sched.slot_table_hi {
                         Some(TitleImage::read::<u32>(
@@ -342,8 +504,18 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
                     }
                 },
                 &PHASE_EWMA,
+                &PHASE_READY_AT,
             );
             if best_idx != head {
+                if !sweeper && ring[head] >= sched.slot_table_lo && ring[head] < sched.slot_table_hi
+                {
+                    let head_tid = TitleImage::read::<u32>(ring[head] + sched.slot_type_id_offset);
+                    if phase_ready_at_us(&PHASE_READY_AT, head_tid)
+                        > batch_elapsed_us.saturating_add(READY_AT_LOOKAHEAD_US)
+                    {
+                        STAT_READY_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 ring.swap(head, best_idx);
                 STAT_REORDERED_POPS.fetch_add(1, Ordering::Relaxed);
             }
@@ -363,7 +535,11 @@ extern "system" fn hook_worker_exec_slot(slot: usize, worker_ctx: usize, async_c
     } else {
         None
     };
+    let boost = type_id
+        .is_some_and(|tid| should_boost_phase_priority(tid, phase_priority_us(&PHASE_EWMA, tid)));
+    let _prio_guard = ThreadPriorityBoostGuard::enter(boost);
     let t0 = now_ns();
+    let start_offset_us = t0.saturating_sub(BATCH_START_NS.load(Ordering::Relaxed)) / 1_000;
     // SAFETY: Matches verified 3-arg `0x1443c4370` execution ABI.
     let orig: extern "system" fn(usize, usize, usize) -> u64 =
         unsafe { std::mem::transmute(sched.orig_exec_slot) };
@@ -371,6 +547,13 @@ extern "system" fn hook_worker_exec_slot(slot: usize, worker_ctx: usize, async_c
     if let Some(tid) = type_id {
         let elapsed_us = now_ns().saturating_sub(t0) / 1_000;
         update_phase_ewma(&PHASE_EWMA, tid, elapsed_us);
+        update_phase_readiness(
+            &PHASE_MIN_ACTIVE,
+            &PHASE_READY_AT,
+            tid,
+            start_offset_us,
+            elapsed_us,
+        );
     }
     ret
 }
@@ -450,6 +633,10 @@ pub fn install(build_hash: &str, img: TitleImage) {
     }
 
     let _ = CLOCK_EPOCH.get_or_init(Instant::now);
+    PRIORITY_BOOST_ENABLED.store(
+        parse_lpt_env(pegasus_core::env::var_os("PEGASUS_LPT_PRIORITY_BOOST").as_deref()),
+        Ordering::Release,
+    );
     seed_initial_priors();
     let slot_table_lo = img.rva(spec.slot_table_rva);
     let slot_table_hi = slot_table_lo + spec.ring_capacity * spec.slot_stride;
@@ -525,6 +712,10 @@ mod tests {
         arr
     }
 
+    fn fresh_ready_at() -> [AtomicU64; MAX_PHASE_TYPES] {
+        [const { AtomicU64::new(0) }; MAX_PHASE_TYPES]
+    }
+
     #[test]
     fn env_kill_switch_defaults_on_and_disables_cleanly() {
         assert!(parse_lpt_env(None));
@@ -548,6 +739,7 @@ mod tests {
     #[test]
     fn sweeper_always_picks_min_slot_while_lpt_picks_heaviest_and_defers_nulls() {
         let ewma = fresh_ewma();
+        let ready = fresh_ready_at();
         let mut ring = [0usize; 128];
         // Wrap around the end of the 128-entry ring (`read_idx = 125` -> head = 126).
         // Slot pointers increase monotonically by 0x30: slot 0 = 0x1000, slot 44 = 0x1840, slot 77 = 0x1E70.
@@ -565,25 +757,109 @@ mod tests {
         ring[2] = s0; // slot 0 (0 ms)
 
         // Worker 0 (FIFO sweeper) must pick minimum slot address (s0 at index 2).
-        let pick_w0 = select_ring_entry(&ring, 125, 5, true, |p| types.get(&p).copied(), &ewma);
+        let pick_w0 = select_ring_entry(
+            &ring,
+            125,
+            5,
+            true,
+            0,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
         assert_eq!(pick_w0, 2);
         assert_eq!(ring[pick_w0], s0);
 
         // Worker 1 (LPT) must pick phase_78 (s44 at index 1, 12_000 µs > lighting 10_500 µs).
-        let pick_w1 = select_ring_entry(&ring, 125, 5, false, |p| types.get(&p).copied(), &ewma);
+        let pick_w1 = select_ring_entry(
+            &ring,
+            125,
+            5,
+            false,
+            0,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
         assert_eq!(pick_w1, 1);
         assert_eq!(ring[pick_w1], s44);
 
         // If only NULL sentinels remain, both pick head (126).
         let nulls = [0usize; 128];
         assert_eq!(
-            select_ring_entry(&nulls, 125, 4, true, |_| None, &ewma),
+            select_ring_entry(&nulls, 125, 4, true, 0, |_| None, &ewma, &ready),
             126
         );
         assert_eq!(
-            select_ring_entry(&nulls, 125, 4, false, |_| None, &ewma),
+            select_ring_entry(&nulls, 125, 4, false, 0, |_| None, &ewma, &ready),
             126
         );
+    }
+
+    #[test]
+    fn lpt_ready_at_defers_blocked_heavy_phase_until_visibility_window_arrives() {
+        let ewma = fresh_ewma();
+        let ready = fresh_ready_at();
+        let min_active = fresh_ready_at();
+        // Train phase_78 (tid 78): active work 6,000 µs, then ran early at t=200 µs and took 10,000 µs (waited 4,000 µs).
+        update_phase_readiness(&min_active, &ready, 78, 4_200, 6_000);
+        update_phase_readiness(&min_active, &ready, 78, 200, 10_000);
+        let learned = phase_ready_at_us(&ready, 78);
+        assert!((4_000..=4_300).contains(&learned), "learned={learned}");
+
+        let mut ring = [0usize; 128];
+        let s_bvh = 0x2000usize;
+        let s_light = 0x2030usize;
+        let types: HashMap<usize, u32> = [(s_bvh, 78), (s_light, 1)].into();
+        ring[0] = s_bvh; // heaviest (12 ms), but not ready until ~4,200 µs!
+        ring[1] = s_light; // lighting (10.5 ms), ready immediately!
+
+        // At t = 500 µs, LPT picks ready lighting ahead of blocked phase_78.
+        let pick_early = select_ring_entry(
+            &ring,
+            127,
+            2,
+            false,
+            500,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[pick_early], s_light);
+
+        // At t = 4,050 µs (within 250 µs lookahead of 4,200 µs), phase_78 promotes immediately!
+        let pick_ready = select_ring_entry(
+            &ring,
+            127,
+            2,
+            false,
+            4_050,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[pick_ready], s_bvh);
+
+        // Worker 0 (FIFO sweeper) ignores ready_at and still strictly sweeps minimum slot address.
+        let pick_sweeper = select_ring_entry(
+            &ring,
+            127,
+            2,
+            true,
+            500,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[pick_sweeper], s_bvh);
+    }
+
+    #[test]
+    fn critical_path_priority_boost_targets_lighting_and_heavy_phases() {
+        assert!(should_boost_phase_priority(LIGHTING_PHASE_TYPE_ID, 1_000));
+        assert!(should_boost_phase_priority(78, 12_000));
+        assert!(should_boost_phase_priority(69, CRITICAL_PHASE_BOOST_US));
+        assert!(!should_boost_phase_priority(20, 1_500));
     }
 
     #[test]
@@ -601,11 +877,12 @@ mod tests {
     #[test]
     fn equal_priority_tie_breaks_by_lowest_slot_address() {
         let ewma = [const { AtomicU64::new(0) }; MAX_PHASE_TYPES];
+        let ready = fresh_ready_at();
         let mut ring = [0usize; 128];
         ring[0] = 0x2060;
         ring[1] = 0x2000;
         ring[2] = 0x2030;
-        let pick = select_ring_entry(&ring, 127, 3, false, |_| Some(42), &ewma);
+        let pick = select_ring_entry(&ring, 127, 3, false, 0, |_| Some(42), &ewma, &ready);
         assert_eq!(pick, 1);
         assert_eq!(ring[pick], 0x2000);
     }
@@ -613,6 +890,7 @@ mod tests {
     #[test]
     fn deadlock_freedom_invariant_sweeper_drains_all_slots_even_if_lpt_workers_stall() {
         let ewma = fresh_ewma();
+        let ready = fresh_ready_at();
         let mut ring = [0usize; 128];
         let base = 0x10_0000usize;
         let n = 40usize;
@@ -642,8 +920,10 @@ mod tests {
                 read_idx,
                 count,
                 false,
+                0,
                 |p| types.get(&p).copied(),
                 &ewma,
+                &ready,
             );
             ring.swap(head, best);
             stalled_lpt_slots.push((ring[head] - base) / 0x30);
@@ -662,8 +942,10 @@ mod tests {
                 read_idx,
                 count,
                 true,
+                0,
                 |p| types.get(&p).copied(),
                 &ewma,
+                &ready,
             );
             ring.swap(head, best);
             let popped = ring[head];

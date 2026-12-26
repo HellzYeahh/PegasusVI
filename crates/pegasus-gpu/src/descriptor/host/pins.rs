@@ -769,6 +769,8 @@ fn drawstat_counters_keep_their_numbers() {
         [71, 72, 73, 74, 75, 76]
     );
     // The ranges other files index: the finds by asker, the sights.
-    assert!(FINDS + FIND_KINDS <= RESOLVED_STAGED);
-    assert!(SIGHTS + 6 <= CONSTANTS_OFF_256);
+    const {
+        assert!(FINDS + FIND_KINDS <= RESOLVED_STAGED);
+        assert!(SIGHTS + 6 <= CONSTANTS_OFF_256);
+    }
 }

@@ -45,7 +45,8 @@ fn abort_on_gpu_failure(reason: &str) -> ! {
 ///
 /// Wires `xmem`'s allocator (honoring title-exported allocation hooks) and fatal-error
 /// handler into `pegasus-gpu` prior to creating the device instance.
-extern "system" fn xbox_create_device(
+#[allow(non_snake_case)]
+pub extern "system" fn D3D12XboxCreateDevice(
     adapter_ptr: *const c_void,
     create_params: *const u32,
     requested_iid: *const Iid,
@@ -56,28 +57,33 @@ extern "system" fn xbox_create_device(
     gpu_device::create(adapter_ptr, create_params, requested_iid, out_device)
 }
 
+pub use gpu_device::configure_virtual_memory as D3D12ConfigureVirtualMemoryX;
+pub use gpu_root::create_deserializer as D3D12CreateRootSignatureDeserializer;
+pub use gpu_root::serialize as D3D12SerializeRootSignature;
+pub use gpu_root::serialize_versioned as D3D12SerializeVersionedRootSignature;
+
 pub(crate) fn module() -> HleModule {
     const SERVED_DLLS: &[&str] = &["d3d12_xs.dll"];
     let table = [
         (
             "D3D12ConfigureVirtualMemoryX",
-            gpu_device::configure_virtual_memory as *const () as usize,
+            D3D12ConfigureVirtualMemoryX as *const () as usize,
         ),
         (
             "D3D12XboxCreateDevice",
-            xbox_create_device as *const () as usize,
+            D3D12XboxCreateDevice as *const () as usize,
         ),
         (
             "D3D12SerializeRootSignature",
-            gpu_root::serialize as *const () as usize,
+            D3D12SerializeRootSignature as *const () as usize,
         ),
         (
             "D3D12SerializeVersionedRootSignature",
-            gpu_root::serialize_versioned as *const () as usize,
+            D3D12SerializeVersionedRootSignature as *const () as usize,
         ),
         (
             "D3D12CreateRootSignatureDeserializer",
-            gpu_root::create_deserializer as *const () as usize,
+            D3D12CreateRootSignatureDeserializer as *const () as usize,
         ),
         // Data import: address of the static IID_ID3D12Device GUID bytes.
         ("IID_ID3D12Device", (&raw const gpu_device::IID) as usize),

@@ -270,6 +270,24 @@ perf_toggle!(
     "provably-redundant consecutive zero-work global barrier unioning and subsumption",
     on
 );
+perf_toggle!(
+    opt_clwb_ledger,
+    "PEGASUS_CLWB_LEDGER",
+    "Unified CLWB exact-dirty-range ledger for non-fed Shadow buffers",
+    on
+);
+perf_toggle!(
+    opt_clwb_verify,
+    "PEGASUS_CLWB_VERIFY",
+    "Self-healing CLWB dirty-range verification oracle against title RAM",
+    off
+);
+perf_toggle!(
+    opt_direct_tex_handles,
+    "PEGASUS_DIRECT_TEX_HANDLES",
+    "O(1) sharded direct HostTextureHandle cache bypassing global texture mutexes",
+    on
+);
 
 /// Returns `Some(true)` if `PEGASUS_RT_OMM` was explicitly enabled, `Some(false)` if explicitly
 /// disabled, or `None` when unset (auto hardware policy).
@@ -614,6 +632,15 @@ mod tests {
         }
         if pegasus_core::env::var_os("PEGASUS_PRUNE_REDUNDANT_BARRIERS").is_none() {
             assert!(super::opt_prune_redundant_barriers());
+        }
+        if pegasus_core::env::var_os("PEGASUS_CLWB_LEDGER").is_none() {
+            assert!(super::opt_clwb_ledger());
+        }
+        if pegasus_core::env::var_os("PEGASUS_CLWB_VERIFY").is_none() {
+            assert!(!super::opt_clwb_verify());
+        }
+        if pegasus_core::env::var_os("PEGASUS_DIRECT_TEX_HANDLES").is_none() {
+            assert!(super::opt_direct_tex_handles());
         }
     }
 }

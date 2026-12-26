@@ -52,6 +52,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $reqStaged = @(
     (Join-Path $stagingRoot "pegasus-launcher.exe"),
     (Join-Path $stagingRoot "bin\pegasus.exe"),
+    (Join-Path $stagingRoot "bin\pegasus_runtime.dll"),
     (Join-Path $stagingRoot "mods\pegasus_trainer.dll"),
     (Join-Path $stagingRoot "bin\prepare.recipes")
 )
@@ -439,6 +440,7 @@ Alternatively, point PEGASUS_XESS_PATH to a directory containing these files.
     $coreEntries = @{
         "pegasus-launcher.exe"        = (Join-Path $stagingRoot "pegasus-launcher.exe")
         "bin/pegasus.exe"             = (Join-Path $stagingRoot "bin\pegasus.exe")
+        "bin/pegasus_runtime.dll"     = (Join-Path $stagingRoot "bin\pegasus_runtime.dll")
         "mods/pegasus_trainer.dll"    = (Join-Path $stagingRoot "mods\pegasus_trainer.dll")
         "bin/D3D12/D3D12Core.dll"     = $d3d12Core
         "bin/SDL3.dll"                = $sdl3Dll

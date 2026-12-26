@@ -690,9 +690,10 @@ impl Module {
                 let merged = self.merge(passes);
                 let transformed = self.pegasus_optimise_round(passes);
                 let c4_round = self.c4_optimise_round(passes);
+                let c41_round = self.c41_optimise_round(passes);
                 let pruned = passes & FOLD != 0 && self.prune();
                 let cfg_simp = passes & FOLD != 0 && self.c4_simplify_cfg();
-                if !(merged || transformed || c4_round || pruned || cfg_simp) {
+                if !(merged || transformed || c4_round || c41_round || pruned || cfg_simp) {
                     break;
                 }
             }
@@ -700,9 +701,18 @@ impl Module {
         if passes & DEAD != 0 {
             let reachable = self.reached();
             self.drop_dead(&reachable);
+            if self.c41_post_initial_dce(passes) {
+                let _ = self.merge(passes & (FOLD | REUSE));
+                let reachable_cc = self.reached();
+                self.drop_dead(&reachable_cc);
+            }
             if self.c4_post_dce_cfg(passes) {
                 let reachable2 = self.reached();
                 self.drop_dead(&reachable2);
+            }
+            if self.c41_post_dce_cfg(passes) {
+                let reachable_ws = self.reached();
+                self.drop_dead(&reachable_ws);
             }
             let reachable = self.reached();
             // Mask shrinking, C4-2 live-range compression, and sinking preserve CFG edges.
@@ -726,7 +736,7 @@ impl Module {
     }
 
     /// Only the visited set is needed outside dominance-sensitive passes.
-    pub(super) fn reached(&self) -> Vec<bool> {
+    pub(crate) fn reached(&self) -> Vec<bool> {
         let mut reached = vec![false; self.blocks.len()];
         let mut pending = Vec::new();
         if let Some(entry) = reached.first_mut() {
@@ -1545,7 +1555,7 @@ impl Module {
     /// Discover callees and tables during the sweep, when we know precisely
     /// which instructions will be emitted. Arena entries alone never pin a
     /// declaration. Metadata, shared memory and function bodies do.
-    fn drop_dead(&mut self, reachable: &[bool]) {
+    pub(crate) fn drop_dead(&mut self, reachable: &[bool]) {
         let needed = self.required_instructions(reachable);
         let mut functions: Vec<_> = self.funcs.iter().map(|decl| decl.body).collect();
         let mut globals: Vec<_> = self

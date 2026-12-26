@@ -121,6 +121,20 @@ pub enum SettingTarget {
     WarpSensitivity,
     /// Live `CTimecycle` PC visual dial (`pegasus_game::timecycle` + `pegasus_hle::timecycle`).
     Timecycle(crate::timecycle::TimecycleDial),
+    /// Upscaler mip-streaming scale boost (`min(out_w/render_w, 2.0)`, default `off` = stock).
+    UpscalerMipScale,
+    /// Bypasses RAGE's `28 m/s` fast-driving texture mip-upgrade freeze (default `off` = stock).
+    FastDriveMipPopIn,
+    /// Opt-out zero-shader CPU Vignette toggle (`+0x0067_E110`, default `on` = stock).
+    PostFxVignette,
+    /// Opt-out zero-shader Screen Dark Edges toggle (`+0x025F_2A60`, default `on` = stock).
+    PostFxDarkEdges,
+    /// Opt-out zero-shader Lens Flare toggle (`+0x0049_4DCB`, default `on` = stock).
+    PostFxLensFlare,
+    /// Opt-out zero-shader Heat Haze toggle (`+0x00AA_1290`, default `on` = stock).
+    PostFxHeatHaze,
+    /// Opt-out zero-shader Cutscene Black Bars toggle (`+0x0191_4670`, default `on` = stock).
+    CutsceneBlackBars,
 }
 
 /// Public compatibility alias for [`SettingTarget`].
@@ -144,7 +158,9 @@ impl SettingTarget {
             | Self::Hdr10
             | Self::PerfOverlay
             | Self::VisualSentinel
-            | Self::FrameWarp => Some("off"),
+            | Self::FrameWarp
+            | Self::UpscalerMipScale
+            | Self::FastDriveMipPopIn => Some("off"),
             Self::WarpBackend => Some("auto"),
             Self::WarpDrawAhead => Some("0.50"),
             Self::WarpInputDelay => Some("0.0 ms"),
@@ -155,7 +171,12 @@ impl SettingTarget {
             Self::DlssNrIntensity => Some("100%"),
             Self::HdrPaperWhite => Some("200"),
             Self::HdrPeakNits => Some("auto"),
-            Self::RawReflections => Some("on"),
+            Self::RawReflections
+            | Self::PostFxVignette
+            | Self::PostFxDarkEdges
+            | Self::PostFxLensFlare
+            | Self::PostFxHeatHaze
+            | Self::CutsceneBlackBars => Some("on"),
             Self::CsmResolution | Self::CsmCascadeLambda => Some("stock"),
             Self::UpscalerScale => Some("quality"),
             Self::Exposure => Some("0.0 EV"),
@@ -2215,6 +2236,76 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Now,
         Some("PEGASUS_TC_RT_BVH_DISTANCE"),
     ),
+    make_opt(
+        MenuTab::Advanced,
+        "upscaler_mip_scale",
+        "Upscaler Mip Streaming",
+        "Scales streamed texture mip distance by min(output/render, 2.0) when upscaling (stock is off).",
+        SettingTarget::UpscalerMipScale,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_UPSCALER_MIP_SCALE"),
+    ),
+    make_opt(
+        MenuTab::Advanced,
+        "fast_drive_mip_popin",
+        "Fast-Drive Mip Freeze Bypass",
+        "Removes the 28 m/s vehicle speed gate that pauses high-res texture mip upgrades (stock is off).",
+        SettingTarget::FastDriveMipPopIn,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_FAST_DRIVE_MIP_POPIN"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "postfx_vignette",
+        "CPU Vignette",
+        "Controls the renderer's post-process vignette darkening pass (stock is on).",
+        SettingTarget::PostFxVignette,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_POSTFX_VIGNETTE"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "postfx_dark_edges",
+        "Screen Dark Edges",
+        "Controls peripheral screen-edge gradient darkening in post-processing (stock is on).",
+        SettingTarget::PostFxDarkEdges,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_POSTFX_DARK_EDGES"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "postfx_lens_flare",
+        "Lens Flare",
+        "Controls optical sun and bright-light lens flare rendering (stock is on).",
+        SettingTarget::PostFxLensFlare,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_POSTFX_LENS_FLARE"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "postfx_heat_haze",
+        "Heat Haze",
+        "Controls atmospheric thermal distortion shimmer layers (stock is on).",
+        SettingTarget::PostFxHeatHaze,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_POSTFX_HEAT_HAZE"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "cutscene_black_bars",
+        "Cutscene Black Bars",
+        "Controls cinematic top/bottom letterbox bars during cutscenes (stock is on).",
+        SettingTarget::CutsceneBlackBars,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_CUTSCENE_BLACK_BARS"),
+    ),
 ];
 
 #[cfg(test)]
@@ -2595,6 +2686,63 @@ mod tests {
             assert!(!spec.target.writes_title_block());
             assert_eq!(spec.env, Some(dial.env_var()));
             assert_eq!(spec.when, ApplyTiming::Now);
+        }
+    }
+
+    #[test]
+    fn mip_streaming_and_postfx_toggles_preserve_stock_console_defaults() {
+        for (key, target, expected_default, env) in [
+            (
+                "upscaler_mip_scale",
+                SettingTarget::UpscalerMipScale,
+                "off",
+                "PEGASUS_UPSCALER_MIP_SCALE",
+            ),
+            (
+                "fast_drive_mip_popin",
+                SettingTarget::FastDriveMipPopIn,
+                "off",
+                "PEGASUS_FAST_DRIVE_MIP_POPIN",
+            ),
+            (
+                "postfx_vignette",
+                SettingTarget::PostFxVignette,
+                "on",
+                "PEGASUS_POSTFX_VIGNETTE",
+            ),
+            (
+                "postfx_dark_edges",
+                SettingTarget::PostFxDarkEdges,
+                "on",
+                "PEGASUS_POSTFX_DARK_EDGES",
+            ),
+            (
+                "postfx_lens_flare",
+                SettingTarget::PostFxLensFlare,
+                "on",
+                "PEGASUS_POSTFX_LENS_FLARE",
+            ),
+            (
+                "postfx_heat_haze",
+                SettingTarget::PostFxHeatHaze,
+                "on",
+                "PEGASUS_POSTFX_HEAT_HAZE",
+            ),
+            (
+                "cutscene_black_bars",
+                SettingTarget::CutsceneBlackBars,
+                "on",
+                "PEGASUS_CUTSCENE_BLACK_BARS",
+            ),
+        ] {
+            let spec = find_setting(key);
+            assert_eq!(spec.target, target, "{key}");
+            assert_eq!(spec.target.layer_default(), Some(expected_default), "{key}");
+            assert!(!spec.target.writes_title_block(), "{key}");
+            assert_eq!(spec.env, Some(env), "{key}");
+            assert_eq!(spec.when, ApplyTiming::Now, "{key}");
+            let pairs: Vec<(&str, f64)> = spec.choices.iter().map(|c| (c.text, c.value)).collect();
+            assert_eq!(pairs, [("off", 0.0), ("on", 1.0)], "{key}");
         }
     }
 }

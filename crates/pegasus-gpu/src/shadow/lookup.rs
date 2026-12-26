@@ -408,6 +408,9 @@ fn store(
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(Arc::downgrade(&ours));
         }
+        if let Some(clwb) = &ours.clwb {
+            super::clwb::register_shadow(clwb);
+        }
         note_small(&ours);
         return Stored::Answer(ours);
     }
@@ -568,6 +571,12 @@ fn mirrored(title_start: u64, bytes: u64) -> Option<Shadow> {
         SMALL[SMALL_IN_PC].fetch_add(1, Ordering::Relaxed);
     }
     mirror.card = card;
+    mirror.clwb = Some(super::clwb::ClwbShadowState::new(
+        mirror.id,
+        title_start,
+        bytes,
+        false,
+    ));
     Some(mirror)
 }
 

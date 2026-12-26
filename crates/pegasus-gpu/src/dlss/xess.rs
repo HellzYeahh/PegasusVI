@@ -42,7 +42,7 @@ pub(super) fn recovered_with(backend: u32) {
 }
 
 pub(super) fn probe(explicit: bool) -> Option<Result<String, String>> {
-    let path = std::env::current_exe()
+    let path = pegasus_core::runtime_exe_path()
         .ok()
         .and_then(|exe| abi::library_path(&exe));
     // Avoid following an optional redirected subdirectory even for the

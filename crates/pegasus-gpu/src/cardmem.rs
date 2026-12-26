@@ -222,6 +222,11 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
             f.shared_in_use,
             crate::resident::is_active(),
         );
+        let _ = crate::texheap::evaluate_compaction_under_pressure(
+            cur_frame,
+            f.in_use,
+            f.working_ceiling(),
+        );
     }
 
     add(SAMPLE_COUNT, 1);
@@ -390,8 +395,21 @@ pub(crate) fn line(acct: &HostAccount, kept_mips: u64) -> String {
 
     let texheap_summary =
         crate::texheap::pool_blocks().map_or_else(String::new, |[blk, pooled, all]| {
+            let compact = crate::texheap::compaction_telemetry();
+            let lend = crate::texheap::priority_lend_stats();
+            let mut extra = String::new();
+            if compact.heaps_planned > 0 {
+                extra.push_str(&format!(
+                    ", compact={} heaps/{}MB",
+                    compact.heaps_planned,
+                    to_mb(compact.projected_reclaimed_bytes),
+                ));
+            }
+            if lend.queue_promotions > 0 {
+                extra.push_str(&format!(", lend_promo={}", lend.queue_promotions));
+            }
             format!(
-                "; texheaps: {blk}x{}MB, standalone {}MB",
+                "; texheaps: {blk}x{}MB, standalone {}MB{extra}",
                 to_mb(crate::texheap::BLOCK),
                 to_mb(all.saturating_sub(pooled)),
             )

@@ -560,6 +560,7 @@ impl Host {
                 for step in &run.deferred().copies {
                     if let Step::Refresh(copy, at, len, _) = step
                         && !copy.unwatched()
+                        && !copy.clwb_covered()
                     {
                         widen(per_copy, key(copy), *at, *at + *len);
                     }
@@ -567,7 +568,7 @@ impl Host {
             }
             CARD_PLAN.with(|planned| {
                 let mut cover = |copy: &Arc<Shadow>, start: usize, end: usize| {
-                    if !copy.unwatched() {
+                    if !copy.unwatched() && !copy.clwb_covered() {
                         widen(per_copy, key(copy), start, end);
                     }
                 };

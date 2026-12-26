@@ -47,14 +47,14 @@ impl GpuVendor {
     }
 }
 
-/// PegasusVI VRAM operational tier matching Pass 7C (`>= 20 GiB`) and Pass 9 (`< 10 GiB`).
+/// PegasusVI VRAM operational tier (`>= 20 GiB` High-VRAM and `< 10 GiB` Survival).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VramTier {
     /// `>= 20 GiB` VRAM — unlocks High-VRAM Resident Mode (RTX 5090 / 4090 / 3090 / 7900 XTX).
     HighVramResident24G,
     /// `10..20 GiB` VRAM — standard high-performance profile.
     Standard,
-    /// `< 10 GiB` VRAM — Pass 9 8 GB Survival Kit auto-engages.
+    /// `< 10 GiB` VRAM — 8 GB Survival Mode auto-engages.
     LowVramSurvival8G,
 }
 

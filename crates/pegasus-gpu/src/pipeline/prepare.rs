@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub use super::created::recipes::{BUILD_BLAKE3, Catalog};
+use super::pgsp::{self, DiscoveryCensus, PgspBuilder, SectionKey, ShaderVariant};
 use super::{Container, FourCC, Shader, blobs, make, make::Pending, manifest};
 
 pub type Sources = HashMap<[u8; 32], Vec<u8>>;
@@ -53,8 +54,11 @@ type Poll<'a> = dyn FnMut(Progress) -> bool + 'a;
 pub struct Plan {
     shaders: Vec<Arc<Shader>>,
     shader_names: HashSet<String>,
+    recipe_shader_names: HashSet<String>,
     queue: Vec<Arc<Pending>>,
     keys: HashSet<String>,
+    census: DiscoveryCensus,
+    census_seen: HashSet<[u8; 32]>,
 }
 
 impl Plan {
@@ -62,16 +66,39 @@ impl Plan {
         (self.shaders.len(), self.queue.len())
     }
 
-    fn add_stage(&mut self, shader: &Arc<Shader>) {
+    /// Number of unique shader containers referenced directly by recipes.
+    pub fn recipe_shader_count(&self) -> usize {
+        self.recipe_shader_names.len()
+    }
+
+    /// Per-stage census of every unique shader container discovered in the install.
+    pub fn census(&self) -> DiscoveryCensus {
+        self.census
+    }
+
+    /// Records a discovered unique container into the discovery census (idempotent by digest).
+    pub fn note_discovered_container(&mut self, digest: [u8; 32], bytes: &[u8], in_recipes: bool) {
+        if self.census_seen.insert(digest) {
+            self.census.record_container(bytes);
+            if in_recipes {
+                self.census.recipe_matched += 1;
+            }
+        }
+    }
+
+    fn add_stage(&mut self, shader: &Arc<Shader>, from_recipe: bool) {
+        if from_recipe {
+            self.recipe_shader_names.insert(shader.hash.clone());
+        }
         if self.shader_names.insert(shader.hash.clone()) {
             self.shaders.push(Arc::clone(shader));
         }
     }
 
-    fn enqueue(&mut self, p: Arc<Pending>) {
+    fn enqueue(&mut self, p: Arc<Pending>, from_recipe: bool) {
         if self.keys.insert(p.run_key().to_owned()) {
             for stage in p.prepare_stages() {
-                self.add_stage(stage);
+                self.add_stage(stage, from_recipe);
             }
             self.queue.push(p);
         }
@@ -100,9 +127,9 @@ impl Plan {
                 if seen.insert(base.run_key().to_owned()) {
                     if catalog.quad_keys().contains(base.run_key()) {
                         variants += 1;
-                        self.enqueue(Arc::new(Pending::quad_of(&base)));
+                        self.enqueue(Arc::new(Pending::quad_of(&base)), true);
                     }
-                    self.enqueue(base);
+                    self.enqueue(base, true);
                 }
             },
         );
@@ -118,33 +145,64 @@ impl Plan {
             && report.mismatched_shader == 0)
     }
 
-    /// With no recipe, graphics state cannot be inferred. A single compute
-    /// program needs only its container, as in create_compute.
+    /// Includes any shader container not referenced by a portable recipe so
+    /// `Prepare Game` pre-translates all `25,899` install containers into `PGSP01`.
+    /// Single-stage compute programs also enqueue their pipeline; unsupported stages
+    /// (such as pure `GS` containers) are tallied in [`Self::census`] without failing
+    /// recipe completeness.
     pub fn include_unlisted(&mut self, bytes: &[u8]) {
+        let digest = *blake3::hash(bytes).as_bytes();
+        let is_new_for_census = self.census_seen.insert(digest);
+        if is_new_for_census {
+            self.census.record_container(bytes);
+        }
         let Ok(container) = Container::parse(bytes) else {
+            if is_new_for_census {
+                self.census.unlisted_unsupported += 1;
+            }
             return;
         };
         let Some(dxil) = container.part(FourCC::DXIL) else {
+            if is_new_for_census {
+                self.census.unlisted_unsupported += 1;
+            }
             return;
         };
         let Ok(programs) = pegasus_shader::native_programs(dxil.data) else {
+            if is_new_for_census {
+                self.census.unlisted_unsupported += 1;
+            }
             return;
         };
         let mut stages = programs
             .iter()
             .filter_map(|p| crate::shader_replace::stage_name(p.stage));
-        let Some(stage) = stages.next() else { return };
+        let Some(stage) = stages.next() else {
+            if is_new_for_census {
+                self.census.unlisted_unsupported += 1;
+            }
+            return;
+        };
         if stages.next().is_some() {
+            if is_new_for_census {
+                self.census.unlisted_unsupported += 1;
+            }
             return;
         }
         let shader = super::shader(stage, bytes);
+        if self.recipe_shader_names.contains(&shader.hash) {
+            return;
+        }
+        if is_new_for_census {
+            self.census.unlisted_translatable += 1;
+        }
         if stage == "compute" {
             let stages = vec![shader];
             if !super::is_bvh_builder_pipeline(&stages) {
-                self.enqueue(Arc::new(Pending::new(stages, None)));
+                self.enqueue(Arc::new(Pending::new(stages, None)), false);
             }
         } else {
-            self.add_stage(&shader);
+            self.add_stage(&shader, false);
         }
     }
 
@@ -156,7 +214,7 @@ impl Plan {
         for p in &self.queue {
             let n = counts.entry(p.prepare_kind()).or_insert(0);
             if *n < 2 {
-                selected.enqueue(Arc::clone(p));
+                selected.enqueue(Arc::clone(p), true);
                 *n += 1;
             }
         }
@@ -216,12 +274,18 @@ impl Plan {
         }
 
         let entries: Vec<_> = shaders.iter().flatten().collect();
+        // Pack all translated primary/baseline/quad `PSH4` variants into the atomic
+        // dual-heap `PGSP01` mmap packfile (preserving any sibling ABI sections on disk).
+        if let Err(err) = write_pgsp01_pack(&entries) {
+            tracing::warn!(%err, "Prepare PGSP01 pack write failed; keeping loose PSH4 fallback");
+        }
         let replacements = entries.iter().filter(|(_, standalone)| *standalone).count();
         let initial = crate::shader_cache::counts();
         eprintln!(
-            "Prepare shaders hits={} misses={} standalone={replacements}",
+            "Prepare shaders hits={} misses={} standalone={replacements} pgsp_hits={}",
             initial.0 - before.0,
-            initial.1 - before.1
+            initial.1 - before.1,
+            crate::shader_cache::pgsp_hits(),
         );
         // A miss is not evidence of persistence: even a failed double decode
         // can return a valid in-memory translation. Demand one real cache hit
@@ -264,9 +328,23 @@ impl Plan {
         manifest::write_out()
             .transpose()
             .map_err(|_| Failure::Write)?;
+        let recipe_failures = self
+            .shaders
+            .iter()
+            .zip(&shaders)
+            .filter(|(sh, out)| out.is_none() && self.recipe_shader_names.contains(&sh.hash))
+            .count();
+        let unlisted_failures =
+            shaders.iter().filter(|out| out.is_none()).count() - recipe_failures;
+        if unlisted_failures > 0 {
+            eprintln!(
+                "Prepare note: {unlisted_failures} unlisted shaders skipped translation (recipes 100% intact)"
+            );
+        }
         if lost {
             Err(Failure::Write)
-        } else if entries.len() != self.shaders.len()
+        } else if recipe_failures != 0
+            || (self.recipe_shader_names.is_empty() && entries.len() != self.shaders.len())
             || self.queue.is_empty()
             || verified.iter().any(Option::is_none)
         {
@@ -277,6 +355,104 @@ impl Plan {
             Ok(())
         }
     }
+}
+
+/// Persists all translated `PSH4` variants into the memory-mapped `PGSP01` packfile
+/// (`cache/shaders/shaders.pgsp`), preserving sibling dual-heap ABI sections, and
+/// hot-reloads the mmap pack into [`crate::shader_cache`].
+fn write_pgsp01_pack(entries: &[&(Arc<Shader>, bool)]) -> std::io::Result<()> {
+    let Some(dir) = crate::shader_cache::cache_dir() else {
+        return Ok(());
+    };
+    let title_hash = pgsp::parse_blake3_hex(BUILD_BLAKE3).unwrap_or([0u8; 32]);
+    let active_key = SectionKey::active();
+    let mut builder = PgspBuilder::new(title_hash);
+    let Some(sec_idx) = builder.add_section(active_key) else {
+        return Ok(());
+    };
+
+    // Preserve existing sibling ABI sections (e.g. AMD 2M alongside NV 1M) before replacing.
+    if let Some(existing) = crate::shader_cache::active_pgsp_pack() {
+        builder.import_other_sections_from(&existing, active_key.profile);
+    }
+
+    for &(shader, standalone) in entries {
+        if *standalone {
+            continue;
+        }
+        let twin = super::resolve_full_rt_twin(&shader.hash, shader.stage);
+        let (eff_hash, eff_code) = match &twin {
+            Some((name, program)) => (*name, program.console_code()),
+            None => (shader.hash.as_str(), shader.console_code()),
+        };
+        if eff_code.is_empty() {
+            continue;
+        }
+        if let Some(tr) = shader.translated.get().and_then(Option::as_ref)
+            && !tr.from_override
+        {
+            let variant = if shader.primary_promoted(eff_hash, twin.is_some()) {
+                ShaderVariant::Promoted
+            } else {
+                ShaderVariant::Baseline
+            };
+            let wire = crate::shader_cache::encode_wire_bytes(&tr.host);
+            let lds_fix = tr.host.lds_meetings[0] + tr.host.lds_meetings[1] > 0;
+            builder.push_entry(
+                sec_idx,
+                pgsp::make_pack_entry(eff_code, variant, tr.host.stage, false, lds_fix, wire),
+            );
+        }
+        if let Some(tr) = shader.baseline.get().and_then(Option::as_ref)
+            && !tr.from_override
+        {
+            let wire = crate::shader_cache::encode_wire_bytes(&tr.host);
+            let lds_fix = tr.host.lds_meetings[0] + tr.host.lds_meetings[1] > 0;
+            builder.push_entry(
+                sec_idx,
+                pgsp::make_pack_entry(
+                    eff_code,
+                    ShaderVariant::Baseline,
+                    tr.host.stage,
+                    false,
+                    lds_fix,
+                    wire,
+                ),
+            );
+        }
+        if let Some(tr) = shader.masked.get().and_then(Option::as_ref)
+            && !tr.from_override
+            && !shader.console_code().is_empty()
+        {
+            let wire = crate::shader_cache::encode_wire_bytes(&tr.host);
+            let lds_fix = tr.host.lds_meetings[0] + tr.host.lds_meetings[1] > 0;
+            builder.push_entry(
+                sec_idx,
+                pgsp::make_pack_entry(
+                    shader.console_code(),
+                    ShaderVariant::QuadMasked,
+                    tr.host.stage,
+                    false,
+                    lds_fix,
+                    wire,
+                ),
+            );
+        }
+    }
+
+    let dest = pgsp::default_pack_path(dir);
+    crate::shader_cache::unload_pgsp_pack();
+    let stats = builder.write_atomic(&dest)?;
+    crate::shader_cache::reload_pgsp_pack();
+    eprintln!(
+        "Prepare PGSP01 wrote {} section(s), {} entries ({:.1} MiB -> {:.1} MiB, profile={})",
+        stats.sections,
+        stats.entries,
+        stats.raw_bytes as f64 / (1024.0 * 1024.0),
+        stats.file_bytes as f64 / (1024.0 * 1024.0),
+        active_key.profile.tag(),
+    );
+    Ok(())
 }
 
 fn shader_writes_verified(checked: &[Option<u64>], before: (u64, u64), after: (u64, u64)) -> bool {

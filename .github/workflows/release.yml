@@ -76,6 +76,7 @@ jobs:
           $bins = @(
             (Join-Path $stage "pegasus-launcher.exe"),
             (Join-Path $stage "bin\pegasus.exe"),
+            (Join-Path $stage "bin\pegasus_runtime.dll"),
             (Join-Path $stage "mods\pegasus_trainer.dll")
           )
           $needles = New-Object System.Collections.Generic.List[string]
@@ -110,7 +111,7 @@ jobs:
           $verifyDir = Join-Path $env:RUNNER_TEMP "verify-core"
           $coreZip = Join-Path $env:RUNNER_TEMP "release-assets\PegasusVI-$env:TAG-core-win64-portable.zip"
           Expand-Archive -LiteralPath $coreZip -DestinationPath $verifyDir -Force
-          foreach ($rel in @("pegasus-launcher.exe", "bin\pegasus.exe", "mods\pegasus_trainer.dll", "bin\prepare.recipes", "bin\D3D12\D3D12Core.dll", "bin\SDL3.dll", "bin\dlss\nvngx_dlss.dll", "bin\dlss\nvngx_dlssg.dll", "bin\dlss\nvngx_dlssd.dll")) {
+          foreach ($rel in @("pegasus-launcher.exe", "bin\pegasus.exe", "bin\pegasus_runtime.dll", "mods\pegasus_trainer.dll", "bin\prepare.recipes", "bin\D3D12\D3D12Core.dll", "bin\SDL3.dll", "bin\dlss\nvngx_dlss.dll", "bin\dlss\nvngx_dlssg.dll", "bin\dlss\nvngx_dlssd.dll")) {
             if (-not (Test-Path -LiteralPath (Join-Path $verifyDir $rel) -PathType Leaf)) {
               throw "Extracted core archive missing expected file: $rel"
             }
@@ -134,6 +135,7 @@ jobs:
           subject-path: |
             ${{ env.RUNNER_TEMP_POSIX }}/pegasus-stage/pegasus-launcher.exe
             ${{ env.RUNNER_TEMP_POSIX }}/pegasus-stage/bin/pegasus.exe
+            ${{ env.RUNNER_TEMP_POSIX }}/pegasus-stage/bin/pegasus_runtime.dll
             ${{ env.RUNNER_TEMP_POSIX }}/pegasus-stage/mods/pegasus_trainer.dll
 
       - name: Attest release archives and checksums (SLSA Build Provenance)

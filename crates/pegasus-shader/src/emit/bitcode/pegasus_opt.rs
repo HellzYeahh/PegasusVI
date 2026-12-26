@@ -5569,7 +5569,7 @@ impl Module {
         changed
     }
 
-    // ---- 6. Pass 24B: Boolean Select Canonicalization (`P24_BOOL_SELECT`) ----
+    // ---- 6. Boolean Select Canonicalization (`P24_BOOL_SELECT`) ----
 
     /// Rewrites boolean `i1` `Select` idioms (`select(c, true, f) -> or(c, f)`,
     /// `select(c, t, false) -> and(c, t)`, `select(c, false, true) -> xor(c, true)`,
@@ -5686,7 +5686,7 @@ impl Module {
         changed
     }
 
-    // ---- 7. Pass 24B: Pure-Typed Load Retyping (`P24_BITCAST_DIET`) ----
+    // ---- 7. Pure-Typed Load Retyping (`P24_BITCAST_DIET`) ----
 
     /// Retypes pure-integer `dx.op.rawBufferLoad.f32` -> `dx.op.rawBufferLoad.i32`
     /// and pure-float `dx.op.cbufferLoadLegacy.i32` -> `dx.op.cbufferLoadLegacy.f32`
@@ -6042,7 +6042,7 @@ impl Module {
         changed
     }
 
-    // ---- 8. Pass 24B: Net-Positive Partial Bitcast Webs (`P24_BITCAST_DIET`) ----
+    // ---- 8. Net-Positive Partial Bitcast Webs (`P24_BITCAST_DIET`) ----
 
     /// Rewrites connected `Select`/`Phi` webs from `src_ty` to `dst_ty` even when a
     /// minority of boundary edges need an inserted bitcast, strictly gated on
@@ -6498,7 +6498,7 @@ impl Module {
         true
     }
 
-    // ---- 9. Pass 24B: Adjacent Raw Buffer Load Coalescing (`P24_RAW_COALESCE`) ----
+    // ---- 9. Adjacent Raw Buffer Load Coalescing (`P24_RAW_COALESCE`) ----
 
     /// Decomposes a 32-bit byte offset into `(sorted_base_terms, const_offset)` by
     /// peeling provably non-wrapping `Add` chains. Returns `None` if the combined
@@ -6863,7 +6863,7 @@ impl Module {
         true
     }
 
-    // ---- 10. Pass 24B: VGPR Diet v2 — Dominator-LCA & Intra-Block Sinking (`P24_VGPR_DIET_V2`) ----
+    // ---- 10. VGPR Diet v2 — Dominator-LCA & Intra-Block Sinking (`P24_VGPR_DIET_V2`) ----
 
     /// Iterative Tarjan SCC over reached CFG blocks, returning `(scc_id, in_cycle)`.
     /// Catches both reducible and irreducible loops so sinking never enters any cycle.

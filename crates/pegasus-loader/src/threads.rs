@@ -195,8 +195,8 @@ unsafe extern "system" fn on_host_tls_event(_: *mut c_void, reason: u32, _: *mut
 
     // Rust's standard library initializes its own per-thread state after PE TLS
     // callbacks return and aborts if title-triggered logging touches that state
-    // prematurely. Preserve and restore our host static TLS slice around attach.
-    let _tls_restore = (reason == REASON_THREAD_ATTACH && current_thread_started_in_host_exe())
+    // prematurely. Preserve and restore our host module's static TLS slice around attach.
+    let _tls_restore = (reason == REASON_THREAD_ATTACH && current_thread_started_in_host_module())
         .then(HostTlsBackup::capture);
 
     #[cfg(feature = "diagnostics")]
@@ -220,11 +220,28 @@ unsafe extern "system" fn on_host_tls_event(_: *mut c_void, reason: u32, _: *mut
 /// mapped title images.
 extern "C" fn process_exit_teardown() {
     let (dlls, exes) = lock_table().drain_for_process_exit();
+    PROCESS_EXITING.store(true, atom::Ordering::SeqCst);
+    if dlls.is_empty() && exes.is_empty() {
+        return;
+    }
+
+    // When `pegasus-loader` runs inside `pegasus_runtime.dll` (Native PE mode),
+    // CRT `atexit` executes inside `DllMain(DLL_PROCESS_DETACH)` while Windows
+    // holds the OS loader lock and has already terminated peer threads. Never
+    // spawn a watchdog thread under the loader lock.
+    if !running_in_primary_exe() {
+        let terminating_sentinel = std::ptr::without_provenance_mut::<c_void>(1);
+        for img in dlls.iter().chain(&exes) {
+            // SAFETY: attached companion modules are bound; non-null `reserved` signals exit.
+            unsafe { img.notify(DLL_PROCESS_DETACH, true, terminating_sentinel) };
+        }
+        return;
+    }
+
     tracing::info!(
         images = dlls.len() + exes.len(),
         "process exit: stopping peer threads and detaching title modules"
     );
-    PROCESS_EXITING.store(true, atom::Ordering::SeqCst);
 
     let watchdog_tid = launch_exit_watchdog();
     terminate_peer_threads(watchdog_tid);
@@ -401,15 +418,46 @@ impl Drop for HostTlsBackup {
     }
 }
 
-fn current_thread_started_in_host_exe() -> bool {
-    // SAFETY: pseudo-handle representing the calling thread.
-    let this_thread = unsafe { win_thr::GetCurrentThread() };
-    thread_starts_in_module(this_thread, None)
+fn own_module_handle() -> win_base::HMODULE {
+    let mut handle = std::ptr::null_mut();
+    let flags = win_lib::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+        | win_lib::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    // SAFETY: resolves the HMODULE owning this code without altering refcount.
+    let ok = unsafe {
+        win_lib::GetModuleHandleExW(
+            flags,
+            (on_host_tls_event as *const ()) as *const u16,
+            &mut handle,
+        )
+    };
+    if ok != 0 {
+        handle
+    } else {
+        std::ptr::null_mut()
+    }
 }
 
-/// Returns true when `thread`'s Win32 start address falls inside `module_name`
-/// (or the host executable when `module_name` is `None`).
-fn thread_starts_in_module(thread: win_base::HANDLE, module_name: Option<&CStr>) -> bool {
+fn running_in_primary_exe() -> bool {
+    let own = own_module_handle();
+    if own.is_null() {
+        return true;
+    }
+    // SAFETY: queries primary executable HMODULE without altering refcount.
+    let primary = unsafe { win_lib::GetModuleHandleA(std::ptr::null()) };
+    own == primary
+}
+
+fn current_thread_started_in_host_module() -> bool {
+    // SAFETY: pseudo-handle representing the calling thread.
+    let this_thread = unsafe { win_thr::GetCurrentThread() };
+    thread_starts_in_handle(this_thread, own_module_handle())
+}
+
+/// Returns true when `thread`'s Win32 start address falls inside `expected_module`.
+fn thread_starts_in_handle(thread: win_base::HANDLE, expected_module: win_base::HMODULE) -> bool {
+    if expected_module.is_null() {
+        return false;
+    }
     let mut start_addr = 0usize;
     // SAFETY: queries one pointer-sized Win32 start address for `thread`.
     let nt_status = unsafe {
@@ -432,14 +480,16 @@ fn thread_starts_in_module(thread: win_base::HANDLE, module_name: Option<&CStr>)
     let resolved = unsafe {
         win_lib::GetModuleHandleExW(query_flags, start_addr as *const u16, &mut owner_module)
     };
-    if resolved == 0 {
-        return false;
-    }
+    resolved != 0 && owner_module == expected_module
+}
 
+/// Returns true when `thread`'s Win32 start address falls inside `module_name`
+/// (or the host executable when `module_name` is `None`).
+fn thread_starts_in_module(thread: win_base::HANDLE, module_name: Option<&CStr>) -> bool {
     let query_name = module_name.map_or(std::ptr::null(), |name| name.as_ptr().cast::<u8>());
     // SAFETY: queries an existing loaded module handle without incrementing refcount.
     let expected_module = unsafe { win_lib::GetModuleHandleA(query_name) };
-    owner_module == expected_module
+    thread_starts_in_handle(thread, expected_module)
 }
 
 #[cfg(test)]

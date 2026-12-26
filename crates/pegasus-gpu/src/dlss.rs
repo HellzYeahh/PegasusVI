@@ -1405,7 +1405,7 @@ pub fn load_ngx() -> Result<String, String> {
     let fn_rel: ReleaseFeature = unsafe { std::mem::transmute(p_rel) };
 
     let model_dir = pegasus_core::env::var("PEGASUS_DLSS_PATH").ok();
-    let exe_path = std::env::current_exe().ok();
+    let exe_path = pegasus_core::runtime_exe_path().ok();
     let exe_dir = exe_path.as_deref().and_then(std::path::Path::parent);
     let search_paths = build_ngx_search_paths(model_dir.as_deref(), exe_dir);
 
@@ -2919,8 +2919,13 @@ mod dlss_unit_tests {
         );
     }
 
+    static CAMERA_PARAMS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn camera_params_seqlock_publishes_and_reads_exact_snapshot_lock_free() {
+        let _guard = CAMERA_PARAMS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use super::{
             CameraFrameParams, latest_camera_params, publish_camera_frame_from_dispatch,
             publish_camera_params, sanitize_delta_ms, sanitize_jitter, sanitize_mv_scale,
@@ -3018,6 +3023,9 @@ mod dlss_unit_tests {
 
     #[test]
     fn publish_camera_params_feeds_latewarp_fov_and_aspect() {
+        let _guard = CAMERA_PARAMS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (orig_fov, orig_aspect) = crate::latewarp::cached_camera_projection();
         let target_fov = 72.5_f32.to_radians();
         let target_aspect = 3440.0_f32 / 1440.0;

@@ -98,7 +98,7 @@ pub(crate) fn early_replay_min_cmds() -> usize {
     }
 }
 
-/// Runtime toggle for Pass 23C early `DeferredClose` replay overlap (`PEGASUS_EARLY_REPLAY=1`
+/// Runtime toggle for early `DeferredClose` replay overlap (`PEGASUS_EARLY_REPLAY=1`
 /// default ON; `=0` or `off` disables both title-`Close()` pre-replay and chunk pipelining).
 #[inline]
 pub(crate) fn early_replay_enabled() -> bool {
@@ -2709,7 +2709,7 @@ pub(crate) struct ListCoalesce {
     /// background early replay or spill materialization) so `Host::gather` initializes
     /// `pending_open.merged_cmds` accurately instead of `0`.
     early_materialized_cmds: AtomicUsize,
-    /// Pass 23C background early-replay lifecycle (`EARLY_IDLE..=EARLY_DONE`).
+    /// Background early-replay lifecycle (`EARLY_IDLE..=EARLY_DONE`).
     early_state: AtomicU8,
     /// Shadow-captured enhanced barriers from `barriers::title_groups`.
     pending: Mutex<PendingBarriers>,

@@ -1450,7 +1450,7 @@ mod tests {
 
     #[test]
     fn rr_bypass_gate_strictly_requires_rr_active_and_flag_on() {
-        // When RR is OFF, Detour 7 Poisson denoisers MUST never be bypassed.
+        // When RR is OFF, Poisson shadow denoisers MUST never be bypassed.
         assert_eq!(rr_bypass_kind(false, true, "b1eb5db361c10621"), None);
         assert_eq!(rr_bypass_kind(false, true, "c07823591d4c66c0"), None);
         assert_eq!(rr_bypass_kind(false, true, "0ea6fac38d096770"), None);

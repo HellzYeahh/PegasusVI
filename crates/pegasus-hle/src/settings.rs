@@ -307,6 +307,20 @@ pub(super) static PENDING_PUSH: AtomicBool = AtomicBool::new(false);
 static CSM_RESOLUTION_OVERRIDE: AtomicU32 = AtomicU32::new(0);
 /// Clean-room PSSM cascade split lambda bits (`0` = Stock passthrough, else `f32::to_bits`).
 static CSM_CASCADE_LAMBDA_BITS: AtomicU32 = AtomicU32::new(0);
+/// Opt-in upscaler mip-streaming scale boost (`false` = Stock Series X).
+static UPSCALER_MIP_SCALE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Opt-in `28 m/s` fast-driving mip-upgrade freeze bypass (`false` = Stock Series X).
+static FAST_DRIVE_MIP_POPIN_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Opt-out zero-shader CPU Vignette (`true` = Stock Series X).
+static POSTFX_VIGNETTE_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Opt-out zero-shader Screen Dark Edges (`true` = Stock Series X).
+static POSTFX_DARK_EDGES_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Opt-out zero-shader Lens Flare (`true` = Stock Series X).
+static POSTFX_LENS_FLARE_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Opt-out zero-shader Heat Haze (`true` = Stock Series X).
+static POSTFX_HEAT_HAZE_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Opt-out zero-shader Cutscene Black Bars (`true` = Stock Series X).
+static CUTSCENE_BLACK_BARS_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Returns the active High-Res CSM resolution override (`0` = Stock Series X passthrough,
 /// else `2048`, `3072`, or `4096`).
@@ -325,6 +339,48 @@ pub fn csm_cascade_lambda_override() -> Option<f32> {
     }
     let val = f32::from_bits(bits);
     (val.is_finite() && (0.50..=0.95).contains(&val)).then_some(val)
+}
+
+/// Returns `true` when upscaler mip-streaming scale (`min(out_w/render_w, 2.0)`) is enabled.
+#[inline]
+pub fn upscaler_mip_scale_enabled() -> bool {
+    UPSCALER_MIP_SCALE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns `true` when the `28 m/s` fast-driving mip-upgrade freeze bypass is enabled.
+#[inline]
+pub fn fast_drive_mip_popin_enabled() -> bool {
+    FAST_DRIVE_MIP_POPIN_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns `true` when stock CPU Vignette is enabled (`false` = opt-out suppressed).
+#[inline]
+pub fn postfx_vignette_enabled() -> bool {
+    POSTFX_VIGNETTE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns `true` when stock Screen Dark Edges is enabled (`false` = opt-out suppressed).
+#[inline]
+pub fn postfx_dark_edges_enabled() -> bool {
+    POSTFX_DARK_EDGES_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns `true` when stock Lens Flare is enabled (`false` = opt-out suppressed).
+#[inline]
+pub fn postfx_lens_flare_enabled() -> bool {
+    POSTFX_LENS_FLARE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns `true` when stock Heat Haze is enabled (`false` = opt-out suppressed).
+#[inline]
+pub fn postfx_heat_haze_enabled() -> bool {
+    POSTFX_HEAT_HAZE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns `true` when stock Cutscene Black Bars are enabled (`false` = opt-out removed).
+#[inline]
+pub fn cutscene_black_bars_enabled() -> bool {
+    CUTSCENE_BLACK_BARS_ENABLED.load(Ordering::Acquire)
 }
 
 fn set_csm_resolution_override(res: u32) {
@@ -452,7 +508,7 @@ fn find_choice_by_text(spec: &SettingDef, needle: &str) -> Option<f64> {
         .map(|choice| choice.value)
 }
 
-/// Maps legacy Pass 8 remapped quality aliases (`low`/`medium`/`high`/`ultra`/numeric)
+/// Maps legacy remapped quality aliases (`low`/`medium`/`high`/`ultra`/numeric)
 /// onto honest verified engine choice indices.
 fn resolve_legacy_alias(spec: &SettingDef, trimmed: &str) -> Option<Option<ChoicePick>> {
     let lower = trimmed.to_ascii_lowercase();
@@ -916,7 +972,14 @@ fn parse_env_value(spec: &SettingDef, var_name: &str, trimmed: &str) -> Option<f
         | SettingTarget::HighVramResident
         | SettingTarget::FgRtWater
         | SettingTarget::FgRtLights
-        | SettingTarget::FrameWarp => parse_bool_word(trimmed),
+        | SettingTarget::FrameWarp
+        | SettingTarget::UpscalerMipScale
+        | SettingTarget::FastDriveMipPopIn
+        | SettingTarget::PostFxVignette
+        | SettingTarget::PostFxDarkEdges
+        | SettingTarget::PostFxLensFlare
+        | SettingTarget::PostFxHeatHaze
+        | SettingTarget::CutsceneBlackBars => parse_bool_word(trimmed),
         SettingTarget::CsmResolution => match trimmed.to_ascii_lowercase().as_str() {
             "0" | "stock" | "default" | "off" => Some(0.0),
             "2048" | "2048x8192" => Some(2048.0),
@@ -1204,6 +1267,27 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
             }
         }
         SettingTarget::Timecycle(dial) => crate::timecycle::set_dial(dial, value),
+        SettingTarget::UpscalerMipScale => {
+            UPSCALER_MIP_SCALE_ENABLED.store(value.is_some_and(|v| v >= 0.5), Ordering::Release);
+        }
+        SettingTarget::FastDriveMipPopIn => {
+            FAST_DRIVE_MIP_POPIN_ENABLED.store(value.is_some_and(|v| v >= 0.5), Ordering::Release);
+        }
+        SettingTarget::PostFxVignette => {
+            POSTFX_VIGNETTE_ENABLED.store(value.is_none_or(|v| v >= 0.5), Ordering::Release);
+        }
+        SettingTarget::PostFxDarkEdges => {
+            POSTFX_DARK_EDGES_ENABLED.store(value.is_none_or(|v| v >= 0.5), Ordering::Release);
+        }
+        SettingTarget::PostFxLensFlare => {
+            POSTFX_LENS_FLARE_ENABLED.store(value.is_none_or(|v| v >= 0.5), Ordering::Release);
+        }
+        SettingTarget::PostFxHeatHaze => {
+            POSTFX_HEAT_HAZE_ENABLED.store(value.is_none_or(|v| v >= 0.5), Ordering::Release);
+        }
+        SettingTarget::CutsceneBlackBars => {
+            CUTSCENE_BLACK_BARS_ENABLED.store(value.is_none_or(|v| v >= 0.5), Ordering::Release);
+        }
     }
 }
 
@@ -1273,6 +1357,55 @@ pub(super) fn status_of(spec: &SettingDef) -> String {
         SettingTarget::FgRtWater => pegasus_gpu::rt_plugins::water_status_text(),
         SettingTarget::FgRtLights => pegasus_gpu::rt_plugins::lights_status_text(),
         SettingTarget::Timecycle(dial) => crate::timecycle::status_text(dial),
+        SettingTarget::UpscalerMipScale => {
+            if upscaler_mip_scale_enabled() {
+                String::from("Active: scales streamed mip distance up to 2.0x while upscaling")
+            } else {
+                String::from("Stock Series X mip streaming scale")
+            }
+        }
+        SettingTarget::FastDriveMipPopIn => {
+            if fast_drive_mip_popin_enabled() {
+                String::from("Active: 28 m/s fast-driving mip freeze bypassed")
+            } else {
+                String::from("Stock 28 m/s vehicle mip-freeze gate")
+            }
+        }
+        SettingTarget::PostFxVignette => {
+            if postfx_vignette_enabled() {
+                String::from("Console stock vignette active")
+            } else {
+                String::from("CPU vignette pass suppressed live")
+            }
+        }
+        SettingTarget::PostFxDarkEdges => {
+            if postfx_dark_edges_enabled() {
+                String::from("Console stock screen dark edges active")
+            } else {
+                String::from("Screen dark edges suppressed live")
+            }
+        }
+        SettingTarget::PostFxLensFlare => {
+            if postfx_lens_flare_enabled() {
+                String::from("Console stock lens flares active")
+            } else {
+                String::from("Lens flare pass suppressed live")
+            }
+        }
+        SettingTarget::PostFxHeatHaze => {
+            if postfx_heat_haze_enabled() {
+                String::from("Console stock heat haze active")
+            } else {
+                String::from("Heat haze suppressed live")
+            }
+        }
+        SettingTarget::CutsceneBlackBars => {
+            if cutscene_black_bars_enabled() {
+                String::from("Console stock cutscene letterbox bars active")
+            } else {
+                String::from("Cutscene letterbox bars hidden live")
+            }
+        }
         SettingTarget::Hdr10 | SettingTarget::HdrPaperWhite | SettingTarget::HdrPeakNits => {
             pegasus_gpu::hdr::status_text()
         }
@@ -1495,6 +1628,13 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_WARP_DRAW_AHEAD",
     "PEGASUS_WARP_INPUT_DELAY_MS",
     "PEGASUS_WARP_SENSITIVITY",
+    "PEGASUS_UPSCALER_MIP_SCALE",
+    "PEGASUS_FAST_DRIVE_MIP_POPIN",
+    "PEGASUS_POSTFX_VIGNETTE",
+    "PEGASUS_POSTFX_DARK_EDGES",
+    "PEGASUS_POSTFX_LENS_FLARE",
+    "PEGASUS_POSTFX_HEAT_HAZE",
+    "PEGASUS_CUTSCENE_BLACK_BARS",
 ];
 
 /// Filters CLI arguments for [`save_and_restart`], stripping `--console` / `--lang`
@@ -2571,7 +2711,7 @@ fn current_thread_label() -> String {
     format!("tid {tid}")
 }
 
-// Unit tests covering settings parsing, Pass 8 aliases, PS5 Pro profile, HDR10,
+// Unit tests covering settings parsing, quality aliases, PS5 Pro profile, HDR10,
 // DLSS NR, FG RT plugins, timecycle dials, live sharpen mirror, and restart flow.
 #[cfg(test)]
 mod settings_unit_tests {

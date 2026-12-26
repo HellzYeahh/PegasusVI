@@ -32,7 +32,7 @@ use std::io::Error as IoError;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::PathBuf;
-use std::sync::atomic::{self, AtomicBool, AtomicI32, AtomicU32};
+use std::sync::atomic::{self, AtomicBool, AtomicI32, AtomicU32, AtomicU64};
 use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock};
 
 use pegasus_formats::bcpack::{self, Tables};
@@ -290,7 +290,7 @@ pub(crate) fn module() -> HleModule {
 
 type FactoryPtr = *const Object;
 
-/// Opens a console path read-only via virtual-drive HLE (`G:\`, `T:\`, plus Pass 14A TTDB shadow).
+/// Opens a console path read-only via virtual-drive HLE (`G:\`, `T:\`, plus TTDB shadow).
 #[inline]
 fn open_console_file_ro(wide_path: *const u16) -> (*mut c_void, bool) {
     const ACCESS_READ: u32 = 0x8000_0000;
@@ -571,6 +571,82 @@ const DEFAULT_STAGING_BYTES: u64 = 32 << 20;
 /// before pausing bypasses to let in-flight staging drain.
 const HOL_BYPASS_CAP: usize = 4;
 
+/// Maximum combined OS read span when coalescing contiguous/nearby sequential
+/// requests from the same `IDStorageFileX` handle (`256 KiB`).
+const COALESCE_MAX_BYTES: u64 = 256 << 10;
+/// Maximum tolerated byte gap between sequential file reads (`4 KiB`, one NVMe LBA/page).
+const COALESCE_MAX_GAP_BYTES: u64 = 4 << 10;
+/// Maximum number of individual requests merged into one coalesced OS read.
+const COALESCE_MAX_ITEMS: usize = 32;
+
+/// Environment switch (`PEGASUS_DSTORAGE_COALESCE=0|off|false|no` disables coalescing).
+const DSTORAGE_COALESCE_ENV: &str = "PEGASUS_DSTORAGE_COALESCE";
+
+static COALESCED_BATCHES: AtomicU64 = AtomicU64::new(0);
+static COALESCED_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static COALESCED_SYSCALLS_SAVED: AtomicU64 = AtomicU64::new(0);
+static COALESCED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn parse_coalesce_env(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[inline]
+fn coalesce_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var(DSTORAGE_COALESCE_ENV).ok();
+        parse_coalesce_env(raw.as_deref())
+    })
+}
+
+/// Snapshot of contiguous NVMe read coalescing counters:
+/// `(batches, requests_merged, os_reads_saved, coalesced_bytes)`.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(super) fn coalesce_telemetry() -> (u64, u64, u64, u64) {
+    (
+        COALESCED_BATCHES.load(atomic::Ordering::Relaxed),
+        COALESCED_REQUESTS.load(atomic::Ordering::Relaxed),
+        COALESCED_SYSCALLS_SAVED.load(atomic::Ordering::Relaxed),
+        COALESCED_BYTES.load(atomic::Ordering::Relaxed),
+    )
+}
+
+#[inline]
+fn is_coalescable_file_request(req: &RawRequest) -> bool {
+    !req.is_memory_source()
+        && !req.source.is_null()
+        && !req.destination.is_null()
+        && (req.options & OPT_DEST_PAGES) == 0
+        && (req.options & !OPT_SUPPORTED_MASK) == 0
+        && req.source_size > 0
+        && u64::from(req.source_size) < COALESCE_MAX_BYTES
+}
+
+/// Checks whether `next` can merge into the contiguous NVMe read window `[win_start, win_end)`
+/// for `lead_source`, returning the expanded `win_end` if eligible.
+#[inline]
+fn can_coalesce_into_window(
+    lead_source: *const c_void,
+    win_start: u64,
+    win_end: u64,
+    next: &RawRequest,
+) -> Option<u64> {
+    if next.source != lead_source || !is_coalescable_file_request(next) {
+        return None;
+    }
+    let next_start = next.offset;
+    let next_end = next_start.checked_add(u64::from(next.source_size))?;
+    if next_start < win_start || next_start > win_end.saturating_add(COALESCE_MAX_GAP_BYTES) {
+        return None;
+    }
+    let merged_end = win_end.max(next_end);
+    (merged_end.saturating_sub(win_start) <= COALESCE_MAX_BYTES).then_some(merged_end)
+}
+
 fn priority_to_tier(priority: i8) -> usize {
     if priority < 0 {
         0
@@ -653,10 +729,22 @@ struct WorkItem {
     submitted_at: SubmitMark,
 }
 
+struct CoalescedBatch {
+    window_start: u64,
+    window_end: u64,
+    items: Vec<WorkItem>,
+}
+
+enum DispatchedWork {
+    Single(WorkItem),
+    Coalesced(CoalescedBatch),
+}
+
 // SAFETY: `RawRequest` pointers target title memory and COM file objects kept
 // valid until completion; `StatusMarker` ref-counts its array atomically.
 unsafe impl Send for QueueState {}
 unsafe impl Send for WorkItem {}
+unsafe impl Send for CoalescedBatch {}
 
 struct QueueState {
     tier: usize,
@@ -850,8 +938,8 @@ impl IoScheduler {
     }
 
     /// Selects and starts the next runnable read according to WFQ priority and
-    /// bounded head-of-line staging bypass rules.
-    fn dispatch_next(&mut self) -> Option<WorkItem> {
+    /// bounded head-of-line staging bypass rules, returning `(item, was_hol_bypass)`.
+    fn dispatch_next_inner(&mut self) -> Option<(WorkItem, bool)> {
         self.prune_stale_stall();
 
         let winner = self
@@ -860,11 +948,11 @@ impl IoScheduler {
             .filter_map(|(&qid, q)| self.candidate_for(qid, q))
             .min_by_key(|cand| cand.key)?;
 
-        let chosen_qid = if self.staging_fits(winner.staging_need) {
+        let (chosen_qid, was_bypass) = if self.staging_fits(winner.staging_need) {
             if self.stalled_front.is_some_and(|s| s.seq_no == winner.seq) {
                 self.stalled_front = None;
             }
-            winner.queue_id
+            (winner.queue_id, false)
         } else {
             let prior_bypasses = self.stalled_front.map_or(0, |s| s.bypass_runs);
             if self.stalled_front.is_none_or(|s| s.seq_no != winner.seq) {
@@ -895,10 +983,15 @@ impl IoScheduler {
             if let Some(stalled) = &mut self.stalled_front {
                 stalled.bypass_runs += 1;
             }
-            chosen.queue_id
+            (chosen.queue_id, true)
         };
 
-        let queue = self.queues.get_mut(&chosen_qid)?;
+        let item = self.pop_front_from_queue(chosen_qid)?;
+        Some((item, was_bypass))
+    }
+
+    fn pop_front_from_queue(&mut self, queue_id: u64) -> Option<WorkItem> {
+        let queue = self.queues.get_mut(&queue_id)?;
         let tier = queue.tier;
         let read = queue.ready_reads.pop_front()?;
         let staging_bytes = read.request.staging_footprint();
@@ -914,13 +1007,101 @@ impl IoScheduler {
         queue.queue_vclock += fair_bytes;
 
         Some(WorkItem {
-            queue_id: chosen_qid,
+            queue_id,
             seq: read.seq,
             request: read.request,
             target: read.target,
             staging_bytes,
             submitted_at: read.submitted_at,
         })
+    }
+
+    /// Selects and starts a single runnable read (preserving WFQ + HoL bypass rules).
+    #[cfg(test)]
+    fn dispatch_next(&mut self) -> Option<WorkItem> {
+        self.dispatch_next_inner().map(|(item, _)| item)
+    }
+
+    /// Selects the next WFQ-winning read and opportunistically coalesces adjacent/nearby
+    /// sequential reads from the same file handle in the same queue up to `256 KiB`
+    /// while strictly respecting staging limits, status barriers, and HoL bypass caps.
+    fn dispatch_next_batch(&mut self, allow_coalesce: bool) -> Option<DispatchedWork> {
+        let (lead, was_bypass) = self.dispatch_next_inner()?;
+        if !allow_coalesce || was_bypass || !is_coalescable_file_request(&lead.request) {
+            return Some(DispatchedWork::Single(lead));
+        }
+
+        let qid = lead.queue_id;
+        let lead_source = lead.request.source;
+        let win_start = lead.request.offset;
+        let Some(mut win_end) = win_start.checked_add(u64::from(lead.request.source_size)) else {
+            return Some(DispatchedWork::Single(lead));
+        };
+
+        let mut merged: Option<Vec<WorkItem>> = None;
+        loop {
+            let current_len = merged.as_ref().map_or(1, Vec::len);
+            if current_len >= COALESCE_MAX_ITEMS {
+                break;
+            }
+            let next_ok = {
+                let Some(queue) = self.queues.get(&qid) else {
+                    break;
+                };
+                let Some(next) = queue.ready_reads.front() else {
+                    break;
+                };
+                // Never absorb across a pending status marker so completion notifications
+                // for earlier subsets are never delayed behind trailing reads.
+                if queue
+                    .pending_statuses
+                    .front()
+                    .is_some_and(|&(st_seq, _)| st_seq < next.seq)
+                {
+                    break;
+                }
+                let next_staging = next.request.staging_footprint();
+                if !self.staging_fits(next_staging) {
+                    break;
+                }
+                can_coalesce_into_window(lead_source, win_start, win_end, &next.request)
+            };
+
+            let Some(new_end) = next_ok else {
+                break;
+            };
+            let Some(extra) = self.pop_front_from_queue(qid) else {
+                break;
+            };
+            win_end = new_end;
+            match merged.as_mut() {
+                Some(vec) => vec.push(extra),
+                None => {
+                    let mut vec = Vec::with_capacity(4);
+                    vec.push(extra);
+                    merged = Some(vec);
+                }
+            }
+        }
+
+        let Some(mut extras) = merged else {
+            return Some(DispatchedWork::Single(lead));
+        };
+        let mut items = Vec::with_capacity(1 + extras.len());
+        items.push(lead);
+        items.append(&mut extras);
+
+        let count = items.len() as u64;
+        COALESCED_BATCHES.fetch_add(1, atomic::Ordering::Relaxed);
+        COALESCED_REQUESTS.fetch_add(count, atomic::Ordering::Relaxed);
+        COALESCED_SYSCALLS_SAVED.fetch_add(count.saturating_sub(1), atomic::Ordering::Relaxed);
+        COALESCED_BYTES.fetch_add(win_end.saturating_sub(win_start), atomic::Ordering::Relaxed);
+
+        Some(DispatchedWork::Coalesced(CoalescedBatch {
+            window_start: win_start,
+            window_end: win_end,
+            items,
+        }))
     }
 
     /// Releases staging capacity held by `item` early (e.g., before synchronous
@@ -1238,9 +1419,10 @@ fn worker_main(pool: &'static WorkerPool) {
         }
     }
 
+    let allow_coalesce = coalesce_enabled();
     let mut sched = pool.lock_sched();
     loop {
-        let Some(mut item) = sched.dispatch_next() else {
+        let Some(work) = sched.dispatch_next_batch(allow_coalesce) else {
             sched = pool
                 .work_ready
                 .wait(sched)
@@ -1249,34 +1431,74 @@ fn worker_main(pool: &'static WorkerPool) {
         };
         drop(sched);
 
-        telemetry::record_dispatch(item.submitted_at);
-        let result = execute_request(&item.request, item.target.as_ref());
-
-        // Free source staging capacity prior to synchronous mip detile/upload
-        // queuing so waiting reads can enter staging without stalling on GPU work.
-        if matches!(item.target, Some(ReadTarget::Buffer(_))) && item.staging_bytes > 0 {
-            let mut guard = pool.lock_sched();
-            if guard.release_staging_early(&mut item) {
-                pool.work_ready.notify_all();
+        match work {
+            DispatchedWork::Single(mut item) => {
+                telemetry::record_dispatch(item.submitted_at);
+                let result = execute_request(&item.request, item.target.as_ref());
+                sched = finish_executed_item(pool, &mut item, result);
+            }
+            DispatchedWork::Coalesced(mut batch) => {
+                for item in &batch.items {
+                    telemetry::record_dispatch(item.submitted_at);
+                }
+                let results = execute_coalesced_batch(&batch);
+                let mut wake_workers = false;
+                for (item, result) in batch.items.iter_mut().zip(results) {
+                    if matches!(item.target, Some(ReadTarget::Buffer(_))) && item.staging_bytes > 0
+                    {
+                        let mut guard = pool.lock_sched();
+                        if guard.release_staging_early(item) {
+                            pool.work_ready.notify_all();
+                        }
+                    }
+                    if let Some(dest) = item.target.take() {
+                        gpu_mips::landed(dest, result.is_ok());
+                    }
+                    let outcome = result.unwrap_or(Outcome::Errored);
+                    telemetry::record_completion(&item.request, outcome);
+                    let mut guard = pool.lock_sched();
+                    wake_workers |= guard.complete_work(item, result.map(|_| ()));
+                }
+                if wake_workers {
+                    pool.work_ready.notify_all();
+                }
+                pool.work_done.notify_all();
+                sched = pool.lock_sched();
             }
         }
+    }
+}
 
-        // Complete transient mip-buffer landing strictly BEFORE writing any
-        // subsequent status entry so title texture views see queued uploads.
-        if let Some(dest) = item.target.take() {
-            gpu_mips::landed(dest, result.is_ok());
-        }
-
-        let outcome = result.unwrap_or(Outcome::Errored);
-        telemetry::record_completion(&item.request, outcome);
-
-        sched = pool.lock_sched();
-        let wake_workers = sched.complete_work(&item, result.map(|_| ()));
-        if wake_workers {
+fn finish_executed_item<'a>(
+    pool: &'a WorkerPool,
+    item: &mut WorkItem,
+    result: Result<Outcome, HRESULT>,
+) -> MutexGuard<'a, IoScheduler> {
+    // Free source staging capacity prior to synchronous mip detile/upload
+    // queuing so waiting reads can enter staging without stalling on GPU work.
+    if matches!(item.target, Some(ReadTarget::Buffer(_))) && item.staging_bytes > 0 {
+        let mut guard = pool.lock_sched();
+        if guard.release_staging_early(item) {
             pool.work_ready.notify_all();
         }
-        pool.work_done.notify_all();
     }
+
+    // Complete transient mip-buffer landing strictly BEFORE writing any
+    // subsequent status entry so title texture views see queued uploads.
+    if let Some(dest) = item.target.take() {
+        gpu_mips::landed(dest, result.is_ok());
+    }
+
+    let outcome = result.unwrap_or(Outcome::Errored);
+    telemetry::record_completion(&item.request, outcome);
+
+    let mut sched = pool.lock_sched();
+    let wake_workers = sched.complete_work(item, result.map(|_| ()));
+    if wake_workers {
+        pool.work_ready.notify_all();
+    }
+    pool.work_done.notify_all();
+    sched
 }
 
 // === Request execution, decompression & destination transfer ===
@@ -1307,6 +1529,214 @@ fn reject_page_destination(req: &RawRequest) -> HRESULT {
         );
     });
     E_NOTIMPL
+}
+
+thread_local! {
+    /// Dedicated thread-local bounce buffer (`<= 256 KiB`) for coalesced NVMe reads,
+    /// kept separate from `WORKER_SCRATCH` so two-stage zlib+BCPack decoding never
+    /// double-borrows `WORKER_SCRATCH`.
+    static COALESCE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Reads `[window_start, window_start + total_len)` from `file` in a single contiguous
+/// OS read loop, returning `Ok(bytes_read)` (stopping cleanly at EOF without poisoning
+/// earlier requests whose ranges lie inside the file) or `Err(hr)` on hard I/O error.
+fn read_file_window_partial(
+    file: &File,
+    window_start: u64,
+    dst: &mut [u8],
+) -> Result<usize, HRESULT> {
+    let mut copied = 0usize;
+    while copied < dst.len() {
+        match file.seek_read(&mut dst[copied..], window_start + copied as u64) {
+            Ok(0) => break,
+            Ok(n) => copied += n,
+            Err(err) => return Err(win32_error_to_hr(&err)),
+        }
+    }
+    Ok(copied)
+}
+
+/// Executes a coalesced batch of sequential requests sharing one file handle via a single
+/// contiguous OS read up to `256 KiB`, preserving exact per-request slices, offsets,
+/// disk-cache hits, decompression pipelines, and isolated per-request error semantics.
+fn execute_coalesced_batch(batch: &CoalescedBatch) -> Vec<Result<Outcome, HRESULT>> {
+    let total_len = (batch.window_end.saturating_sub(batch.window_start)) as usize;
+    let _zone = pegasus_tracy::zone!(
+        "dstorage: coalesced batch",
+        "{} reqs / {} B",
+        batch.items.len(),
+        total_len
+    );
+    let Some(first) = batch.items.first() else {
+        return Vec::new();
+    };
+    if first.request.is_memory_source() || first.request.source.is_null() {
+        return batch
+            .items
+            .iter()
+            .map(|item| execute_request(&item.request, item.target.as_ref()))
+            .collect();
+    }
+
+    // SAFETY: all coalesced items share a live `ComObject<OpenFile>` held open until completion.
+    let file_handle = &unsafe { &*first.request.source.cast::<ComObject<OpenFile>>() }
+        .inner
+        .file;
+
+    COALESCE_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < total_len {
+            buf.resize(total_len, 0);
+        }
+        let read_res = telemetry::measure_stage(Stage::SourceRead, || {
+            read_file_window_partial(file_handle, batch.window_start, &mut buf[..total_len])
+        });
+
+        let Ok(bytes_read) = read_res else {
+            // Fall back to per-request execution on hard OS I/O error so each item
+            // attributes its own exact error without tainting neighbors.
+            return batch
+                .items
+                .iter()
+                .map(|item| execute_request(&item.request, item.target.as_ref()))
+                .collect();
+        };
+
+        let window = &buf[..bytes_read];
+        batch
+            .items
+            .iter()
+            .map(|item| {
+                let req = &item.request;
+                let rel_start = (req.offset.saturating_sub(batch.window_start)) as usize;
+                let rel_end = rel_start.saturating_add(req.source_size as usize);
+                if rel_end > bytes_read {
+                    return Err(report_request_error(
+                        req,
+                        HRESULT_HANDLE_EOF,
+                        "coalesced file read reached EOF",
+                    ));
+                }
+                execute_request_with_prefetched(
+                    req,
+                    item.target.as_ref(),
+                    &window[rel_start..rel_end],
+                )
+            })
+            .collect()
+    })
+}
+
+/// Completes a single request whose source file slice has already been fetched into
+/// `prefetched`, preserving exact cache lookup, two-stage decompression, and destination
+/// page-guard write behavior.
+fn execute_request_with_prefetched(
+    req: &RawRequest,
+    dest: Option<&ReadTarget>,
+    prefetched: &[u8],
+) -> Result<Outcome, HRESULT> {
+    let bc_fmt = req.bc_format();
+    let dst_len = req.destination_size as usize;
+
+    // Path 1: Uncompressed direct transfer from prefetched slice.
+    if bc_fmt == 0 && !req.uses_zlib() {
+        if req.source_size > req.destination_size {
+            return Err(report_request_error(
+                req,
+                E_INVALIDARG,
+                "source_size exceeds destination_size",
+            ));
+        }
+        if !matches!(dest, Some(ReadTarget::TitleMemory | ReadTarget::Buffer(_))) {
+            return Err(report_request_error(
+                req,
+                E_INVALIDARG,
+                "invalid destination for direct copy",
+            ));
+        }
+        let copy_len = prefetched.len();
+        return telemetry::measure_stage(Stage::DestWrite, || {
+            write_destination(req, dest, copy_len, |out| {
+                out.copy_from_slice(prefetched);
+                Ok(copy_len)
+            })
+        })
+        .map(|()| Outcome::DirectCopy)
+        .map_err(|hr| report_request_error(req, hr, "direct destination write failed"));
+    }
+
+    // Path 2: Compressed transfer (zlib, BCPack, or zlib -> BCPack).
+    let tables = if bc_fmt != 0 {
+        Some(builtin_bcpack_tables()?)
+    } else {
+        None
+    };
+
+    let cache_lookup = disk_cache::probe(req, open_file_tag(req));
+    let cached = cache_lookup
+        .as_ref()
+        .and_then(|lookup| telemetry::measure_stage(Stage::CacheIo, || lookup.fetch()));
+
+    if let (Some(lookup), Some(payload)) = (&cache_lookup, cached) {
+        let cached_bytes = payload.as_slice();
+        if disk_cache::verify_mode() {
+            let mut verify_buf = vec![0u8; dst_len];
+            let fresh_len = with_prefetched_decode_input(req, bc_fmt, prefetched, |src| {
+                run_final_codec(req, bc_fmt, tables, src, &mut verify_buf)
+            })
+            .ok();
+            lookup.verify_against_decode(req, cached_bytes, fresh_len.map(|n| &verify_buf[..n]));
+        }
+
+        let copy_len = cached_bytes.len().min(dst_len);
+        telemetry::measure_stage(Stage::DestWrite, || {
+            write_destination(req, dest, dst_len, |out| {
+                out[..copy_len].copy_from_slice(&cached_bytes[..copy_len]);
+                Ok(copy_len)
+            })
+        })?;
+        return Ok(Outcome::CacheHit);
+    }
+
+    let mut write_ticket = None;
+    with_prefetched_decode_input(req, bc_fmt, prefetched, |decode_input| {
+        telemetry::measure_stage(Stage::DestWrite, || {
+            write_destination(req, dest, dst_len, |out| {
+                let produced = run_final_codec(req, bc_fmt, tables, decode_input, out)?;
+                if let Some(lookup) = &cache_lookup {
+                    write_ticket = telemetry::measure_stage(Stage::CacheIo, || {
+                        lookup.reserve_write(&out[..produced])
+                    });
+                }
+                Ok(produced)
+            })
+        })
+    })?;
+
+    if let (Some(lookup), Some(ticket)) = (cache_lookup, write_ticket) {
+        lookup.enqueue_write(ticket);
+    }
+    Ok(Outcome::Decompressed)
+}
+
+fn with_prefetched_decode_input<R>(
+    req: &RawRequest,
+    bc_fmt: u8,
+    prefetched: &[u8],
+    consume: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    let two_stage = bc_fmt != 0 && req.uses_zlib();
+    if !two_stage {
+        return consume(prefetched);
+    }
+    with_worker_scratch(|scratch| {
+        let inter_cap = req.intermediate_size as usize;
+        let inter = scratch.ensure_inter(inter_cap);
+        let written = inflate_zlib(prefetched, inter)
+            .map_err(|hr| report_request_error(req, hr, "stage-1 zlib inflate"))?;
+        consume(&inter[..written])
+    })
 }
 
 fn execute_request(req: &RawRequest, dest: Option<&ReadTarget>) -> Result<Outcome, HRESULT> {
@@ -2233,6 +2663,317 @@ mod unit_tests {
         );
         assert!(dstorage_worker_priority() < THREAD_PRIORITY_HIGHEST);
         assert!(dstorage_worker_priority() < THREAD_PRIORITY_TIME_CRITICAL);
+    }
+
+    #[test]
+    fn contiguous_coalescing_merges_adjacent_and_small_gap_reads_up_to_256kib_with_exact_slices() {
+        use super::{
+            COALESCE_MAX_BYTES, COALESCE_MAX_GAP_BYTES, DispatchedWork, FILE_VTABLE, OpenFile,
+            Outcome, can_coalesce_into_window, execute_coalesced_batch, parse_coalesce_env,
+        };
+        use std::io::Write;
+
+        assert!(parse_coalesce_env(None));
+        assert!(parse_coalesce_env(Some("1")));
+        assert!(!parse_coalesce_env(Some("0")));
+        assert!(!parse_coalesce_env(Some("off")));
+
+        // Build a real 320 KiB temporary file with deterministic byte patterns per offset.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "pegasus_dstorage_coalesce_test_{}.bin",
+            std::process::id()
+        ));
+        let mut payload = vec![0u8; 320 << 10];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 8)) & 0xFF) as u8;
+        }
+        // Embed a real zlib-compressed block at offset 128 KiB (length <= 1 KiB).
+        let plain_msg = b"PegasusVI DirectStorage 256 KiB contiguous NVMe coalesced zlib payload!";
+        let mut comp_buf = vec![0u8; zlib_rs::compress_bound(plain_msg.len())];
+        let (comp_slice, rc) =
+            zlib_rs::compress_slice(&mut comp_buf, plain_msg, zlib_rs::DeflateConfig::new(6));
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        let zlib_off = 128usize << 10;
+        payload[zlib_off..zlib_off + comp_slice.len()].copy_from_slice(comp_slice);
+
+        {
+            let mut f = std::fs::File::create(&tmp_path).expect("create temp test file");
+            f.write_all(&payload).expect("write test payload");
+            f.sync_all().expect("sync test file");
+        }
+        let ro_file_a = std::fs::File::open(&tmp_path).expect("open file A");
+        let ro_file_b = std::fs::File::open(&tmp_path).expect("open file B");
+
+        let file_a_ptr = ComObject::alloc(
+            "test file a",
+            &FILE_VTABLE,
+            OpenFile {
+                file: ro_file_a,
+                file_tag: None,
+            },
+        );
+        let file_b_ptr = ComObject::alloc(
+            "test file b",
+            &FILE_VTABLE,
+            OpenFile {
+                file: ro_file_b,
+                file_tag: None,
+            },
+        );
+
+        let mut dst0 = vec![0u8; 64 << 10];
+        let mut dst1 = vec![0u8; 60 << 10];
+        let mut dst2 = vec![0u8; plain_msg.len()];
+        let mut dst3 = vec![0u8; 64 << 10];
+        let mut dst_other_file = vec![0u8; 16 << 10];
+        let mut dst_over_cap = vec![0u8; 128 << 10];
+
+        let make_file_req = |src: *const std::ffi::c_void,
+                             dst: &mut [u8],
+                             offset: u64,
+                             src_size: u32,
+                             opts: u64| RawRequest {
+            options: opts,
+            destination: dst.as_mut_ptr().cast(),
+            page_offset: 0,
+            destination_size: dst.len() as u32,
+            source: src,
+            offset,
+            source_size: src_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: ptr::null(),
+        };
+
+        // Window math checks: adjacent, 4 KiB gap allowed, >4 KiB gap rejected, >256 KiB cap rejected.
+        let r_adj = make_file_req(file_a_ptr, &mut dst1, 64 << 10, 60 << 10, 0);
+        assert_eq!(
+            can_coalesce_into_window(file_a_ptr, 0, 64 << 10, &r_adj),
+            Some(124 << 10)
+        );
+        let r_gap_ok = make_file_req(
+            file_a_ptr,
+            &mut dst2,
+            (124 << 10) + COALESCE_MAX_GAP_BYTES,
+            comp_slice.len() as u32,
+            OPT_ZLIB,
+        );
+        assert_eq!(
+            can_coalesce_into_window(file_a_ptr, 0, 124 << 10, &r_gap_ok),
+            Some((128 << 10) + comp_slice.len() as u64)
+        );
+        let r_gap_too_big = make_file_req(
+            file_a_ptr,
+            &mut dst3,
+            (124 << 10) + COALESCE_MAX_GAP_BYTES + 1,
+            4096,
+            0,
+        );
+        assert_eq!(
+            can_coalesce_into_window(file_a_ptr, 0, 124 << 10, &r_gap_too_big),
+            None
+        );
+
+        let mut sched = IoScheduler::new(16 << 20);
+        let qid = sched.register_queue(0, 32);
+        {
+            let q = sched.queues.get_mut(&qid).unwrap();
+            // 1) [0 .. 64 KiB) direct on file A
+            q.staged_cmds.push(PendingCommand::Read {
+                request: make_file_req(file_a_ptr, &mut dst0, 0, 64 << 10, 0),
+                target: Some(ReadTarget::TitleMemory),
+            });
+            // 2) [64 KiB .. 124 KiB) adjacent direct on file A
+            q.staged_cmds.push(PendingCommand::Read {
+                request: make_file_req(file_a_ptr, &mut dst1, 64 << 10, 60 << 10, 0),
+                target: Some(ReadTarget::TitleMemory),
+            });
+            // 3) [128 KiB .. 128 KiB + comp_len) after exact 4 KiB gap, zlib-compressed on file A
+            q.staged_cmds.push(PendingCommand::Read {
+                request: make_file_req(
+                    file_a_ptr,
+                    &mut dst2,
+                    128 << 10,
+                    comp_slice.len() as u32,
+                    OPT_ZLIB,
+                ),
+                target: Some(ReadTarget::TitleMemory),
+            });
+            // 4) [128 KiB + 2 KiB .. 194 KiB) within 256 KiB total span on file A
+            q.staged_cmds.push(PendingCommand::Read {
+                request: make_file_req(file_a_ptr, &mut dst3, (128 << 10) + 2048, 64 << 10, 0),
+                target: Some(ReadTarget::TitleMemory),
+            });
+            // 5) [194 KiB .. 322 KiB) pushes total span > 256 KiB -> MUST split into next dispatch!
+            q.staged_cmds.push(PendingCommand::Read {
+                request: make_file_req(
+                    file_a_ptr,
+                    &mut dst_over_cap,
+                    (194 << 10) + 2048,
+                    128 << 10,
+                    0,
+                ),
+                target: Some(ReadTarget::TitleMemory),
+            });
+            // 6) Distinct file handle B -> MUST NOT merge with file A!
+            q.staged_cmds.push(PendingCommand::Read {
+                request: make_file_req(file_b_ptr, &mut dst_other_file, 0, 16 << 10, 0),
+                target: Some(ReadTarget::TitleMemory),
+            });
+        }
+        sched.submit_queue(qid);
+
+        let first_work = sched
+            .dispatch_next_batch(true)
+            .expect("first coalesced batch");
+        let DispatchedWork::Coalesced(batch) = first_work else {
+            panic!("expected coalesced batch for 4 contiguous file A requests");
+        };
+        assert_eq!(batch.items.len(), 4);
+        assert_eq!(batch.window_start, 0);
+        assert!(batch.window_end - batch.window_start <= COALESCE_MAX_BYTES);
+
+        let outcomes = execute_coalesced_batch(&batch);
+        assert_eq!(
+            outcomes,
+            vec![
+                Ok(Outcome::DirectCopy),
+                Ok(Outcome::DirectCopy),
+                Ok(Outcome::Decompressed),
+                Ok(Outcome::DirectCopy),
+            ]
+        );
+        assert_eq!(dst0, payload[0..64 << 10]);
+        assert_eq!(dst1, payload[64 << 10..124 << 10]);
+        assert_eq!(dst2, plain_msg);
+        assert_eq!(dst3, payload[(128 << 10) + 2048..(192 << 10) + 2048]);
+        for item in &batch.items {
+            sched.complete_work(item, Ok(()));
+        }
+
+        // Next dispatch receives the >256 KiB spillover read (single, since file B follows).
+        let second_work = sched.dispatch_next_batch(true).expect("spillover read");
+        assert!(matches!(second_work, DispatchedWork::Single(_)));
+        if let DispatchedWork::Single(item) = second_work {
+            assert_eq!(item.request.source, file_a_ptr);
+            sched.complete_work(&item, Ok(()));
+        }
+        // Final dispatch receives file B cleanly.
+        let third_work = sched.dispatch_next_batch(true).expect("file B read");
+        assert!(matches!(third_work, DispatchedWork::Single(_)));
+        if let DispatchedWork::Single(item) = third_work {
+            assert_eq!(item.request.source, file_b_ptr);
+            sched.complete_work(&item, Ok(()));
+        }
+        assert_eq!(sched.staging_used, 0);
+        let (batches, reqs, saved, bytes) = super::coalesce_telemetry();
+        assert!(batches >= 1 && reqs >= 4 && saved >= 3 && bytes > 0);
+
+        com_release(file_a_ptr.cast::<ComObject<OpenFile>>());
+        com_release(file_b_ptr.cast::<ComObject<OpenFile>>());
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn coalesced_batch_isolates_partial_eof_and_respects_status_and_staging_barriers() {
+        use super::{DispatchedWork, FILE_VTABLE, OpenFile, Outcome, execute_coalesced_batch};
+        use std::io::Write;
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "pegasus_dstorage_eof_test_{}.bin",
+            std::process::id()
+        ));
+        let small_data = vec![0xABu8; 4096];
+        {
+            let mut f = std::fs::File::create(&tmp_path).expect("create temp eof file");
+            f.write_all(&small_data).expect("write");
+            f.sync_all().expect("sync");
+        }
+        let ro_file = std::fs::File::open(&tmp_path).expect("open");
+        let file_ptr = ComObject::alloc(
+            "test eof file",
+            &FILE_VTABLE,
+            OpenFile {
+                file: ro_file,
+                file_tag: None,
+            },
+        );
+
+        let mut ok_dst = vec![0u8; 4096];
+        let mut eof_dst = vec![0u8; 4096];
+        let mut after_status_dst = vec![0u8; 2048];
+        let status_arr = alloc_test_status(1);
+
+        let mut sched = IoScheduler::new(16 << 20);
+        let qid = sched.register_queue(0, 16);
+        {
+            let q = sched.queues.get_mut(&qid).unwrap();
+            let mk = |dst: &mut [u8], off: u64| RawRequest {
+                options: 0,
+                destination: dst.as_mut_ptr().cast(),
+                page_offset: 0,
+                destination_size: dst.len() as u32,
+                source: file_ptr,
+                offset: off,
+                source_size: dst.len() as u32,
+                intermediate_size: 0,
+                tag: 0,
+                name: ptr::null(),
+            };
+            // Valid [0..4096) followed by out-of-bounds [4096..8192), then a Status barrier,
+            // then another adjacent read [8192..10240) that MUST NOT cross the status barrier.
+            q.staged_cmds.push(PendingCommand::Read {
+                request: mk(&mut ok_dst, 0),
+                target: Some(ReadTarget::TitleMemory),
+            });
+            q.staged_cmds.push(PendingCommand::Read {
+                request: mk(&mut eof_dst, 4096),
+                target: Some(ReadTarget::TitleMemory),
+            });
+            // SAFETY: `status_arr` has capacity 1.
+            unsafe { &*status_arr }.inner.slots[0].store(E_PENDING, atomic::Ordering::Release);
+            com_add_ref(status_arr);
+            q.staged_cmds.push(PendingCommand::Status(StatusMarker {
+                array_ptr: status_arr,
+                index: 0,
+                submitted_at: SubmitMark::capture(),
+            }));
+            q.staged_cmds.push(PendingCommand::Read {
+                request: mk(&mut after_status_dst, 8192),
+                target: Some(ReadTarget::TitleMemory),
+            });
+        }
+        sched.submit_queue(qid);
+
+        let work = sched
+            .dispatch_next_batch(true)
+            .expect("coalesced eof batch");
+        let DispatchedWork::Coalesced(batch) = work else {
+            panic!("expected 2-item coalesced batch stopped at status barrier");
+        };
+        assert_eq!(batch.items.len(), 2, "must stop before status barrier");
+
+        let results = execute_coalesced_batch(&batch);
+        assert_eq!(results[0], Ok(Outcome::DirectCopy));
+        assert_eq!(results[1], Err(HRESULT_HANDLE_EOF));
+        assert_eq!(ok_dst, small_data);
+
+        for (item, res) in batch.items.iter().zip(results) {
+            sched.complete_work(item, res.map(|_| ()));
+        }
+        assert!(status_is_complete(status_arr, 0));
+        assert_eq!(status_get_hresult(status_arr, 0), HRESULT_HANDLE_EOF);
+
+        // Trailing read after status barrier dispatches cleanly.
+        let tail = sched.dispatch_next_batch(true).expect("post-status read");
+        assert!(matches!(tail, DispatchedWork::Single(_)));
+        if let DispatchedWork::Single(item) = tail {
+            sched.complete_work(&item, Ok(()));
+        }
+
+        com_release(status_arr);
+        com_release(file_ptr.cast::<ComObject<OpenFile>>());
+        let _ = std::fs::remove_file(&tmp_path);
     }
 
     fn zero_request(options: u64, src_size: u32, inter_size: u32, dst_size: u32) -> RawRequest {

@@ -167,7 +167,7 @@ static MOD_HOST_TABLE: PegasusModHostApi = PegasusModHostApi {
 };
 
 fn resolve_exe_dir() -> Option<PathBuf> {
-    let exe_path = std::env::current_exe().ok()?;
+    let exe_path = pegasus_core::runtime_exe_path().ok()?;
     exe_path.parent().map(Path::to_path_buf)
 }
 

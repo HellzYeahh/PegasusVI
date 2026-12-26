@@ -203,7 +203,7 @@ fn strip(list: &mut TitleList, with_gate: bool) -> Stripped {
     };
     let blocks = std::mem::take(&mut *list.blocks.lock().unwrap_or_else(|e| e.into_inner()));
     let cleared = reused_state();
-    let draw = std::mem::replace(&mut *list.draw_state(), cleared);
+    let draw = list.draw.replace_on_submit(cleared);
     Stripped {
         parts,
         gate,
@@ -355,7 +355,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { TitleList::at(this) };
         if !list.split.has_waits() {
-            list.draw_state().tables_done();
+            list.draw.with_closed_mut(DrawState::tables_done);
         }
     }
 }

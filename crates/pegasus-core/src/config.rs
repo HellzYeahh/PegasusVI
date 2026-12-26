@@ -10,7 +10,41 @@ use crate::policy::ensure_outside_repo;
 const ENV_GAME_DIR: &str = "PEGASUS_GAME_DIR";
 const ENV_CACHE_DIR: &str = "PEGASUS_CACHE_DIR";
 const ENV_DATA_DIR: &str = "PEGASUS_DATA_DIR";
+const ENV_HOST_EXE: &str = "PEGASUS_HOST_EXE";
+const ENV_BIN_DIR: &str = "PEGASUS_BIN_DIR";
 const APP_STORAGE_DIR: &str = "pegasusvi";
+
+/// Returns the host `pegasus.exe` path used to resolve sibling runtime assets
+/// (`shader-replace\`, `dlss\`, `fsr\`, `xess\`, `SDL3.dll`, `mods\`, `captures\`).
+///
+/// In classic loader mode, returns `std::env::current_exe()`.
+/// In Native PE mode (`game_scarlett_native_*.exe` loading `pegasus_runtime.dll`),
+/// honors `PEGASUS_HOST_EXE` or `<PEGASUS_BIN_DIR>\pegasus.exe` so runtime assets
+/// always resolve against the staged PegasusVI `bin\` directory rather than the
+/// cached native PE directory.
+pub fn runtime_exe_path() -> std::io::Result<PathBuf> {
+    if let Some(raw) = crate::env::var_os(ENV_HOST_EXE) {
+        return Ok(PathBuf::from(raw));
+    }
+    if let Some(bin_dir) = crate::env::var_os(ENV_BIN_DIR) {
+        return Ok(PathBuf::from(bin_dir).join("pegasus.exe"));
+    }
+    std::env::current_exe()
+}
+
+/// Returns the PegasusVI `bin\` directory containing `pegasus.exe` and runtime DLLs.
+pub fn runtime_bin_dir() -> std::io::Result<PathBuf> {
+    if let Some(bin_dir) = crate::env::var_os(ENV_BIN_DIR) {
+        return Ok(PathBuf::from(bin_dir));
+    }
+    let exe = runtime_exe_path()?;
+    exe.parent().map(Path::to_path_buf).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "runtime executable has no parent directory",
+        )
+    })
+}
 
 /// Active runtime directory locations for PegasusVI tools and the host launcher.
 #[derive(Clone, Debug, Default)]
@@ -119,5 +153,20 @@ mod config_tests {
         assert!(bad_cfg.data_subdir("saves").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_exe_path_falls_back_to_current_exe_when_unset() {
+        // Without PEGASUS_HOST_EXE / PEGASUS_BIN_DIR set, resolves to current_exe.
+        if crate::env::var_os(ENV_HOST_EXE).is_none() && crate::env::var_os(ENV_BIN_DIR).is_none() {
+            assert_eq!(
+                runtime_exe_path().unwrap(),
+                std::env::current_exe().unwrap()
+            );
+            assert_eq!(
+                runtime_bin_dir().unwrap(),
+                std::env::current_exe().unwrap().parent().unwrap()
+            );
+        }
     }
 }

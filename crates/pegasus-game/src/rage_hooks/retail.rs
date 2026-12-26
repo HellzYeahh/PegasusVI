@@ -3,15 +3,22 @@
 //! All image RVAs are formatted as 8-digit hex offsets from image base (`0x0000_0000`)
 //! and every displaced prologue or byte rewrite is checked byte-for-byte before patching.
 
+use super::crash_shields::{
+    CrashShieldsSpec, DrawRecordPoolShieldSpec, FrameYieldGuardSpec, ScriptVmGuardSpec,
+    VisibleObjectListGuardSpec,
+};
 use super::gameplay::{
-    AudioMixUnlockSpec, CsmQualitySpec, GiUltraFixSpec, HairTileShadowsSpec, RainHeightSpec,
-    SettingsMgrSpec, SharpenMirrorSpec, SpeechDiagSpec, TimecycleHookSpec, TreeLodClampSpec,
+    AudioMixUnlockSpec, CpuTurboSpec, CsmQualitySpec, GiUltraFixSpec, HairTileShadowsSpec,
+    MipStreamingSpec, PostFxSpec, RainHeightSpec, SettingsMgrSpec, SharpenMirrorSpec,
+    SpeechDiagSpec, TimecycleHookSpec, TreeLodClampSpec,
 };
 use super::memory::{
     BufferPiecesCalls, BufferPiecesGlobals, BufferPiecesSpec, MemoryCapacitiesSpec,
     PagerReadbackCalls, RangeAllocatorSpec, StreamPagerSpec, StreamedChunksSpec, TtdbBudgetSpec,
     WatchedRingSpec, WcHeapSpec,
 };
+use super::phoenix_clwb::RETAIL_PHOENIX_CLWB;
+use super::phoenix_rage::{GrcCmdBufLayout, GrcContextLayout, PhoenixRageSpec};
 use super::render::{
     CopyBackSpec, CopyBackTitleCalls, CopyBackTitleGlobals, DescriptorTablesSpec, FrameHeapSpec,
     GlobalTablesSpec, HeapEventsSpec, MaterialInstSpec, MipCountersSpec, RecordPoolSpec,
@@ -826,6 +833,25 @@ pub(super) const RETAIL_SCARLETT_HOOKS: BuildHookCatalog = BuildHookCatalog {
         sr_upscale_rva: 0x06B4_DF58,
         sr_temporal_enable_rva: 0x06B4_DF28,
         sr_spatial_alpha_rva: 0x06B4_E020,
+        // `GI_CREATE` (`0x141EE7BC0`): 12B non-RIP push prologue
+        gi_create: fn_detour(
+            0x01EE_7BC0,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            ],
+        ),
+        get_render_width_rva: 0x007B_4DC0,
+        get_render_height_rva: 0x007B_4D80,
+        gi_probe_clamp_rva: 0x06B4_DC88,
+        // `0x141EE803F`: `mov r15d, dword ptr [rip + 0x04C65C42]` -> `0x146B4DC88`
+        gi_probe_clamp_load_verify_rva: 0x01EE_803F,
+        gi_probe_clamp_load_verify_bytes: &[0x44, 0x8B, 0x3D, 0x42, 0x5C, 0xC6, 0x04],
+        // `0x141EE805E`: `cmp r15d, esi; cmovae r15d, esi`
+        gi_probe_clamp_cmov_verify_rva: 0x01EE_805E,
+        gi_probe_clamp_cmov_verify_bytes: &[0x41, 0x39, 0xF7, 0x44, 0x0F, 0x43, 0xFE],
+        // `0x141EEA8C7`: `mov dword ptr [rip + 0x04C633BB], eax` -> `0x146B4DC88`
+        gi_probe_clamp_store_verify_rva: 0x01EE_A8C7,
+        gi_probe_clamp_store_verify_bytes: &[0x89, 0x05, 0xBB, 0x33, 0xC6, 0x04],
         // `SR_CREATE` (`0x141EEA9E0`): 12B non-RIP push prologue
         sr_create: fn_detour(
             0x01EE_A9E0,
@@ -850,6 +876,12 @@ pub(super) const RETAIL_SCARLETT_HOOKS: BuildHookCatalog = BuildHookCatalog {
         // `SR_UPSCALE_GET` (`0x144F942D0`): `mov al, [rip + 0x01BB9C82]; ret` -> `0x146B4DF58`
         sr_upscale_get_verify_rva: 0x04F9_42D0,
         sr_upscale_get_verify_bytes: &[0x8A, 0x05, 0x82, 0x9C, 0xBB, 0x01, 0xC3],
+        // `SR_CREATE` tile-list 2 alias branch (`0x141EECE61`): lea rax,[E680]; lea rcx,[E640]; lea rsi,[E660]
+        sr_tile_list2_alias_verify_rva: 0x01EE_CE61,
+        sr_tile_list2_alias_verify_bytes: &[
+            0x48, 0x8D, 0x05, 0x18, 0x18, 0x88, 0x06, 0x48, 0x8D, 0x0D, 0xD1, 0x17, 0x88, 0x06,
+            0x48, 0x8D, 0x35, 0xEA, 0x17, 0x88, 0x06, 0x48, 0xBB, 0x00, 0x00, 0x00, 0x00,
+        ],
         // `SR_CREATE` Q3 full-res aliasing copy (`0x141EECE80`): copies E680->E640 & E6A0->E660
         sr_alias_copy_verify_rva: 0x01EE_CE80,
         sr_alias_copy_verify_bytes: &[
@@ -861,6 +893,10 @@ pub(super) const RETAIL_SCARLETT_HOOKS: BuildHookCatalog = BuildHookCatalog {
         sr_create_flags_verify_bytes: &[
             0x88, 0x15, 0xEE, 0x08, 0xC6, 0x04, 0x88, 0x1D, 0xF0, 0x07, 0xC6, 0x04, 0x89, 0x05,
         ],
+        sr_tile_list2_buf_rva: 0x0876_E640,
+        sr_tile_list1_buf_rva: 0x0876_E680,
+        sr_tile_list2_view_rva: 0x0876_E660,
+        sr_tile_list1_view_rva: 0x0876_E6A0,
         // Verified pointer slot arrays released in `SR_DESTROY` (`0x14358D170`), ordered with
         // primary Q3-aliased resource/view pairs first (`E640`/`E680`, `E660`/`E6A0`).
         sr_destroy_slot_arrays: &[
@@ -893,5 +929,331 @@ pub(super) const RETAIL_SCARLETT_HOOKS: BuildHookCatalog = BuildHookCatalog {
             (0x0876_E840, 4),
             (0x0876_E860, 4),
         ],
+    }),
+    phoenix_clwb: Some(RETAIL_PHOENIX_CLWB),
+    phoenix_rage: Some(PhoenixRageSpec {
+        // `grcContext::FlushGraphicsState` (`0x140032520`): 19B non-RIP prologue
+        flush_graphics_state: fn_detour(
+            0x0003_2520,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+                0xEC, 0x18, 0x03, 0x00, 0x00,
+            ],
+        ),
+        // `grcContext::FlushGraphicsRootArgs` (`0x140032130`): 16B non-RIP prologue
+        flush_graphics_root_args: fn_detour(
+            0x0003_2130,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+                0xEC, 0x38,
+            ],
+        ),
+        // `grcContext::FlushComputeStateAndRoots` Direct (`0x14248C2A0`): 16B non-RIP prologue
+        flush_compute_direct: fn_detour(
+            0x0248_C2A0,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+                0xEC, 0x38,
+            ],
+        ),
+        // `grcContext::FlushComputeStateAndRoots` Async (`0x14248C6B0`): 16B non-RIP prologue
+        flush_compute_async: fn_detour(
+            0x0248_C6B0,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+                0xEC, 0x38,
+            ],
+        ),
+        // `grcContext::Dispatch` Direct (`0x140056A20`, 352 callers): 16B non-RIP prologue
+        dispatch_direct: fn_detour(
+            0x0005_6A20,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+                0xEC, 0x28,
+            ],
+        ),
+        // `grcContext::DispatchIndirect` Direct (`0x14248CA90`, 111 callers): 15B non-RIP prologue
+        dispatch_indirect_direct: fn_detour(
+            0x0248_CA90,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
+                0x40,
+            ],
+        ),
+        // `grcCmdBuf::FlushEnhancedBarriers` (`0x144E34020`): `cmp dword ptr [rcx+0x1b1a0], 0` (7B)
+        flush_enhanced_barriers: fn_detour(
+            0x04E3_4020,
+            &[0x83, 0xB9, 0xA0, 0xB1, 0x01, 0x00, 0x00],
+        ),
+        flush_enhanced_barriers_full_bytes: &[
+            0x83, 0xB9, 0xA0, 0xB1, 0x01, 0x00, 0x00, 0x0F, 0x85, 0xB3, 0xE0, 0x1F, 0xFB, 0xC3,
+        ],
+        // `grcCmdBuf::EmitEnhancedBarriers` Direct (`0x1400320E0`): `push rsi; sub rsp,0x20; mov rsi,rcx` (8B)
+        emit_enhanced_barriers_direct: fn_detour(
+            0x0003_20E0,
+            &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE],
+        ),
+        // `grcCmdBuf::EmitEnhancedBarriers` Async (`0x144DA61B0`): `push rsi; sub rsp,0x20; mov rsi,rcx` (8B)
+        emit_enhanced_barriers_async: fn_detour(
+            0x04DA_61B0,
+            &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE],
+        ),
+        dirty_mask_rva: 0x0615_C3A0,
+        dirty_mask_expected: [
+            0xFF, 0xFF, 0xFD, 0xFF, 0xFF, 0x03, 0x00, 0x00, 0xFF, 0xF0, 0x02, 0x00, 0x72, 0x03,
+            0x00, 0x00,
+        ],
+        dispatch_indirect_sig_rva: 0x075E_75F0,
+        ctx: GrcContextLayout {
+            compute_state_ptr: 0x00010,
+            pending_dirty_bits: 0x00020,
+            gfx_root_srv_vas: 0x0DA40,
+            gfx_root_uav_vas: 0x0DA80,
+            compute_root_srv_vas: 0x0DAC0,
+            compute_root_uav_vas: 0x0DB00,
+            dirty_callback_ptr: 0x122C0,
+            async_cmdbuf: 0x12300,
+            gfx_blend_factor: 0x12310,
+            gfx_state_ptr: 0x12328,
+            gfx_pso_obj: 0x12330,
+            gfx_viewport: 0x12338,
+            async_cmdlist: 0x12348,
+            gfx_scissor: 0x12350,
+            gfx_quad_mask: 0x12360,
+            gfx_stencil_ref: 0x12368,
+            gfx_topology: 0x1237D,
+            gfx_shading_rate: 0x12380,
+            gfx_blend_factor_cached: 0x12390,
+            gfx_pso_obj_cached: 0x123B0,
+            gfx_viewport_cached: 0x123B8,
+            gfx_scissor_cached: 0x123D0,
+            gfx_quad_mask_cached: 0x123E0,
+            gfx_stencil_ref_cached: 0x123E8,
+            gfx_topology_cached: 0x123FD,
+            gfx_shading_rate_cached: 0x12400,
+            gfx_vb_ptrs: 0x12420,
+            gfx_dirty_mask: 0x12520,
+            compute_dirty_mask: 0x12528,
+            gfx_vb_count: 0x12530,
+            gfx_vb_strides_offsets: 0x12538,
+            gfx_ib_ptr: 0x12638,
+            async_pso_wait_flag: 0x126E2,
+            direct_cmdbuf: 0x12780,
+            direct_cmdlist: 0x127C8,
+            async_pso_cached: 0x31CC8,
+            async_rs_cached: 0x31CD0,
+            async_table_prealloc: 0x31CE0,
+            async_table_cached: 0x31D00,
+            direct_pso_cached: 0x32148,
+            direct_rs_cached: 0x32150,
+            direct_table_prealloc: 0x32160,
+            gfx_table_cached: 0x32180,
+            async_compute_consts: 0x47120,
+            direct_compute_consts: 0x475A0,
+            direct_compute_table_cached: 0x479E0,
+            gfx_consts: 0x47A48,
+            gfx_depth_order_cached: 0x47A88,
+        },
+        cmdbuf: GrcCmdBufLayout {
+            cmdlist_off: 0x48,
+            barrier_groups_off: 0xA0,
+            group_count_off: 0x1B1A0,
+            clear_tail_bytes: 24,
+        },
+    }),
+    crash_shields: Some(CrashShieldsSpec {
+        visible_objects: VisibleObjectListGuardSpec {
+            // `0x1425E6310`: `push rsi; push rdi; push rbx; mov eax, 0x20; vxorps xmm0, xmm0, xmm0`
+            push_record: fn_detour(
+                0x025E_6310,
+                &[
+                    0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00, 0xC5, 0xF8, 0x57, 0xC0,
+                ],
+            ),
+            // `0x1425E6326`: `lock xadd qword ptr [rip + 0x06F98E41], rax` -> `0x14957F170`
+            xadd_verify_rva: 0x025E_6326,
+            xadd_verify_bytes: &[0xF0, 0x48, 0x0F, 0xC1, 0x05, 0x41, 0x8E, 0xF9, 0x06],
+            records_base_rva: 0x0940_BFF0,
+            records_cursor_rva: 0x0957_F170,
+            records_cap: 47_500,
+            record_stride: 32,
+            batches_count_rva: 0x0940_BFE0,
+            batches_cap: 5_500,
+        },
+        draw_record_pool: DrawRecordPoolShieldSpec {
+            // `0x140CC8170`: 12B non-RIP push prologue
+            cfg_init: fn_detour(
+                0x00CC_8170,
+                &[
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+                ],
+            ),
+            // `0x140CC83EC`: `mov eax,[rax+0x18]; shl eax,4; lea ebx,[rax+2*rax]; mov [0x1477AE300],ebx`
+            cfg_size_verify_rva: 0x00CC_83EC,
+            cfg_size_verify_bytes: &[
+                0x8B, 0x40, 0x18, 0xC1, 0xE0, 0x04, 0x8D, 0x1C, 0x40, 0x89, 0x1D, 0x05, 0x5F, 0xAE,
+                0x06,
+            ],
+            // `0x140CC133D`: `cmp edi, 0x5FFFFF`
+            pool_max_verify_rva: 0x00CC_133D,
+            pool_max_verify_bytes: &[0x81, 0xFF, 0xFF, 0xFF, 0x5F, 0x00],
+            gfx_heap_limit_rva: 0x077A_EB18,
+            // `0x144F3FAD0`: `push r14; push rsi; push rdi; push rbx; sub rsp, 0x28`
+            alloc_record: fn_detour(
+                0x04F3_FAD0,
+                &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            ),
+            // `0x144F3FC13`: `vmovups ymmword ptr [rdi + 0x10], ymm0`
+            crash_store_verify_rva: 0x04F3_FC13,
+            crash_store_verify_bytes: &[0xC5, 0xFC, 0x11, 0x47, 0x10],
+            pool_ptr_rva: 0x08F2_37C8,
+            default_template_rva: 0x08FC_0180,
+            record_stride: 48,
+        },
+        frame_yield: FrameYieldGuardSpec {
+            // `0x1408F65B0`: 16B non-RIP push + `sub rsp, 0x28`
+            frame_ctx_alloc: fn_detour(
+                0x008F_65B0,
+                &[
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48,
+                    0x83, 0xEC, 0x28,
+                ],
+            ),
+            // `0x1408F6612`: `cmp eax, 0x1FFFE; je 0x1408F67E7`
+            frame_ctx_cmp_verify_rva: 0x008F_6612,
+            frame_ctx_cmp_verify_bytes: &[
+                0x3D, 0xFE, 0xFF, 0x01, 0x00, 0x0F, 0x84, 0xCA, 0x01, 0x00, 0x00,
+            ],
+            frame_ctx_int3_rva: 0x008F_67E7,
+            frame_ctx_pool_rva: 0x099A_AD38,
+            // `0x140031E30`: 16B non-RIP push + `sub rsp, 0x38`
+            frame_pool_alloc: fn_detour(
+                0x0003_1E30,
+                &[
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48,
+                    0x83, 0xEC, 0x38,
+                ],
+            ),
+            frame_pool_int3_top_rva: 0x0003_1F50,
+            frame_pool_int3_bottom_rva: 0x0003_202C,
+            frame_heaps_state_rva: 0x077A_E340,
+            frame_heap_count: 6,
+        },
+        script_vm: ScriptVmGuardSpec {
+            // `0x143DE5CEA`: `mov rdi, qword ptr [r15]; mov rcx, rdi` (6B)
+            null_obj_site_rva: 0x03DE_5CEA,
+            null_obj_site_bytes: &[0x49, 0x8B, 0x3F, 0x48, 0x89, 0xF9],
+            // `0x1453F3510`: 14B non-RIP prologue
+            null_obj_lookup: fn_detour(
+                0x053F_3510,
+                &[
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC,
+                    0x20,
+                ],
+            ),
+            // `0x143DE5028`: `mov rcx,[r13]; mov rdx,[rcx-8]; mov edx,[rdx]` (10B, covers `+0x03DE_5030`)
+            handle_deref_site_rva: 0x03DE_5028,
+            handle_deref_site_bytes: &[0x49, 0x8B, 0x4D, 0x00, 0x48, 0x8B, 0x51, 0xF8, 0x8B, 0x12],
+        },
+    }),
+    cpu_turbo: Some(CpuTurboSpec {
+        // `0x144FB0A90`: `sub rsp, 0x48; mov r9d, r8d; lea r8, [rsp + 0x28]` (12B non-RIP)
+        fence_wait: fn_detour(
+            0x04FB_0A90,
+            &[
+                0x48, 0x83, 0xEC, 0x48, 0x45, 0x89, 0xC1, 0x4C, 0x8D, 0x44, 0x24, 0x28,
+            ],
+        ),
+        // `0x144FB0AD0`: inner `monitorx`/`mwaitx` waiter prologue (16B)
+        fence_wait_inner_verify_rva: 0x04FB_0AD0,
+        fence_wait_inner_verify_bytes: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+            0xEC, 0x58,
+        ],
+        // `0x14221C3A0`: `call 0x144D9D9F0` (`try_pop_job(pool)`) before worker sleep
+        job_worker_pop_call: CallSite {
+            rva: 0x0221_C3A0,
+            bytes: [0xE8, 0x4B, 0x16, 0xB8, 0x02],
+        },
+        // `0x14221C3BD`: `call 0x1401784D0` (`WaitForSingleObject`)
+        job_worker_wait_verify_rva: 0x0221_C3BD,
+        job_worker_wait_verify_bytes: &[0xE8, 0x0E, 0xC1, 0xF5, 0xFD],
+        // `0x1455EA1B0`: `XblInitialize` (11B non-RIP prologue)
+        xbl_initialize: fn_detour(
+            0x055E_A1B0,
+            &[
+                0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
+            ],
+        ),
+        // `0x141D4010C`: `call 0x1455EA1B0`
+        xbl_init_caller_verify_rva: 0x01D4_010C,
+        xbl_init_caller_verify_bytes: &[0xE8, 0x9F, 0xA0, 0x8A, 0x03],
+    }),
+    mip_streaming: Some(MipStreamingSpec {
+        // `0x140B18F20`: `push rsi; push rdi; sub rsp, 0x28; mov ecx, 0x80000` (11B non-RIP)
+        mip_update: fn_detour(
+            0x00B1_8F20,
+            &[
+                0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0xB9, 0x00, 0x00, 0x08, 0x00,
+            ],
+        ),
+        // `0x140B18FB5`: `vmovss dword ptr [rip + 0x0660F87F], xmm0` -> `0x14712883C`
+        mip_scale_store_verify_rva: 0x00B1_8FB5,
+        mip_scale_store_verify_bytes: &[0xC5, 0xFA, 0x11, 0x05, 0x7F, 0xF8, 0x60, 0x06],
+        mip_scale_rva: 0x0712_883C,
+        mip_scale_sq_rva: 0x0712_8840,
+        // `0x142742780`: `sub rsp, 0x28; mov byte ptr [rip+0x07195045], 0` (11B, RIP fixup @ +6)
+        speed_init: fn_detour_rip(
+            0x0274_2780,
+            &[
+                0x48, 0x83, 0xEC, 0x28, 0xC6, 0x05, 0x45, 0x50, 0x19, 0x07, 0x00,
+            ],
+            &[6],
+        ),
+        // `.rdata` `0x1461619B0`: `(28.0f, 100.0f)`
+        speed_const_verify_rva: 0x0616_19B0,
+        speed_const_verify_bytes: &[0x00, 0x00, 0xE0, 0x41, 0x00, 0x00, 0xC8, 0x42],
+        speed_threshold_rva: 0x098D_7830,
+    }),
+    postfx: Some(PostFxSpec {
+        // `0x14067E110`: `push rsi; push rdi; push rbx; sub rsp, 0xa0` (10B non-RIP)
+        vignette: fn_detour(
+            0x0067_E110,
+            &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00],
+        ),
+        // `0x1425F2A60`: `sub rsp, 0xd8; vmovaps [rsp+0xc0], xmm15` (16B non-RIP)
+        dark_edges: fn_detour(
+            0x025F_2A60,
+            &[
+                0x48, 0x81, 0xEC, 0xD8, 0x00, 0x00, 0x00, 0xC5, 0x78, 0x29, 0xBC, 0x24, 0xC0, 0x00,
+                0x00, 0x00,
+            ],
+        ),
+        // `0x140494DCB`: `call 0x140494EB0`
+        lens_flare_call: CallSite {
+            rva: 0x0049_4DCB,
+            bytes: [0xE8, 0xE0, 0x00, 0x00, 0x00],
+        },
+        // `0x140494EB0`: `push rsi; sub rsp, 0x30; vmovaps [rsp+0x20], xmm6` (11B)
+        lens_flare_fn_verify_rva: 0x0049_4EB0,
+        lens_flare_fn_verify_bytes: &[
+            0x56, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20,
+        ],
+        // `0x140AA1290`: `push rsi; sub rsp, 0x20; mov rsi, rcx` (8B non-RIP)
+        heat_haze: fn_detour(
+            0x00AA_1290,
+            &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE],
+        ),
+        // `0x141914670`: `push rsi; push rbx; sub rsp, 0x68; vmovaps [rsp+0x50], xmm9` (12B non-RIP)
+        cutscene_black_bars: fn_detour(
+            0x0191_4670,
+            &[
+                0x56, 0x53, 0x48, 0x83, 0xEC, 0x68, 0xC5, 0x78, 0x29, 0x4C, 0x24, 0x50,
+            ],
+        ),
+        letterbox_active_rva: 0x098C_16D5,
+        letterbox_amount_rva: 0x098C_16CC,
+        letterbox_heights_rva: 0x098C_16D8,
+        letterbox_flag_rva: 0x0801_2A2A,
     }),
 };

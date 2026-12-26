@@ -30,28 +30,45 @@
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
+struct HeapOccupancy {
+    UINT32 live_count = 0;
+    UINT8  pool_index = 0; // 0=non-rt, 1=rt, 2=small-4k, 3=dedicated
+    UINT64 live_bytes = 0;
+    UINT64 heap_bytes = 0;
+};
+
+struct HeapOccupancyEntry {
+    UINT64 heap_id;
+    UINT64 live_bytes;
+    UINT64 capacity_bytes;
+    UINT32 live_count;
+    UINT32 pool_index;
+};
+
 struct Heaps {
     D3D12MA::Allocator* allocator = nullptr;
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3] = { nullptr, nullptr, nullptr };
     UINT64 block = 0;
     std::mutex heaps_mutex;
-    std::unordered_map<ID3D12Heap*, UINT32> heap_refs;
+    std::unordered_map<ID3D12Heap*, HeapOccupancy> heap_refs;
     // 0 = leave newly created heaps at WDDM default NORMAL; otherwise apply via SetResidencyPriority.
     std::atomic<UINT32> desired_priority{0};
 };
 
 // Ref-counted COM wrapper attached as texture private data so every live D3D12MA heap is
-// tracked in `Heaps::heap_refs` for dynamic WDDM SetResidencyPriority updates.
+// tracked in `Heaps::heap_refs` for dynamic WDDM SetResidencyPriority updates and
+// sparse-heap occupancy telemetry.
 class TrackedPiece final : public IUnknown {
     std::atomic<ULONG> refs_{1};
     Heaps* owner_;
     D3D12MA::Allocation* piece_;
     ID3D12Heap* heap_;
+    UINT64 bytes_;
 
 public:
-    TrackedPiece(Heaps* owner, D3D12MA::Allocation* piece, ID3D12Heap* heap)
-        : owner_(owner), piece_(piece), heap_(heap) {}
+    TrackedPiece(Heaps* owner, D3D12MA::Allocation* piece, ID3D12Heap* heap, UINT64 bytes)
+        : owner_(owner), piece_(piece), heap_(heap), bytes_(bytes) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -76,11 +93,13 @@ public:
                 std::lock_guard<std::mutex> lock(owner_->heaps_mutex);
                 auto it = owner_->heap_refs.find(heap_);
                 if (it != owner_->heap_refs.end()) {
-                    if (it->second <= 1) {
+                    if (it->second.live_count <= 1) {
                         heap_to_release = it->first;
                         owner_->heap_refs.erase(it);
                     } else {
-                        --it->second;
+                        --it->second.live_count;
+                        it->second.live_bytes =
+                            (it->second.live_bytes >= bytes_) ? (it->second.live_bytes - bytes_) : 0;
                     }
                 }
             }
@@ -186,19 +205,24 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     }
     if (FAILED(hr)) return hr;
     ID3D12Heap* heap = piece->GetHeap();
+    const UINT64 piece_bytes = piece->GetSize();
+    const UINT8 pool_idx = (info->SizeInBytes > heaps->block) ? 3u : (on_small ? 2u : static_cast<UINT8>(target));
     hr = device->CreatePlacedResource(heap, piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) {
         bool newly_tracked = false;
         if (heap) {
             std::lock_guard<std::mutex> lock(heaps->heaps_mutex);
-            UINT32& count = heaps->heap_refs[heap];
-            if (count == 0) {
+            HeapOccupancy& occ = heaps->heap_refs[heap];
+            if (occ.live_count == 0) {
                 heap->AddRef();
                 newly_tracked = true;
+                occ.pool_index = pool_idx;
+                occ.heap_bytes = (pool_idx == 3u) ? piece_bytes : heaps->block;
             }
-            ++count;
+            ++occ.live_count;
+            occ.live_bytes += piece_bytes;
         }
-        TrackedPiece* tracked = new TrackedPiece(heaps, piece, heap);
+        TrackedPiece* tracked = new TrackedPiece(heaps, piece, heap, piece_bytes);
         hr = (*texture)->SetPrivateDataInterface(PIECE, tracked);
         // The texture holds `tracked` now; where it does not, this unwinds `heap_refs` and `piece`.
         tracked->Release();
@@ -287,7 +311,7 @@ extern "C" UINT32 pegasus_d3d12ma_set_priority(Heaps* heaps, ID3D12Device* devic
         std::lock_guard<std::mutex> lock(heaps->heaps_mutex);
         snapshot.reserve(heaps->heap_refs.size());
         for (const auto& kv : heaps->heap_refs) {
-            if (kv.first && kv.second > 0) {
+            if (kv.first && kv.second.live_count > 0) {
                 kv.first->AddRef();
                 snapshot.push_back(kv.first);
             }
@@ -309,4 +333,24 @@ extern "C" UINT32 pegasus_d3d12ma_set_priority(Heaps* heaps, ID3D12Device* devic
         p->Release();
     }
     return updated;
+}
+
+// Captures per-heap live occupancy across tracked D3D12MA texture heaps into `out_entries`
+// (up to `max_entries`) for sparse-heap fragmentation telemetry and relocation planning.
+extern "C" UINT32 pegasus_d3d12ma_heap_occupancy(Heaps* heaps, HeapOccupancyEntry* out_entries,
+                                                 UINT32 max_entries) {
+    if (!heaps || !out_entries || max_entries == 0) return 0;
+    std::lock_guard<std::mutex> lock(heaps->heaps_mutex);
+    UINT32 written = 0;
+    for (const auto& kv : heaps->heap_refs) {
+        if (written >= max_entries) break;
+        if (!kv.first || kv.second.live_count == 0) continue;
+        HeapOccupancyEntry& dst = out_entries[written++];
+        dst.heap_id = static_cast<UINT64>(reinterpret_cast<uintptr_t>(kv.first));
+        dst.live_bytes = kv.second.live_bytes;
+        dst.capacity_bytes = kv.second.heap_bytes;
+        dst.live_count = kv.second.live_count;
+        dst.pool_index = static_cast<UINT32>(kv.second.pool_index);
+    }
+    return written;
 }

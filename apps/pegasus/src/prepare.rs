@@ -290,21 +290,32 @@ fn discover(
         .flat_map(|c| c.shaders().map(|(_, hash)| hash))
         .collect();
     let mut found = Sources::new();
+    let mut unlisted = Sources::new();
+    let mut unique_seen = HashSet::new();
     let mut count = 0;
     session.advance("scan", 0, wanted.len())?;
     let report = pegasus_game::prepare_sources::visit(root, |bytes| {
-        if session.advance("scan", count, wanted.len()).is_err() {
+        let total_hint = wanted.len().max(count);
+        if session.advance("scan", count, total_hint).is_err() {
             return Err(io::ErrorKind::Interrupted.into());
         }
+        let hash = *blake3::hash(bytes).as_bytes();
+        if !unique_seen.insert(hash) {
+            return Ok(());
+        }
         if recipes.is_some() {
-            let hash = *blake3::hash(bytes).as_bytes();
             if wanted.contains(&hash) {
-                found.entry(hash).or_insert_with(|| bytes.to_vec());
-                count = found.len();
+                plan.note_discovered_container(hash, bytes, true);
+                found.insert(hash, bytes.to_vec());
+            } else {
+                // Full-pack preparation: NEVER discard unlisted archive/EXE shaders (`6,811` gap);
+                // stage them for full `25,899`-shader `PGSP01` offline pre-translation.
+                unlisted.insert(hash, bytes.to_vec());
             }
+            count = found.len() + unlisted.len();
         } else {
             plan.include_unlisted(bytes);
-            count = plan.counts().0;
+            count = plan.census().total_unique();
         }
         Ok(())
     })
@@ -315,15 +326,33 @@ fn discover(
             End::Error("scan_failed")
         }
     })?;
-    session.advance("scan", count, wanted.len())?;
+    session.advance("scan", count, wanted.len().max(count))?;
     if let Some(catalog) = recipes {
         let complete = plan.include(catalog, &found, || session.poll(session.progress))?;
-        if count != wanted.len() {
+        if found.len() != wanted.len() {
             return Err(End::Partial("missing_shaders"));
         }
-        if !complete || plan.counts().0 != wanted.len() {
+        if !complete || plan.recipe_shader_count() != wanted.len() {
             return Err(End::Partial("incomplete_catalog"));
         }
+        // Replay all discovered unlisted containers into `plan` after recipe validation
+        // so all `25,899` install shaders are accounted for and packed into `PGSP01`.
+        for bytes in unlisted.values() {
+            plan.include_unlisted(bytes);
+        }
+        let census = plan.census();
+        eprintln!(
+            "Prepare discovery census: total={} (CS={} MS={} PS={} VS={} GS={}) recipes={} unlisted_translatable={} unlisted_unsupported={}",
+            census.total_unique(),
+            census.compute,
+            census.mesh,
+            census.pixel,
+            census.vertex,
+            census.geometry,
+            census.recipe_matched,
+            census.unlisted_translatable,
+            census.unlisted_unsupported,
+        );
     }
     if report.rejected != 0 {
         return Err(End::Partial("scan_rejected"));
@@ -503,17 +532,22 @@ mod tests {
 
     #[test]
     fn prepare_requires_a_known_install_and_rejects_execution_flags() {
+        #[derive(clap::Parser)]
+        struct PrepareProbeCli {
+            #[command(flatten)]
+            opts: Options,
+        }
+
         let mut s = protocol(b"");
         assert_eq!(
             install(Path::new("game_scarlett_master.exe"), &mut s),
             Err(End::Error("invalid_install"))
         );
         for bad in ["--execute", "--jobs=0", "--jobs=65", "--smoke"] {
-            assert!(crate::Cli::try_parse_from(["pegasus", "prepare", "title.exe", bad]).is_err());
+            assert!(PrepareProbeCli::try_parse_from(["prepare", "title.exe", bad]).is_err());
         }
         for profile in ["series-x", "series-s", "ps5-pro"] {
-            let cli = crate::Cli::try_parse_from([
-                "pegasus",
+            let cli = PrepareProbeCli::try_parse_from([
                 "prepare",
                 "title.exe",
                 "--console",
@@ -522,12 +556,12 @@ mod tests {
             ])
             .unwrap();
             assert!(matches!(
-                cli.command,
-                crate::Command::Prepare(Options {
+                cli.opts,
+                Options {
                     check: true,
                     console: Some(_),
                     ..
-                })
+                }
             ));
         }
     }
@@ -575,5 +609,76 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"cut");
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn prepare_discover_retains_all_sgd5_and_exe_containers_for_pgsp_census() {
+        let root = std::env::temp_dir().join(format!("prepare-sgd5-census-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let make_dxbc = |shader_kind: u16, tag: u32| {
+            let mut data = vec![0u8; 72];
+            data[..4].copy_from_slice(b"DXBC");
+            data[4..8].copy_from_slice(&tag.to_le_bytes());
+            let set =
+                |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            set(&mut data, 20, 1);
+            set(&mut data, 24, 72);
+            set(&mut data, 28, 1);
+            set(&mut data, 32, 36);
+            data[36..40].copy_from_slice(b"DXIL");
+            set(&mut data, 40, 28);
+            set(&mut data, 44, (u32::from(shader_kind) << 16) | 0x66);
+            set(&mut data, 48, 7);
+            data[52..56].copy_from_slice(b"DXIL");
+            set(&mut data, 60, 16);
+            set(&mut data, 64, 4);
+            data
+        };
+        let pack_sgd5 = |payload: &[u8]| {
+            let len = u16::try_from(payload.len()).unwrap();
+            let frame_len = u32::from(len) + 17;
+            let mut out = vec![0, 0x32];
+            for w in [frame_len, 0x000D_DCE7, frame_len, u32::from(len)] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out.push(1);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        };
+
+        // Two SGD5 bundles containing PS, VS, MS, CS, and GS (plus a duplicate),
+        // and one raw DXBC container inside the executable.
+        let mut archive = b"9FPRSGD5".to_vec();
+        let ps = make_dxbc(0, 1);
+        let vs = make_dxbc(1, 2);
+        let gs = make_dxbc(2, 3);
+        let cs = make_dxbc(5, 4);
+        let ms = make_dxbc(13, 5);
+        for blob in [&ps, &vs, &gs, &cs, &ms, &ps] {
+            archive.extend_from_slice(&pack_sgd5(blob));
+        }
+        fs::write(root.join("shaders.rpf"), &archive).unwrap();
+
+        let mut exe = b"MZ".to_vec();
+        exe.resize(64, 0);
+        exe.extend_from_slice(&make_dxbc(0, 99));
+        fs::write(root.join("game_scarlett_master.exe"), &exe).unwrap();
+
+        let mut plan = Plan::default();
+        let mut session = protocol(b"");
+        discover(&root, None, &mut plan, &mut session).unwrap();
+        let census = plan.census();
+        assert_eq!(census.total_unique(), 6);
+        assert_eq!(census.pixel, 2);
+        assert_eq!(census.vertex, 1);
+        assert_eq!(census.geometry, 1);
+        assert_eq!(census.compute, 1);
+        assert_eq!(census.mesh, 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

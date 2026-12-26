@@ -81,7 +81,7 @@ pub fn cached_probe() -> &'static LateWarpDllStatus {
     static STATUS: OnceLock<LateWarpDllStatus> = OnceLock::new();
     STATUS.get_or_init(|| {
         let env_dir = pegasus_core::env::var("PEGASUS_DLSS_PATH").ok();
-        let exe_path = std::env::current_exe().ok();
+        let exe_path = pegasus_core::runtime_exe_path().ok();
         let exe_dir = exe_path.as_deref().and_then(Path::parent);
         let candidates = candidate_dll_paths(env_dir.as_deref(), exe_dir);
         for cand in candidates {

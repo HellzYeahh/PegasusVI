@@ -55,6 +55,7 @@ const COMPILER_SOURCES: &[&str] = register_compiler_sources![
     "emit/alike.rs",
     "emit/bitcode.rs",
     "emit/bitcode/compiler4.rs",
+    "emit/bitcode/compiler41.rs",
     "emit/bitcode/opt.rs",
     "emit/bitcode/pairs.rs",
     "emit/bitcode/pegasus_opt.rs",
@@ -105,11 +106,15 @@ pub fn sources() -> &'static [&'static str] {
 /// Environment variables consulted during shader translation and folded into
 /// the persistent translation cache fingerprint.
 pub const SWITCHES: &[&str] = &[
+    "PEGASUS_AMD_RDNA2_SAFE",
     "PEGASUS_BIND_SKIP",
+    "PEGASUS_C41_OPT",
     "PEGASUS_C4_OPT",
+    "PEGASUS_HOST_RADV",
     "PEGASUS_LOOP_REPORT",
     "PEGASUS_MESH_EDGE_FLAGS",
     "PEGASUS_MS_DYNAMIC_COUNTS",
+    "PEGASUS_NV_MESH_PS_CBV_FIX",
     "PEGASUS_OPT_VGPR_DIET",
     "PEGASUS_P24_OPT",
     "PEGASUS_SHADER_LOOP_LIMIT",

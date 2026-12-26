@@ -16,6 +16,7 @@ PegasusVI\
 │   └── pegasus_trainer.dll  Built-in F5 Cheat & Director Menu (toggleable ON/OFF in Launcher -> Mods & Saves)
 └── bin\
     ├── pegasus.exe          PegasusVI runtime & CLI
+    ├── pegasus_runtime.dll  Native PE64 runtime companion (automatic Native PE mode)
     ├── prepare.recipes      Portable offline shader & pipeline catalog for Prepare Game
     ├── SDL3.dll             Gamepad runtime (DualSense / DualShock / XInput)
     ├── D3D12\
@@ -33,7 +34,7 @@ PegasusVI\
 ## 2. First-Time Setup
 
 1. Launch **`pegasus-launcher.exe`** and follow **Easy Setup** to point PegasusVI to your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files), optionally import existing saves, and optionally run **Prepare Game** to pre-compile shaders and GPU pipelines offline.
-2. **AMD / Intel Upscaling (Optional):** Extract `PegasusVI-v3.4.2-optional-amd-fsr.zip` (AMD FidelityFX SDK `v2.4.0`) or `PegasusVI-v3.4.2-optional-intel-xess.zip` (Intel XeSS SDK `v3.0.2`) into your PegasusVI root folder. Official signed NVIDIA DLSS `v310.9.16` (SR/FG/RR) is already bundled in Core.
+2. **AMD / Intel Upscaling (Optional):** Extract `PegasusVI-v3.5.0-optional-amd-fsr.zip` (AMD FidelityFX SDK `v2.4.0`) or `PegasusVI-v3.5.0-optional-intel-xess.zip` (Intel XeSS SDK `v3.0.2`) into your PegasusVI root folder. Official signed NVIDIA DLSS `v310.9.16` (SR/FG/RR) is already bundled in Core.
 3. **NVIDIA GPUs:** Use **PC Health → Auto-Fix** in the launcher (or run once from an **Administrator PowerShell** prompt) to raise the NVIDIA driver shader heap and prevent `0x887A0005` Device Removed crashes:
    ```powershell
    .\bin\pegasus.exe nv-profile --mb 2048

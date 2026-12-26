@@ -54,6 +54,9 @@ static COHERENT: KeptRanges = KeptRanges::new();
 /// The heaps committed read-write as they were reserved
 /// ([`Labels::is_committed_heap`]).
 static COMMITTED: KeptRanges = KeptRanges::new();
+/// Non-coherent CPU write-back reservations (`protect` is `PAGE_READWRITE` without
+/// WC/nocache/coherent bits), where Xbox hardware requires explicit `clwb` flushes.
+static WB_NON_COHERENT: KeptRanges = KeptRanges::new();
 
 /// Reservations told since the start.
 static TOLD: AtomicU64 = AtomicU64::new(0);
@@ -83,6 +86,7 @@ pub fn reserved(origin: usize, size: usize, alloc: u32, xmem: u64, guard: u32, b
     for (list, belongs) in [
         (&COHERENT, labels.is_coherent()),
         (&COMMITTED, labels.is_committed_heap()),
+        (&WB_NON_COHERENT, labels.is_wb_non_coherent()),
     ] {
         if belongs {
             list.add(origin, size);
@@ -148,6 +152,14 @@ pub(crate) fn in_coherent(addr: usize, size: usize) -> bool {
 #[inline]
 pub(crate) fn in_committed_heap(addr: usize, size: usize) -> bool {
     COMMITTED.holds(addr, size)
+}
+
+/// Whether `[addr, addr + size)` lies wholly inside a non-coherent CPU
+/// write-back reservation where console hardware requires explicit `clwb`
+/// writebacks before GPU consumption.
+#[inline]
+pub(crate) fn in_wb_non_coherent(addr: usize, size: usize) -> bool {
+    WB_NON_COHERENT.holds(addr, size)
 }
 
 /// Whether `[addr, addr + size)` lies in one reservation labelled GPU

@@ -171,6 +171,10 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// quad-masked pixel pipelines (`super::translate_quad_masked`, `super::quad_mask_ps`).
 /// Reserves `0x105..=0x108` for `sites::USER_RTAS`.
 pub const USER_QUAD_MASK: u32 = 0x0109;
+/// `RootType::Other` tag for a runtime-zero user-data dword added to pixel-shader
+/// root/promoted CBV row indices on NVIDIA (`row + USER_ZERO`) so the NVIDIA D3D12
+/// compiler cannot constant-fold stale CBV state across mesh+pixel pipelines.
+pub const USER_ZERO: u32 = 0x010A;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -285,6 +289,8 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// Optional paired pixel-shader input mask for Compiler 4.1 mesh output trimming.
+    pub(crate) mesh_trim_mask: Option<super::PixelInputMask>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -373,10 +379,13 @@ impl Shader {
         m.opt_vgpr_diet_off = !super::vgpr_diet();
         m.opt_p24_mask = super::p24_opt();
         m.opt_c4_mask = super::c4_opt();
+        m.opt_c41_mask = super::c41_opt();
         m.opt_native_16bit = super::host_native_16bit();
         m.opt_view_heap_limit = view_heap_limit();
         m.opt_wide_raw_loads = super::host_float_bits() != 0;
         m.opt_is_pixel = pixel;
+        m.opt_is_mesh = false;
+        m.opt_amd_rdna2_safe = super::amd_rdna2_safe();
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -410,6 +419,7 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_trim_mask: None,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -878,7 +888,35 @@ impl Shader {
     /// `SLOT_STRIDES` entries eliminated during bitcode optimization).
     pub fn finish_with_root_srvs(mut self) -> (Vec<u8>, Vec<u8>) {
         let ud_size = self.fix_user_data_size();
-        let usage = self.optimise_module();
+        // Compiler 4.1 joined mesh/pixel output signature trimming runs before IR optimization
+        // so dead vertex/primitive attribute computation is eliminated by DCE.
+        if self.mesh.is_some()
+            && self.m.opt_c41_mask & super::C41_MESH_TRIM != 0
+            && let Some(mask) = self.mesh_trim_mask.take()
+        {
+            super::bitcode::compiler41::trim_mesh_outputs(
+                &mut self.m,
+                &mut self.outputs,
+                &mut self.prims,
+                &mask,
+            );
+        }
+        let mut usage = self.optimise_module();
+        // Post-ALL-optimization AMD RDNA 2 / AMD safety passes: run after every IR optimizer
+        // pass (and even when `PEGASUS_SHADER_OPT=0`) so DCE/GVN can never undo them!
+        if self.m.opt_amd_rdna2_safe {
+            let mut post_changed = self.m.c41_amd_plain_bool_branches();
+            if self.pixel {
+                post_changed |= self.m.c41_amd_rdna2_post_opt_heap_clamp();
+            }
+            if post_changed {
+                let u = self.m.usage();
+                if u.wave_ops {
+                    self.flags |= flags::WAVE_OPS;
+                }
+                usage = Some(u);
+            }
+        }
         // Per-shader `t253` (`SLOT_SHIFTS`), `t252` (`SLOT_TABLES`), and `t255`
         // (`SLOT_STRIDES`) elision: only declare host-synthesized root SRVs that
         // still have at least one live `createHandleFromBinding` in reached blocks.
@@ -924,6 +962,12 @@ impl Shader {
                 *entry = self.m.c4_forensics();
             }
         });
+        #[cfg(test)]
+        LAST_THREADS.with(|cell| {
+            if let Some(entry) = cell.borrow_mut().as_mut() {
+                *entry = self.threads;
+            }
+        });
         let (resources, bindings) = self.declare_resources(ud_size);
         let signatures = self.declare_signatures();
         self.collect_stage_flags();
@@ -944,6 +988,24 @@ impl Shader {
             return None;
         }
         self.m.optimise(passes);
+        // Compiler 4.1 Wave32 multi-wave mesh shader folding (`[32*N, 1, 1]` -> `[32, 1, 1]`):
+        // strictly skipped on Wave64 hosts (e.g. AMD RDNA 2/3/4).
+        if self.mesh.is_some()
+            && super::host_uses_wave32()
+            && self.m.opt_c41_mask & super::C41_FOLD_MESH_W32 != 0
+            && let Some([tx, 1, 1]) = self.threads
+            && self.m.c41_fold_mesh_wave32(tx)
+        {
+            self.threads = Some([32, 1, 1]);
+            // Hoist loop-invariant CBV & read-only loads out of the folded 32-lane loop.
+            if self.m.c4_optimise_round(
+                passes & (super::bitcode::opt::REUSE | super::bitcode::opt::FIXED),
+            ) && passes & super::bitcode::opt::DEAD != 0
+            {
+                let reached = self.m.reached();
+                self.m.drop_dead(&reached);
+            }
+        }
         let usage = self.m.usage();
         let mut sync_flag = |bits: u64, live: bool, can_add: bool| {
             if live {
@@ -1672,6 +1734,16 @@ thread_local! {
     > = const { RefCell::new(None) };
     static LAST_P24_DIAG: RefCell<Option<super::bitcode::P24DiagStats>> = const { RefCell::new(None) };
     static LAST_C4_FORENSICS: RefCell<Option<super::bitcode::C4Forensics>> = const { RefCell::new(None) };
+    static LAST_THREADS: RefCell<Option<Option<[u32; 3]>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn capturing_threads<T>(f: impl FnOnce() -> T) -> (T, Option<[u32; 3]>) {
+    LAST_THREADS.with(|c| *c.borrow_mut() = Some(None));
+    let out = f();
+    let threads = LAST_THREADS.with(|c| c.borrow_mut().take()).flatten();
+    (out, threads)
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use pegasus_shader::ResourceType;
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Runtime toggle for Pass 23C hot-path draw/bind/descriptor optimizations
+/// Runtime toggle for hot-path draw/bind/descriptor optimizations
 /// (`PEGASUS_BIND_OPT=1` default ON; `=0` or `off` reverts to the baseline bind path).
 #[inline]
 pub(crate) fn bind_opt_enabled() -> bool {
@@ -108,17 +108,17 @@ use picks::{HeapPicks, Picked, joined, meets};
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct VertexView {
-    address: u64,
-    size: u32,
-    stride: u32,
+    pub(crate) address: u64,
+    pub(crate) size: u32,
+    pub(crate) stride: u32,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct IndexView {
-    address: u64,
-    size: u32,
-    format: u32,
+    pub(crate) address: u64,
+    pub(crate) size: u32,
+    pub(crate) format: u32,
 }
 
 thread_local! {

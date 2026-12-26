@@ -142,6 +142,7 @@ extern "system" fn hook_post_frame_token(token: u64) -> u64 {
     hle_dlss::on_render_frame();
     refresh_ttdb_budget_on_frame();
     sync_sr_control_flags();
+    crate::title_hooks::mip_streaming::sync_speed_threshold_on_frame();
     orig(token)
 }
 
@@ -945,20 +946,33 @@ pub fn csm_quality(build_hash: &str, img: TitleImage) {
     );
 }
 
-// === Clean-Room 4-Part `GI Ultra` Fix & Specular-Reflection Denoiser Control ===
+// === Clean-Room 7-Part `GI Ultra` Fix & Specular-Reflection Denoiser Control ===
 
 const GI_Q3_DEGENERATE_BLOCK_OFF: usize = 0x60;
 const GI_Q3_DEGENERATE_BLOCK_LEN: usize = 0x50; // 5 float4s (`+0x60..+0xAF`)
 const GI_Q3_TILE_SIZE_OFF: usize = 0xF0;
+const GI_PROBE_INDEX_U16_LIMIT: u64 = 65_536;
+const GI_PROBE_SPACING_STOCK_Q3: u32 = 8;
+const GI_PROBE_SPACING_SAFE_4K: u32 = 16;
+const GI_PROBE_CLAMP_STOCK: u32 = 32;
 
 struct GiSrControlLayout {
+    q3_probe_spacing_addr: usize,
+    gi_probe_clamp_addr: usize,
+    get_render_width_addr: usize,
+    get_render_height_addr: usize,
     sr_upscale_addr: usize,
     sr_frame_stats_addr: usize,
     sr_temporal_enable_addr: usize,
+    sr_tile_list2_buf_addr: usize,
+    sr_tile_list1_buf_addr: usize,
+    sr_tile_list2_view_addr: usize,
+    sr_tile_list1_view_addr: usize,
     destroy_slot_arrays: Vec<(usize, usize)>,
 }
 
 static GI_SR_LAYOUT: OnceLock<GiSrControlLayout> = OnceLock::new();
+static GI_CREATE_ORIG: TrampolineSlot = TrampolineSlot::empty();
 static SR_CREATE_ORIG: TrampolineSlot = TrampolineSlot::empty();
 static SR_DESTROY_ORIG: TrampolineSlot = TrampolineSlot::empty();
 static SR_UPSCALE_UPDATE_ORIG: TrampolineSlot = TrampolineSlot::empty();
@@ -970,6 +984,37 @@ static SR_FRAME_STATS_BASELINE: AtomicU8 = AtomicU8::new(1);
 static SR_BASELINE_CAPTURED: AtomicBool = AtomicBool::new(false);
 static SR_FORCING_Q3_UPSCALE_OFF: AtomicBool = AtomicBool::new(false);
 static SR_FORCING_RAW_REFL_SUPPRESS: AtomicBool = AtomicBool::new(false);
+
+/// Chooses the safe GI Ultra Q3 probe spacing (`8 px` native up to 1440p/1600p;
+/// steps dynamically to `16 px` whenever `ceil(W/8) * ceil(H/8) > 65_536` so 4K
+/// `3840x2160` and ultrawide `3440x1440` never wrap 16-bit screen-probe indices).
+#[inline]
+fn select_gi_q3_probe_spacing(render_w: u32, render_h: u32) -> u32 {
+    if render_w == 0 || render_h == 0 {
+        return GI_PROBE_SPACING_STOCK_Q3;
+    }
+    let cols = u64::from(render_w.div_ceil(GI_PROBE_SPACING_STOCK_Q3));
+    let rows = u64::from(render_h.div_ceil(GI_PROBE_SPACING_STOCK_Q3));
+    if cols.saturating_mul(rows) > GI_PROBE_INDEX_U16_LIMIT {
+        GI_PROBE_SPACING_SAFE_4K
+    } else {
+        GI_PROBE_SPACING_STOCK_Q3
+    }
+}
+
+/// Clears any tile-list 2 slot (`E640`/`E660`) still aliased to its corresponding
+/// tile-list 1 slot (`E680`/`E6A0`) so a live `GI Ultra -> High/Med/Low` downgrade
+/// allocates independent tile-list 2 resources instead of rendering blocky reflections.
+fn unalias_tile_list2_slots(list2: &mut [usize; 4], list1: &[usize; 4]) -> usize {
+    let mut cleared = 0usize;
+    for (dst, &src) in list2.iter_mut().zip(list1.iter()) {
+        if *dst != 0 && *dst == src {
+            *dst = 0;
+            cleared += 1;
+        }
+    }
+    cleared
+}
 
 /// Computes desired `(sr_upscale, sr_temporal_enable, sr_frame_stats)` byte flag values
 /// from retail baselines, Q3 GI Ultra state, and active Raw Reflections state.
@@ -1062,6 +1107,53 @@ fn deduplicate_sr_pointer_slots(slot_slices: &mut [&mut [usize]]) -> usize {
     cleared
 }
 
+extern "system" fn hook_gi_create(ctx: usize) -> u64 {
+    if let Some(layout) = GI_SR_LAYOUT.get() {
+        // Fix 6: Restore retail probe clamp `32` prior to `GI_CREATE` so live
+        // `Ultra -> High/Med/Low` downgrades never stay latched at `min(8, 32) = 8`.
+        // SAFETY: Verified `.data` u32 global (`0x146B4DC88`) mapped in title image.
+        unsafe {
+            (layout.gi_probe_clamp_addr as *mut u32).write_volatile(GI_PROBE_CLAMP_STOCK);
+        }
+
+        if ctx >= 0x10000 {
+            // SAFETY: Retail `GI_CREATE` reads `*(u32*)(rcx + 0x58)` and queries render dims
+            // via `get_render_width(ctx)` (`0x1407B4DC0`) and `get_render_height(ctx)` (`0x1407B4D80`).
+            let gi_tier = unsafe { TitleImage::read::<u32>(ctx + 0x58) };
+            if gi_tier >= 3 {
+                // SAFETY: Both verified title getters take 1-arg `ctx` and return `u32`.
+                let (render_w, render_h) = unsafe {
+                    let get_w = std::mem::transmute::<usize, extern "system" fn(usize) -> u32>(
+                        layout.get_render_width_addr,
+                    );
+                    let get_h = std::mem::transmute::<usize, extern "system" fn(usize) -> u32>(
+                        layout.get_render_height_addr,
+                    );
+                    (get_w(ctx), get_h(ctx))
+                };
+                let spacing = select_gi_q3_probe_spacing(render_w, render_h);
+                // SAFETY: Verified `.data` Q3 `probe_spacing` (`0x146B4DA60`).
+                unsafe {
+                    let prev = TitleImage::read_volatile::<u32>(layout.q3_probe_spacing_addr);
+                    if prev != spacing {
+                        (layout.q3_probe_spacing_addr as *mut u32).write_volatile(spacing);
+                        tracing::info!(
+                            render_w,
+                            render_h,
+                            prev_spacing = prev,
+                            spacing,
+                            "title_hooks: adjusted GI Ultra Q3 probe spacing for 16-bit probe index safety"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: Matches verified 1-arg `GI_CREATE(ctx)` (`0x141EE7BC0`).
+    let orig: extern "system" fn(usize) -> u64 = unsafe { GI_CREATE_ORIG.load_fn() };
+    orig(ctx)
+}
+
 extern "system" fn hook_sr_create(ctx: usize) -> u64 {
     if ctx >= 0x10000 {
         // SAFETY: Retail `SR_CREATE` reads `*(u32*)(rcx + 0x58)` as `global_illumination_quality`.
@@ -1074,6 +1166,27 @@ extern "system" fn hook_sr_create(ctx: usize) -> u64 {
                 q3_active = q3,
                 "title_hooks: GI Ultra Q3 SR_CREATE state updated"
             );
+        }
+        // Fix 7: On live downgrade (`gi_tier < 3`), un-alias tile-list 2 slots (`E640`/`E660`)
+        // that still mirror tile-list 1 (`E680`/`E6A0`) so `SR_CREATE` allocates independent
+        // tile-list 2 resources and prevents blocky reflection corruption.
+        if !q3 && let Some(layout) = GI_SR_LAYOUT.get() {
+            // SAFETY: Verified 4-qword `.bss` global slot tables accessed exclusively during `SR_CREATE`.
+            let cleared = unsafe {
+                let list2_buf = &mut *(layout.sr_tile_list2_buf_addr as *mut [usize; 4]);
+                let list1_buf = &*(layout.sr_tile_list1_buf_addr as *const [usize; 4]);
+                let list2_view = &mut *(layout.sr_tile_list2_view_addr as *mut [usize; 4]);
+                let list1_view = &*(layout.sr_tile_list1_view_addr as *const [usize; 4]);
+                unalias_tile_list2_slots(list2_buf, list1_buf)
+                    + unalias_tile_list2_slots(list2_view, list1_view)
+            };
+            if cleared > 0 {
+                tracing::info!(
+                    gi_tier,
+                    cleared_slots = cleared,
+                    "title_hooks: un-aliased SR tile-list 2 slots on live GI downgrade"
+                );
+            }
         }
     }
     // SAFETY: Matches verified 1-arg `SR_CREATE(ctx)` (`0x141EEA9E0`).
@@ -1116,9 +1229,10 @@ extern "system" fn hook_sr_destroy() {
     orig();
 }
 
-/// Installs the byte-verified 4-part clean-room `GI Ultra` (`global_illumination_quality = 3`)
+/// Installs the byte-verified 7-part clean-room `GI Ultra` (`global_illumination_quality = 3`)
 /// runtime fixes (Q3 `.data` NaN/tile patch, `SR_UPSCALE` full-res bypass, `SR_DESTROY`
-/// alias-safe pointer dedup) and Raw Reflections denoiser flag cooperation.
+/// alias-safe pointer dedup, 4K/ultrawide 16-bit probe-index overflow step, live downgrade
+/// probe-clamp restore, live downgrade tile-list 2 un-aliasing) and Raw Reflections SR denoiser control.
 pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
     let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.gi_ultra_fix) else {
         tracing::warn!("title_hooks: no gi_ultra_fix entry for this build");
@@ -1132,6 +1246,10 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
             cfg.sr_upscale_get_verify_rva,
             cfg.sr_upscale_get_verify_bytes.len(),
         ) == cfg.sr_upscale_get_verify_bytes;
+        let alias_branch_ok = img.code_slice(
+            cfg.sr_tile_list2_alias_verify_rva,
+            cfg.sr_tile_list2_alias_verify_bytes.len(),
+        ) == cfg.sr_tile_list2_alias_verify_bytes;
         let alias_ok = img.code_slice(
             cfg.sr_alias_copy_verify_rva,
             cfg.sr_alias_copy_verify_bytes.len(),
@@ -1140,6 +1258,18 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
             cfg.sr_create_flags_verify_rva,
             cfg.sr_create_flags_verify_bytes.len(),
         ) == cfg.sr_create_flags_verify_bytes;
+        let clamp_load_ok = img.code_slice(
+            cfg.gi_probe_clamp_load_verify_rva,
+            cfg.gi_probe_clamp_load_verify_bytes.len(),
+        ) == cfg.gi_probe_clamp_load_verify_bytes;
+        let clamp_cmov_ok = img.code_slice(
+            cfg.gi_probe_clamp_cmov_verify_rva,
+            cfg.gi_probe_clamp_cmov_verify_bytes.len(),
+        ) == cfg.gi_probe_clamp_cmov_verify_bytes;
+        let clamp_store_ok = img.code_slice(
+            cfg.gi_probe_clamp_store_verify_rva,
+            cfg.gi_probe_clamp_store_verify_bytes.len(),
+        ) == cfg.gi_probe_clamp_store_verify_bytes;
 
         let q3_vec = img.code_slice(
             cfg.q3_config_rva + GI_Q3_DEGENERATE_BLOCK_OFF,
@@ -1152,6 +1282,10 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
         let q3_all_ones = q3_vec
             .chunks_exact(4)
             .all(|c| c == 1.0_f32.to_le_bytes().as_slice());
+        let q3_spacing_8 =
+            img.code_slice(cfg.q3_config_rva, 4) == GI_PROBE_SPACING_STOCK_Q3.to_le_bytes();
+        let clamp_stock_32 =
+            img.code_slice(cfg.gi_probe_clamp_rva, 4) == GI_PROBE_CLAMP_STOCK.to_le_bytes();
         let q3_tile_32 = img.code_slice(cfg.q3_config_rva + GI_Q3_TILE_SIZE_OFF, 4)
             == 32_u32.to_le_bytes().as_slice();
         let q2_tile_16 = img.code_slice(cfg.q2_config_rva + GI_Q3_TILE_SIZE_OFF, 4)
@@ -1162,7 +1296,18 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
         let mut q3_copy = [0u8; GI_Q3_DEGENERATE_BLOCK_LEN];
         q3_copy.copy_from_slice(q3_vec);
         (
-            up_ok && alias_ok && flags_ok && q3_all_ones && q3_tile_32 && q2_tile_16,
+            up_ok
+                && alias_branch_ok
+                && alias_ok
+                && flags_ok
+                && clamp_load_ok
+                && clamp_cmov_ok
+                && clamp_store_ok
+                && q3_all_ones
+                && q3_spacing_8
+                && clamp_stock_32
+                && q3_tile_32
+                && q2_tile_16,
             q2_copy,
             q3_copy,
         )
@@ -1202,15 +1347,29 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
         .map(|&(rva, count)| (img.rva(rva), count))
         .collect();
     let _ = GI_SR_LAYOUT.set(GiSrControlLayout {
+        q3_probe_spacing_addr: img.rva(cfg.q3_config_rva),
+        gi_probe_clamp_addr: img.rva(cfg.gi_probe_clamp_rva),
+        get_render_width_addr: img.rva(cfg.get_render_width_rva),
+        get_render_height_addr: img.rva(cfg.get_render_height_rva),
         sr_upscale_addr: img.rva(cfg.sr_upscale_rva),
         sr_frame_stats_addr: img.rva(cfg.sr_upscale_rva + 2),
         sr_temporal_enable_addr: img.rva(cfg.sr_temporal_enable_rva),
+        sr_tile_list2_buf_addr: img.rva(cfg.sr_tile_list2_buf_rva),
+        sr_tile_list1_buf_addr: img.rva(cfg.sr_tile_list1_buf_rva),
+        sr_tile_list2_view_addr: img.rva(cfg.sr_tile_list2_view_rva),
+        sr_tile_list1_view_addr: img.rva(cfg.sr_tile_list1_view_rva),
         destroy_slot_arrays,
     });
 
-    // Parts 2 & 3: Install `SR_CREATE`, `SR_UPSCALE_UPDATE`, and `SR_DESTROY` detours.
+    // Parts 2..7: Install `GI_CREATE`, `SR_CREATE`, `SR_UPSCALE_UPDATE`, and `SR_DESTROY` detours.
     // SAFETY: Verified exact build hash and non-RIP prologues prior to title threads start.
     for (label, target, hook_fn, slot) in [
+        (
+            "GI_CREATE",
+            &cfg.gi_create,
+            hook_gi_create as *const () as usize,
+            &GI_CREATE_ORIG,
+        ),
         (
             "SR_CREATE",
             &cfg.sr_create,
@@ -1241,19 +1400,71 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
 
     tracing::info!(
         q3_cfg = format_args!("{:#x}", cfg.q3_config_rva),
+        gi_create = format_args!("{:#x}", cfg.gi_create.rva),
         sr_create = format_args!("{:#x}", cfg.sr_create.rva),
         sr_destroy = format_args!("{:#x}", cfg.sr_destroy.rva),
         sr_upscale_update = format_args!("{:#x}", cfg.sr_upscale_update.rva),
-        "title_hooks: installed 4-part clean-room GI Ultra fix & Raw Reflections SR control"
+        "title_hooks: installed 7-part clean-room GI Ultra fix & Raw Reflections SR control"
     );
 }
 
 #[cfg(test)]
 mod csm_and_gi_ultra_tests {
     use super::{
-        compute_pssm_split_c0, compute_sr_flag_state, deduplicate_sr_pointer_slots,
-        resolve_csm_dimensions,
+        GI_PROBE_SPACING_SAFE_4K, GI_PROBE_SPACING_STOCK_Q3, compute_pssm_split_c0,
+        compute_sr_flag_state, deduplicate_sr_pointer_slots, resolve_csm_dimensions,
+        select_gi_q3_probe_spacing, unalias_tile_list2_slots,
     };
+
+    #[test]
+    fn gi_q3_probe_spacing_steps_from_8_to_16_above_u16_probe_limit() {
+        // 1080p, 1440p, 1600p fit within 65,536 probes at 8px spacing.
+        assert_eq!(
+            select_gi_q3_probe_spacing(1920, 1080),
+            GI_PROBE_SPACING_STOCK_Q3
+        );
+        assert_eq!(
+            select_gi_q3_probe_spacing(2560, 1440),
+            GI_PROBE_SPACING_STOCK_Q3
+        );
+        assert_eq!(
+            select_gi_q3_probe_spacing(2560, 1600),
+            GI_PROBE_SPACING_STOCK_Q3
+        );
+        // Exact boundary 2048x2048 -> 256*256 = 65,536 stays at 8px.
+        assert_eq!(
+            select_gi_q3_probe_spacing(2048, 2048),
+            GI_PROBE_SPACING_STOCK_Q3
+        );
+        // Ultrawide 3440x1440 (430*180 = 77,400) & 4K 3840x2160 (480*270 = 129,600) step to 16px.
+        assert_eq!(
+            select_gi_q3_probe_spacing(3440, 1440),
+            GI_PROBE_SPACING_SAFE_4K
+        );
+        assert_eq!(
+            select_gi_q3_probe_spacing(3840, 2160),
+            GI_PROBE_SPACING_SAFE_4K
+        );
+        assert_eq!(
+            select_gi_q3_probe_spacing(5120, 1440),
+            GI_PROBE_SPACING_SAFE_4K
+        );
+        // Zero defensive fallback preserves stock 8px.
+        assert_eq!(
+            select_gi_q3_probe_spacing(0, 1440),
+            GI_PROBE_SPACING_STOCK_Q3
+        );
+    }
+
+    #[test]
+    fn tile_list2_unalias_clears_only_aliased_slots_and_preserves_independent_ones() {
+        let list1 = [0x1000usize, 0x2000, 0x3000, 0];
+        let mut list2 = [0x1000usize, 0x9000, 0x3000, 0];
+        assert_eq!(unalias_tile_list2_slots(&mut list2, &list1), 2);
+        assert_eq!(list2, [0, 0x9000, 0, 0]);
+        // Idempotent second pass clears 0.
+        assert_eq!(unalias_tile_list2_slots(&mut list2, &list1), 0);
+    }
 
     #[test]
     fn csm_dimensions_and_pssm_lambda_match_verified_math() {

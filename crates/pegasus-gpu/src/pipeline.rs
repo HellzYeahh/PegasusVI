@@ -29,6 +29,7 @@ pub(crate) mod dxcache_trim;
 pub(crate) mod host;
 mod make;
 mod manifest;
+pub mod pgsp;
 pub mod prepare;
 pub(crate) mod samplers;
 pub(crate) mod seh_guard;

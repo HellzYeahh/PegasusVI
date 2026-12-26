@@ -25,6 +25,10 @@ mod layout;
 mod memory;
 mod placed;
 
+pub use by_address::{
+    DirectTextureInfo, HostTextureHandle, direct_handle_stats, lookup_direct_texture_by_owner,
+    register_direct_placed_resource, register_direct_texture_owner, resolve_direct_texture,
+};
 pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
 
 pub(crate) use by_address::*;

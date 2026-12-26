@@ -1851,6 +1851,7 @@ fn job_from(dest: u64, inputs: Result<Header, Rejection>, need_vault_key: bool) 
         task.instance_copy = Some((copy, descs, len));
         super::vault::sample_tlas_distances(descs, count);
         super::omm::observe_tlas(descs, count);
+        crate::rr::object_mvs::observe_tlas_if_active(descs, count);
         return Some(task);
     }
     let geom_count = count.min(MOST_GEOMETRIES) as usize;

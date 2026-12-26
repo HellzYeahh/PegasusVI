@@ -581,8 +581,11 @@ mod live {
         let s_lat = METRICS.status_latency.drain_formatted();
         let peak_backlog = take_u64(&METRICS.peak_waiting);
         let staging_stalls = take_u64(&METRICS.staging_pauses);
+        let (coal_batches, coal_reqs, coal_saved, coal_bytes) =
+            crate::modules::dstorage::coalesce_telemetry();
         tracing::debug!(
-            "pegasus dstorage latency: queue=[{q_lat}] status=[{s_lat}] | live waiting={waiting} active={active} peak_backlog={peak_backlog} staging_stalls={staging_stalls}"
+            "pegasus dstorage latency: queue=[{q_lat}] status=[{s_lat}] | live waiting={waiting} active={active} peak_backlog={peak_backlog} staging_stalls={staging_stalls} | coalesced: batches={coal_batches} reqs={coal_reqs} saved_reads={coal_saved} ({:.1} MB)",
+            (coal_bytes as f64) / 1_000_000.0
         );
 
         disk_cache::emit_report();

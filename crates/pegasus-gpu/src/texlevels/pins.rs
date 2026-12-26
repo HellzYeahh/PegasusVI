@@ -57,6 +57,7 @@ fn table_binds_stamp_the_last_two_submissions() {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tex(
     addr: u64,
     size: u64,

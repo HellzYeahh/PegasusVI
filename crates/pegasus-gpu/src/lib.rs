@@ -21,6 +21,7 @@ mod primitive;
 mod allocators;
 mod barriers;
 mod chronos;
+pub mod direct_rage;
 mod draw;
 pub mod fence;
 mod fillclose;
@@ -104,6 +105,7 @@ pub mod dlss;
 pub mod dlssfg;
 pub mod dlssnr;
 pub mod ffx;
+pub mod fg_lead;
 pub mod fsr;
 pub mod fsrfg;
 pub mod fullrt;
@@ -125,6 +127,26 @@ pub mod rt_omm {
 
 pub mod rt_control {
     pub use crate::rt::{is_user_disabled, set_user_disabled, user_status_text};
+}
+
+/// Unified `CLWB` exact-dirty-range bus (`PEGASUS_CLWB_LEDGER`).
+pub mod clwb {
+    pub use crate::shadow::clwb::{
+        ClwbSource, ClwbStatsSnapshot, announce_outside_fed, is_enabled, stats_snapshot,
+    };
+}
+
+/// O(1) sharded direct `HostTextureHandle` registry (`PEGASUS_DIRECT_TEX_HANDLES`).
+pub mod direct_tex {
+    pub use crate::resource::{
+        DirectTextureInfo, HostTextureHandle, direct_handle_stats, lookup_direct_texture_by_owner,
+        register_direct_placed_resource, register_direct_texture_owner, resolve_direct_texture,
+    };
+
+    #[inline]
+    pub fn is_enabled() -> bool {
+        crate::perf_flags::opt_direct_tex_handles()
+    }
 }
 
 // --- Diagnostics & Telemetry ---

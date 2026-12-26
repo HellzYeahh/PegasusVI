@@ -85,6 +85,22 @@ impl Labels {
     /// ends: their bytes are readable for the run (`crate::safecopy::read`).
     /// The write-combined heap committed as it is used (`crate::wcdemand`)
     /// is still one: a read outside a live allocation commits its page.
+    /// Non-coherent CPU write-back read-write memory (`PAGE_READWRITE`, neither
+    /// `PAGE_NOCACHE` `0x200` nor `PAGE_WRITECOMBINE` `0x400`, and without
+    /// `COHERENT_BIT`). On Xbox Series X the GPU cannot observe CPU writes in
+    /// these regions until the title executes `clwb`.
+    pub(crate) fn is_wb_non_coherent(self) -> bool {
+        const PAGE_NOCACHE: u32 = 0x200;
+        const PAGE_WRITECOMBINE: u32 = 0x400;
+        let read_write = (self.protect & 0xFF) == 0x04;
+        let uncached_or_wc = (self.protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0;
+        read_write
+            && !uncached_or_wc
+            && !self.is_coherent()
+            && !self.is_wc_heap()
+            && !self.is_pool()
+    }
+
     pub(crate) fn is_committed_heap(self) -> bool {
         // MEM_COMMIT in the type; PAGE_READWRITE in the host's byte.
         let (commits, read_write) = (self.kind & 0x1000 != 0, self.protect & 0xff == 0x04);

@@ -379,7 +379,7 @@ impl Api {
         self._ll.0 = null_mut();
     }
     pub fn load() -> Result<Self, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = pegasus_core::runtime_exe_path().map_err(|e| e.to_string())?;
         let dir = exe.parent().ok_or("runner directory missing")?.join("xess");
         let ll = Module::load(
             &dir,

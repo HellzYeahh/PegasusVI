@@ -27,6 +27,7 @@ mod alive;
 mod asks;
 mod bytes;
 mod card;
+pub(crate) mod clwb;
 mod declare;
 mod facts;
 mod flights;
@@ -175,6 +176,8 @@ pub(crate) struct Shadow {
     copyback: Option<Arc<crate::copyback::readbacks::TrackedReadback>>,
     finals: crate::finals::HostHolding,
     slab_place: Option<crate::ownedslab::Placed>,
+    /// Exact-dirty-range `CLWB` ledger (present on mirrored title buffers).
+    clwb: Option<Arc<clwb::ClwbShadowState>>,
 }
 
 // SAFETY: Host D3D12 objects are free-threaded; mutable host mirror writes are
@@ -195,6 +198,14 @@ impl Shadow {
             .as_ref()
             .and_then(|side| side.ensure_cpu_side(self.start, self.len))
             .map(|(_, ptr)| ptr)
+    }
+
+    /// Returns `true` when this mirrored shadow is actively covered by the
+    /// `ClwbDirtyLedger` and may skip `crate::watch` (`GetWriteWatch`
+    /// / `PAGE_READONLY` VEH guards).
+    #[inline]
+    pub(crate) fn clwb_covered(&self) -> bool {
+        crate::perf_flags::opt_clwb_ledger() && self.clwb.as_ref().is_some_and(|c| c.is_active())
     }
 }
 

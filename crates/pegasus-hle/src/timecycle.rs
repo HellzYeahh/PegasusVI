@@ -1,4 +1,4 @@
-//! Lock-free runtime controller for Pass 15B-2 live `CTimecycle` PC visual dials.
+//! Lock-free runtime controller for live `CTimecycle` PC visual dials.
 //!
 //! Stores all 8 dial selections in atomic slots so the `TC_ApplyAllModifiers`
 //! detour reads active overrides with zero lock contention on the title update

@@ -89,7 +89,8 @@ pub(crate) use self::tally::count_slot_nulled;
 #[cfg(feature = "diagnostics")]
 pub(crate) use self::tally::{nulled_naming, report};
 pub(crate) use self::upload::{
-    DrainTake, object_uploads_waiting, resting_shader_read, take_for_submission, upload_memory,
+    DrainTake, object_uploads_waiting, promote_critical_upload, resting_shader_read,
+    take_for_submission, upload_memory,
 };
 #[allow(unused_imports)]
 pub(crate) use self::{

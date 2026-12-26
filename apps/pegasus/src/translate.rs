@@ -398,7 +398,7 @@ fn execute_batch(opts: BatchOptions) -> Result<()> {
                                 &mut verifiers,
                             );
                         }
-                        crate::title_mem::unpoison_mutex(&aggregated).absorb(local_metrics);
+                        pegasus_app::title_mem::unpoison_mutex(&aggregated).absorb(local_metrics);
                     });
                 }
             });
@@ -446,7 +446,7 @@ fn process_shader_source(
     let short_code = code_digest.to_hex()[..8].to_owned();
     let full_tag = || format!("{} ~{short_code}", hash_tag());
 
-    if !crate::title_mem::unpoison_mutex(seen_digests).insert(code_digest) {
+    if !pegasus_app::title_mem::unpoison_mutex(seen_digests).insert(code_digest) {
         metrics.duplicate_dxil += 1;
         if metrics.emit_listing {
             metrics

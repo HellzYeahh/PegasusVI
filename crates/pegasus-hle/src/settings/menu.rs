@@ -228,7 +228,7 @@ struct XessFiles {
 
 impl XessFiles {
     fn detect() -> Self {
-        let Ok(exe) = std::env::current_exe() else {
+        let Ok(exe) = pegasus_core::runtime_exe_path() else {
             return Self::default();
         };
         Self::beside(&exe)
@@ -376,6 +376,13 @@ fn is_toggle_setting(def: &Setting) -> bool {
             | Target::FgRtWater
             | Target::FgRtLights
             | Target::FrameWarp
+            | Target::UpscalerMipScale
+            | Target::FastDriveMipPopIn
+            | Target::PostFxVignette
+            | Target::PostFxDarkEdges
+            | Target::PostFxLensFlare
+            | Target::PostFxHeatHaze
+            | Target::CutsceneBlackBars
     )
 }
 
@@ -386,9 +393,13 @@ fn toggle_is_on(opt: &SettingSlot) -> bool {
     match opt.spec.target {
         Target::PerfOverlay => pegasus_gpu::overlay::perf::is_shown(),
         Target::VisualSentinel => pegasus_gpu::sentinel::is_enabled(),
-        Target::RayTracing | Target::RawReflections => {
-            opt.saved.is_none_or(|i| opt.spec.choices[i].value >= 0.5)
-        }
+        Target::RayTracing
+        | Target::RawReflections
+        | Target::PostFxVignette
+        | Target::PostFxDarkEdges
+        | Target::PostFxLensFlare
+        | Target::PostFxHeatHaze
+        | Target::CutsceneBlackBars => opt.saved.is_none_or(|i| opt.spec.choices[i].value >= 0.5),
         Target::FrameGenerationEnabled
         | Target::RayReconstruction
         | Target::DlssNr
@@ -396,7 +407,9 @@ fn toggle_is_on(opt: &SettingSlot) -> bool {
         | Target::HighVramResident
         | Target::FgRtWater
         | Target::FgRtLights
-        | Target::FrameWarp => opt.saved.is_some_and(|i| opt.spec.choices[i].value >= 0.5),
+        | Target::FrameWarp
+        | Target::UpscalerMipScale
+        | Target::FastDriveMipPopIn => opt.saved.is_some_and(|i| opt.spec.choices[i].value >= 0.5),
         _ => match opt.saved {
             Some(i) => opt.spec.choices[i].value != 0.0,
             None => opt.default_value().is_some_and(|v| v != 0.0),

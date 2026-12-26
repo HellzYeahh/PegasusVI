@@ -1,4 +1,4 @@
-//! Clean-room PegasusVI Asymmetric UMA DDR5 Reclamation Engine (Pass 11, Strike 11-1).
+//! Clean-room PegasusVI Asymmetric UMA DDR5 Reclamation Engine.
 //!
 //! Xbox Series consoles share one unified physical memory pool (UMA), so the title retains
 //! CPU-mapped system-RAM copies of static GPU assets (streamed textures, static placed geometry,

@@ -34,12 +34,17 @@ jobs:
         shell: pwsh
         run: cargo fmt --all -- --check
 
-      - name: Check workspace targets with warnings denied
+      - name: Check workspace targets with clippy warnings denied
         shell: pwsh
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo check --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build portable x86-64 binaries and run workspace tests
         shell: pwsh
-        run: .\build.ps1 -Test -OutDir "$env:RUNNER_TEMP\pegasus-ci\bin"
+        run: |
+          .\build.ps1 -Test -OutDir "$env:RUNNER_TEMP\pegasus-ci\bin"
+          foreach ($rel in @("pegasus-launcher.exe", "bin\pegasus.exe", "bin\pegasus_runtime.dll", "mods\pegasus_trainer.dll")) {
+            $p = Join-Path "$env:RUNNER_TEMP\pegasus-ci" $rel
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+              throw "CI staging missing expected artifact: $p"
+            }
+          }

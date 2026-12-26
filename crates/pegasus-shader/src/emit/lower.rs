@@ -1155,6 +1155,12 @@ struct Lower<'a> {
     promote_plan: super::promote::PromotionPlan,
     /// Promoted `space2` bindings whose handles were emitted into DXIL.
     promoted_emitted: HashMap<(u8, u32), super::promote::PromotedBinding>,
+    /// Active `0aa7934094794dbf` RADV/AMD 4,096-dword `groupshared` intermediate cache mode.
+    radv_anim_cache: bool,
+    /// Base LDS dword offset reserved for the 4,096-dword `0aa7934094794dbf` cache.
+    anim_cache_lds_base: Option<u32>,
+    /// Dominating `u5` base index (`s21 << 3`) captured from `b0` offset 16 in block 0.
+    anim_cache_base: Option<V>,
     /// True when any UAV handle (`props.0 & 0x1000 != 0`) originated outside statically
     /// enumerated `RootType::Table` / `RootType::Descriptor` (e.g. `RootType::ResourceHeap`).
     writes_resource_heap: bool,
@@ -3288,10 +3294,129 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 static HOST_MAX_WAVE: AtomicU32 = AtomicU32::new(0);
 static HOST_IS_NVIDIA: AtomicBool = AtomicBool::new(false);
 static HOST_SM62_16BIT: AtomicBool = AtomicBool::new(true);
+static HOST_AMD_RDNA2: AtomicBool = AtomicBool::new(false);
+static HOST_RADV: AtomicBool = AtomicBool::new(false);
 
 /// Configures NVIDIA-specific shader fast paths (kept disabled on AMD/Intel GPUs).
 pub fn set_host_nvidia(enabled: bool) {
     HOST_IS_NVIDIA.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether the host adapter is configured as NVIDIA.
+#[inline]
+pub fn host_is_nvidia() -> bool {
+    HOST_IS_NVIDIA.load(Ordering::Relaxed)
+}
+
+/// Configures AMD RDNA 2 (`RX 6000`) / AMD safety shader workarounds.
+pub fn set_host_amd_rdna2(enabled: bool) {
+    HOST_AMD_RDNA2.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether explicit AMD RDNA 2 host safety mode was set.
+#[inline]
+pub fn host_amd_rdna2() -> bool {
+    HOST_AMD_RDNA2.load(Ordering::Relaxed)
+}
+
+/// Configures Linux/Proton RADV host workarounds (e.g. `0aa7934094794dbf` LDS cache).
+pub fn set_host_radv(enabled: bool) {
+    HOST_RADV.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether explicit Linux/Proton RADV host mode was set.
+#[inline]
+pub fn host_radv() -> bool {
+    HOST_RADV.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NvMeshPsCbvMode {
+    Off,
+    MeshOnly,
+    All,
+}
+
+fn parse_nv_mesh_ps_cbv_mode(raw: Option<&str>) -> Option<NvMeshPsCbvMode> {
+    let trimmed = raw?.trim();
+    if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+        Some(NvMeshPsCbvMode::Off)
+    } else if trimmed.eq_ignore_ascii_case("mesh") || trimmed.eq_ignore_ascii_case("mesh-only") {
+        Some(NvMeshPsCbvMode::MeshOnly)
+    } else if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("all")
+    {
+        Some(NvMeshPsCbvMode::All)
+    } else {
+        None
+    }
+}
+
+/// Returns whether the NVIDIA mesh-pipeline pixel-shader CBV row-offset guard (`USER_ZERO`)
+/// is active for the current translation (`PEGASUS_NV_MESH_PS_CBV_FIX=0|1|mesh`).
+#[inline]
+pub fn nv_mesh_ps_cbv_fix() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_NV_MESH_PS_CBV_FIX.get() {
+        return forced;
+    }
+    static ENV_MODE: std::sync::OnceLock<Option<NvMeshPsCbvMode>> = std::sync::OnceLock::new();
+    let mode = *ENV_MODE.get_or_init(|| {
+        parse_nv_mesh_ps_cbv_mode(crate::env_var("PEGASUS_NV_MESH_PS_CBV_FIX").ok().as_deref())
+    });
+    match mode {
+        Some(NvMeshPsCbvMode::Off) => false,
+        Some(NvMeshPsCbvMode::All) => true,
+        Some(NvMeshPsCbvMode::MeshOnly) => host_is_nvidia() && MESH_PS_PAIRED.get(),
+        None => host_is_nvidia(),
+    }
+}
+
+/// Returns whether AMD RDNA 2 / AMD post-opt heap clamp & plain boolean branch lowering
+/// are active (`PEGASUS_AMD_RDNA2_SAFE=0|1`; defaults to `host_amd_rdna2() || !host_is_nvidia()`).
+#[inline]
+pub fn amd_rdna2_safe() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_AMD_RDNA2_SAFE.get() {
+        return forced;
+    }
+    static ENV_FLAG: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV_FLAG.get_or_init(|| {
+        let raw = crate::env_var("PEGASUS_AMD_RDNA2_SAFE").ok()?;
+        let t = raw.trim();
+        if t == "0" || t.eq_ignore_ascii_case("off") {
+            Some(false)
+        } else if t == "1" || t.eq_ignore_ascii_case("on") {
+            Some(true)
+        } else {
+            None
+        }
+    });
+    env.unwrap_or_else(|| host_amd_rdna2() || !host_is_nvidia())
+}
+
+/// Returns whether the Linux/Proton RADV & AMD `0aa7934094794dbf` 4,096-dword `groupshared`
+/// animation-graph cache is active (`PEGASUS_HOST_RADV=0|1`; defaults to `host_radv() || !host_is_nvidia()`).
+#[inline]
+pub fn radv_anim_cache() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_RADV_ANIM_CACHE.get() {
+        return forced;
+    }
+    static ENV_FLAG: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV_FLAG.get_or_init(|| {
+        let raw = crate::env_var("PEGASUS_HOST_RADV").ok()?;
+        let t = raw.trim();
+        if t == "0" || t.eq_ignore_ascii_case("off") {
+            Some(false)
+        } else if t == "1" || t.eq_ignore_ascii_case("on") {
+            Some(true)
+        } else {
+            None
+        }
+    });
+    env.unwrap_or_else(|| host_radv() || !host_is_nvidia())
 }
 
 /// Records D3D12 `OPTIONS4::Native16BitShaderOpsSupported`.
@@ -3308,6 +3433,51 @@ pub fn host_native_16bit() -> bool {
 thread_local! {
     static TEST_FLOAT_BITS_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
     pub(super) static TEST_HOST_WAVE32: Cell<Option<bool>> = const { Cell::new(None) };
+    static TEST_NV_MESH_PS_CBV_FIX: Cell<Option<bool>> = const { Cell::new(None) };
+    static TEST_AMD_RDNA2_SAFE: Cell<Option<bool>> = const { Cell::new(None) };
+    static TEST_RADV_ANIM_CACHE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_nv_mesh_ps_cbv_fix<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NV_MESH_PS_CBV_FIX.set(self.0);
+        }
+    }
+    let prev = TEST_NV_MESH_PS_CBV_FIX.replace(Some(enabled));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_amd_rdna2_safe<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_AMD_RDNA2_SAFE.set(self.0);
+        }
+    }
+    let prev = TEST_AMD_RDNA2_SAFE.replace(Some(enabled));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_radv_anim_cache<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RADV_ANIM_CACHE.set(self.0);
+        }
+    }
+    let prev = TEST_RADV_ANIM_CACHE.replace(Some(enabled));
+    let _reset = Reset(prev);
+    f()
 }
 
 #[cfg(test)]
@@ -3402,6 +3572,29 @@ thread_local! {
     static MEASURED: Cell<bool> = const { Cell::new(false) };
     static LANE_PAIRS: Cell<bool> = const { Cell::new(false) };
     static QUAD_MASK: Cell<bool> = const { Cell::new(false) };
+    static MESH_PS_PAIRED: Cell<bool> = const { Cell::new(false) };
+    static MESH_TRIM_MASK: RefCell<Option<super::PixelInputMask>> = const { RefCell::new(None) };
+}
+
+/// Runs `body` marking the current pixel shader as paired with a mesh shader for
+/// [`nv_mesh_ps_cbv_fix`].
+pub(super) fn with_mesh_ps_paired<R>(body: impl FnOnce() -> R) -> R {
+    let _guard = CellBoolGuard::enter(&MESH_PS_PAIRED, true);
+    body()
+}
+
+/// Runs `body` supplying a paired pixel shader's input mask for Compiler 4.1 mesh
+/// output signature trimming (`C41_MESH_TRIM`).
+pub(super) fn with_mesh_trim<R>(mask: super::PixelInputMask, body: impl FnOnce() -> R) -> R {
+    struct Reset(Option<super::PixelInputMask>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESH_TRIM_MASK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = MESH_TRIM_MASK.with(|slot| slot.borrow_mut().replace(mask));
+    let _reset = Reset(prev);
+    body()
 }
 
 /// Runs `body` enabling scalar-derived VGPR value propagation (`emit::made`)
@@ -4595,9 +4788,20 @@ impl<'a> Lower<'a> {
             }
             s.wave_size = needs_width(s.lds_dwords).then_some(wave);
         }
+        // Linux/Proton RADV & AMD deformed-faces fix (`0aa7934094794dbf`): reserve a clean-room
+        // 4,096-dword (16 KiB) `groupshared` intermediate cache across multi-round animation-graph
+        // compute passes AFTER wave/split-LDS analysis so Wave32 never inserts bogus barriers.
+        const RADV_ANIM_GRAPH_HASH: u64 = 0x0aa7_9340_9479_4dbf;
+        let radv_anim_cache = x.native.stage == HwStage::Cs
+            && super::by_hash::current_hash() == RADV_ANIM_GRAPH_HASH
+            && super::radv_anim_cache();
+        let anim_cache_lds_base =
+            radv_anim_cache.then(|| reserve_lds_words(&mut s.lds_dwords, 4096));
         let mut no_barrier = HashSet::new();
         let mut dyn_mesh = None;
         if let StageIo::Ms(ms) = &x.native.io {
+            s.m.opt_is_mesh = true;
+            s.mesh_trim_mask = MESH_TRIM_MASK.with(|slot| slot.borrow().clone());
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(u32::BITS / 8);
@@ -4804,6 +5008,9 @@ impl<'a> Lower<'a> {
             ray_queries: HashMap::default(),
             promote_plan,
             promoted_emitted: HashMap::default(),
+            radv_anim_cache,
+            anim_cache_lds_base,
+            anim_cache_base: None,
             writes_resource_heap: false,
         }
     }
@@ -7148,7 +7355,17 @@ impl<'a> Lower<'a> {
             (lo_node, hi_node) => {
                 let lo_val = self.eval_bool_node(lo_node, from_reordered, blk)?;
                 let hi_val = self.eval_bool_node(hi_node, from_reordered, blk)?;
-                self.s.m.select(blk, cond, hi_val, lo_val)
+                if super::amd_rdna2_safe() {
+                    // Plain boolean lowering (`(cond & hi) | (!cond & lo)`): avoids AMD
+                    // shader compiler miscompilations on chained `select i1` lane masks.
+                    let k_true = self.s.m.bool(true);
+                    let not_cond = self.s.m.bin(blk, Bin::Xor, cond, k_true);
+                    let t_part = self.s.m.bin(blk, Bin::And, cond, hi_val);
+                    let f_part = self.s.m.bin(blk, Bin::And, not_cond, lo_val);
+                    self.s.m.bin(blk, Bin::Or, t_part, f_part)
+                } else {
+                    self.s.m.select(blk, cond, hi_val, lo_val)
+                }
             }
         };
         self.bools.insert(cache_key, lowered_v);
@@ -8200,12 +8417,37 @@ impl<'a> Lower<'a> {
             _ => return Err("a mesh shader not drawing triangles"),
         }
 
-        let bytes = mesh_output_bytes(
-            &self.s.outputs,
-            &self.s.prims,
-            mesh.max_vertices,
-            mesh.max_primitives,
-        );
+        let bytes = if self.s.m.opt_c41_mask & super::C41_MESH_TRIM != 0
+            && let Some(mask) = self.s.mesh_trim_mask.as_ref()
+        {
+            let kept_out: Vec<_> = self
+                .s
+                .outputs
+                .iter()
+                .filter(|e| mask.keeps_sig(e))
+                .cloned()
+                .collect();
+            let kept_prims: Vec<_> = self
+                .s
+                .prims
+                .iter()
+                .filter(|e| mask.keeps_sig(e))
+                .cloned()
+                .collect();
+            mesh_output_bytes(
+                &kept_out,
+                &kept_prims,
+                mesh.max_vertices,
+                mesh.max_primitives,
+            )
+        } else {
+            mesh_output_bytes(
+                &self.s.outputs,
+                &self.s.prims,
+                mesh.max_vertices,
+                mesh.max_primitives,
+            )
+        };
         if bytes > MESH_OUTPUT_LIMIT {
             // Lanes export at most one of each. Retain the capped counts
             // even if the resulting signature still exceeds 32 KiB.
@@ -10505,6 +10747,7 @@ impl<'a> Lower<'a> {
                     let elem_addr = self.s.m.bin(c, Bin::Add, addr, elem_off);
                     self.constants_dword(cbuf_handle, slice_base, elem_addr)
                 };
+                self.maybe_capture_anim_cache_base(c, src, constant, count, idx, word);
                 self.write(inst, Reg::S(code + idx as u8), word, None);
             }
             return Ok(());
@@ -10593,9 +10836,33 @@ impl<'a> Lower<'a> {
                 let at = self.byte_displacement(addr, index * 4);
                 self.cbuffer_dword(handle, at)
             };
+            self.maybe_capture_anim_cache_base(c, src, constant, count, index, word);
             self.write(inst, Reg::S(code + index as u8), word, None);
         }
         Ok(())
+    }
+
+    /// Captures the dominating `u5` base index (`s21 << 3`) from `b0` (`(0, 56)`, byte offset 16)
+    /// in block 0 of `0aa7934094794dbf` for the RADV/AMD 4,096-dword `groupshared` anim cache.
+    fn maybe_capture_anim_cache_base(
+        &mut self,
+        c: usize,
+        src: &Source,
+        constant: Option<u32>,
+        count: u32,
+        word_idx: u32,
+        word: V,
+    ) {
+        if self.radv_anim_cache
+            && self.anim_cache_base.is_none()
+            && word_idx == 1
+            && constant == Some(16)
+            && count >= 2
+            && self.table_place(src) == Some((0, 56))
+        {
+            let sh3 = self.s.m.i32(3);
+            self.anim_cache_base = Some(self.s.m.bin(c, Bin::Shl, word, sh3));
+        }
     }
 
     /// Handle properties for sizing the buffer whose descriptor `load` reads, from the access
@@ -11028,13 +11295,24 @@ impl<'a> Lower<'a> {
     }
 
     fn legacy_cbuffer_row(&mut self, block: usize, handle: V, row: V) -> V {
+        // NVIDIA mesh-pipeline stale root-CBV flicker guard (`USER_ZERO`):
+        // offset non-user-data CBV row indices in pixel shaders by a runtime-zero root
+        // constant so NVIDIA's D3D12 compiler cannot fold stale constant-bank state across
+        // mesh draws. `user_data` (`b0, space 0`) is excluded to avoid self-recursion.
+        let effective_row =
+            if self.s.pixel && Some(handle) != self.user_data && super::nv_mesh_ps_cbv_fix() {
+                let zero = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.s.m.bin(block, Bin::Add, row, zero)
+            } else {
+                row
+            };
         self.s.op(
             block,
             "cbufferLoadLegacy.i32",
             Attr::ReadOnly,
             self.s.t.cbuf_ret,
             59,
-            &[handle, row],
+            &[handle, effective_row],
         )
     }
 
@@ -16521,9 +16799,18 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let mut args = Vec::with_capacity(9);
+                let anim_cache_slot = if self.radv_anim_cache && typed && d16 && use_half_bits {
+                    self.table_place(src)
+                        .filter(|&slot| slot == (0, 0) || slot == (0, 24))
+                } else {
+                    None
+                };
+                let anim_cache_vals = anim_cache_slot.map(|_| vals.clone());
+                let mut anim_cache_elem: Option<V> = None;
                 let (opcode, intrinsic) = if typed {
                     shape.check_typed_address(store, *offen, *offset, matches!(off, V::Inst(_)))?;
                     let element = index.unwrap_or_else(|| self.s.m.i32(0));
+                    anim_cache_elem = Some(element);
                     // Even scalar integer UAVs require all four channels in the mask.
                     if !is_scalar_u32_uav && let Some(key) = half_slot {
                         self.count_half_access(key);
@@ -16560,6 +16847,53 @@ impl<'a> Lower<'a> {
                     opcode,
                     &args,
                 );
+                // Write-through mirror into the 4,096-dword `groupshared` intermediate cache
+                // for `0aa7934094794dbf` (RADV/AMD facial animation-graph coherency fix).
+                if let (Some(slot), Some(cvals), Some(elem), Some(base_u5), Some(lds_base)) = (
+                    anim_cache_slot,
+                    anim_cache_vals,
+                    anim_cache_elem,
+                    self.anim_cache_base,
+                    self.anim_cache_lds_base,
+                ) {
+                    if slot == (0, 0) && cvals.len() >= 4 {
+                        let cur = self.cur;
+                        let sh2 = self.s.m.i32(2);
+                        let elem_u5 = self.s.m.bin(cur, Bin::Shl, elem, sh2);
+                        let local_base = self.s.m.bin(cur, Bin::Sub, elem_u5, base_u5);
+                        let limit = self.s.m.i32(4093);
+                        let in_cache = self.s.m.cmp(cur, pred::IULT, local_base, limit);
+                        let cache_blk = self.begin_guarded(Some(in_cache));
+                        let lds_arr = self.s.lds();
+                        for (ch, &val) in cvals.iter().take(4).enumerate() {
+                            let lds_idx = if ch == 0 && lds_base == 0 {
+                                local_base
+                            } else {
+                                let off_c = self.s.m.i32(lds_base + ch as u32);
+                                self.s.m.bin(self.cur, Bin::Add, local_base, off_c)
+                            };
+                            let ptr = self.s.m.element(self.cur, lds_arr, lds_idx);
+                            self.s.m.store(self.cur, ptr, val);
+                        }
+                        self.end_guarded(cache_blk, &[]);
+                    } else if slot == (0, 24) && !cvals.is_empty() {
+                        let cur = self.cur;
+                        let local = self.s.m.bin(cur, Bin::Sub, elem, base_u5);
+                        let limit = self.s.m.i32(4096);
+                        let in_cache = self.s.m.cmp(cur, pred::IULT, local, limit);
+                        let cache_blk = self.begin_guarded(Some(in_cache));
+                        let lds_arr = self.s.lds();
+                        let lds_idx = if lds_base == 0 {
+                            local
+                        } else {
+                            let off_c = self.s.m.i32(lds_base);
+                            self.s.m.bin(self.cur, Bin::Add, local, off_c)
+                        };
+                        let ptr = self.s.m.element(self.cur, lds_arr, lds_idx);
+                        self.s.m.store(self.cur, ptr, cvals[0]);
+                        self.end_guarded(cache_blk, &[]);
+                    }
+                }
                 self.end_guarded(active, &[]);
                 return Ok(());
             }
@@ -16592,6 +16926,63 @@ impl<'a> Lower<'a> {
                 } else {
                     ("bufferLoad.f32", self.s.t.res_ret)
                 };
+                // RADV/AMD `0aa7934094794dbf` intermediate cache read: hit the 4,096-dword
+                // `groupshared` array for `local < 4096`, falling back to typed UAV load otherwise.
+                if self.radv_anim_cache
+                    && count == 1
+                    && d16
+                    && use_half_bits
+                    && integer
+                    && self.table_place(src) == Some((0, 24))
+                    && let (Some(base_u5), Some(lds_base)) =
+                        (self.anim_cache_base, self.anim_cache_lds_base)
+                {
+                    let cur = self.cur;
+                    let local = self.s.m.bin(cur, Bin::Sub, element, base_u5);
+                    let limit = self.s.m.i32(4096);
+                    let in_cache = self.s.m.cmp(cur, pred::IULT, local, limit);
+                    let hit_blk = self.s.m.new_block();
+                    let miss_blk = self.s.m.new_block();
+                    let merge_blk = self.s.m.new_block();
+                    self.s
+                        .m
+                        .terminate(cur, Term::CondBr(in_cache, hit_blk, miss_blk));
+
+                    self.cur = hit_blk;
+                    let lds_arr = self.s.lds();
+                    let lds_idx = if lds_base == 0 {
+                        local
+                    } else {
+                        let off_c = self.s.m.i32(lds_base);
+                        self.s.m.bin(hit_blk, Bin::Add, local, off_c)
+                    };
+                    let ptr = self.s.m.element(hit_blk, lds_arr, lds_idx);
+                    let lds_val = self.s.m.load(hit_blk, ptr);
+                    self.s.m.terminate(hit_blk, Term::Br(merge_blk));
+
+                    self.cur = miss_blk;
+                    let uav_ret = self.s.op(
+                        miss_blk,
+                        intrinsic,
+                        Attr::ReadOnly,
+                        result,
+                        68,
+                        &[view, element, iu],
+                    );
+                    let uav_val = self.s.m.extract(miss_blk, uav_ret, 0);
+                    self.s.m.terminate(miss_blk, Term::Br(merge_blk));
+
+                    self.cur = merge_blk;
+                    let merged = self.s.m.phi(merge_blk, self.s.t.i32);
+                    self.s
+                        .m
+                        .set_phi(merged, vec![(lds_val, hit_blk), (uav_val, miss_blk)]);
+                    let mask16 = self.s.m.i32(0xFFFF);
+                    let half_bits = self.s.m.bin(merge_blk, Bin::And, merged, mask16);
+                    let reg = destination()?;
+                    self.write(inst, Reg::V(reg), half_bits, guard);
+                    return Ok(());
+                }
                 self.s.op(
                     c,
                     intrinsic,
@@ -17916,11 +18307,14 @@ mod lowering_probe_tests {
     }
 
     /// Serializes tests that mutate or observe process-global emit host state
-    /// (`HOST_IS_NVIDIA`, `HOST_MAX_WAVE`, `VIEW_LIMIT`) and restores prior values on drop.
+    /// (`HOST_IS_NVIDIA`, `HOST_MAX_WAVE`, `HOST_AMD_RDNA2`, `HOST_RADV`, `VIEW_LIMIT`)
+    /// and restores prior values on drop.
     struct EmitHostTestGuard {
         _guard: std::sync::MutexGuard<'static, ()>,
         prev_nvidia: bool,
         prev_max_wave: u32,
+        prev_amd_rdna2: bool,
+        prev_radv: bool,
         prev_view_limit: u32,
     }
 
@@ -17934,6 +18328,8 @@ mod lowering_probe_tests {
                 _guard: guard,
                 prev_nvidia: super::HOST_IS_NVIDIA.load(super::Ordering::Relaxed),
                 prev_max_wave: super::HOST_MAX_WAVE.load(super::Ordering::Relaxed),
+                prev_amd_rdna2: super::HOST_AMD_RDNA2.load(super::Ordering::Relaxed),
+                prev_radv: super::HOST_RADV.load(super::Ordering::Relaxed),
                 prev_view_limit: crate::emit::view_heap_limit(),
             }
         }
@@ -17943,6 +18339,8 @@ mod lowering_probe_tests {
         fn drop(&mut self) {
             crate::emit::set_host_nvidia(self.prev_nvidia);
             crate::emit::set_host_max_wave(self.prev_max_wave);
+            crate::emit::set_host_amd_rdna2(self.prev_amd_rdna2);
+            crate::emit::set_host_radv(self.prev_radv);
             crate::emit::set_view_heap_limit(self.prev_view_limit);
             IN_EMIT_HOST_GUARD.set(false);
         }
@@ -20203,6 +20601,377 @@ mod lowering_probe_tests {
                 .validate(&mut hs.dxil)
                 .unwrap_or_else(|e| panic!("{label} dxil.dll validation failed: {e:?}"));
         }
+    }
+
+    #[test]
+    fn nv_mesh_ps_cbv_fix_offsets_root_cbv_row_by_user_zero_on_nvidia_only() {
+        let _host_guard = EmitHostTestGuard::lock();
+        let layout = vec![root_param(RootType::Descriptor, 2, 0, 0)];
+        let used = vec![UsedResource {
+            kind: ResourceType::Cbv,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }];
+        let mut code = Gfx10::default();
+        // Root CBV GPU VA sits in s[0:1]; build 4-dword descriptor in s[4..7] and read dword 0.
+        code.s_mov(4, 0)
+            .s_mov(5, 1)
+            .s_mov(6, 193) // -1 (size)
+            .s_mov(7, ZERO)
+            .s_buffer_load_dword(8, 4)
+            .vop1(0x001, 4, 8) // v4 = s8
+            .word(0xF800_180F) // exp mrt0 v4, v4, v4, v4 done vm
+            .word(0x0404_0404)
+            .s_endpgm();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout,
+            used,
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: code.bytes(),
+        };
+        let target0 = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let prog = shader_ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+
+        // 1. NVIDIA: pixel shader root CBV row MUST pull `USER_ZERO` into `user_data` and validate.
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_max_wave(32);
+        let mut nv_out = run_lower_with(&native, &prog, vec![target0.clone()]);
+        assert!(
+            nv_out
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(crate::emit::USER_ZERO)),
+            "NVIDIA pixel shader with root CBV must request USER_ZERO, got {:?}",
+            nv_out.user_data
+        );
+        validate_if_possible(&mut nv_out.dxil, "NVIDIA PS USER_ZERO DXIL must validate");
+
+        // 2. AMD/non-NVIDIA: must NOT emit `USER_ZERO`, and still validate cleanly.
+        crate::emit::set_host_nvidia(false);
+        crate::emit::set_host_max_wave(64);
+        let mut amd_out = run_lower_with(&native, &prog, vec![target0]);
+        assert!(
+            !amd_out
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(crate::emit::USER_ZERO)),
+            "AMD pixel shader must not emit NVIDIA USER_ZERO, got {:?}",
+            amd_out.user_data
+        );
+        validate_if_possible(&mut amd_out.dxil, "AMD PS root CBV DXIL must validate");
+    }
+
+    #[test]
+    fn amd_rdna2_pixel_uniform_heap_index_forces_wave_read_lane_first_and_validates() {
+        let _host_guard = EmitHostTestGuard::lock();
+        // Pixel shader indexing ResourceDescriptorHeap[] via a uniform root constant (s0).
+        let layout = vec![
+            root_param(RootType::Constants, 1, 0, 0),
+            root_param(RootType::ResourceHeap, 1, 2, 1),
+        ];
+        let mut code = Gfx10::default();
+        // s_lshl_b32 s4, s0, 5 ; s_add_u32 s4, s2, s4 ; s_mov_b32 s5, 0
+        // s_load_dwordx4 s[8..11], s[4..5], 0 ; s_buffer_load_dword s12, s[8..11], 0 ; exp mrt0.
+        code.word(0x8E04_8500) // s_lshl_b32 s4, s0, 5
+            .word(0x8004_0402) // s_add_u32 s4, s2, s4
+            .s_mov(5, ZERO)
+            .s_load(0x02, 8, 4) // s_load_dwordx4 s[8..11], s[4..5], 0
+            .s_buffer_load_dword(12, 8)
+            .vop1(0x001, 4, 12)
+            .word(0xF800_180F)
+            .word(0x0404_0404)
+            .s_endpgm();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout,
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: code.bytes(),
+        };
+        let target0 = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let prog = shader_ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+
+        crate::emit::set_host_nvidia(false);
+        crate::emit::set_host_amd_rdna2(true);
+        crate::emit::set_host_max_wave(64);
+        crate::emit::set_view_heap_limit(2_097_151);
+        let mut amd = run_lower_with(&native, &prog, vec![target0]);
+        assert!(
+            count_dxil_calls(&amd.dxil, "dx.op.waveReadLaneFirst.i32") >= 1,
+            "AMD RDNA 2 pixel shader must emit post-opt WaveReadLaneFirst before heap clamp"
+        );
+        validate_if_possible(&mut amd.dxil, "AMD RDNA 2 PS heap clamp DXIL must validate");
+    }
+
+    #[test]
+    fn radv_0aa7934094794dbf_emits_4096_dword_groupshared_cache_and_validates() {
+        let _host_guard = EmitHostTestGuard::lock();
+        // Minimal synthetic compute shader matching `0aa7934094794dbf`'s exact table slots:
+        // (0, 0) u11 (4-half init write), (0, 24) u5 (1-half read/write), (0, 56) b0 (offset 16 base).
+        let layout = vec![
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 11,
+                user_data: 4,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 24,
+                sgprs: 1,
+                base_register: 5,
+                user_data: 4,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 56,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            },
+        ];
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 11,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 24,
+                lower_bound: 5,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 56,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            },
+        ];
+        let mut code = Gfx10::default();
+        // s[4:5] = table base (s5 = 0).
+        // Load b0 desc (offset 224 = 56*4) -> s[12..15], u11 (offset 0) -> s[8..11], u5 (offset 96 = 24*4) -> s[16..19].
+        // Read b0[16..24] -> s[20:21]; write u11[s21<<1 + v0], s_barrier, read u5[s21<<3 + v0], store u5.
+        code.s_mov(5, ZERO)
+            .word(0xF408_0302) // s_load_dwordx4 s[12..15], s[4:5], 224
+            .word(0xFA00_00E0)
+            .word(0xF408_0202) // s_load_dwordx4 s[8..11], s[4:5], 0
+            .word(0xFA00_0000)
+            .word(0xF408_0402) // s_load_dwordx4 s[16..19], s[4:5], 96
+            .word(0xFA00_0060)
+            .word(0xF424_0506) // s_buffer_load_dwordx2 s[20:21], s[12..15], 16
+            .word(0xFA00_0010)
+            .word(0x8E16_8115) // s_lshl_b32 s22, s21, 1
+            .word(0x8E17_8315) // s_lshl_b32 s23, s21, 3
+            .vop2(0x25, 1, 0, 22) // v1 = s22 + v0
+            .vop2(0x25, 2, 0, 23) // v2 = s23 + v0
+            .vop1(0x001, 4, u16::from(ZERO))
+            .vop1(0x001, 5, u16::from(ZERO))
+            // buffer_store_format_d16_xyzw v[4:5], v1, s[8..11], 0 idxen (MUBUF op 0x87)
+            .word(0xE21C_2000)
+            .word(0x8002_0401)
+            .word(0xBF8A_0000) // s_barrier
+            // buffer_load_format_d16_x v6, v2, s[16..19], 0 idxen (MUBUF op 0x80)
+            .word(0xE200_2000)
+            .word(0x8004_0602)
+            // buffer_store_format_d16_xyzw v[6:7], v2, s[16..19], 0 idxen (MUBUF op 0x87)
+            .word(0xE21C_2000)
+            .word(0x8004_0602)
+            .s_endpgm();
+        let native = build_compute_program(true, 8, layout, used, 0, [1024, 1, 1], code.bytes());
+        let prog = shader_ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let _hash_guard = crate::emit::by_hash::enter_hash(0x0aa7_9340_9479_4dbf);
+
+        // 1. AMD/RADV Wave64: MUST allocate 4,096-dword (16,384 B) groupshared cache and validate.
+        crate::emit::set_host_nvidia(false);
+        crate::emit::set_host_radv(true);
+        crate::emit::set_host_max_wave(64);
+        crate::emit::set_view_heap_limit(2_097_151);
+        let mut radv = run_lower_with(&native, &prog, Vec::new());
+        assert_eq!(
+            radv.lds_allocated_bytes,
+            4096 * 4,
+            "RADV 0aa7934094794dbf must reserve 16 KiB (4,096 dwords) groupshared cache"
+        );
+        validate_if_possible(&mut radv.dxil, "RADV 0aa7934094794dbf DXIL must validate");
+
+        // 2. NVIDIA Wave32 (RADV off): MUST keep 0 LDS allocation and validate cleanly.
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_radv(false);
+        crate::emit::set_host_max_wave(32);
+        crate::emit::set_view_heap_limit(999_999);
+        let mut nv = run_lower_with(&native, &prog, Vec::new());
+        assert_eq!(
+            nv.lds_allocated_bytes, 0,
+            "NVIDIA must not allocate RADV anim cache LDS"
+        );
+        validate_if_possible(&mut nv.dxil, "NVIDIA 0aa7934094794dbf DXIL must validate");
+    }
+
+    #[test]
+    fn c41_paired_mesh_trim_and_fold_mesh_wave32_end_to_end() {
+        let _host_guard = EmitHostTestGuard::lock();
+        // 128-thread LDS-free mesh shader exporting SV_Position (row 0) + TEXCOORD0 (row 1) +
+        // TEXCOORD1 (row 2). When paired with a depth-only PixelInputMask, TEXCOORD0/1 are
+        // trimmed; on Wave32, `[128,1,1]` folds to `[32,1,1]`; on Wave64 AMD, `[128,1,1]` stays!
+        let mut code = Gfx10::default();
+        code.vop1(0x001, 4, u16::from(ZERO))
+            .word(0xF800_10CF) // exp pos0 v4, v4, v4, v4 done
+            .word(0x0404_0404)
+            .word(0xF800_020F) // exp param0 v4, v4, v4, v4
+            .word(0x0404_0404)
+            .word(0xF800_021F) // exp param1 v4, v4, v4, v4
+            .word(0x0404_0404)
+            .s_endpgm();
+        let make_elem = |name: &str, index: u32, kind: u8, row: u32| super::SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: if kind == 3 { 4 } else { 2 },
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let outputs = vec![
+            make_elem("SV_Position", 0, 3, 0),
+            make_elem("TEXCOORD", 0, 0, 1),
+            make_elem("TEXCOORD", 1, 0, 2),
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(MeshIo {
+                threads: 128,
+                lds_bytes: 0,
+                max_vertices: 128,
+                max_primitives: 64,
+                topology: 2,
+                clip_cntl: 0,
+                outputs: vec![
+                    crate::native::VsOutput {
+                        usage: crate::native::Usage::Generic,
+                        row: 1,
+                        param: 0,
+                        fp16: false,
+                        pack2: false,
+                    },
+                    crate::native::VsOutput {
+                        usage: crate::native::Usage::Generic,
+                        row: 2,
+                        param: 1,
+                        fp16: false,
+                        pack2: false,
+                    },
+                ],
+            }),
+            code: code.bytes(),
+        };
+        let prog = shader_ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let depth_only_mask = crate::emit::PixelInputMask::default();
+
+        // 1. NVIDIA Wave32: folds `[128,1,1] -> [32,1,1]` AND trims TEXCOORD0/1!
+        crate::emit::set_host_nvidia(true);
+        crate::emit::set_host_max_wave(32);
+        let (mut nv_mesh, nv_threads) = crate::emit::shader::capturing_threads(|| {
+            super::with_mesh_trim(depth_only_mask.clone(), || {
+                run_lower_with(&native, &prog, outputs.clone())
+            })
+        });
+        assert_eq!(
+            nv_threads,
+            Some([32, 1, 1]),
+            "Wave32 host must fold 128-thread LDS-free mesh shader to [32,1,1]"
+        );
+        assert_eq!(
+            count_dxil_calls(&nv_mesh.dxil, "dx.op.storeVertexOutput.f32"),
+            4,
+            "depth-only PixelInputMask must trim TEXCOORD0/1 leaving only SV_Position (4 comps)"
+        );
+        validate_if_possible(&mut nv_mesh.dxil, "NV Wave32 trimmed+folded mesh DXIL");
+
+        // 2. AMD Wave64: MUST NOT fold `[128,1,1]`, still trims TEXCOORD0/1 cleanly!
+        crate::emit::set_host_nvidia(false);
+        crate::emit::set_host_max_wave(64);
+        let (mut amd_mesh, amd_threads) = crate::emit::shader::capturing_threads(|| {
+            super::with_mesh_trim(depth_only_mask, || run_lower_with(&native, &prog, outputs))
+        });
+        assert_eq!(
+            amd_threads,
+            Some([128, 1, 1]),
+            "Wave64 AMD host must strictly skip fold_mesh_wave32"
+        );
+        assert_eq!(
+            count_dxil_calls(&amd_mesh.dxil, "dx.op.storeVertexOutput.f32"),
+            4,
+            "AMD trimmed mesh must also drop unused TEXCOORD0/1"
+        );
+        validate_if_possible(&mut amd_mesh.dxil, "AMD Wave64 trimmed mesh DXIL");
     }
 }
 

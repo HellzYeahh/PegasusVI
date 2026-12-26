@@ -300,6 +300,7 @@ dependencies = [
  "pegasus-gpu",
  "pegasus-hle",
  "pegasus-loader",
+ "pegasus-native-pe",
  "pegasus-pe",
  "pegasus-shader",
  "pegasus-tracy",
@@ -413,6 +414,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pegasus-native-pe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "iced-x86",
+ "pegasus-core",
+ "pegasus-pe",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "pegasus-pe"
 version = "0.1.0"
 dependencies = [
@@ -429,6 +443,15 @@ dependencies = [
  "pegasus-core",
  "pegasus-tracy",
  "tracing",
+]
+
+[[package]]
+name = "pegasus-runtime"
+version = "0.1.0"
+dependencies = [
+ "pegasus",
+ "pegasus-hle",
+ "windows-sys",
 ]
 
 [[package]]

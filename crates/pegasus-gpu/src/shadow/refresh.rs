@@ -221,6 +221,12 @@ impl Shadow {
     /// about. A page is stamped when its gap holds all of the page that is
     /// in the copy: the bytes outside the pieces are final and current.
     fn refresh_plain(&self, parts: &[(usize, usize, (usize, usize))]) -> usize {
+        if let Some(clwb) = self.clwb.as_ref().filter(|_| self.clwb_covered()) {
+            return parts
+                .iter()
+                .map(|&(a, b, _)| self.refresh_clwb_gap(clwb, a, b))
+                .sum();
+        }
         let mut total = 0;
         let mut rest = parts;
         while let Some(&(_, _, gap)) = rest.first() {
@@ -247,8 +253,130 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)`, inside the copy and free of
     /// declared ranges.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        if let Some(clwb) = self.clwb.as_ref().filter(|_| self.clwb_covered()) {
+            return self.refresh_clwb_gap(clwb, from, to);
+        }
         self.refresh_group(&[(from, to)], (from, to))
             .unwrap_or_else(|| self.take_whole(from, to))
+    }
+
+    /// Exact-dirty-range refresh for a `CLWB`-covered shadow:
+    /// drains only uninitialized 64 KiB pages and exact coalesced `clwb` dirty
+    /// byte spans inside `[from, to)`, bypassing `GetWriteWatch` and
+    /// `PAGE_READONLY` VEH guards. Supports both ReBAR `GPU_UPLOAD` (write-only
+    /// BAR with one coalesced `_mm_sfence()`) and non-ReBAR (`L0 SHARED` /
+    /// `Card` copy-queue staging).
+    fn refresh_clwb_gap(
+        &self,
+        clwb: &super::clwb::ClwbShadowState,
+        from: usize,
+        to: usize,
+    ) -> usize {
+        let mut dirty_spans = Vec::new();
+        clwb.drain_for_update(from, to, &mut dirty_spans);
+        let mut copied = 0usize;
+        if !dirty_spans.is_empty() {
+            if self.bar_mapped {
+                for (a, b) in dirty_spans {
+                    copied += self.copy_bar_no_sfence(a, b);
+                }
+                if copied > 0 {
+                    crate::bar_memory::flush_wc();
+                }
+            } else {
+                for (a, b) in dirty_spans {
+                    copied += self.copy(a, b);
+                }
+            }
+            clwb.note_copied(copied);
+        }
+        // Optional self-healing verification oracle (`PEGASUS_CLWB_VERIFY=1`):
+        // strictly skips write-only `bar_mapped` pointers so BAR memory is never CPU-read.
+        if crate::perf_flags::opt_clwb_verify() && !self.bar_mapped {
+            copied += self.verify_clwb_oracle(clwb, from, to);
+        }
+        copied
+    }
+
+    /// Dual-mode ReBAR write-only span copy without per-span `_mm_sfence()`.
+    fn copy_bar_no_sfence(&self, from: usize, to: usize) -> usize {
+        let (copy_lo, copy_hi) = self.ends();
+        let (lo, hi) = (from.max(copy_lo), to.min(copy_hi));
+        if lo >= hi {
+            return 0;
+        }
+        let Some(base) = self.cpu_data_ptr() else {
+            return 0;
+        };
+        let copy_piece = |a: usize, b: usize| -> usize {
+            if a >= b {
+                return 0;
+            }
+            let at = a - copy_lo;
+            // SAFETY: `[at, at + (b - a))` lies inside the mapped BAR buffer.
+            let into = unsafe { base.add(at) };
+            let _ = crate::bar_memory::copy_title_to_bar_no_sfence(a as *const u8, into, b - a);
+            b - a
+        };
+        if crate::regions::touches_taken(lo, hi - lo) {
+            let taken = crate::regions::taken_ranges_meeting(lo, hi - lo);
+            if !taken.is_empty() {
+                return outside(lo, hi, taken)
+                    .into_iter()
+                    .map(|(a, b)| copy_piece(a, b))
+                    .sum();
+            }
+        }
+        copy_piece(lo, hi)
+    }
+
+    /// Diagnostics oracle (`PEGASUS_CLWB_VERIFY=1`) for non-BAR mirrored shadows:
+    /// diffs `[from, to)` against title RAM; if any unannounced CPU byte differs,
+    /// copies the missed bytes to self-heal immediately and demotes the shadow
+    /// back to `crate::watch`.
+    #[cold]
+    fn verify_clwb_oracle(
+        &self,
+        clwb: &super::clwb::ClwbShadowState,
+        from: usize,
+        to: usize,
+    ) -> usize {
+        let (copy_lo, copy_hi) = self.ends();
+        let (lo, hi) = (from.max(copy_lo), to.min(copy_hi));
+        if lo >= hi {
+            return 0;
+        }
+        let Some(base) = self.cpu_data_ptr() else {
+            return 0;
+        };
+        const CHUNK: usize = 64 << 10;
+        let mut scratch = vec![0u8; (hi - lo).min(CHUNK)];
+        let mut pos = lo;
+        let mut healed = 0usize;
+        while pos < hi {
+            let n = (hi - pos).min(scratch.len());
+            let buf = &mut scratch[..n];
+            if crate::host::read_title(pos as *const u8, buf) {
+                let offset = pos - copy_lo;
+                // SAFETY: `self.bar_mapped == false`, so `base` is system-RAM L0 `SHARED` mirror.
+                let mirror = unsafe { std::slice::from_raw_parts(base.add(offset), n) };
+                if mirror != buf {
+                    clwb.note_verify_mismatch();
+                    tracing::warn!(
+                        shadow_id = self.id,
+                        start = format_args!("{:#x}", self.start),
+                        len = self.len,
+                        mismatch_at = format_args!("{pos:#x}"),
+                        chunk_bytes = n,
+                        "clwb_verify: detected unannounced CPU write; self-healing and demoting shadow"
+                    );
+                    healed += self.copy(pos, pos + n);
+                    clwb.demote_to_watch();
+                }
+            }
+            pos += n;
+        }
+        healed
     }
 
     /// Refreshes `pieces` (ascending, apart, all inside `span`) with one
@@ -511,6 +639,12 @@ impl Shadow {
         let declared = self.declared_over(from, to, true);
         if declared.is_empty() {
             return None;
+        }
+        if let Some(clwb) = self.clwb.as_ref().filter(|_| self.clwb_covered()) {
+            return declared
+                .into_iter()
+                .any(|(lo, hi)| clwb.has_dirty_in(lo, hi))
+                .then_some(WRITTEN);
         }
         if self.unwatched() {
             return Some(UNWATCHED);

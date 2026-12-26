@@ -304,7 +304,7 @@ fn locate_replace_root() -> Result<PathBuf, String> {
     {
         return Ok(dir);
     }
-    let exe = std::env::current_exe().map_err(|err| {
+    let exe = pegasus_core::runtime_exe_path().map_err(|err| {
         format!("unable to locate executable directory for shader-replace: {err}")
     })?;
     let exe_dir = exe.parent().unwrap_or_else(|| Path::new("."));
@@ -2064,7 +2064,7 @@ mod shader_replace_unit_tests {
             );
         }
 
-        // Guard against dropped RDNA2 mul:2 / div:2 output modifiers in Pass 24A tiled misc variants.
+        // Guard against dropped RDNA2 mul:2 / div:2 output modifiers in tiled misc variants.
         let alpha_src = std::fs::read_to_string(replace_root.join("31d703207b51549a.compute.hlsl"))
             .expect("read 31d703207b51549a.compute.hlsl");
         for (pc, expected_scale) in [
@@ -2117,7 +2117,7 @@ mod shader_replace_unit_tests {
     }
 
     #[test]
-    fn pass26b_poisson_denoise_atlas_divmod_is_exact_without_udiv() {
+    fn poisson_denoise_atlas_divmod_is_exact_without_udiv() {
         // Mirrors `mulhi_u32` + `make_atlas_divisor` + `divmod_atlas` in
         // `b1eb5db361c10621.compute.hlsl` and `c07823591d4c66c0.compute.hlsl`.
         fn mulhi_u32(a: u32, b: u32) -> u32 {
@@ -2242,7 +2242,7 @@ mod shader_replace_unit_tests {
     }
 
     #[test]
-    fn pass26b_poisson_denoise_algebraic_depth_compare_matches_linear_z() {
+    fn poisson_denoise_algebraic_depth_compare_matches_linear_z() {
         // Verifies exact algebraic equivalence of:
         //   old: |1.0 - center_z / tap_z|,  z = |c0| / |c1 + 1 - raw|
         //   new: |1.0 - |c1 + 1 - tap_raw| * (1.0 / |c1 + 1 - center_raw|)|
@@ -2278,7 +2278,7 @@ mod shader_replace_unit_tests {
     }
 
     #[test]
-    fn pass26b_replacement_shader_invariants() {
+    fn replacement_shader_invariants() {
         let replace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
         let files = [
             "b1eb5db361c10621.compute.hlsl",
@@ -2304,7 +2304,7 @@ mod shader_replace_unit_tests {
             }
         }
 
-        // Detour 7 + Pass 26B invariants on Poisson shadow denoisers.
+        // Correctness and optimization invariants on Poisson shadow denoisers.
         for file in [
             "b1eb5db361c10621.compute.hlsl",
             "c07823591d4c66c0.compute.hlsl",
@@ -2312,7 +2312,7 @@ mod shader_replace_unit_tests {
             let src = std::fs::read_to_string(replace_root.join(file)).unwrap();
             assert!(
                 src.contains("box_sum * (1.0f / 9.0f)"),
-                "{file}: missing Detour 7 1/9 norm"
+                "{file}: missing 1/9 box normalization"
             );
             assert!(
                 src.contains("min(63u,"),

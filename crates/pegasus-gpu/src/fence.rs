@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::queue::{self, PassReleaser};
@@ -121,6 +121,7 @@ impl ConsoleFence {
         {
             let mut guard = self.lock_waiters();
             self.completed.store(next_value, Ordering::Release);
+            wake_address_all((&raw const self.completed).cast());
             crate::framewaits::reached(this_addr, next_value);
             guard.events.retain(|entry| {
                 let fired = entry.trigger_if_satisfied(next_value);
@@ -132,6 +133,51 @@ impl ConsoleFence {
             });
         }
         self.advanced_cv.notify_all();
+    }
+}
+
+/// Wakes any thread parked inside Win32 `WaitOnAddress` watching this fence's
+/// `completed` GPU virtual address word (paired with our zero-spin GPU fence wait
+/// hook at `+0x04FB_0A90`), loaded dynamically to avoid extra linker requirements.
+fn wake_address_all(addr: *const c_void) {
+    type WakeAllFn = unsafe extern "system" fn(*const c_void);
+    static WAKE_FN: OnceLock<Option<WakeAllFn>> = OnceLock::new();
+    let func = *WAKE_FN.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        for dll in [
+            c"api-ms-win-core-synch-l1-2-0.dll",
+            c"kernelbase.dll",
+            c"kernel32.dll",
+        ] {
+            // SAFETY: Static NUL-terminated ASCII DLL and symbol names.
+            let module = unsafe {
+                let h = GetModuleHandleA(dll.as_ptr().cast());
+                if !h.is_null() {
+                    h
+                } else {
+                    LoadLibraryA(dll.as_ptr().cast())
+                }
+            };
+            if module.is_null() {
+                continue;
+            }
+            // SAFETY: Valid loaded module handle and NUL-terminated export name.
+            if let Some(sym) =
+                unsafe { GetProcAddress(module, c"WakeByAddressAll".as_ptr().cast()) }
+            {
+                // SAFETY: `WakeByAddressAll` matches `unsafe extern "system" fn(*const c_void)`.
+                return Some(unsafe {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, WakeAllFn>(sym)
+                });
+            }
+        }
+        None
+    });
+    if let Some(wake) = func {
+        // SAFETY: `addr` points to a live aligned 8-byte `AtomicU64` inside `ConsoleFence`.
+        unsafe { wake(addr) };
     }
 }
 
@@ -432,5 +478,72 @@ mod unit_tests {
             // SAFETY: Handle created above and closed once.
             unsafe { CloseHandle(h) };
         }
+    }
+
+    #[test]
+    fn gpu_va_wait_on_address_wakes_immediately_on_fence_advance() {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        type WaitOnAddressFn = unsafe extern "system" fn(
+            *const std::ffi::c_void,
+            *const std::ffi::c_void,
+            usize,
+            u32,
+        ) -> i32;
+
+        let wait_fn: Option<WaitOnAddressFn> =
+            [c"api-ms-win-core-synch-l1-2-0.dll", c"kernelbase.dll"]
+                .into_iter()
+                .find_map(|dll| unsafe {
+                    let h = GetModuleHandleA(dll.as_ptr().cast());
+                    let h = if !h.is_null() {
+                        h
+                    } else {
+                        LoadLibraryA(dll.as_ptr().cast())
+                    };
+                    if h.is_null() {
+                        return None;
+                    }
+                    GetProcAddress(h, c"WaitOnAddress".as_ptr().cast()).map(|sym| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitOnAddressFn>(sym)
+            })
+                });
+        let Some(wait_on_address) = wait_fn else {
+            return;
+        };
+
+        let fence = FenceGuard::new(0);
+        let word_addr = super::com_get_gpu_va(fence.ptr()) as usize;
+        let shared = Arc::clone(&fence);
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            set(shared.ptr(), 42);
+        });
+
+        let started = Instant::now();
+        loop {
+            // SAFETY: `word_addr` is `ConsoleFence::completed` (`AtomicU64`).
+            let cur = unsafe {
+                (*(word_addr as *const std::sync::atomic::AtomicU64)).load(Ordering::Acquire)
+            };
+            if cur >= 42 {
+                break;
+            }
+            // SAFETY: Valid 8-byte aligned address and comparison snapshot.
+            let _ = unsafe {
+                wait_on_address(
+                    word_addr as *const std::ffi::c_void,
+                    (&raw const cur).cast(),
+                    8,
+                    2_000,
+                )
+            };
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "WaitOnAddress timed out waiting for WakeByAddressAll"
+            );
+        }
+        signaller.join().expect("signalling thread panicked");
     }
 }

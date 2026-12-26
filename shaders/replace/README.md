@@ -177,12 +177,12 @@ replacement, save its console container with `PEGASUS_SHADER_SAVE=<dir>` and run
 pegasus translate <hash>.<stage>.cdxil --pipelines --list
 ```
 
-## Pass 24A Tier-S Surgical Replacements
+## Surgical Clean-Room Shader Replacements
 
 Clean-room dual-heap (`1M` / `2M`), Wave32/Wave64-portable SM 6.6 replacements
-kept after the Pass 24 live RTX 5090 zero-trap A/B audit (all zero `[WaveSize]`
+kept after live dual-mode A/B verification (all zero `[WaveSize]`
 lock, zero `LDC >= 200 && VGPR >= 112` traps; foliage pixel candidates
-`64ea0f3428db6a24` / `6539386abadf88c7` were reverted because translated + Pass 24B
+`64ea0f3428db6a24` / `6539386abadf88c7` were reverted because translated + Compiler 3.x
 `space2` codegen outperformed raw-heap HLSL on RTX 5090):
 
 | File | Stage | Title Shader | Summary |

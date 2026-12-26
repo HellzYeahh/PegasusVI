@@ -47,7 +47,7 @@ pub(crate) fn captures_root() -> PathBuf {
     {
         return PathBuf::from(custom);
     }
-    if let Ok(exe) = std::env::current_exe()
+    if let Ok(exe) = pegasus_core::runtime_exe_path()
         && let Some(bin_dir) = exe.parent()
     {
         let root = if bin_dir

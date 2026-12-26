@@ -14,7 +14,6 @@
 //! was decided before ([`upload_then`]).
 
 use std::cell::RefCell;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12Resource};
@@ -651,37 +650,97 @@ fn note_read(job: &Deferred, digest: Option<blake3::Hash>, _side: ReadBy, _absen
     });
 }
 
+struct ReaderMailbox {
+    queue: Mutex<crate::texheap::PriorityUploadQueue<Arc<Deferred>>>,
+    ready: Condvar,
+}
+
+static READER_MAILBOX: OnceLock<Option<Arc<ReaderMailbox>>> = OnceLock::new();
+
+fn reader_mailbox() -> Option<&'static Arc<ReaderMailbox>> {
+    READER_MAILBOX
+        .get_or_init(|| {
+            let mailbox = Arc::new(ReaderMailbox {
+                queue: Mutex::new(crate::texheap::PriorityUploadQueue::new()),
+                ready: Condvar::new(),
+            });
+            let worker_box = Arc::clone(&mailbox);
+            let spawn_result = std::thread::Builder::new()
+                .name("pegasus-tex-reader".into())
+                .spawn(move || {
+                    crate::host::mark_frame_thread();
+                    // Keep `pegasus-tex-reader` at `NORMAL` priority (strictly below realtime
+                    // `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS `"Pro Audio"` audio threads): lowering
+                    // live texture streaming reads to `BELOW_NORMAL` on 6C/8C/16T CPUs starves the
+                    // reader under city CPU load and forces synchronous fallback reads on submission.
+                    loop {
+                        let next = {
+                            let mut q = worker_box
+                                .queue
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            loop {
+                                if let Some((job, _prio)) = q.pop_next() {
+                                    break job;
+                                }
+                                q = worker_box
+                                    .ready
+                                    .wait(q)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            }
+                        };
+                        read_into_upload(&next, ReadBy::ReaderWorker);
+                    }
+                });
+            if let Err(why) = spawn_result {
+                tracing::warn!(
+                    "texture events: no reader thread, drains read the textures' bytes: {why}"
+                );
+                return None;
+            }
+            Some(mailbox)
+        })
+        .as_ref()
+}
+
+/// Promotes any queued bulk upload targeting `address` straight to the front of the
+/// critical upload lane on `pegasus-tex-reader` (`crate::texheap::lend` / `lend_upload`).
+pub(crate) fn promote_critical_upload(address: u64) -> bool {
+    let Some(Some(mailbox)) = READER_MAILBOX.get() else {
+        return false;
+    };
+    let promoted = {
+        let mut q = mailbox
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        q.promote(|job| job.address == address)
+    };
+    if promoted > 0 {
+        mailbox.ready.notify_one();
+    }
+    promoted > 0
+}
+
 /// Hands `job` to the reader thread, started with the first job. Without
 /// the thread, drains read everything.
 pub(super) fn hand_to_reader(job: &Arc<Deferred>) {
-    static READER: OnceLock<Option<Mutex<Sender<Arc<Deferred>>>>> = OnceLock::new();
-    let reader = READER.get_or_init(|| {
-        let (sender, jobs) = std::sync::mpsc::channel::<Arc<Deferred>>();
-        let spawn_result = std::thread::Builder::new()
-            .name("pegasus-tex-reader".into())
-            .spawn(move || {
-                crate::host::mark_frame_thread();
-                // Keep `pegasus-tex-reader` at `NORMAL` priority (strictly below realtime
-                // `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS `"Pro Audio"` audio threads): lowering
-                // live texture streaming reads to `BELOW_NORMAL` on 6C/8C/16T CPUs starves the
-                // reader under city CPU load and forces synchronous fallback reads on submission.
-                for next in jobs {
-                    read_into_upload(&next, ReadBy::ReaderWorker);
-                }
-            });
-        if let Err(why) = spawn_result {
-            tracing::warn!(
-                "texture events: no reader thread, drains read the textures' bytes: {why}"
-            );
-            return None;
-        }
-        Some(Mutex::new(sender))
-    });
-    let Some(line) = reader else {
+    let Some(mailbox) = reader_mailbox() else {
         return;
     };
-    let line = line.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = line.send(Arc::clone(job));
+    let priority = if crate::texheap::is_priority_lent(job.address) {
+        crate::texheap::UploadPriority::Critical
+    } else {
+        crate::texheap::UploadPriority::Bulk
+    };
+    {
+        let mut q = mailbox
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        q.push(Arc::clone(job), priority);
+    }
+    mailbox.ready.notify_one();
 }
 
 /// The uploads into title texture objects' host copies that wait

@@ -114,6 +114,7 @@ if ($LASTEXITCODE -eq 0 -and $sysroot) {
 }
 
 $pegasusFlags = @("-C link-arg=/PDBALTPATH:pegasus.pdb") + $baseFlags.ToArray()
+$runtimeFlags = @("-C link-arg=/PDBALTPATH:pegasus_runtime.pdb") + $baseFlags.ToArray()
 $launcherFlags = @("-C link-arg=/PDBALTPATH:pegasus-launcher.pdb") + $baseFlags.ToArray()
 $trainerFlags = @("-C link-arg=/PDBALTPATH:pegasus_trainer.pdb") + $baseFlags.ToArray()
 
@@ -130,6 +131,7 @@ function New-CargoBuildArgs([string]$pkg) {
 }
 
 $pegasusArgs = New-CargoBuildArgs "pegasus"
+$runtimeArgs = New-CargoBuildArgs "pegasus-runtime"
 $launcherArgs = New-CargoBuildArgs "pegasus-launcher"
 $trainerArgs = New-CargoBuildArgs "pegasus-trainer"
 
@@ -143,6 +145,12 @@ try {
     & cargo @pegasusArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build -p pegasus failed with exit code $LASTEXITCODE"
+    }
+
+    $env:RUSTFLAGS = ($runtimeFlags -join " ")
+    & cargo @runtimeArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build -p pegasus-runtime failed with exit code $LASTEXITCODE"
     }
 
     $env:RUSTFLAGS = ($launcherFlags -join " ")
@@ -173,6 +181,11 @@ try {
         throw "Missing compiled binary: $srcExe"
     }
 
+    $srcRuntime = Join-Path $repoRoot "target\release\pegasus_runtime.dll"
+    if (-not (Test-Path -LiteralPath $srcRuntime -PathType Leaf)) {
+        throw "Missing compiled binary: $srcRuntime"
+    }
+
     $srcLauncher = Join-Path $repoRoot "target\release\pegasus-launcher.exe"
     if (-not (Test-Path -LiteralPath $srcLauncher -PathType Leaf)) {
         throw "Missing compiled binary: $srcLauncher"
@@ -186,6 +199,8 @@ try {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $dstExe = Join-Path $OutDir "pegasus.exe"
     Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force
+    $dstRuntime = Join-Path $OutDir "pegasus_runtime.dll"
+    Copy-Item -LiteralPath $srcRuntime -Destination $dstRuntime -Force
 
     New-Item -ItemType Directory -Force -Path $portableRoot | Out-Null
     $dstLauncher = Join-Path $portableRoot "pegasus-launcher.exe"
@@ -218,6 +233,7 @@ try {
     $viLauncher = (Get-Item -LiteralPath $dstLauncher).VersionInfo
     Write-Host "[pegasus-build] Staged: $dstExe ($((Get-Item -LiteralPath $dstExe).Length) bytes)"
     Write-Host "[pegasus-build] VersionInfo: $($vi.ProductName) $($vi.FileVersion) ($($vi.OriginalFilename))"
+    Write-Host "[pegasus-build] Staged: $dstRuntime ($((Get-Item -LiteralPath $dstRuntime).Length) bytes)"
     Write-Host "[pegasus-build] Staged: $dstLauncher ($((Get-Item -LiteralPath $dstLauncher).Length) bytes)"
     Write-Host "[pegasus-build] Launcher VersionInfo: $($viLauncher.ProductName) $($viLauncher.FileVersion) ($($viLauncher.OriginalFilename))"
     Write-Host "[pegasus-build] Staged: $dstTrainer ($((Get-Item -LiteralPath $dstTrainer).Length) bytes)"

@@ -65,7 +65,7 @@ pub(crate) use self::superbatch::{
 pub(crate) use self::tallies::{walks_bound, walks_unbuilt};
 pub(crate) use self::vault::{telemetry as vault_telemetry, trim_to_pressure as trim_vault};
 
-/// Runtime toggle for Pass 23B `phase_78` (`DL_BUILD_BVH`) RT/BVH CPU acceleration
+/// Runtime toggle for `phase_78` (`DL_BUILD_BVH`) RT/BVH CPU acceleration
 /// (`PEGASUS_PHASE78_OPT=1` default ON; `0`/`off`/`false` restores legacy paths for A/B).
 #[inline]
 pub(crate) fn phase78_opt_enabled() -> bool {

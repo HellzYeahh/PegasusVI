@@ -5,12 +5,12 @@
 //! diagnostics hit-record hook) and translates console writeback, frame-heap
 //! flip, transient-page kick/release, material CB/table updates, record-pool
 //! rebuilds, drawpacket builds, and view-finish instance lists into structured
-//! host upload ranges. Also preserves Pass 4 `clwb` cache-writeback elision and
+//! host upload ranges. Also preserves `clwb` cache-writeback elision and
 //! the Swiss-table unheld-entry hang guard on `frameheap_view_finish_fill_items`.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use pegasus_game::hooks as game_hooks;
@@ -25,6 +25,14 @@ struct HeapBridgeEnv {
 }
 
 static BRIDGE_ENV: OnceLock<HeapBridgeEnv> = OnceLock::new();
+static CORE_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` once `install_bridge` has installed all 17 core detours
+/// (including `+0x04E4_B670` and `+0x035A_3B80`).
+#[inline]
+pub(crate) fn core_hooks_installed() -> bool {
+    CORE_HOOKS_INSTALLED.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -405,7 +413,12 @@ fn heap_region_label(heap_idx: usize, slot_idx: usize) -> &'static str {
 }
 
 extern "system" fn hook_cache_writeback(addr: usize, byte_len: usize) -> u64 {
+    if byte_len == 0 {
+        return addr.wrapping_sub(1) as u64;
+    }
+
     if !hf::on() {
+        crate::title_hooks::phoenix_clwb::on_clwb_range(addr, byte_len);
         if crate::title_hooks::rage_hooks_on() {
             return addr.wrapping_add(byte_len).wrapping_sub(1) as u64;
         }
@@ -415,9 +428,9 @@ extern "system" fn hook_cache_writeback(addr: usize, byte_len: usize) -> u64 {
     }
 
     if let Some(env) = BRIDGE_ENV.get() {
-        if byte_len > 0 {
-            hf::written(addr, byte_len, hf::FeedEvent::HeapWriteBack);
-        }
+        hf::written(addr, byte_len, hf::FeedEvent::HeapWriteBack);
+        // CLWB Tier 2: route any bytes outside `FED_COPY` into `ClwbDirtyLedger`.
+        crate::title_hooks::phoenix_clwb::on_clwb_range(addr, byte_len);
         let fh = &env.spec.frame_heaps;
         for (slot, &heap_idx) in fh.written_back.iter().enumerate() {
             // SAFETY: Title frame-heap base array holds one 8-byte pointer per heap.
@@ -431,7 +444,7 @@ extern "system" fn hook_cache_writeback(addr: usize, byte_len: usize) -> u64 {
         }
     }
 
-    // Pass 4 RAGE de-consolization: elide console `clwb` flush loops on coherent PC D3D12.
+    // Coherent PC D3D12 optimization: elide console `clwb` flush loops.
     if crate::title_hooks::rage_hooks_on() {
         return addr.wrapping_add(byte_len).wrapping_sub(1) as u64;
     }
@@ -1174,9 +1187,6 @@ extern "system" fn hook_drawpacket_build(
     // SAFETY: Matches 5-arg `drawpacket_build`.
     let orig: extern "system" fn(usize, usize, u64, u64, u64) -> u64 =
         unsafe { orig_fn(HookId::DrawpacketBuild) };
-    if !hf::on() {
-        return orig(item, model, arg_a, arg_b, arg_e);
-    }
     let ret = orig(item, model, arg_a, arg_b, arg_e);
     if item != 0
         && let Some(env) = BRIDGE_ENV.get()
@@ -1184,7 +1194,11 @@ extern "system" fn hook_drawpacket_build(
         // SAFETY: `item` remains live upon return to caller.
         let draw_rec = unsafe { TitleImage::read::<usize>(item + env.spec.draw_record_at) };
         if draw_rec != 0 {
-            hf::written(draw_rec, env.spec.draw_record, hf::FeedEvent::HeapWriteBack);
+            if hf::on() {
+                hf::written(draw_rec, env.spec.draw_record, hf::FeedEvent::HeapWriteBack);
+            }
+            // CLWB Tier 2: always flush the unflushed 0x5C-byte `draw_record` tail.
+            crate::title_hooks::phoenix_clwb::on_drawpacket_record(draw_rec, env.spec.draw_record);
         }
     }
     ret
@@ -1612,6 +1626,7 @@ pub fn install_bridge(build_hash: &str, img: TitleImage) {
         }
     }
 
+    CORE_HOOKS_INSTALLED.store(true, Ordering::Release);
     hf::hooks_installed();
     tracing::debug!("heap_feed_bridge: all 17 core detours active; graphics heap feed armed");
 }

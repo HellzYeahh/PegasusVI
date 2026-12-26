@@ -1,4 +1,4 @@
-//! Platform, audio, UI-pool resolution, settings manager, and Pass 4 RAGE Zen 4
+//! Platform, audio, UI-pool resolution, settings manager, and SIMD
 //! AVX-512 SIMD hot-loop hooks.
 
 use std::sync::OnceLock;
@@ -8,7 +8,7 @@ use crate::title_mem::{TitleImage, TrampolineSlot};
 
 const RETAIL_TITLE_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
-/// Kill-switch for Pass 4 RAGE de-consolization and Zen 4 AVX-512 hooks
+/// Kill-switch for PC SIMD and de-consolization hooks
 /// (`clwb` writeback bypass, 16-wide sphere culling). Defaults to enabled;
 /// set `PEGASUS_RAGE_HOOKS=0` or `off` to fall back to stock console code.
 #[inline]
@@ -379,7 +379,7 @@ pub fn settings(build_hash: &str, img: TitleImage) -> anyhow::Result<()> {
     Ok(())
 }
 
-// === Pass 4 Zen 4 AVX-512 Sphere Culling Accelerator ===
+// === AVX-512 Sphere Culling Accelerator ===
 
 /// RAGE SoA sphere culling record passed as `r9` to `+0x54C_03E0`.
 #[repr(C)]
@@ -515,7 +515,7 @@ extern "system" fn sphere_cull_avx512(
     }
 }
 
-// === Pass 23A RAGE Thread Priority & Optional Job-Pool Trim Hooks ===
+// === Thread Priority & Optional Job-Pool Trim Hooks ===
 
 /// Retail `.rdata` `sysDependencyScheduler` pool descriptor passed in `r8` to `+0x1ad0d60`.
 #[repr(C)]
@@ -751,8 +751,8 @@ fn install_cpu_scheduler_hooks(build_hash: &str, img: TitleImage) {
     }
 }
 
-/// Installs Pass 23A CPU scheduler/priority hooks (`PEGASUS_CPU_PRIO_FIX` /
-/// `PEGASUS_JOB_POOL_TRIM`) and Pass 4 Zen 4 / AVX-512 native RAGE hot-loop
+/// Installs CPU scheduler/priority hooks (`PEGASUS_CPU_PRIO_FIX` /
+/// `PEGASUS_JOB_POOL_TRIM`) and AVX-512 native hot-loop
 /// replacements when `PEGASUS_RAGE_HOOKS` is enabled.
 pub fn rage_accel(build_hash: &str, img: TitleImage) {
     install_cpu_scheduler_hooks(build_hash, img);

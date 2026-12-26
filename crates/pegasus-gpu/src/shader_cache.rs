@@ -8,25 +8,32 @@
 //! length-checked `PSH4` binary wire format stored via `pegasus_pipeline::Cache`.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use pegasus_pipeline::{Cache, Converter};
 use pegasus_shader::emit::{HostShader, PromotedBinding, PromotedKind, StaticSampler, UserData};
 use pegasus_shader::resource::RootIndexedView;
 use pegasus_shader::{HwStage, RootType};
 
+use crate::pipeline::pgsp::{self, AbiProfile, PgspPack, ShaderVariant};
+
 const WIRE_MAGIC: [u8; 4] = *b"PSH4";
 const WIRE_VERSION: u32 = 4;
 const KEY_PREFIX_LEN: usize = 32 + 1 + 1 + 32;
 const VEC_RESERVE_CAP: usize = 256;
 
+static SHADER_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static DISK_CACHE: OnceLock<Cache> = OnceLock::new();
+static PGSP_PACK: RwLock<Option<Arc<PgspPack>>> = RwLock::new(None);
 static HIT_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PGSP_HIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 static MISS_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Initializes the persistent directory used to store translated host shaders.
+/// Initializes the persistent directory used to store translated host shaders
+/// and memory-maps any valid `PGSP01` dual-heap pack (`shaders.pgsp`) present.
 pub fn use_shader_cache(path: PathBuf) {
+    let _ = SHADER_CACHE_DIR.set(path.clone());
     match Cache::open(path) {
         Ok(cache) => {
             let _ = DISK_CACHE.set(cache);
@@ -38,14 +45,94 @@ pub fn use_shader_cache(path: PathBuf) {
             );
         }
     }
+    reload_pgsp_pack();
 }
 
-/// Returns `(hits, misses)` recorded by the shader disk cache since startup.
+/// Returns the configured shader cache directory, if initialized.
+pub(crate) fn cache_dir() -> Option<&'static PathBuf> {
+    SHADER_CACHE_DIR.get()
+}
+
+/// Releases any active memory-mapped `PGSP01` handle (required on Windows before
+/// atomically replacing `shaders.pgsp` during `Prepare Game`).
+pub(crate) fn unload_pgsp_pack() {
+    let mut guard = PGSP_PACK.write().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+/// Opens (or reloads) the `PGSP01` packfile in the configured shader cache directory.
+/// Missing or corrupt packs fail closed to `None` so runtime seamlessly falls back
+/// to loose `PSH4` disk files and live `Compiler 4.0` translation.
+pub(crate) fn reload_pgsp_pack() -> bool {
+    let Some(dir) = SHADER_CACHE_DIR.get() else {
+        return false;
+    };
+    let pack_path = pgsp::default_pack_path(dir);
+    let loaded = match PgspPack::open(&pack_path) {
+        Ok(pack) => {
+            tracing::info!(
+                path = %pack_path.display(),
+                sections = pack.sections().len(),
+                bytes = pack.file_bytes(),
+                "PGSP01 memory-mapped shader pack loaded"
+            );
+            Some(Arc::new(pack))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            tracing::warn!(
+                path = %pack_path.display(),
+                %err,
+                "PGSP01 shader pack invalid; falling back to loose PSH4 cache"
+            );
+            None
+        }
+    };
+    let ok = loaded.is_some();
+    let mut guard = PGSP_PACK.write().unwrap_or_else(|e| e.into_inner());
+    *guard = loaded;
+    ok
+}
+
+/// Returns a cloned handle to the currently loaded `PGSP01` pack, if any.
+pub(crate) fn active_pgsp_pack() -> Option<Arc<PgspPack>> {
+    PGSP_PACK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(Arc::clone)
+}
+
+/// Returns `(hits, misses)` recorded by the shader disk cache since startup
+/// (including L1 `PGSP01` mmap hits).
 pub(crate) fn counts() -> (u64, u64) {
     (
         HIT_COUNTER.load(Ordering::Relaxed),
         MISS_COUNTER.load(Ordering::Relaxed),
     )
+}
+
+/// Returns total L1 `PGSP01` memory-mapped shader cache hits since startup.
+#[allow(dead_code)]
+pub(crate) fn pgsp_hits() -> u64 {
+    PGSP_HIT_COUNTER.load(Ordering::Relaxed)
+}
+
+/// Returns the active 32-byte deterministic translator fingerprint used to key
+/// both loose `PSH4` entries and `PGSP01` ABI sections.
+pub(crate) fn translator_hash() -> [u8; 32] {
+    *static_translator_hash()
+}
+
+/// Serializes `shader` into `PSH4` wire bytes for `PGSP01` packing.
+pub(crate) fn encode_wire_bytes(shader: &HostShader) -> Vec<u8> {
+    encode_wire(shader)
+}
+
+/// Decodes `PSH4` wire bytes back into a [`HostShader`].
+#[cfg(test)]
+pub(crate) fn decode_wire_bytes(blob: &[u8]) -> Option<HostShader> {
+    decode_wire(blob)
 }
 
 /// Translates a console shader container via the promoted ABI, using the disk cache when enabled.
@@ -98,7 +185,13 @@ fn static_translator_hash() -> &'static [u8; 32] {
         hasher.update(&loop_cap.to_le_bytes());
         hasher.update(&pegasus_shader::emit::view_heap_limit().to_le_bytes());
         hasher.update(&pegasus_shader::emit::view_title_limit().to_le_bytes());
-        hasher.update(&[u8::from(pegasus_shader::emit::host_uses_wave32())]);
+        hasher.update(&[
+            u8::from(pegasus_shader::emit::host_uses_wave32()),
+            u8::from(pegasus_shader::emit::host_is_nvidia()),
+            u8::from(pegasus_shader::emit::nv_mesh_ps_cbv_fix()),
+            u8::from(pegasus_shader::emit::amd_rdna2_safe()),
+            u8::from(pegasus_shader::emit::radv_anim_cache()),
+        ]);
         hasher.update(&pegasus_shader::emit::host_float_bits().to_le_bytes());
         hasher.update(&pegasus_shader::emit::shader_opt().to_le_bytes());
 
@@ -131,6 +224,27 @@ fn assemble_cache_key(container: &[u8]) -> Vec<u8> {
     key
 }
 
+fn lookup_pgsp_pack(
+    pack: &PgspPack,
+    container: &[u8],
+    variant: ShaderVariant,
+    translator_hash: &[u8; 32],
+    profile: AbiProfile,
+) -> Option<HostShader> {
+    let sec_idx = pack.find_section(translator_hash, Some(profile))?;
+    let source_blake3 = *blake3::hash(container).as_bytes();
+    let rule_hash = pegasus_shader::emit::rules_for(container);
+    let diag_sensitive = pegasus_shader::emit::differs_by_diagnostics(container);
+    pack.lookup_with(
+        sec_idx,
+        &source_blake3,
+        variant,
+        &rule_hash,
+        diag_sensitive,
+        decode_wire,
+    )
+}
+
 fn fetch_or_emit<F>(
     container: &[u8],
     namespace: &'static str,
@@ -139,6 +253,21 @@ fn fetch_or_emit<F>(
 where
     F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 {
+    // L1: Zero-syscall `PGSP01` memory-mapped dual-heap shader pack.
+    if let Some(variant) = ShaderVariant::from_namespace(namespace)
+        && let Some(pack) = active_pgsp_pack()
+    {
+        let _zone = pegasus_tracy::zone!("shader_cache::pgsp_lookup");
+        let base_hash = static_translator_hash();
+        let profile = AbiProfile::detect_active();
+        if let Some(shader) = lookup_pgsp_pack(&pack, container, variant, base_hash, profile) {
+            HIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            PGSP_HIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            return Ok(shader);
+        }
+    }
+
+    // L2: Loose `PSH4` on-disk cache (fallback when pack absent/outdated or post-pack hotfix).
     let Some(cache) = DISK_CACHE.get() else {
         return translate(container);
     };
@@ -660,5 +789,74 @@ mod unit_tests {
         let mut extra = raw;
         extra.push(0xaa);
         assert!(decode_wire(&extra).is_none());
+    }
+
+    #[test]
+    fn pgsp_l1_lookup_hits_matching_abi_and_invalidates_on_translator_hash_change() {
+        use super::{AbiProfile, ShaderVariant, lookup_pgsp_pack};
+        use crate::pipeline::pgsp::{PackEntryInput, PgspBuilder, SectionKey, hw_stage_wire_byte};
+
+        let shader = build_fixture();
+        let container = b"synthetic-console-dxbc-container-for-pgsp-l1";
+        let hash_active = [0x42u8; 32];
+        let hash_stale = [0x99u8; 32];
+
+        let mut builder = PgspBuilder::new([0x11u8; 32]);
+        let key = SectionKey {
+            profile: AbiProfile::NvW32_1M,
+            view_heap_limit: AbiProfile::NvW32_1M.view_heap_clamp(),
+            view_title_limit: AbiProfile::NvW32_1M.view_title_limit(),
+            abi_flags: 1,
+            translator_hash: hash_active,
+        };
+        let sec = builder.add_section(key).unwrap();
+        builder.push_entry(
+            sec,
+            PackEntryInput {
+                source_blake3: *blake3::hash(container).as_bytes(),
+                variant: ShaderVariant::Promoted,
+                hw_stage: hw_stage_wire_byte(shader.stage),
+                rule_hash: pegasus_shader::emit::rules_for(container),
+                diag_sensitive: pegasus_shader::emit::differs_by_diagnostics(container),
+                has_bvh_auto: false,
+                has_lds_fix: true,
+                psh4_wire: encode_wire(&shader),
+            },
+        );
+        let (bytes, _) = builder.finish_to_vec().unwrap();
+        let pack = crate::pipeline::pgsp::PgspPack::from_bytes(bytes).unwrap();
+
+        let hit = lookup_pgsp_pack(
+            &pack,
+            container,
+            ShaderVariant::Promoted,
+            &hash_active,
+            AbiProfile::NvW32_1M,
+        )
+        .expect("matching translator_hash + profile hits PGSP01 L1");
+        assert_eq!(hit.dxil, shader.dxil);
+        assert_eq!(hit.promoted, shader.promoted);
+
+        // Changed translator hash or mismatched dual-heap profile must miss (triggering L2/L3 fallback).
+        assert!(
+            lookup_pgsp_pack(
+                &pack,
+                container,
+                ShaderVariant::Promoted,
+                &hash_stale,
+                AbiProfile::NvW32_1M,
+            )
+            .is_none()
+        );
+        assert!(
+            lookup_pgsp_pack(
+                &pack,
+                container,
+                ShaderVariant::Promoted,
+                &hash_active,
+                AbiProfile::AmdW64_2M,
+            )
+            .is_none()
+        );
     }
 }

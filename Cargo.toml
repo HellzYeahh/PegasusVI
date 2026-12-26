@@ -13,6 +13,7 @@ publish = false
 # Internal crates
 pegasus-core = { path = "crates/pegasus-core" }
 pegasus-pe = { path = "crates/pegasus-pe" }
+pegasus-native-pe = { path = "crates/pegasus-native-pe" }
 pegasus-loader = { path = "crates/pegasus-loader" }
 pegasus-hle = { path = "crates/pegasus-hle" }
 pegasus-gpu = { path = "crates/pegasus-gpu" }

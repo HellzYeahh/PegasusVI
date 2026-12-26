@@ -27,9 +27,13 @@ mod markers;
 mod split;
 mod values;
 
+use std::cell::UnsafeCell;
 use std::mem::offset_of;
+use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+#[cfg(any(debug_assertions, test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::draw::State as DrawState;
 use crate::host::HostList;
@@ -39,7 +43,10 @@ use crate::resource::PAGEABLE_IIDS;
 pub(crate) use copies::{copy_to_block, uses};
 #[cfg(feature = "diagnostics")]
 pub(crate) use draws::{dispatch_x_line, note_dispatch_x};
-pub(crate) use draws::{take_counts, take_indirect};
+pub(crate) use draws::{
+    note_dispatch_direct, note_draw_direct, note_dropped_indirect_direct, take_counts,
+    take_indirect,
+};
 pub(crate) use handoff::{Detached, detach, detach_parts, recycle, tables_done};
 pub(crate) use split::split_before_async_rt;
 pub(crate) use values::ValueWait;
@@ -176,6 +183,200 @@ impl Submitted {
     }
 }
 
+/// Monotonic non-zero per-thread tag used by [`SingleWriterDrawState`] in
+/// debug and test builds to verify strict single-writer ownership with zero OS syscalls.
+#[cfg(any(debug_assertions, test))]
+#[inline]
+fn current_thread_tag() -> u64 {
+    static NEXT_TAG: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static TAG: u64 = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
+    }
+    TAG.with(|&tag| tag)
+}
+
+/// Lock-free single-writer `DrawState` cell eliminating ~200k+ uncontended
+/// `Mutex<DrawState>` atomic lock/unlock pairs per frame on command lists.
+///
+/// D3D12 command lists are strictly single-writer between `Reset` and `Close`,
+/// and submission/handoff only accesses `DrawState` after `Close` and before
+/// the next `Reset`. In debug and test builds (`#[cfg(any(debug_assertions, test))]`),
+/// two atomics enforce both non-reentrant mutual exclusion (`active_borrower`)
+/// and single-owner-thread recording (`recording_owner`) so any cross-thread
+/// race or reentrant `&mut DrawState` alias panics immediately.
+struct SingleWriterDrawState {
+    state: UnsafeCell<DrawState>,
+    #[cfg(any(debug_assertions, test))]
+    active_borrower: AtomicU64,
+    #[cfg(any(debug_assertions, test))]
+    recording_owner: AtomicU64,
+}
+
+// SAFETY: `DrawState` is `Send`, and access is strictly serialized by D3D12
+// command-list lifecycle (single recording thread between `Reset` and `Close`;
+// submission/handoff only after `Close`). Verified atomically in debug/test builds.
+unsafe impl Sync for SingleWriterDrawState {}
+
+struct DrawStateGuard<'a> {
+    state: &'a mut DrawState,
+    #[cfg(any(debug_assertions, test))]
+    active_borrower: &'a AtomicU64,
+}
+
+impl Deref for DrawStateGuard<'_> {
+    type Target = DrawState;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.state
+    }
+}
+
+impl DerefMut for DrawStateGuard<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.state
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+impl Drop for DrawStateGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active_borrower.store(0, Ordering::Release);
+    }
+}
+
+impl SingleWriterDrawState {
+    fn new(state: DrawState) -> Self {
+        Self {
+            state: UnsafeCell::new(state),
+            #[cfg(any(debug_assertions, test))]
+            active_borrower: AtomicU64::new(0),
+            #[cfg(any(debug_assertions, test))]
+            recording_owner: AtomicU64::new(0),
+        }
+    }
+
+    /// Acquires exclusive mutable access for the current recording thread.
+    /// Zero runtime atomics in release builds; verifies non-reentrant
+    /// single-owner-thread invariants in debug and test builds.
+    #[inline(always)]
+    fn borrow_mut(&self) -> DrawStateGuard<'_> {
+        #[cfg(any(debug_assertions, test))]
+        {
+            let me = current_thread_tag();
+            if let Err(holder) =
+                self.active_borrower
+                    .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+            {
+                panic!(
+                    "TitleList::draw concurrent or reentrant mutable borrow (caller_tid={me}, holder_tid={holder})"
+                );
+            }
+            let owner = self.recording_owner.load(Ordering::Acquire);
+            if owner == 0 {
+                if let Err(actual) = self.recording_owner.compare_exchange(
+                    0,
+                    me,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    self.active_borrower.store(0, Ordering::Release);
+                    panic!(
+                        "TitleList::draw raced claiming open recording owner (caller_tid={me}, owner_tid={actual})"
+                    );
+                }
+            } else if owner != me {
+                self.active_borrower.store(0, Ordering::Release);
+                panic!(
+                    "TitleList::draw accessed across threads while list is open (caller_tid={me}, owner_tid={owner})"
+                );
+            }
+        }
+        // SAFETY: Command list recording is strictly single-writer between
+        // `Reset` and `Close`; debug/test builds enforce this atomically above.
+        let state = unsafe { &mut *self.state.get() };
+        DrawStateGuard {
+            state,
+            #[cfg(any(debug_assertions, test))]
+            active_borrower: &self.active_borrower,
+        }
+    }
+
+    /// Releases recording-thread ownership when the list closes so a submit
+    /// thread or another pooled worker thread on `Reset` may legally take over.
+    #[inline]
+    fn release_recording_owner(&self) {
+        #[cfg(any(debug_assertions, test))]
+        {
+            debug_assert_eq!(
+                self.active_borrower.load(Ordering::Acquire),
+                0,
+                "TitleList::draw closed while still mutably borrowed"
+            );
+            self.recording_owner.store(0, Ordering::Release);
+        }
+    }
+
+    /// Claims ownership for the thread calling `Reset` on an exclusive `&mut TitleList`.
+    #[inline]
+    fn reset_owner(&mut self) {
+        #[cfg(any(debug_assertions, test))]
+        {
+            assert_eq!(
+                *self.active_borrower.get_mut(),
+                0,
+                "TitleList::draw reset while still mutably borrowed"
+            );
+            *self.recording_owner.get_mut() = current_thread_tag();
+        }
+    }
+
+    /// Swaps out `DrawState` during submission handoff (`detach` / `detach_parts`)
+    /// and clears recording ownership so any worker may `Reset` the list next.
+    #[inline]
+    pub(super) fn replace_on_submit(&mut self, replacement: DrawState) -> DrawState {
+        #[cfg(any(debug_assertions, test))]
+        {
+            assert_eq!(
+                *self.active_borrower.get_mut(),
+                0,
+                "TitleList::draw detached while still mutably borrowed"
+            );
+            *self.recording_owner.get_mut() = 0;
+        }
+        std::mem::replace(self.state.get_mut(), replacement)
+    }
+
+    /// Runs `f` on a closed list's `DrawState` after submission completion
+    /// (`handoff::tables_done`) without binding the submit thread as recording owner.
+    #[inline]
+    pub(super) fn with_closed_mut<R>(&self, f: impl FnOnce(&mut DrawState) -> R) -> R {
+        #[cfg(any(debug_assertions, test))]
+        {
+            let me = current_thread_tag();
+            if let Err(holder) =
+                self.active_borrower
+                    .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+            {
+                panic!(
+                    "TitleList::draw tables_done concurrent borrow (caller_tid={me}, holder_tid={holder})"
+                );
+            }
+            self.recording_owner.store(0, Ordering::Release);
+        }
+        // SAFETY: Submission completed and list is closed; no recording thread holds it.
+        let guard = DrawStateGuard {
+            state: unsafe { &mut *self.state.get() },
+            #[cfg(any(debug_assertions, test))]
+            active_borrower: &self.active_borrower,
+        };
+        let mut guard = guard;
+        f(&mut guard)
+    }
+}
+
 /// A title command list: the console layout, then ours. The fields after
 /// [`Console`] drop in the order written.
 #[repr(C)]
@@ -187,8 +388,8 @@ struct TitleList {
     blocks: Mutex<Vec<Vec<u8>>>,
     /// The host list the calls record into now; none without a host GPU.
     host: Option<HostList>,
-    /// The draw state the title has set.
-    draw: Mutex<DrawState>,
+    /// The draw state the title has set (lockless single-writer cell).
+    draw: SingleWriterDrawState,
     /// The parts recorded before `host`, and the waits in front of it.
     split: Split,
     submitted: Submitted,
@@ -220,8 +421,9 @@ impl TitleList {
         unsafe { &mut *this.cast_mut().cast::<TitleList>() }
     }
 
-    fn draw_state(&self) -> std::sync::MutexGuard<'_, DrawState> {
-        self.draw.lock().unwrap_or_else(|e| e.into_inner())
+    #[inline(always)]
+    fn draw_state(&self) -> DrawStateGuard<'_> {
+        self.draw.borrow_mut()
     }
 
     /// The host queue the list's submissions go to is the compute one.
@@ -359,7 +561,7 @@ pub(super) fn with_state_no_blas_flush(this: This, f: impl FnOnce(&HostList, &mu
 }
 
 /// Whether `this` is a non-null title command list owned by our layer.
-pub(super) fn is_our_list(this: This) -> bool {
+pub(crate) fn is_our_list(this: This) -> bool {
     if this.is_null() {
         return false;
     }
@@ -367,6 +569,51 @@ pub(super) fn is_our_list(this: This) -> bool {
     let functions = unsafe { this.cast::<*const ()>().read() };
     let ours = [LIST_FUNCTIONS.0.as_ptr(), NEWER_LIST_FUNCTIONS.0.as_ptr()];
     ours.contains(&functions.cast())
+}
+
+/// Direct RAGE fast-path helper: runs `f` under ONE `DrawState` lock without COM
+/// dispatch or RT BLAS super-batch flush. Returns `false` if `this` has no host list.
+pub(crate) fn direct_with_state_no_blas_flush(
+    this: This,
+    f: impl FnOnce(&HostList, &mut DrawState),
+) -> bool {
+    if !is_our_list(this) {
+        return false;
+    }
+    let Some(host) = host_list_raw(this) else {
+        return false;
+    };
+    #[cfg(feature = "diagnostics")]
+    let since = std::time::Instant::now();
+    // SAFETY: verified live `TitleList` above.
+    let list = unsafe { TitleList::at(this) };
+    f(host, &mut list.draw_state());
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::recorded(since);
+    true
+}
+
+/// Direct RAGE fast-path helper for draw/dispatch emission: flushes any pending
+/// RT BLAS super-batch first and invokes `f` directly against `HostList` + `DrawState`.
+pub(crate) fn direct_with_state_for_draw(
+    this: This,
+    f: impl FnOnce(&HostList, &mut DrawState),
+) -> bool {
+    if !is_our_list(this) {
+        return false;
+    }
+    flush_pending_blas_if_any(this, crate::rt::SuperBatchFlushReason::DrawOrDispatch);
+    direct_with_state_no_blas_flush(this, f)
+}
+
+/// Direct RAGE fast-path enhanced barrier submission straight into `AegisDAG 2.0`
+/// / `HostList::coalesce`, bypassing the D3D12.X COM vtable at `+0x490`.
+pub(crate) fn direct_barrier_groups(this: This, count: u32, groups: *const u8) -> bool {
+    if !is_our_list(this) {
+        return false;
+    }
+    copies::barrier_groups(this, count, groups);
+    true
 }
 
 /// As [`with_state`], for the layer's own work that one of the title's
@@ -519,7 +766,7 @@ fn make_list(
         console: Console::zeroed(),
         blocks: Mutex::new(Vec::new()),
         host,
-        draw: Mutex::new(draw),
+        draw: SingleWriterDrawState::new(draw),
         split: Split::uncut(),
         submitted: Submitted::new(),
         scopes: Mutex::new(Scopes::default()),
@@ -575,6 +822,12 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list_raw(this) {
         host.coalesce.maybe_schedule_early_replay(host);
     }
+    if !this.is_null() {
+        // SAFETY: one of our lists, now closed and transferable to submit/pool threads.
+        unsafe { TitleList::at(this) }
+            .draw
+            .release_recording_owner();
+    }
     S_OK
 }
 
@@ -608,6 +861,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     crate::dlssfg::forget_recording(this);
     list.split.clear();
     list.submitted.forget();
+    list.draw.reset_owner();
     unpoisoned(list.scopes.get_mut()).clear();
     with_state_no_blas_flush(this, |recording, draw| {
         recording.reset();
@@ -831,11 +1085,78 @@ fn test_list(list_type: u32, host: Option<HostList>) -> Box<TitleList> {
         console: Console::zeroed(),
         blocks: Mutex::new(Vec::new()),
         host,
-        draw: Mutex::new(DrawState::default()),
+        draw: SingleWriterDrawState::new(DrawState::default()),
         split: Split::uncut(),
         submitted: Submitted::new(),
         scopes: Mutex::new(Scopes::default()),
     })
+}
+
+#[cfg(test)]
+mod single_writer_draw_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn single_writer_draw_allows_clean_close_and_cross_thread_handoff() {
+        let cell = Arc::new(SingleWriterDrawState::new(DrawState::default()));
+        {
+            let mut g = cell.borrow_mut();
+            g.set_quad_mask(0x55AA);
+        }
+        cell.release_recording_owner();
+
+        let other = Arc::clone(&cell);
+        std::thread::spawn(move || {
+            {
+                let mut g = other.borrow_mut();
+                g.set_quad_mask(0xAA55);
+            }
+            other.release_recording_owner();
+        })
+        .join()
+        .expect("clean handoff across threads after close");
+
+        // Post-submit `with_closed_mut` runs cleanly without locking out future workers.
+        cell.with_closed_mut(DrawState::tables_done);
+        let other2 = Arc::clone(&cell);
+        std::thread::spawn(move || {
+            let _g = other2.borrow_mut();
+        })
+        .join()
+        .expect("future worker claims unowned list after tables_done");
+    }
+
+    #[test]
+    fn single_writer_draw_catches_cross_thread_open_recording_violation() {
+        let cell = Arc::new(SingleWriterDrawState::new(DrawState::default()));
+        {
+            let _g = cell.borrow_mut();
+            // Intentionally NOT releasing owner (list remains open on this thread).
+        }
+        let intruder = Arc::clone(&cell);
+        let outcome = std::thread::spawn(move || {
+            let _bad = intruder.borrow_mut();
+        })
+        .join();
+        assert!(
+            outcome.is_err(),
+            "cross-thread access to an open TitleList::draw must panic in debug/test builds"
+        );
+    }
+
+    #[test]
+    fn single_writer_draw_catches_reentrant_mutable_borrow() {
+        let cell = SingleWriterDrawState::new(DrawState::default());
+        let _first = cell.borrow_mut();
+        let reentrant = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _second = cell.borrow_mut();
+        }));
+        assert!(
+            reentrant.is_err(),
+            "reentrant mutable borrow on TitleList::draw must panic in debug/test builds"
+        );
+    }
 }
 
 #[cfg(test)]

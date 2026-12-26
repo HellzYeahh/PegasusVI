@@ -41,6 +41,30 @@ pub fn active_tls_slot() -> Option<u32> {
     (raw != UNSET_TLS_SLOT).then_some(raw)
 }
 
+/// Reads and records the static TLS slot assigned by the Windows OS loader to a
+/// natively executed primary `.exe` image without rewriting any `.text` sites.
+///
+/// # Safety
+/// `base` must be the live base of the natively mapped executable described by `info`.
+pub unsafe fn record_native_tls_slot(base: usize, info: &ImageInfo) -> Result<u32> {
+    let Some(tls_dir) = &info.tls else {
+        TITLE_TLS_SLOT.store(0, atom::Ordering::Relaxed);
+        return Ok(0);
+    };
+    let index_ptr_va = base
+        .wrapping_add(tls_dir.directory_rva as usize)
+        .wrapping_add(TLS_DIR_INDEX_PTR_OFF);
+    // SAFETY: `tls_dir.directory_rva` is inside the mapped PE image and relocated by Windows.
+    let index_cell = unsafe { (index_ptr_va as *const usize).read() } as *const u32;
+    if index_cell.is_null() {
+        bail!("native PE TLS directory has null AddressOfIndex");
+    }
+    // SAFETY: `index_cell` points to the native executable's `_tls_index` global.
+    let slot_index = unsafe { index_cell.read() };
+    TITLE_TLS_SLOT.store(slot_index, atom::Ordering::Relaxed);
+    Ok(slot_index)
+}
+
 /// Redirects static TLS pointer-array loads in executable sections of `info`
 /// mapped at `base` when the OS assigns a non-zero TLS slot. Returns the count
 /// of rewritten sites.

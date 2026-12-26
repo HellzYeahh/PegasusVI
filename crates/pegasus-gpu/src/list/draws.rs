@@ -629,6 +629,21 @@ fn note_dispatch() {
     }
 }
 
+#[inline]
+pub(crate) fn note_draw_direct() {
+    note_draw();
+}
+
+#[inline]
+pub(crate) fn note_dispatch_direct() {
+    note_dispatch();
+}
+
+#[inline]
+pub(crate) fn note_dropped_indirect_direct() {
+    DROPPED_INDIRECT.fetch_add(1, Relaxed);
+}
+
 /// Draws of every kind (mesh and indirect too) and compute dispatches
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {

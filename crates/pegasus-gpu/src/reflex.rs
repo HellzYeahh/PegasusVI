@@ -3,7 +3,7 @@
 //! Tracks RAGE's 3-stage frame pipeline (`Update -> Render -> Submit -> Present`)
 //! to emit monotonic simulation, submit, and present latency markers.
 //!
-//! **Pass 6 / Pass 23A Anti-Starvation Physics:** When `perf_flags::opt_reflex_no_starve()`
+//! **Anti-Starvation Physics:** When `perf_flags::opt_reflex_no_starve()`
 //! is enabled (default), both `ReflexMode::On` (`reflex = default`) and `ReflexMode::Boost`
 //! configure NVAPI with `(low_latency=false, boost=want_boost, use_markers=false)` and skip
 //! `NvAPI_D3D_Sleep()` on `title-main` (whether Frame Generation is active or off). This
@@ -485,6 +485,9 @@ pub fn sim_tick_begin() {
         crate::hud_telemetry::note_sim_begin();
         return;
     }
+    // Pace CPU simulation cleanly when Multi-FG (2x-6x) is active and Reflex counts
+    // generated frames; strictly a single-atomic NO-OP when FG is off.
+    let _ = crate::fg_lead::pace_sim_tick();
     if let Some(nv) = active_sleep_api() {
         {
             let _zone = pegasus_tracy::zone!("pegasus reflex sleep");

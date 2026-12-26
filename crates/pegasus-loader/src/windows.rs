@@ -59,6 +59,16 @@ pub struct BindReport {
     pub hle: usize,
 }
 
+/// Summary statistics returned by [`LoadedImage::rebind_native_iat`].
+#[derive(Clone, Debug, Default)]
+pub struct NativeIatReport {
+    pub os_xbox: usize,
+    pub os_win32: usize,
+    pub hle_rebound: usize,
+    pub companion_bound: usize,
+    pub missing: Vec<MissingImport>,
+}
+
 impl BindReport {
     fn tally_resolved(&mut self, origin: Provenance) {
         match origin {
@@ -363,6 +373,20 @@ fn validate_code_rva(info: &ImageInfo, rva: u32) -> Result<(), SlotError> {
 }
 
 impl LoadedImage {
+    /// Wraps an already OS-mapped primary native PE executable (`game_scarlett_native_*.exe`)
+    /// without calling `LoadLibraryExW`, rewriting TLS, or registering it for manual TLS
+    /// callback replay (Windows owns TLS slot `0` and `.pdata` SEH natively).
+    ///
+    /// # Safety
+    /// `base` must be the live base `HMODULE` of the process's primary executable described by `info`.
+    pub unsafe fn from_native_mapping(base: usize, info: ImageInfo, source_path: PathBuf) -> Self {
+        Self {
+            info,
+            cached_path: source_path,
+            module: base as win_base::HMODULE,
+        }
+    }
+
     /// Original PE32+ metadata parsed before preparation.
     pub fn info(&self) -> &ImageInfo {
         &self.info
@@ -450,6 +474,121 @@ impl LoadedImage {
 
         self.patch_iat_slots(&pending_writes)?;
         Ok(summary)
+    }
+
+    /// Rebinds only the HLE-overridden Win32/CRT IAT slots and deferred companion DLL
+    /// IAT slots on a natively booted primary `.exe`, leaving OS-bound native Win32/CRT
+    /// and Xbox-redirected (`pegasus_runtime.dll`) slots intact.
+    ///
+    /// Executes in a single contiguous `VirtualProtect` pass when all target slots lie
+    /// inside the retail IAT span.
+    pub fn rebind_native_iat(
+        &self,
+        hle_lookup: &dyn Fn(&str, &ImportSymbol) -> Option<usize>,
+        companion_resolver: &dyn ImportResolver,
+        xbox_dlls: &[&str],
+        companion_dlls: &[&str],
+        missing_policy: UnimplementedPolicy,
+    ) -> Result<NativeIatReport> {
+        let mut report = NativeIatReport::default();
+        let mut pending_writes: Vec<(u32, usize)> = Vec::new();
+        let mut missing_entries: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
+
+        let matches_list =
+            |dll: &str, list: &[&str]| list.iter().any(|item| item.eq_ignore_ascii_case(dll));
+
+        for import_mod in self.info.imports.iter().chain(&self.info.delay_imports) {
+            let is_xbox = matches_list(&import_mod.dll, xbox_dlls);
+            let is_companion = matches_list(&import_mod.dll, companion_dlls);
+
+            for entry in &import_mod.entries {
+                if is_xbox {
+                    let slot_ptr =
+                        self.base().wrapping_add(entry.iat_slot_rva as usize) as *const u64;
+                    // SAFETY: `iat_slot_rva` is a validated 8-byte IAT slot inside the mapped image.
+                    let existing = unsafe { slot_ptr.read_volatile() } as usize;
+                    if existing != 0 {
+                        report.os_xbox += 1;
+                    } else if let Some(addr) = hle_lookup(&import_mod.dll, &entry.symbol) {
+                        pending_writes.push((entry.iat_slot_rva, addr));
+                        report.hle_rebound += 1;
+                    } else {
+                        missing_entries.push((entry.iat_slot_rva, &import_mod.dll, &entry.symbol));
+                    }
+                    continue;
+                }
+
+                if is_companion {
+                    match companion_resolver.resolve(&import_mod.dll, &entry.symbol) {
+                        Resolution::Found { address, .. } => {
+                            pending_writes.push((entry.iat_slot_rva, address));
+                            report.companion_bound += 1;
+                        }
+                        Resolution::Missing => {
+                            missing_entries.push((
+                                entry.iat_slot_rva,
+                                &import_mod.dll,
+                                &entry.symbol,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
+                // Win32 / CRT DLL natively bound by the Windows OS loader:
+                // override strictly those symbols with an explicit HLE replacement.
+                if let Some(hle_addr) = hle_lookup(&import_mod.dll, &entry.symbol) {
+                    pending_writes.push((entry.iat_slot_rva, hle_addr));
+                    report.hle_rebound += 1;
+                } else {
+                    report.os_win32 += 1;
+                }
+            }
+        }
+
+        if !missing_entries.is_empty() {
+            let mut arena = ImportStubArena::allocate(missing_entries.len())?;
+            for (slot_rva, dll_name, sym) in missing_entries {
+                let record = MissingExportRecord::leak_new(
+                    dll_name.to_owned(),
+                    sym.to_string(),
+                    missing_policy,
+                );
+                let stub_va = arena.append_stub(record)?;
+                pending_writes.push((slot_rva, stub_va));
+                report.missing.push(MissingImport {
+                    dll: record.module_name().to_owned(),
+                    symbol: record.export_name().to_owned(),
+                });
+            }
+            arena.finalize_executable()?;
+        }
+
+        self.patch_iat_slots_batched(&pending_writes)?;
+        Ok(report)
+    }
+
+    fn patch_iat_slots_batched(&self, writes: &[(u32, usize)]) -> Result<()> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let min_rva = writes.iter().map(|&(rva, _)| rva).min().unwrap_or(0);
+        let max_rva = writes.iter().map(|&(rva, _)| rva).max().unwrap_or(0);
+        let span = (max_rva - min_rva) as usize + size_of::<u64>();
+        // Fast single VirtualProtect pass when all target slots fit within a compact IAT window.
+        if span <= 64 * 1024 {
+            let start_ptr = self.base().wrapping_add(min_rva as usize) as *const c_void;
+            // SAFETY: `[min_rva, max_rva + 8)` lies within the mapped retail IAT pages.
+            if let Ok(_guard) = unsafe { WritableWindow::acquire(start_ptr, span) } {
+                for &(slot_rva, target_va) in writes {
+                    let slot_ptr = self.base().wrapping_add(slot_rva as usize) as *mut u64;
+                    // SAFETY: slot is writable and 8-byte aligned within the protected window.
+                    unsafe { slot_ptr.write_volatile(target_va as u64) };
+                }
+                return Ok(());
+            }
+        }
+        self.patch_iat_slots(writes)
     }
 
     /// Finds the first standard import whose DLL name contains `dll_substr`

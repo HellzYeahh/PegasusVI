@@ -65,14 +65,14 @@ pub use crate::resolve::{ImportResolver, Provenance, Resolution};
 pub use crate::stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use crate::threads::disable_thread_calls;
 pub use crate::thunks::UnimplementedPolicy;
-pub use crate::tls::active_tls_slot as title_tls_index;
+pub use crate::tls::{active_tls_slot as title_tls_index, record_native_tls_slot};
 #[cfg(feature = "diagnostics")]
 pub use crate::tls_guard::{
     TlsWatchSnapshot as TlsWatchCounts, snapshot_counts as tls_watch_counts,
 };
 pub use crate::windows::{
-    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
-    load_title_dlls,
+    BindReport, LoadedImage, MissingImport, NativeIatReport, SlotError, WithTitleDlls, load,
+    load_title_dll, load_title_dlls,
 };
 
 /// Win32 reason code passed to TLS callbacks and `DllMain` on process detach.

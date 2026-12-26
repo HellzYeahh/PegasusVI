@@ -18,10 +18,10 @@ pub mod sim;
 pub mod topology;
 pub mod warp_input;
 
-pub use config::Config;
+pub use config::{Config, runtime_bin_dir, runtime_exe_path};
 pub use env_switch as switch;
 pub use policy::{PolicyError, ensure_outside_repo};
 
 /// User-facing release version string shared by the CLI, settings menu, and performance HUD.
 /// Kept distinct from workspace `CARGO_PKG_VERSION` (`0.1.0`) so on-disk shader caches remain warm.
-pub const VERSION: &str = "3.4.2";
+pub const VERSION: &str = "3.5.0";

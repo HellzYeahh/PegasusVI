@@ -180,6 +180,9 @@ impl Drop for Shadow {
             Booked::Small => give(&SMALL[0], 1),
             Booked::Nothing => {}
         }
+        if let Some(clwb) = &self.clwb {
+            super::clwb::unregister_shadow(clwb);
+        }
         if let Some(side) = &mut self.card {
             side.release_budget();
         }

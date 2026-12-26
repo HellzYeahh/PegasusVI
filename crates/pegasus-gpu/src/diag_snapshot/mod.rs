@@ -362,7 +362,7 @@ pub(crate) fn resolve_captures_root() -> PathBuf {
             return dir;
         }
     }
-    if let Ok(exe) = std::env::current_exe()
+    if let Ok(exe) = pegasus_core::runtime_exe_path()
         && let Some(exe_dir) = exe.parent()
     {
         if let Some(runtime_root) = exe_dir.parent() {

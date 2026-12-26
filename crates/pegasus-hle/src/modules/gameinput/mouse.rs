@@ -1531,7 +1531,7 @@ fn default_save_destination() -> PathBuf {
     if !title.storage.as_os_str().is_empty() {
         return title.settings_file().with_file_name(CONTROLS_FILE);
     }
-    if let Ok(exe_path) = std::env::current_exe()
+    if let Ok(exe_path) = pegasus_core::runtime_exe_path()
         && let Some(exe_dir) = exe_path.parent()
     {
         let in_bin = exe_dir
@@ -1558,7 +1558,7 @@ fn search_controls_paths() -> Vec<PathBuf> {
         if !title.storage.as_os_str().is_empty() {
             candidates.push(title.settings_file().with_file_name(CONTROLS_FILE));
         }
-        if let Ok(exe_path) = std::env::current_exe() {
+        if let Ok(exe_path) = pegasus_core::runtime_exe_path() {
             if let Some(root_dir) = exe_path.parent().and_then(Path::parent) {
                 candidates.push(root_dir.join(CONTROLS_FILE));
             }

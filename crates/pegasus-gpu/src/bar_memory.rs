@@ -585,6 +585,25 @@ pub(crate) fn write_initial_bar(start: usize, end: usize, bar_ptr: *mut u8) -> u
 }
 
 /// Copies `len` bytes from title virtual address `src` sequentially into a
+/// mapped write-only `D3D12_HEAP_TYPE_GPU_UPLOAD` BAR pointer `dst`, WITHOUT
+/// issuing `_mm_sfence()`. Callers draining a batch of exact dirty spans MUST
+/// invoke [`flush_wc`] once after the final span so Write-Combined store
+/// buffers are drained before GPU submission.
+///
+/// Strictly write-only to BAR memory (zero CPU BAR loads, zero
+/// `OpenExistingHeapFromAddress` / `OpenExistingHeapFromFileMapping` usage).
+#[inline]
+pub(crate) fn copy_title_to_bar_no_sfence(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if crate::safecopy::copy_known(src, dst, len) {
+        return true;
+    }
+    copy_title_to_bar_fault(src, dst, len)
+}
+
+/// Copies `len` bytes from title virtual address `src` sequentially into a
 /// mapped write-only `D3D12_HEAP_TYPE_GPU_UPLOAD` BAR pointer `dst`, flushing
 /// Write-Combined store buffers before returning.
 ///
@@ -596,11 +615,7 @@ pub(crate) fn copy_title_to_bar(src: *const u8, dst: *mut u8, len: usize) -> boo
     if len == 0 {
         return true;
     }
-    if crate::safecopy::copy_known(src, dst, len) {
-        flush_wc();
-        return true;
-    }
-    let ok = copy_title_to_bar_fault(src, dst, len);
+    let ok = copy_title_to_bar_no_sfence(src, dst, len);
     flush_wc();
     ok
 }

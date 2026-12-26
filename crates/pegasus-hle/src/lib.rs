@@ -56,11 +56,11 @@ pub use crate::registry::{HleExport, HleModule, registry};
 #[cfg(feature = "diagnostics")]
 pub use pegasus_gpu::tableslots;
 pub use pegasus_gpu::{
-    bvh, cardmem, cardzones, console, copyback,
+    bvh, cardmem, cardzones, clwb, console, copyback,
     descriptor::{translate_as_host, view_slot_freed, view_slot_freeing},
-    diag_snapshot, dlss, dlssfg, dlssnr, ffx, frame, fsr, heapfeed, mips, note_title_wc_allocator,
-    pager, pieces, reflex, resident, rootsize, rt_omm, sharpen, slotfree, static_shader_abi_hex,
-    streamed, tablefill, texevents, wcdemand, wcheap,
+    diag_snapshot, direct_tex, dlss, dlssfg, dlssnr, ffx, frame, fsr, heapfeed, mips,
+    note_title_wc_allocator, pager, pieces, reflex, resident, rootsize, rt_omm, sharpen, slotfree,
+    static_shader_abi_hex, streamed, tablefill, texevents, wcdemand, wcheap,
 };
 
 use pegasus_loader::{ImportResolver, Provenance, Resolution};
@@ -93,6 +93,14 @@ impl HleResolver {
             Resolution::Found { provenance, .. } => Some(provenance),
             Resolution::Missing => None,
         }
+    }
+
+    /// Queries only the PegasusVI HLE export catalog (excluding host System32 pass-through).
+    /// Used by Native PE bootstrap to rebind only HLE-overridden Win32/CRT IAT slots while
+    /// leaving OS-bound native Win32/CRT slots untouched.
+    pub fn lookup_hle_override(dll: &str, symbol: &ImportSymbol) -> Option<usize> {
+        let key = symbol.to_string();
+        registry::lookup(dll, &key)
     }
 
     fn resolve_from_hle(dll: &str, symbol: &ImportSymbol) -> Option<Resolution> {

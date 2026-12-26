@@ -1513,6 +1513,7 @@ pub(crate) struct ViewMatrices {
     pub(crate) world_to_view: [f32; 16],
     pub(crate) view_to_clip: [f32; 16],
     pub(crate) axes: [[f32; 3]; 3],
+    pub(crate) cam_origin: [f32; 3],
     pub(crate) tangents: [f32; 2],
     pub(crate) aspect: f32,
 }
@@ -1532,6 +1533,7 @@ pub(crate) fn view_matrices(
         world_to_view: flatten(&xform.world_to_cam),
         view_to_clip: flatten(&xform.cam_to_clip),
         axes: [axis(0), axis(1), axis(2)],
+        cam_origin: axis(3),
         tangents: [(tan_v * f64::from(xform.aspect_ratio)) as f32, tan_v as f32],
         aspect: xform.aspect_ratio,
     })
@@ -2701,6 +2703,7 @@ fn reconcile_session<'a>(
         clear_cached_inputs();
         LIVE_COUNT.store(0, Ordering::Relaxed);
         LIVE_GEN.store(0, Ordering::Relaxed);
+        crate::fg_lead::set_fg_active(false, 0);
         tracing::info!("pegasus FG turned off");
         return (guard, 0);
     }
@@ -2730,6 +2733,7 @@ fn reconcile_session<'a>(
 
     LIVE_COUNT.store(target_n, Ordering::Relaxed);
     LIVE_GEN.store(provider_kind.slot() as u32 + 1, Ordering::Relaxed);
+    crate::fg_lead::set_fg_active(true, target_n);
     tracing::info!(
         provider = provider_kind.label(),
         gen_each = target_n,
@@ -2758,6 +2762,7 @@ fn finish_bypass(
         sess.need_reset = true;
         sess.prev_cam = None;
     }
+    crate::fg_lead::reset();
     false
 }
 
@@ -3193,6 +3198,7 @@ pub(crate) fn present(
 
     let reflex_frame_id = crate::reflex::current_present_frame_id();
     let pose_anchor = pegasus_core::warp_input::latest_frame_anchor();
+    crate::fg_lead::record_gpu_submit(eval_fv, sess.smoothed_interval, packet_gen_cnt);
     sess.surface_slots[slot_idx].in_pacer_queue = true;
     sess.next_surface_slot = (slot_idx + 1) % sess.surface_slots.len();
     sess.pending_frames.push_back(FramePacket {
@@ -3219,6 +3225,7 @@ pub(crate) fn present(
 /// swap-chain back-buffer COM references or stale VRAM linger during `ResizeBuffers`.
 pub(crate) fn release_before_resize() {
     crate::reflex::set_fg_active(false);
+    crate::fg_lead::set_fg_active(false, 0);
     let mut guard = lock_unpoison(&SESSION_LOCK);
     let (next_guard, _) = drain_pacer_under_lock(guard);
     guard = next_guard;
@@ -3258,6 +3265,7 @@ pub(crate) fn release_before_resize() {
 /// `IDXGIFactory2::CreateSwapChainForHwnd` runs.
 pub(crate) fn release_for_swap_chain_recreate() {
     crate::reflex::set_fg_active(false);
+    crate::fg_lead::set_fg_active(false, 0);
     let mut guard = lock_unpoison(&SESSION_LOCK);
     let (next_guard, _pacer_idle) = drain_pacer_under_lock(guard);
     guard = next_guard;
@@ -3436,6 +3444,7 @@ fn pacer_thread_main() {
             } else {
                 gpu_interval = pkt.interval;
             }
+            crate::fg_lead::record_gpu_complete(pkt.eval_fence, gpu_interval);
 
             let schedule = schedule_post_gpu_presents_with_mode(
                 ready_at,
@@ -4306,7 +4315,7 @@ mod frame_pacer_tests {
 
     #[test]
     fn async_eval_pacing_never_bifurcates_into_period2_sawtooth() {
-        // Discrete-time simulation of the Pass 23 failure regime:
+        // Discrete-time simulation of the FG pacing stall regime:
         // Fast CPU (C = 7.0 ms) feeding a saturated GPU (G = 20.0 ms, DLSS-G 2x).
         // With async present_queue decoupling, `T_dlssfg_present = 0.15 ms << G - C`,
         // so `eval_fence` pacing locks native intervals smoothly at G = 20.0 ms with 0 sawtooth.

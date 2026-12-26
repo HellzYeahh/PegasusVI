@@ -1,27 +1,45 @@
-//! Title preparation, PE mapping, import binding, hook orchestration, and
-//! runtime launch driver for `pegasus run`.
+//! Title preparation, PE mapping / Native PE launch, import binding, hook
+//! orchestration, and runtime bootstrap driver shared by `pegasus.exe` and
+//! `pegasus_runtime.dll`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use pegasus_game::prompts::{PromptPreference, Style};
 use pegasus_hle::console::Console;
 use pegasus_hle::modules::gameinput::mouse::ControlsMode;
 use pegasus_hle::{HleResolver, HostPolicy};
-use pegasus_loader::{BindReport, LoadedImage, UnimplementedPolicy, WithTitleDlls};
+use pegasus_loader::{
+    BindReport, LoadedImage, NativeIatReport, UnimplementedPolicy, WithTitleDlls,
+};
 
 use crate::title_mem::{TitleImage, unpoison_mutex};
 use crate::{
-    Console as CliConsole, Unimplemented, heap_feed_bridge, mip_bridge, stream_buffers,
-    tex_readback, title_hooks, worker_scaling,
+    Console as CliConsole, LoaderMode, Unimplemented, advisor, heap_feed_bridge, mip_bridge, mods,
+    stream_buffers, tex_readback, title_hooks, worker_scaling,
 };
 
 #[cfg(feature = "pgo-gen")]
 unsafe extern "C" {
     fn __llvm_profile_write_file() -> std::ffi::c_int;
 }
+
+const ENV_NATIVE_GAME_EXE: &str = "PEGASUS_NATIVE_GAME_EXE";
+const ENV_NATIVE_UNIMPL: &str = "PEGASUS_NATIVE_UNIMPL";
+const ENV_NATIVE_STRICT: &str = "PEGASUS_NATIVE_STRICT";
+const ENV_NATIVE_CONSOLE: &str = "PEGASUS_NATIVE_CONSOLE";
+const ENV_NATIVE_STREAM_BUDGET_MB: &str = "PEGASUS_NATIVE_STREAM_BUDGET_MB";
+const ENV_NATIVE_CARD_BUDGET_MB: &str = "PEGASUS_NATIVE_CARD_BUDGET_MB";
+const ENV_NATIVE_TITLE_ARGS: &str = "PEGASUS_NATIVE_TITLE_ARGS";
+const ENV_NATIVE_LANG: &str = "PEGASUS_NATIVE_LANG";
+const ENV_HOST_EXE: &str = "PEGASUS_HOST_EXE";
+const ENV_BIN_DIR: &str = "PEGASUS_BIN_DIR";
+const TITLE_ARG_SEP: char = '\x1F';
+
+/// Keeps the shared pipeline-cache lock handle open for the process lifetime in Native PE mode.
+static NATIVE_CACHE_LOCK: OnceLock<std::fs::File> = OnceLock::new();
 
 /// Parameters controlling a single `pegasus run` invocation.
 pub struct LaunchOptions<'a> {
@@ -33,6 +51,8 @@ pub struct LaunchOptions<'a> {
     pub stream_budget_mb: Option<u64>,
     pub card_budget_mb: Option<u64>,
     pub title_args: &'a [String],
+    pub loader_mode: LoaderMode,
+    pub language: Option<&'a str>,
 }
 
 /// Parses `PEGASUS_EXIT_AFTER_S` (`> 0` seconds) for clean timed benchmark exits.
@@ -132,6 +152,20 @@ fn print_bind_summary(module_name: &str, report: BindReport) {
     }
 }
 
+fn print_native_iat_summary(module_name: &str, report: &NativeIatReport) {
+    println!(
+        "native iat     {module_name}: {} os-xbox, {} os-win32, {} hle-rebound, {} companion-bound, {} missing",
+        report.os_xbox,
+        report.os_win32,
+        report.hle_rebound,
+        report.companion_bound,
+        report.missing.len()
+    );
+    for entry in &report.missing {
+        println!("  missing      {}!{}", entry.dll, entry.symbol);
+    }
+}
+
 fn is_title_provided_dll(host_policy: &HostPolicy, dll_name: &str) -> bool {
     let hle_serves = pegasus_hle::registry()
         .iter()
@@ -151,8 +185,570 @@ fn resolve_runtime_crash_log(data_dir: &Path) -> PathBuf {
     data_dir.join("logs").join("crashes.log")
 }
 
-/// Prepares, maps, binds, hooks, and optionally executes a title PE executable.
+fn run_startup_hooks() {
+    advisor::check();
+    mods::load_mfg();
+    mods::load_mods();
+}
+
+/// Dispatches `pegasus run` to either the clean-room Native PE64 runner or
+/// the classic in-process mapped-DLL loader (`--classic-loader`).
 pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
+    match opts.loader_mode {
+        LoaderMode::NativePe => launch_native_pe(opts),
+        LoaderMode::ClassicLoader => launch_classic(opts),
+    }
+}
+
+/// Builds or reuses `<cache_dir>\native\game_scarlett_native_<sha256_16>.exe`
+/// from read-only `opts.exe` and spawns it directly as a native Windows x64 process.
+#[cfg(windows)]
+fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, GetCurrentProcess, GetExitCodeProcess, INFINITE, PROCESS_INFORMATION,
+        STARTF_USESTDHANDLES, STARTUPINFOW, WaitForSingleObject,
+    };
+
+    let config = pegasus_core::Config::load()?;
+    let bin_dir = pegasus_core::runtime_bin_dir()
+        .context("unable to resolve PegasusVI bin directory for Native PE launch")?;
+    let host_exe = pegasus_core::runtime_exe_path().unwrap_or_else(|_| bin_dir.join("pegasus.exe"));
+    let orig_exe = std::path::absolute(opts.exe).unwrap_or_else(|_| opts.exe.to_path_buf());
+    let title_dir = orig_exe.parent().unwrap_or_else(|| Path::new("."));
+
+    let cached =
+        pegasus_native_pe::ensure_cached_native_pe(&orig_exe, &config.cache_dir, &bin_dir)?;
+    println!(
+        "phoenix        native PE {} ({})",
+        cached.native_exe_path.display(),
+        if cached.cache_hit {
+            "cache hit"
+        } else {
+            "built non-destructively"
+        }
+    );
+
+    if !opts.execute {
+        println!("not executing (pass --execute to start the title)");
+        return Ok(());
+    }
+
+    // Export child launch context onto our launcher process environment before
+    // `CreateProcessW(..., lpEnvironment = NULL)` inherits it verbatim.
+    let set_env = |key: &str, val: &std::ffi::OsStr| {
+        // SAFETY: Single-threaded launcher process right before spawning native PE child.
+        unsafe { std::env::set_var(key, val) };
+    };
+    let remove_env = |key: &str| {
+        // SAFETY: Single-threaded launcher process right before spawning native PE child.
+        unsafe { std::env::remove_var(key) };
+    };
+
+    set_env(ENV_NATIVE_GAME_EXE, orig_exe.as_os_str());
+    set_env(ENV_BIN_DIR, bin_dir.as_os_str());
+    set_env(ENV_HOST_EXE, host_exe.as_os_str());
+    set_env(
+        ENV_NATIVE_UNIMPL,
+        std::ffi::OsStr::new(match opts.unimplemented {
+            Unimplemented::Trap => "trap",
+            Unimplemented::Zero => "zero",
+        }),
+    );
+    set_env(
+        ENV_NATIVE_STRICT,
+        std::ffi::OsStr::new(if opts.strict { "1" } else { "0" }),
+    );
+    match opts.console {
+        Some(c) => set_env(
+            ENV_NATIVE_CONSOLE,
+            std::ffi::OsStr::new(Console::from(c).profile_id()),
+        ),
+        None => remove_env(ENV_NATIVE_CONSOLE),
+    }
+    match opts.stream_budget_mb {
+        Some(mb) => set_env(
+            ENV_NATIVE_STREAM_BUDGET_MB,
+            OsString::from(mb.to_string()).as_os_str(),
+        ),
+        None => remove_env(ENV_NATIVE_STREAM_BUDGET_MB),
+    }
+    match opts.card_budget_mb {
+        Some(mb) => set_env(
+            ENV_NATIVE_CARD_BUDGET_MB,
+            OsString::from(mb.to_string()).as_os_str(),
+        ),
+        None => remove_env(ENV_NATIVE_CARD_BUDGET_MB),
+    }
+    if opts.title_args.is_empty() {
+        remove_env(ENV_NATIVE_TITLE_ARGS);
+    } else {
+        let joined = opts.title_args.join(&TITLE_ARG_SEP.to_string());
+        set_env(ENV_NATIVE_TITLE_ARGS, std::ffi::OsStr::new(&joined));
+    }
+    match opts.language {
+        Some(lang) => set_env(ENV_NATIVE_LANG, std::ffi::OsStr::new(lang)),
+        None => remove_env(ENV_NATIVE_LANG),
+    }
+
+    // Prepend `<bin_dir>` to `PATH` so runtime dependencies resolve cleanly even
+    // if Windows loads sibling DLLs outside the native cache directory.
+    let mut new_path = OsString::from(&bin_dir);
+    if let Some(existing_path) = std::env::var_os("PATH")
+        && !existing_path.is_empty()
+    {
+        new_path.push(";");
+        new_path.push(existing_path);
+    }
+    set_env("PATH", &new_path);
+
+    let to_wide =
+        |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+    let app_wide = to_wide(cached.native_exe_path.as_os_str());
+    let cmd_str = build_windows_command_line(&orig_exe, opts.title_args);
+    let mut cmd_wide = to_wide(std::ffi::OsStr::new(&cmd_str));
+    let cwd_wide = to_wide(title_dir.as_os_str());
+
+    let dup_inheritable = |std_id: u32| -> (HANDLE, bool) {
+        // SAFETY: Query standard handle of current launcher process.
+        let raw = unsafe { GetStdHandle(std_id) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return (std::ptr::null_mut(), false);
+        }
+        let mut dup: HANDLE = std::ptr::null_mut();
+        // SAFETY: Duplicates handle into an inheritable copy for child stdout/stderr forwarding.
+        let proc = unsafe { GetCurrentProcess() };
+        let ok = unsafe { DuplicateHandle(proc, raw, proc, &mut dup, 0, 1, DUPLICATE_SAME_ACCESS) };
+        if ok != 0 { (dup, true) } else { (raw, false) }
+    };
+
+    let (h_in, close_in) = dup_inheritable(STD_INPUT_HANDLE);
+    let (h_out, close_out) = dup_inheritable(STD_OUTPUT_HANDLE);
+    let (h_err, close_err) = dup_inheritable(STD_ERROR_HANDLE);
+
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = size_of::<STARTUPINFOW>() as u32;
+    if !h_in.is_null() || !h_out.is_null() || !h_err.is_null() {
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = h_in;
+        startup.hStdOutput = h_out;
+        startup.hStdError = h_err;
+    }
+
+    let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+
+    // SAFETY: All wide string buffers are NUL-terminated and live for the duration of `CreateProcessW`.
+    let created = unsafe {
+        CreateProcessW(
+            app_wide.as_ptr(),
+            cmd_wide.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // bInheritHandles = TRUE
+            0,
+            std::ptr::null(),
+            cwd_wide.as_ptr(),
+            &startup,
+            &mut proc_info,
+        )
+    };
+
+    // Close our parent duplicates immediately after spawn.
+    unsafe {
+        if close_in {
+            CloseHandle(h_in);
+        }
+        if close_out {
+            CloseHandle(h_out);
+        }
+        if close_err {
+            CloseHandle(h_err);
+        }
+    }
+
+    if created == 0 {
+        let err = std::io::Error::last_os_error();
+        bail!(
+            "CreateProcessW({}) failed: {err}",
+            cached.native_exe_path.display()
+        );
+    }
+
+    // SAFETY: Valid process/thread handles returned by `CreateProcessW`.
+    let exit_code = unsafe {
+        WaitForSingleObject(proc_info.hProcess, INFINITE);
+        let mut code: u32 = 0;
+        let _ = GetExitCodeProcess(proc_info.hProcess, &mut code);
+        CloseHandle(proc_info.hThread);
+        CloseHandle(proc_info.hProcess);
+        code
+    };
+
+    if exit_code != 0 {
+        bail!("native title exited with non-zero code {exit_code:#010x} ({exit_code})");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn launch_native_pe(_opts: LaunchOptions<'_>) -> Result<()> {
+    bail!("Native PE runner is only supported on Windows")
+}
+
+/// Formats a Win32 command line `"<orig_exe>" <escaped_args...>` so direct OS
+/// `GetCommandLineW` inside the native title process reports the retail executable path.
+fn build_windows_command_line(orig_exe: &Path, args: &[String]) -> String {
+    let mut out = String::new();
+    push_win32_arg(&mut out, &orig_exe.to_string_lossy());
+    for arg in args {
+        out.push(' ');
+        push_win32_arg(&mut out, arg);
+    }
+    out
+}
+
+fn push_win32_arg(dst: &mut String, arg: &str) {
+    let needs_quotes = arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"'));
+    if !needs_quotes {
+        dst.push_str(arg);
+        return;
+    }
+    dst.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    dst.push('\\');
+                }
+                dst.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    dst.push('\\');
+                }
+                backslashes = 0;
+                dst.push(other);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        dst.push('\\');
+    }
+    dst.push('"');
+}
+
+/// Configures DLL search paths inside the native process so `<bin_dir>` and its
+/// upscaler / Agility subdirectories resolve cleanly for dynamically loaded DLLs.
+#[cfg(windows)]
+fn configure_native_dll_search_dirs(bin_dir: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::AddDllDirectory;
+
+    for candidate in [
+        bin_dir.to_path_buf(),
+        bin_dir.join("D3D12"),
+        bin_dir.join("dlss"),
+        bin_dir.join("fsr"),
+        bin_dir.join("xess"),
+    ] {
+        if !candidate.is_dir() {
+            continue;
+        }
+        let wide: Vec<u16> = candidate
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated absolute directory path.
+        unsafe {
+            let _ = AddDllDirectory(wide.as_ptr());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_console_if_unredirected() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: Query whether stdout is already inherited (pipe/file/console).
+    let out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if out.is_null() || out == INVALID_HANDLE_VALUE {
+        // SAFETY: Attaches GUI native PE to parent console if present (no-op otherwise).
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+fn parse_cli_console_env(raw: Option<&str>) -> Option<CliConsole> {
+    match Console::from_profile_id(raw?)? {
+        Console::SeriesX => Some(CliConsole::SeriesX),
+        Console::Ps5Pro => Some(CliConsole::Ps5Pro),
+        Console::SeriesS => Some(CliConsole::SeriesS),
+    }
+}
+
+/// Full ordered Native PE bootstrap invoked by `pegasus_runtime.dll!pegasus_runtime_bootstrap`
+/// from the `.pgtext` entry stub BEFORE retail `WinMainCRTStartup` runs a single instruction.
+///
+/// # Safety
+/// Must be called once on the native executable's OS main thread with `live_base` equal
+/// to the process's primary `HMODULE` and `orig_entry_rva` matching the retail entry point.
+#[cfg(windows)]
+pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Result<()> {
+    use pegasus_hle::modules::{d3d12x as hle_d3d12x, placement as hle_place, xmem as hle_xmem};
+
+    attach_console_if_unredirected();
+    pegasus_core::logging::init();
+    pegasus_tracy::thread_name("title-main");
+    pegasus_tracy::wait_for_profiler();
+
+    let lang_override = pegasus_core::env::var(ENV_NATIVE_LANG).ok();
+    pegasus_core::i18n::initialize(lang_override.as_deref());
+
+    if let Ok(bin_dir) = pegasus_core::runtime_bin_dir() {
+        configure_native_dll_search_dirs(&bin_dir);
+    }
+
+    pegasus_hle::modules::lifecycle::wait_for_previous();
+    let config = pegasus_core::Config::load()?;
+
+    // Arm VEH/UEF + `logs\crashes.log` + sentinel blackbox before any D3D12/mod loads.
+    pegasus_loader::log_crashes_to(resolve_runtime_crash_log(&config.data_dir));
+    pegasus_loader::register_blackbox_hook(pegasus_gpu::sentinel::flush_crash_blackbox);
+    pegasus_loader::report_crashes();
+
+    // Reserve low-4 GiB headroom BEFORE d3d12.dll / dxgi.dll (delay-loaded) or any
+    // mod/upscaler DLL claims low virtual address space!
+    hle_xmem::reserve_low_4g_headroom();
+
+    // Ensure all 17 HLE module initializers (including `xmem::module()` registering
+    // `query_mapped_pages_nonblocking`) execute before any statically bound Xbox export runs.
+    let _ = pegasus_hle::registry();
+
+    if let Ok(lock_file) = crate::prepare::run_access(&config) {
+        let _ = NATIVE_CACHE_LOCK.set(lock_file);
+    }
+
+    let orig_exe = pegasus_core::env::var_os(ENV_NATIVE_GAME_EXE)
+        .map(PathBuf::from)
+        .context("PEGASUS_NATIVE_GAME_EXE is not set in native PE environment")?;
+    let strict = pegasus_core::env::var(ENV_NATIVE_STRICT)
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+    let unimpl_policy = match pegasus_core::env::var(ENV_NATIVE_UNIMPL)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("zero") => UnimplementedPolicy::ReturnZero,
+        _ => UnimplementedPolicy::Trap,
+    };
+    let cli_console =
+        parse_cli_console_env(pegasus_core::env::var(ENV_NATIVE_CONSOLE).ok().as_deref());
+    let stream_budget_mb = pegasus_core::env::var(ENV_NATIVE_STREAM_BUDGET_MB)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let card_budget_mb = pegasus_core::env::var(ENV_NATIVE_CARD_BUDGET_MB)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let title_args: Vec<String> = pegasus_core::env::var(ENV_NATIVE_TITLE_ARGS)
+        .ok()
+        .map(|s| s.split(TITLE_ARG_SEP).map(ToOwned::to_owned).collect())
+        .unwrap_or_default();
+
+    // Parse the unmodified read-only retail executable to recover original IAT/metadata/hash.
+    let raw_image = std::fs::read(&orig_exe)
+        .with_context(|| format!("reading original retail image {}", orig_exe.display()))?;
+    let orig_info = pegasus_pe::ImageInfo::parse(&raw_image)?;
+    let orig_hash = blake3::hash(&raw_image);
+    let build_hash = orig_hash.to_hex().to_string();
+    drop(raw_image);
+
+    if orig_info.entry_rva != orig_entry_rva {
+        bail!(
+            "native PE entry mismatch: stub passed {orig_entry_rva:#x}, retail header has {:#x}",
+            orig_info.entry_rva
+        );
+    }
+
+    let known_build = pegasus_game::identify(&build_hash);
+    match known_build {
+        Some(info) => println!("build          {} ({build_hash})", info.label),
+        None => println!("build          unknown ({build_hash})"),
+    }
+
+    // SAFETY: `live_base` is the live OS-mapped primary executable matching `orig_info`.
+    let mapped =
+        unsafe { LoadedImage::from_native_mapping(live_base, orig_info, orig_exe.clone()) };
+
+    // Verify native OS TLS slot 0 (ZERO of 53,246 runtime TLS instruction rewrites!).
+    // SAFETY: `live_base` is the live primary executable before any title instructions execute.
+    let tls_slot = unsafe { pegasus_loader::record_native_tls_slot(live_base, mapped.info()) }?;
+    if tls_slot != 0 {
+        bail!("native PE expected OS static TLS slot 0, got slot {tls_slot}");
+    }
+    tracing::info!(
+        tls_slot,
+        rewritten_tls_sites = 0usize,
+        "phoenix: native PE active — TLS slot 0 native (0 of 53,246 TLS rewrites needed), SEH native"
+    );
+    println!(
+        "phoenix        native PE active — TLS slot {tls_slot} native (0 of 53,246 TLS rewrites needed), SEH native"
+    );
+
+    // Patch AMD-only `clzero` instructions on non-CLZERO CPUs (0 sites touched on Zen 4).
+    // SAFETY: Single-threaded pre-entry phase before any title instructions execute.
+    let _ =
+        unsafe { pegasus_loader::clzero_patch::patch_image_if_needed(live_base, mapped.info()) };
+
+    if let Some(hb_addr) = pegasus_loader::watchdog_heartbeat(live_base, &orig_hash) {
+        hle_d3d12x::feed_watchdog_at(hb_addr);
+    }
+
+    let keep_pso = pegasus_core::env::var_os("PEGASUS_KEEP_GRAPHICS_PIPELINES")
+        .as_deref()
+        .is_some_and(|val| val == "1");
+    hle_d3d12x::keep_pso_resident(keep_pso);
+
+    let images_cache = config.cache_subdir("images")?;
+    hle_d3d12x::use_shader_cache(config.cache_subdir("shaders")?);
+    pegasus_hle::modules::dstorage::use_cache(config.cache_subdir("dstorage")?);
+
+    pegasus_hle::runtime::set_main_image(live_base);
+    pegasus_hle::runtime::set_image_path(live_base, &orig_exe);
+    pegasus_hle::modules::kernel::set_title_args(&orig_exe, &title_args);
+    println!(
+        "native base    {:#x} (preferred {:#x})",
+        live_base,
+        mapped.info().image_base
+    );
+
+    let resolver = HleResolver::new(if strict {
+        HostPolicy::none()
+    } else {
+        HostPolicy::default()
+    });
+    let title_dir = orig_exe.parent().unwrap_or_else(|| Path::new("."));
+
+    let manifest_xml =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let parsed_title = pegasus_hle::runtime::Title::from_manifest(&manifest_xml);
+    let storage_dir = config.data_subdir(&format!("{:08X}/storage", parsed_title.id))?;
+    println!(
+        "title          {:08X}, storage {} ({} MB)",
+        parsed_title.id,
+        storage_dir.display(),
+        parsed_title.storage_bytes >> 20
+    );
+
+    pegasus_hle::modules::files::mount_at('G', title_dir);
+    let temp_dir = config.data_subdir(&format!("{:08X}/temp", parsed_title.id))?;
+    pegasus_hle::modules::files::mount_at('T', &temp_dir);
+
+    let title_meta = pegasus_hle::runtime::Title {
+        storage: storage_dir,
+        ..parsed_title
+    };
+    let settings_path = title_meta.settings_file();
+    let console = select_console_profile(cli_console, &settings_path);
+    pegasus_hle::settings::apply_boot_ray_tracing(&settings_path);
+    hle_d3d12x::shader_replace::load_overrides().map_err(anyhow::Error::msg)?;
+    pegasus_hle::runtime::set_title(title_meta);
+    pegasus_hle::console::set(console);
+    println!("console        {}", pegasus_hle::console::current().name());
+    pegasus_hle::cardmem::ask(card_budget_mb.map(|mb| mb.wrapping_shl(20)));
+
+    // Load startup advisor, MFG unlocker (if opted in), and mods (e.g. pegasus_trainer.dll)
+    // inside the live native game process.
+    run_startup_hooks();
+
+    // Load and bind the 4 deferred title companion DLLs via `pegasus-loader` so
+    // `libHttpClient.GDK.dll` remains 100% egress-blocked and `Bink2Scarlett`/`XboxBvhBuilder`
+    // bind their Xbox imports cleanly to HLE.
+    let want_dll = |dll: &str| is_title_provided_dll(&resolver.host, dll);
+    let title_dlls =
+        pegasus_loader::load_title_dlls(mapped.info(), title_dir, &images_cache, &want_dll)?;
+    for (dll_name, dll_img) in &title_dlls {
+        println!("title dll      {dll_name} at {:#x}", dll_img.base());
+        pegasus_hle::runtime::set_image_path(dll_img.base(), &title_dir.join(dll_name));
+    }
+
+    let combined_resolver = WithTitleDlls {
+        inner: &resolver,
+        dlls: &title_dlls,
+    };
+    for (dll_name, dll_img) in &title_dlls {
+        print_bind_summary(
+            dll_name,
+            dll_img.bind_imports(&combined_resolver, unimpl_policy)?,
+        );
+    }
+
+    // Rebind the 60 HLE-overridden Win32/CRT IAT slots + 72 deferred companion slots
+    // in one contiguous VirtualProtect pass over the retail IAT.
+    let exe_label = orig_exe.file_name().unwrap_or_default().to_string_lossy();
+    let iat_report = mapped.rebind_native_iat(
+        &HleResolver::lookup_hle_override,
+        &combined_resolver,
+        pegasus_native_pe::XBOX_REDIRECT_DLLS,
+        pegasus_native_pe::DEFERRED_COMPANION_DLLS,
+        unimpl_policy,
+    )?;
+    print_native_iat_summary(&exe_label, &iat_report);
+
+    // Install every RAGE hook, upscaler/BVH bridge, mod bridge, and dynamic title DLL loader
+    // using the exact same shared function as `--classic-loader`.
+    install_all_title_hooks(HookInstallContext {
+        mapped: &mapped,
+        known_build,
+        build_hash: &build_hash,
+        console,
+        temp_dir: &temp_dir,
+        stream_budget_mb,
+        resolver_host: resolver.host.clone(),
+        title_dir,
+        images_cache,
+        unimpl_policy,
+        title_dlls: &title_dlls,
+    })?;
+
+    // Attach the 4 deferred companion DLLs in topological order before entering retail CRT.
+    for (dll_name, dll_img) in &title_dlls {
+        // SAFETY: All companion DLL imports are bound and hooks are installed; single-threaded pre-entry.
+        unsafe { dll_img.attach() }
+            .with_context(|| format!("attaching companion DLL {dll_name}"))?;
+    }
+
+    // Pin the real OS main thread to match classic `spawn_main`'s `pin_title_thread` placement.
+    hle_place::pin_title_thread();
+
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    Ok(())
+}
+
+/// Classic in-process PE preparation + `LoadLibraryExW` + TLS rewrite fallback (`--classic-loader`).
+fn launch_classic(opts: LaunchOptions<'_>) -> Result<()> {
+    if opts.execute {
+        run_startup_hooks();
+    }
     pegasus_hle::modules::lifecycle::wait_for_previous();
     let config = pegasus_core::Config::load()?;
     // Arm VEH/UEF + `logs\crashes.log` as early as possible so early native DLL, D3D12,
@@ -268,79 +864,16 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
         return Ok(());
     }
 
-    install_button_prompts(&mapped, known_build);
-
     // Reserve a low-4 GiB cushion before host D3D12 init so 32-bit descriptor heaps fit.
-    use pegasus_hle::modules::{
-        d3d12x as hle_d3d12x, gameinput as hle_input, kernel as hle_kernel, placement as hle_place,
-        xmem as hle_xmem,
-    };
-    hle_xmem::reserve_low_4g_headroom();
+    pegasus_hle::modules::xmem::reserve_low_4g_headroom();
 
     struct GameInputGuard;
     impl Drop for GameInputGuard {
         fn drop(&mut self) {
-            hle_input::shutdown();
+            pegasus_hle::modules::gameinput::shutdown();
         }
     }
     let _input_guard = GameInputGuard;
-
-    hle_place::start();
-    let active_settings_file = pegasus_hle::runtime::title().settings_file();
-    pegasus_hle::settings::load(active_settings_file);
-    pegasus_hle::diag_snapshot::register_app_provider(|| {
-        let (ttdb_enabled, ttdb_mode, ttdb_budgets) = title_hooks::ttdb_snapshot();
-        pegasus_hle::diag_snapshot::AppStateSnapshot {
-            agility_sdk_version: crate::agility::D3D12SDKVersion,
-            ttdb_enabled,
-            ttdb_mode,
-            ttdb_budgets,
-        }
-    });
-
-    let title_img = TitleImage::new(mapped.base());
-    let image_base = title_img.base();
-    let output = pegasus_hle::settings::requested_resolution();
-    apply_custom_resolution_hooks(&build_hash, title_img, console, output)?;
-    title_hooks::gameplay_view(
-        &build_hash,
-        title_img,
-        output,
-        pegasus_hle::settings::gameplay_view_width_percent(),
-    )?;
-
-    pegasus_loader::report_crashes();
-    pegasus_loader::also_log_crashes_to(temp_dir.with_file_name("crashes.log"));
-    hle_kernel::log_crt_aborts();
-    pegasus_hle::runtime::use_console_timers();
-    hle_d3d12x::stacks_at_stall(pegasus_loader::dump_stacks);
-
-    #[cfg(feature = "diagnostics")]
-    start_runtime_diagnostics();
-
-    // Relocate worker arrays before placing any detours that copy instructions.
-    worker_scaling::expand_recording_workers(&build_hash, title_img);
-    hook_bvh_builder(&mapped, &build_hash, title_img)?;
-    title_hooks::constant_uploads(&build_hash, title_img);
-    title_hooks::audio_mix_unlock(&build_hash, title_img);
-    title_hooks::capacities(&build_hash, title_img);
-    title_hooks::range_allocator(&build_hash, title_img);
-    title_hooks::ttdb_budget(&build_hash, title_img);
-    stream_buffers::install_bridge(&build_hash, title_img).map_err(anyhow::Error::msg)?;
-    title_hooks::stream_pager(
-        &build_hash,
-        title_img,
-        opts.stream_budget_mb.map(|mb| mb.wrapping_shl(20)),
-    )
-    .map_err(anyhow::Error::msg)?;
-    mip_bridge::install_bridge(&build_hash, title_img).map_err(anyhow::Error::msg)?;
-    title_hooks::streamed_final(&build_hash, title_img);
-    title_hooks::render_phases(&build_hash, title_img);
-    title_hooks::render_phases_create(&build_hash, title_img);
-    title_hooks::reflex(&build_hash, title_img);
-    title_hooks::global_tables(&build_hash, title_img);
-    title_hooks::descriptor_tables(&build_hash, title_img);
-    title_hooks::wcheap_final(&build_hash, title_img);
 
     // Ensure upscaler runtimes tear down cleanly on both normal exit and early startup unwinds.
     struct UpscalerGuard;
@@ -353,49 +886,19 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
     }
     let _upscalers = UpscalerGuard;
 
-    hook_upscaler_stack(&build_hash, &mapped, title_img)?;
-    // Re-assert our unhandled exception filter after loading third-party upscaler/driver DLLs.
-    pegasus_loader::report_crashes();
-    title_hooks::view_pool_free(&build_hash, title_img);
-    title_hooks::stream_band_choice(&build_hash, title_img);
-    title_hooks::settings(&build_hash, title_img)?;
-    title_hooks::hair_tile_shadows(&build_hash, title_img, console);
-    title_hooks::tree_lod_clamp(&build_hash, title_img);
-    title_hooks::csm_quality(&build_hash, title_img);
-    title_hooks::gi_ultra_and_sr_control(&build_hash, title_img);
-    title_hooks::timecycle(&build_hash, title_img);
-    pegasus_hle::settings::refresh_menu();
-    title_hooks::rain_height_range(&build_hash, title_img);
-    // SAFETY: Mapped title image is live and no title threads are running yet.
-    unsafe { pegasus_hle::mapmouse::install(image_base) };
-    tex_readback::install_bridge(&build_hash, title_img).map_err(anyhow::Error::msg)?;
-    #[cfg(feature = "diagnostics")]
-    title_hooks::mip_counts(&build_hash, title_img);
-    #[cfg(feature = "diagnostics")]
-    title_hooks::speech(&build_hash, title_img);
-    title_hooks::video_planes(&build_hash, title_img);
-    heap_feed_bridge::install_bridge(&build_hash, title_img);
-    title_hooks::rage_accel(&build_hash, title_img);
-    // SAFETY: Mapped title image is live and no title threads are running yet.
-    unsafe { pegasus_hle::mousehook::install(image_base) };
-    // SAFETY: Mapped title image is live and no title threads are running yet.
-    unsafe { pegasus_hle::vehicle::install(&build_hash, image_base) };
-
-    let dynamic_loader = DynamicDllLoader {
-        host_policy: resolver.host.clone(),
-        title_dir: title_dir.to_path_buf(),
-        cache_dir: images_cache,
+    install_all_title_hooks(HookInstallContext {
+        mapped: &mapped,
+        known_build,
+        build_hash: &build_hash,
+        console,
+        temp_dir: &temp_dir,
+        stream_budget_mb: opts.stream_budget_mb,
+        resolver_host: resolver.host.clone(),
+        title_dir,
+        images_cache,
         unimpl_policy,
-        loaded_images: Mutex::new(title_dlls.clone()),
-        reentrant_lock: ReentrantLoaderLock::default(),
-    };
-    pegasus_hle::runtime::set_title_dll_loader(Box::new(move |dll_name| {
-        dynamic_loader
-            .load_module(dll_name, print_bind_summary)
-            .map_err(|err| format!("{err:#}"))
-    }));
-
-    spawn_timed_exit_watcher();
+        title_dlls: &title_dlls,
+    })?;
 
     // SAFETY: All imports bound and pre-launch hooks installed.
     let main_thread = unsafe {
@@ -412,8 +915,145 @@ pub fn launch(opts: LaunchOptions<'_>) -> Result<()> {
         pegasus_loader::log_crash(&format!(
             "pegasus: title main thread exited with non-zero code {exit_code:#010x} ({exit_code})"
         ));
-        anyhow::bail!("title exited with non-zero code {exit_code:#010x} ({exit_code})");
+        bail!("title exited with non-zero code {exit_code:#010x} ({exit_code})");
     }
+    Ok(())
+}
+
+struct HookInstallContext<'a> {
+    mapped: &'a LoadedImage,
+    known_build: Option<&'static pegasus_game::KnownBuild>,
+    build_hash: &'a str,
+    console: Console,
+    temp_dir: &'a Path,
+    stream_budget_mb: Option<u64>,
+    resolver_host: HostPolicy,
+    title_dir: &'a Path,
+    images_cache: PathBuf,
+    unimpl_policy: UnimplementedPolicy,
+    title_dlls: &'a [(String, LoadedImage)],
+}
+
+/// Shared pre-entry hook, settings, upscaler, BVH, and dynamic loader setup
+/// invoked identically by both Native PE bootstrap and `--classic-loader`.
+fn install_all_title_hooks(ctx: HookInstallContext<'_>) -> Result<()> {
+    use pegasus_hle::modules::{
+        d3d12x as hle_d3d12x, kernel as hle_kernel, placement as hle_place,
+    };
+
+    install_button_prompts(ctx.mapped, ctx.known_build);
+
+    // Enable Agility SDK `D3D12GPUUploadHeapsOnUnsupportedOS` on pre-26100 Windows 10
+    // before any D3D12 device initialization (strict no-op on Win11 26100+ and Wine/Proton).
+    let _ = crate::agility::enable_win10_gpu_upload_heaps();
+
+    hle_place::start();
+    let active_settings_file = pegasus_hle::runtime::title().settings_file();
+    pegasus_hle::settings::load(active_settings_file);
+    pegasus_hle::diag_snapshot::register_app_provider(|| {
+        let (ttdb_enabled, ttdb_mode, ttdb_budgets) = title_hooks::ttdb_snapshot();
+        pegasus_hle::diag_snapshot::AppStateSnapshot {
+            agility_sdk_version: crate::agility::D3D12SDKVersion,
+            ttdb_enabled,
+            ttdb_mode,
+            ttdb_budgets,
+        }
+    });
+
+    let title_img = TitleImage::new(ctx.mapped.base());
+    let image_base = title_img.base();
+    let output = pegasus_hle::settings::requested_resolution();
+    apply_custom_resolution_hooks(ctx.build_hash, title_img, ctx.console, output)?;
+    title_hooks::gameplay_view(
+        ctx.build_hash,
+        title_img,
+        output,
+        pegasus_hle::settings::gameplay_view_width_percent(),
+    )?;
+
+    pegasus_loader::report_crashes();
+    pegasus_loader::also_log_crashes_to(ctx.temp_dir.with_file_name("crashes.log"));
+    hle_kernel::log_crt_aborts();
+    pegasus_hle::runtime::use_console_timers();
+    hle_d3d12x::stacks_at_stall(pegasus_loader::dump_stacks);
+
+    #[cfg(feature = "diagnostics")]
+    start_runtime_diagnostics();
+
+    // Relocate worker arrays before placing any detours that copy instructions.
+    worker_scaling::expand_recording_workers(ctx.build_hash, title_img);
+    hook_bvh_builder(ctx.mapped, ctx.build_hash, title_img)?;
+    title_hooks::constant_uploads(ctx.build_hash, title_img);
+    title_hooks::audio_mix_unlock(ctx.build_hash, title_img);
+    title_hooks::capacities(ctx.build_hash, title_img);
+    title_hooks::range_allocator(ctx.build_hash, title_img);
+    title_hooks::ttdb_budget(ctx.build_hash, title_img);
+    stream_buffers::install_bridge(ctx.build_hash, title_img).map_err(anyhow::Error::msg)?;
+    title_hooks::stream_pager(
+        ctx.build_hash,
+        title_img,
+        ctx.stream_budget_mb.map(|mb| mb.wrapping_shl(20)),
+    )
+    .map_err(anyhow::Error::msg)?;
+    mip_bridge::install_bridge(ctx.build_hash, title_img).map_err(anyhow::Error::msg)?;
+    title_hooks::streamed_final(ctx.build_hash, title_img);
+    title_hooks::render_phases(ctx.build_hash, title_img);
+    title_hooks::render_phases_create(ctx.build_hash, title_img);
+    title_hooks::reflex(ctx.build_hash, title_img);
+    title_hooks::global_tables(ctx.build_hash, title_img);
+    title_hooks::descriptor_tables(ctx.build_hash, title_img);
+    title_hooks::wcheap_final(ctx.build_hash, title_img);
+
+    hook_upscaler_stack(ctx.build_hash, ctx.mapped, title_img)?;
+    // Re-assert our unhandled exception filter after loading third-party upscaler/driver DLLs.
+    pegasus_loader::report_crashes();
+    title_hooks::view_pool_free(ctx.build_hash, title_img);
+    title_hooks::stream_band_choice(ctx.build_hash, title_img);
+    title_hooks::settings(ctx.build_hash, title_img)?;
+    title_hooks::hair_tile_shadows(ctx.build_hash, title_img, ctx.console);
+    title_hooks::tree_lod_clamp(ctx.build_hash, title_img);
+    title_hooks::csm_quality(ctx.build_hash, title_img);
+    title_hooks::gi_ultra_and_sr_control(ctx.build_hash, title_img);
+    title_hooks::crash_shields(ctx.build_hash, title_img);
+    title_hooks::cpu_turbo(ctx.build_hash, title_img);
+    title_hooks::mip_streaming(ctx.build_hash, title_img);
+    title_hooks::postfx(ctx.build_hash, title_img);
+    title_hooks::timecycle(ctx.build_hash, title_img);
+    pegasus_hle::settings::refresh_menu();
+    title_hooks::rain_height_range(ctx.build_hash, title_img);
+    // SAFETY: Mapped title image is live and no title threads are running yet.
+    unsafe { pegasus_hle::mapmouse::install(image_base) };
+    tex_readback::install_bridge(ctx.build_hash, title_img).map_err(anyhow::Error::msg)?;
+    #[cfg(feature = "diagnostics")]
+    title_hooks::mip_counts(ctx.build_hash, title_img);
+    #[cfg(feature = "diagnostics")]
+    title_hooks::speech(ctx.build_hash, title_img);
+    title_hooks::video_planes(ctx.build_hash, title_img);
+    title_hooks::phoenix_clwb::verify_prologues(ctx.build_hash, title_img);
+    heap_feed_bridge::install_bridge(ctx.build_hash, title_img);
+    title_hooks::phoenix_clwb::install(ctx.build_hash, title_img);
+    title_hooks::rage_accel(ctx.build_hash, title_img);
+    title_hooks::phoenix_rage(ctx.build_hash, title_img);
+    // SAFETY: Mapped title image is live and no title threads are running yet.
+    unsafe { pegasus_hle::mousehook::install(image_base) };
+    // SAFETY: Mapped title image is live and no title threads are running yet.
+    unsafe { pegasus_hle::vehicle::install(ctx.build_hash, image_base) };
+
+    let dynamic_loader = DynamicDllLoader {
+        host_policy: ctx.resolver_host,
+        title_dir: ctx.title_dir.to_path_buf(),
+        cache_dir: ctx.images_cache,
+        unimpl_policy: ctx.unimpl_policy,
+        loaded_images: Mutex::new(ctx.title_dlls.to_vec()),
+        reentrant_lock: ReentrantLoaderLock::default(),
+    };
+    pegasus_hle::runtime::set_title_dll_loader(Box::new(move |dll_name| {
+        dynamic_loader
+            .load_module(dll_name, print_bind_summary)
+            .map_err(|err| format!("{err:#}"))
+    }));
+
+    spawn_timed_exit_watcher();
     Ok(())
 }
 
@@ -743,7 +1383,7 @@ mod run_unit_tests {
     use pegasus_game::prompts::{PromptPreference, Style};
     use pegasus_hle::modules::gameinput::mouse::ControlsMode;
 
-    use super::{choose_initial_prompt_style, parse_timed_exit_secs};
+    use super::{build_windows_command_line, choose_initial_prompt_style, parse_timed_exit_secs};
 
     #[test]
     fn exit_after_s_parses_positive_seconds_and_rejects_zero_or_invalid() {
@@ -790,6 +1430,18 @@ mod run_unit_tests {
         assert_eq!(
             super::resolve_runtime_crash_log(custom),
             std::path::PathBuf::from(r"C:\CustomRoot\state\logs\crashes.log")
+        );
+    }
+
+    #[test]
+    fn windows_command_line_quotes_paths_with_spaces_cleanly() {
+        let cmd = build_windows_command_line(
+            std::path::Path::new(r"E:\My Games\GTA6\game_scarlett_master.exe"),
+            &["-arg1".into(), "two words".into()],
+        );
+        assert_eq!(
+            cmd,
+            r#""E:\My Games\GTA6\game_scarlett_master.exe" -arg1 "two words""#
         );
     }
 }

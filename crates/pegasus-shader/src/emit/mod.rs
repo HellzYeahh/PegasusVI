@@ -185,8 +185,9 @@ fn dominators_across_diamond_backedge_and_disconnected_block() {
 }
 
 pub use lower::{
-    host_float_bits, host_native_16bit, host_uses_wave32, set_host_max_wave, set_host_native_16bit,
-    set_host_nvidia,
+    amd_rdna2_safe, host_amd_rdna2, host_float_bits, host_is_nvidia, host_native_16bit, host_radv,
+    host_uses_wave32, nv_mesh_ps_cbv_fix, radv_anim_cache, set_host_amd_rdna2, set_host_max_wave,
+    set_host_native_16bit, set_host_nvidia, set_host_radv,
 };
 pub use promote::{
     MAX_PROMOTED_CBV_BYTES, MAX_PROMOTED_CBVS, MAX_PROMOTED_GFX_RAW_CBVS, MAX_PROMOTED_ROOT_VIEWS,
@@ -208,7 +209,7 @@ pub use shader::{
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES,
 };
 pub use shader::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
-pub use shader::{USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK};
+pub use shader::{USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO};
 pub use shader::{USER_VIEW_ADDRESS, USER_VIEW_BIAS};
 
 /// The default loop limit without an override: `0` (uncapped).
@@ -289,6 +290,52 @@ thread_local! {
     static MS_DYNAMIC_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static P24_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
     static C4_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    static C41_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Compiler 4.1 optimization bitmask (`PEGASUS_C41_OPT`, default [`C41_ALL`]):
+/// - [`C41_FOLD_MESH_W32`] (`0x01`): Fold eligible multi-wave (`32 * N` threads, LDS/barrier-free)
+///   mesh shaders into a single 32-thread Wave32 loop on Wave32 hosts (skipped on Wave64 AMD).
+/// - [`C41_CLASS_CONE`] (`0x02`): Backward reachability from float-class/NaN/bitcast observers to
+///   safely strip unobserved `0 * x = 0` `legacy_mul` guards.
+/// - [`C41_DEMAND_SELECT`] (`0x04`): Demand-driven guarded-select elimination with strict safety
+///   exclusions for divisions, texture samples, atomics, UAV stores, and wave/quad intrinsics.
+/// - [`C41_WAVE_SKIP`] (`0x08`): Structured `WaveActiveAnyTrue(guard)` skip-branch recovery around
+///   expensive side-effect-free private cones feeding `Select` ops.
+/// - [`C41_MESH_TRIM`] (`0x10`): Joined mesh/pixel stage output signature trimming and row
+///   compaction via [`translate_paired_mesh`] / [`translate_mesh_for_pixel`].
+pub const C41_FOLD_MESH_W32: u32 = 1 << 0;
+pub const C41_CLASS_CONE: u32 = 1 << 1;
+pub const C41_DEMAND_SELECT: u32 = 1 << 2;
+pub const C41_WAVE_SKIP: u32 = 1 << 3;
+pub const C41_MESH_TRIM: u32 = 1 << 4;
+pub const C41_ALL: u32 =
+    C41_FOLD_MESH_W32 | C41_CLASS_CONE | C41_DEMAND_SELECT | C41_WAVE_SKIP | C41_MESH_TRIM;
+
+/// Active Compiler 4.1 optimization bitmask from `PEGASUS_C41_OPT`
+/// (unset defaults to [`C41_ALL`]; `0` disables all Compiler 4.1 passes;
+/// decimal or `0x` hex selects individual passes). Included in `SWITCHES`.
+#[inline]
+pub fn c41_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = C41_OPT_OVERRIDE.with(Cell::get) {
+        return forced & C41_ALL;
+    }
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| parse_c41_opt(crate::env_var("PEGASUS_C41_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_c41_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            C41_OPT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = C41_OPT_OVERRIDE.with(|slot| slot.replace(Some(mask & C41_ALL)));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// Compiler 4.0 optimization bitmask (`PEGASUS_C4_OPT`, default [`C4_ALL`]):
@@ -332,7 +379,7 @@ pub(crate) fn with_c4_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Pass 24B Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`, default [`P24_ALL`]):
+/// Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`, default [`P24_ALL`]):
 /// - [`P24_T252_BOUNDS`] (`0x01`): `t252` (`SLOT_TABLES`) host-invariant bounds (`CONSTANTS_REACH` & `view_heap_limit`).
 /// - [`P24_RAW_COALESCE`] (`0x02`): same-block adjacent `rawBufferLoad` vector coalescing (wide-load hosts).
 /// - [`P24_BOOL_SELECT`] (`0x04`): boolean `select.i1` canonicalization (`and`/`or`) & branch/guard propagation.
@@ -355,8 +402,8 @@ pub const P24_ALL: u32 = P24_T252_BOUNDS
     | P24_VGPR_DIET_V2
     | P24_CS_CBVS_8;
 
-/// Active Pass 24B Compiler 3.x optimization bitmask from `PEGASUS_P24_OPT`
-/// (unset defaults to [`P24_ALL`]; `0` disables all Pass 24B sub-passes;
+/// Active Compiler 3.x optimization bitmask from `PEGASUS_P24_OPT`
+/// (unset defaults to [`P24_ALL`]; `0` disables all Compiler 3.x sub-passes;
 /// decimal or `0x` hex selects individual sub-passes). Included in `SWITCHES`.
 #[inline]
 pub fn p24_opt() -> u32 {
@@ -433,6 +480,27 @@ fn parse_p24_opt(raw: Option<&str>) -> u32 {
 
 fn parse_c4_opt(raw: Option<&str>) -> u32 {
     parse_u32_setting(raw).map_or(C4_ALL, |mask| mask & C4_ALL)
+}
+
+fn parse_c41_opt(raw: Option<&str>) -> u32 {
+    parse_u32_setting(raw).map_or(C41_ALL, |mask| mask & C41_ALL)
+}
+
+#[test]
+fn c41_opt_kill_switch_parses_defaults_hex_and_override() {
+    assert_eq!(parse_c41_opt(None), C41_ALL);
+    assert_eq!(parse_c41_opt(Some("bad")), C41_ALL);
+    assert_eq!(parse_c41_opt(Some("0")), 0);
+    assert_eq!(
+        parse_c41_opt(Some("0x15")),
+        C41_FOLD_MESH_W32 | C41_DEMAND_SELECT | C41_MESH_TRIM
+    );
+    assert_eq!(parse_c41_opt(Some("0xFF")), C41_ALL);
+    assert_eq!(with_c41_opt(0, c41_opt), 0);
+    assert_eq!(
+        with_c41_opt(C41_CLASS_CONE | C41_WAVE_SKIP, c41_opt),
+        C41_CLASS_CONE | C41_WAVE_SKIP
+    );
 }
 
 #[test]
@@ -609,6 +677,78 @@ pub fn translate_baseline(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// reading [`USER_QUAD_MASK`]. Non-pixel stages translate normally.
 pub fn translate_quad_masked(bytes: &[u8]) -> Result<HostShader, ShaderError> {
     with_baseline_bindings(|| lower::with_quad_mask(|| translate(bytes)))
+}
+
+/// One pixel-shader input signature semantic parsed from a console `ISG1` part.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PixelInputSemantic {
+    /// Uppercase semantic name (e.g. `"TEXCOORD"`, `"COLOR"`, `"SV_POSITION"`).
+    pub name_upper: String,
+    /// Semantic index (e.g. `0`, `1`, ...).
+    pub index: u32,
+    /// DXIL system-value kind (`0` for user varyings, non-zero for `SV_*`).
+    pub kind: u8,
+}
+
+/// Set of input semantics consumed by a pixel shader (`ISG1`), used by Compiler 4.1
+/// joined mesh/pixel stage output signature trimming ([`translate_paired_mesh`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PixelInputMask {
+    pub semantics: Vec<PixelInputSemantic>,
+}
+
+impl PixelInputMask {
+    /// Returns `true` if mesh/primitive output `elem` is either a fixed-function
+    /// rasterizer system value (`elem.kind != 0`) or consumed by this pixel shader.
+    pub(crate) fn keeps_sig(&self, elem: &container::SigElement) -> bool {
+        if elem.kind != 0 {
+            return true;
+        }
+        self.semantics.iter().any(|s| {
+            s.kind == 0 && s.index == elem.index && s.name_upper.eq_ignore_ascii_case(&elem.name)
+        })
+    }
+}
+
+/// Extracts the input semantic mask from a console pixel-shader DXBC container (`ISG1`).
+pub fn pixel_input_mask(ps_container: &[u8]) -> Result<PixelInputMask, ShaderError> {
+    let dxbc = Container::parse(ps_container)?;
+    let inputs = part_signature(&dxbc, FourCC::ISG1)?;
+    let semantics = inputs
+        .into_iter()
+        .map(|e| PixelInputSemantic {
+            name_upper: e.name.to_ascii_uppercase(),
+            index: e.index,
+            kind: e.kind,
+        })
+        .collect();
+    Ok(PixelInputMask { semantics })
+}
+
+/// Translates a console mesh shader while trimming vertex/primitive output attributes
+/// not consumed by `ps_inputs` (Pass C41-5, gated by [`C41_MESH_TRIM`]).
+pub fn translate_paired_mesh(
+    ms_container: &[u8],
+    ps_inputs: &PixelInputMask,
+) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_trim(ps_inputs.clone(), || translate(ms_container))
+}
+
+/// Translates a console mesh shader paired with raw console pixel-shader container
+/// `ps_container`, trimming unused mesh output attributes automatically.
+pub fn translate_mesh_for_pixel(
+    ms_container: &[u8],
+    ps_container: &[u8],
+) -> Result<HostShader, ShaderError> {
+    let mask = pixel_input_mask(ps_container)?;
+    translate_paired_mesh(ms_container, &mask)
+}
+
+/// Translates a pixel shader paired with a mesh shader, enabling the NVIDIA
+/// [`USER_ZERO`] root/promoted CBV row-offset guard when targeting NVIDIA
+/// (unless explicitly disabled via `PEGASUS_NV_MESH_PS_CBV_FIX=0`).
+pub fn translate_mesh_pixel(ps_container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_ps_paired(|| translate(ps_container))
 }
 
 /// Synthesizes a minimal depth/stencil-only pixel shader that reads `SV_Position`

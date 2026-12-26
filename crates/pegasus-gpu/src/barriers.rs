@@ -2186,7 +2186,7 @@ pub(crate) fn report_framegraph_line(frame_count: f64) {
     let merged_calls = MERGED_ZERO_WORK_BARRIER_CALLS.swap(0, Ordering::Relaxed);
     if pruned_globals > 0 || pruned_noop_res > 0 || merged_calls > 0 {
         tracing::info!(
-            "barriers: pass26A zero-work pruned: globals={:.1}/f, noop_resource={:.1}/f, merged_calls={:.1}/f",
+            "barriers: zero-work pruned: globals={:.1}/f, noop_resource={:.1}/f, merged_calls={:.1}/f",
             pruned_globals as f64 / frame_count,
             pruned_noop_res as f64 / frame_count,
             merged_calls as f64 / frame_count,
@@ -2262,7 +2262,7 @@ fn merge_barrier_masks_unions_specific_bits_and_preserves_all_or_common() {
 }
 
 #[cfg(test)]
-mod pass22c_tests {
+mod zero_work_barrier_tests {
     use super::*;
 
     #[test]
@@ -2570,11 +2570,7 @@ mod pass22c_tests {
             "legacy coalesce keeps different syncs separate"
         );
         call.prune_zero_work_barriers();
-        assert_eq!(
-            call.globals.len(),
-            1,
-            "Pass 22C unions compatible zero-work globals"
-        );
+        assert_eq!(call.globals.len(), 1, "unions compatible zero-work globals");
         assert_eq!(
             call.globals[0],
             GlobalBarrier::between(

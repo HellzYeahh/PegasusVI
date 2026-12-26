@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 mod compiler4;
+pub(crate) mod compiler41;
 pub mod opt;
 pub(super) mod pairs;
 mod pegasus_opt;
@@ -437,10 +438,12 @@ pub(crate) struct Module {
     pub(crate) opt_umin_bounds: bool,
     /// Disable Compiler 3.0 VGPR occupancy diet (`PEGASUS_OPT_VGPR_DIET=0` kill-switch).
     pub(crate) opt_vgpr_diet_off: bool,
-    /// Pass 24B Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`).
+    /// Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`).
     pub(crate) opt_p24_mask: u32,
     /// Compiler 4.0 optimization bitmask (`PEGASUS_C4_OPT`).
     pub(crate) opt_c4_mask: u32,
+    /// Compiler 4.1 optimization bitmask (`PEGASUS_C41_OPT`).
+    pub(crate) opt_c41_mask: u32,
     /// Host supports SM 6.2 native 16-bit shader ops (`half` / `i16`).
     pub(crate) opt_native_16bit: bool,
     /// Host view-heap null slot limit (`view_heap_limit()`, `0` = unknown/unclamped).
@@ -449,6 +452,11 @@ pub(crate) struct Module {
     pub(crate) opt_wide_raw_loads: bool,
     /// True for pixel shaders (guards helper-lane-sensitive wave reductions).
     pub(crate) opt_is_pixel: bool,
+    /// True for mesh shaders (keeps mesh blocks structured for `fold_mesh_wave32`).
+    pub(crate) opt_is_mesh: bool,
+    /// Enables AMD RDNA 2 / AMD safety passes (post-opt `WaveReadLaneFirst` heap clamp
+    /// and plain boolean branch lowering).
+    pub(crate) opt_amd_rdna2_safe: bool,
 }
 
 /// IDs are offsets in append-only tables during construction. A lookup hit

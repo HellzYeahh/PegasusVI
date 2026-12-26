@@ -121,11 +121,10 @@ pub(crate) fn texture_census() -> TextureCensus {
                 .iter()
                 .any(|&(from, to)| from <= begins && begins < to)
     };
-    let mut by_bytes: Vec<(u64, usize)> = Vec::new();
-    let alive = textures();
-    for &key in alive.iter() {
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`by_address::leave`).
+    let mut by_bytes: Vec<(u64, String)> = Vec::new();
+    for_each_live_texture(|key| {
+        // SAFETY: a texture leaves its shard before it is freed, under the
+        // shard lock held here (`by_address::leave`).
         let r = unsafe { &*(key as *const Resource) };
         let begins = r.data() as usize;
         let place = usize::from(!in_pool(r));
@@ -148,7 +147,7 @@ pub(crate) fn texture_census() -> TextureCensus {
             let [count, bytes] = &mut found.without_copy[place];
             *count += 1;
             *bytes += memory;
-            continue;
+            return;
         };
         let colour_bytes = twin.as_ref().map_or(0, |t| t.colour.bytes);
         let slot = if copy.filled { FILLED } else { GPU_WRITTEN };
@@ -175,7 +174,30 @@ pub(crate) fn texture_census() -> TextureCensus {
         let [count, bytes] = &mut found.by_place[place][kind][size_class(copy.bytes)];
         *count += 1;
         *bytes += copy.bytes;
-        by_bytes.push((copy.bytes, key));
+        let (wide, tall, layers, levels, format) = r.desc.brief();
+        let samples = match r.desc.sample_count {
+            many if many > 1 => format!(" {many} samples"),
+            _ => String::new(),
+        };
+        let twins_text = twin.as_ref().map_or(String::new(), |t| {
+            let tb = t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes);
+            format!(" and twins {:.1} MiB", tb as f64 / MIB)
+        });
+        let pool_place = if pooled {
+            "in the alias pool"
+        } else {
+            "outside the alias pool"
+        };
+        let flags = r.desc.flags;
+        let came = creation(key as This).words();
+        let (copy_mib, title_mib) = (copy.bytes as f64 / MIB, title_bytes(&r.desc) as f64 / MIB);
+        by_bytes.push((
+            copy.bytes,
+            format!(
+                "{wide}x{tall}x{layers} {levels} mips f{format}{samples} flags {flags:#x}, {copy_mib:.1} MiB{twins_text} \
+                 ({title_mib:.1} MiB of title memory), {came}, {pool_place} at {begins:#x}"
+            ),
+        ));
         if pooled {
             found
                 .pool_copies
@@ -184,46 +206,9 @@ pub(crate) fn texture_census() -> TextureCensus {
         if let Some(t) = twin {
             count_twins(&mut found.twin_totals, t);
         }
-    }
-    by_bytes.sort_unstable_by_key(|&(bytes, _)| std::cmp::Reverse(bytes));
-    for &(bytes, key) in by_bytes.iter().take(LISTED) {
-        // SAFETY: still under the table's lock, as in the walk above.
-        let r = unsafe { &*(key as *const Resource) };
-        let (wide, tall, layers, levels, format) = r.desc.brief();
-        let begins = r.data() as usize;
-        let twins = r
-            .host
-            .made
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|(_, twin)| {
-                twin.as_ref()
-                    .map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes))
-            });
-        let samples = match r.desc.sample_count {
-            many if many > 1 => format!(" {many} samples"),
-            _ => String::new(),
-        };
-        let twins = twins.map_or(String::new(), |t| {
-            format!(" and twins {:.1} MiB", t as f64 / MIB)
-        });
-        let pool_place = if in_pool(r) {
-            "in the alias pool"
-        } else {
-            "outside the alias pool"
-        };
-        let flags = r.desc.flags;
-        let came = creation(key as This).words();
-        let (copy_mib, title_mib) = (bytes as f64 / MIB, title_bytes(&r.desc) as f64 / MIB);
-        found.biggest.push((
-            bytes,
-            format!(
-                "{wide}x{tall}x{layers} {levels} mips f{format}{samples} flags {flags:#x}, {copy_mib:.1} MiB{twins} \
-                 ({title_mib:.1} MiB of title memory), {came}, {pool_place} at {begins:#x}"
-            ),
-        ));
-    }
+    });
+    by_bytes.sort_unstable_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    found.biggest.extend(by_bytes.into_iter().take(LISTED));
     found
 }
 

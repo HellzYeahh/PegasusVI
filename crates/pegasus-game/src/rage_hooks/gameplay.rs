@@ -201,7 +201,7 @@ pub struct CsmQualitySpec {
     pub pssm_call_verify_bytes: &'static [u8],
 }
 
-/// Verified clean-room 4-part `GI Ultra` (`global_illumination_quality = 3`) fix and
+/// Verified clean-room 7-part `GI Ultra` (`global_illumination_quality = 3`) fix and
 /// specular-reflection denoiser control hook specification (`game_scarlett_master.exe` 1.0.2.1).
 ///
 /// 1. Patches Q3 `.data` config block (`0x146B4DA60`) `+0x60..+0xAF` degenerate all-`1.0`
@@ -216,6 +216,16 @@ pub struct CsmQualitySpec {
 /// 4. Cooperates with clean-room Raw Reflections to suppress console temporal
 ///    reflection accumulation (`0x146B4DF28 = 0`) while RR + Raw Reflections are active,
 ///    restoring original retail values whenever turned off.
+/// 5. **4K / Ultrawide 16-Bit GI Probe Overflow Fix (`+0x01EE_7BC0` `GI_CREATE`):**
+///    Steps Q3 `probe_spacing` (`0x146B4DA60`, `8 -> 16 px`) whenever live render
+///    dimensions exceed `ceil(W/8) * ceil(H/8) > 65_536` (`3840x2160`, `3440x1440`).
+/// 6. **Live GI Ultra Downgrade Probe-Clamp Restore (`+0x01EE_803F` / `+0x06B4_DC88`):**
+///    Restores `g_gi_probe_clamp` (`0x146B4DC88`) to retail `32` prior to `GI_CREATE` so
+///    switching `Ultra -> High/Med/Low` live never stays locked at `min(8, 32) = 8`.
+/// 7. **Live GI Ultra Downgrade Reflection Tile-List 2 Un-Aliasing (`+0x01EE_CE61`):**
+///    Clears aliased tile-list 2 buffer/view slots (`0x0876_E640`/`0x0876_E660`) matching
+///    tile-list 1 (`0x0876_E680`/`0x0876_E6A0`) on live `SR_CREATE` downgrade so tile-list 2
+///    allocates fresh independent resources instead of corrupting reflections into blocks.
 #[derive(Debug, Clone, Copy)]
 pub struct GiUltraFixSpec {
     /// Retail Q3 GI/SR config struct in `.data` (`0x146B4DA60`).
@@ -228,6 +238,23 @@ pub struct GiUltraFixSpec {
     pub sr_temporal_enable_rva: ImgRva,
     /// `SR_SPATIAL_ALPHA_ENABLE` byte flag (`0x146B4E020`, stock `1`).
     pub sr_spatial_alpha_rva: ImgRva,
+    /// `GI_CREATE(ctx)` (`0x141EE7BC0`, reads `*(u32*)(rcx + 0x58)` GI quality tier).
+    pub gi_create: DetourTarget,
+    /// Render width getter called by `GI_CREATE` (`0x1407B4DC0`, `extern "system" fn(usize) -> u32`).
+    pub get_render_width_rva: ImgRva,
+    /// Render height getter called by `GI_CREATE` (`0x1407B4D80`, `extern "system" fn(usize) -> u32`).
+    pub get_render_height_rva: ImgRva,
+    /// Global GI probe spacing clamp (`0x146B4DC88`, stock `.data` value `32u32`).
+    pub gi_probe_clamp_rva: ImgRva,
+    /// `mov r15d, dword ptr [0x146B4DC88]` verification anchor (`0x141EE803F`).
+    pub gi_probe_clamp_load_verify_rva: ImgRva,
+    pub gi_probe_clamp_load_verify_bytes: &'static [u8],
+    /// `cmp r15d, esi; cmovae r15d, esi` verification anchor (`0x141EE805E`).
+    pub gi_probe_clamp_cmov_verify_rva: ImgRva,
+    pub gi_probe_clamp_cmov_verify_bytes: &'static [u8],
+    /// `mov dword ptr [0x146B4DC88], eax` tail store anchor (`0x141EEA8C7`).
+    pub gi_probe_clamp_store_verify_rva: ImgRva,
+    pub gi_probe_clamp_store_verify_bytes: &'static [u8],
     /// `SR_CREATE(ctx)` (`0x141EEA9E0`, reads `*(u32*)(rcx + 0x58)` GI quality tier).
     pub sr_create: DetourTarget,
     /// `SR_DESTROY()` (`0x14358D170`, releases global SR resource & view tables).
@@ -237,12 +264,97 @@ pub struct GiUltraFixSpec {
     /// `mov al, [rip + disp]; ret` getter anchor at `0x144F942D0` proving `0x146B4DF58`.
     pub sr_upscale_get_verify_rva: ImgRva,
     pub sr_upscale_get_verify_bytes: &'static [u8],
+    /// Tile-list 2 alias branch entry anchor in `SR_CREATE` (`0x141EECE61`, 27 bytes).
+    pub sr_tile_list2_alias_verify_rva: ImgRva,
+    pub sr_tile_list2_alias_verify_bytes: &'static [u8],
     /// Alias copy anchor in `SR_CREATE` (`0x141EECE80`, 27 bytes) proving `E680->E640` & `E6A0->E660`.
     pub sr_alias_copy_verify_rva: ImgRva,
     pub sr_alias_copy_verify_bytes: &'static [u8],
     /// Flag write anchor in `SR_CREATE` (`0x141EED72C`, 14 bytes) proving `0x146B4E020` & `0x146B4DF28`.
     pub sr_create_flags_verify_rva: ImgRva,
     pub sr_create_flags_verify_bytes: &'static [u8],
+    /// Tile-list 2 buffer slots (`0x0876_E640`, 4 qwords) aliased from `0x0876_E680` on Q3.
+    pub sr_tile_list2_buf_rva: ImgRva,
+    /// Tile-list 1 buffer slots (`0x0876_E680`, 4 qwords).
+    pub sr_tile_list1_buf_rva: ImgRva,
+    /// Tile-list 2 view slots (`0x0876_E660`, 4 qwords) aliased from `0x0876_E6A0` on Q3.
+    pub sr_tile_list2_view_rva: ImgRva,
+    /// Tile-list 1 view slots (`0x0876_E6A0`, 4 qwords).
+    pub sr_tile_list1_view_rva: ImgRva,
     /// Verified `(rva, qword_count)` pointer arrays freed inside `SR_DESTROY` (`0x14358D170`).
     pub sr_destroy_slot_arrays: &'static [(ImgRva, usize)],
+}
+
+/// RAGE CPU Turbo hook specification:
+/// - Zero-spin GPU fence waiter (`+0x04FB_0A90` -> `WaitOnAddress` + `WakeByAddressAll`),
+/// - RAGE job worker adaptive spin-before-sleep (`+0x0221_C3A0` call site),
+/// - Byte-verified `XblInitialize` online-service stub (`+0x055E_A1B0`).
+#[derive(Debug, Clone, Copy)]
+pub struct CpuTurboSpec {
+    /// GPU fence wait wrapper (`0x144FB0A90(fence, target, spin_mode)`), whose callee
+    /// `+0x04FB_0AD0` holds the binary's only two `monitorx`/`mwaitx` loops.
+    pub fence_wait: DetourTarget,
+    /// Inner `monitorx`/`mwaitx` waiter prologue verification anchor (`0x144FB0AD0`).
+    pub fence_wait_inner_verify_rva: ImgRva,
+    pub fence_wait_inner_verify_bytes: &'static [u8],
+    /// `call 0x144D9D9F0` (`try_pop_job(pool)`) immediately before job-worker sleep (`0x14221C3A0`).
+    pub job_worker_pop_call: DirectCallSite,
+    /// `call 0x1401784D0` (`WaitForSingleObject`) verification anchor (`0x14221C3BD`).
+    pub job_worker_wait_verify_rva: ImgRva,
+    pub job_worker_wait_verify_bytes: &'static [u8],
+    /// Embedded XSAPI `XblInitialize(const XblInitArgs*)` (`0x1455EA1B0`).
+    pub xbl_initialize: DetourTarget,
+    /// Sole `call 0x1455EA1B0` caller verification anchor (`0x141D4010C`).
+    pub xbl_init_caller_verify_rva: ImgRva,
+    pub xbl_init_caller_verify_bytes: &'static [u8],
+}
+
+/// Upscaler mip-streaming scale (`+0x00B1_8F20`) and `28 m/s` fast-driving mip-freeze
+/// bypass (`+0x0274_2780` / `+0x098D_7830`) hook specification.
+#[derive(Debug, Clone, Copy)]
+pub struct MipStreamingSpec {
+    /// Per-frame texture mip-streaming scale updater (`0x140B18F20`).
+    pub mip_update: DetourTarget,
+    /// `vmovss dword ptr [0x14712883C], xmm0` verification anchor (`0x140B18FB5`).
+    pub mip_scale_store_verify_rva: ImgRva,
+    pub mip_scale_store_verify_bytes: &'static [u8],
+    /// Global `g_mip_scale` (`0x14712883C`, `f32`).
+    pub mip_scale_rva: ImgRva,
+    /// Global `g_mip_scale_sq` (`0x147128840`, `f32`).
+    pub mip_scale_sq_rva: ImgRva,
+    /// Speed threshold initializer (`0x142742780`), loads `(28.0f, 100.0f)` into `0x1498D7830`.
+    pub speed_init: DetourTarget,
+    /// `.rdata` `(28.0f, 100.0f)` constant pair verification anchor (`0x1461619B0`).
+    pub speed_const_verify_rva: ImgRva,
+    pub speed_const_verify_bytes: &'static [u8],
+    /// Global `g_fast_drive_mip_speed_mps` (`0x1498D7830`, stock `28.0f`, read by 5 sites).
+    pub speed_threshold_rva: ImgRva,
+}
+
+/// Zero-shader opt-in CPU PostFX toggles (all defaulting to pure Xbox Series X stock):
+/// Vignette (`+0x0067_E110`), Dark Edges (`+0x025F_2A60`), Lens Flare (`+0x0049_4DCB`),
+/// Heat Haze (`+0x00AA_1290`), and Cutscene Black Bars (`+0x0191_4670`).
+#[derive(Debug, Clone, Copy)]
+pub struct PostFxSpec {
+    /// Vignette CB packer (`0x14067E110(this, out_cb, src)`).
+    pub vignette: DetourTarget,
+    /// Screen dark-edges gradient CB packer (`0x1425F2A60(src, out_cb)`).
+    pub dark_edges: DetourTarget,
+    /// Sole `call 0x140494EB0` lens-flare update call site (`0x140494DCB`).
+    pub lens_flare_call: DirectCallSite,
+    /// Lens-flare callee prologue verification anchor (`0x140494EB0`).
+    pub lens_flare_fn_verify_rva: ImgRva,
+    pub lens_flare_fn_verify_bytes: &'static [u8],
+    /// Heat-haze active query (`0x140AA1290(this) -> bool`).
+    pub heat_haze: DetourTarget,
+    /// Cutscene letterbox update (`0x141914670()`).
+    pub cutscene_black_bars: DetourTarget,
+    /// Letterbox active boolean flag (`0x1498C16D5`, `u8`).
+    pub letterbox_active_rva: ImgRva,
+    /// Letterbox normalized blend amount (`0x1498C16CC`, `f32`).
+    pub letterbox_amount_rva: ImgRva,
+    /// Letterbox top/bottom bar heights (`0x1498C16D8`, `[f32; 2]`).
+    pub letterbox_heights_rva: ImgRva,
+    /// Letterbox auxiliary active flag (`0x148012A2A`, `u8`).
+    pub letterbox_flag_rva: ImgRva,
 }

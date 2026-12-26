@@ -381,12 +381,11 @@ fn make_host_side(this: This, r: &Resource) -> Option<Made> {
 /// under the lock of the table of textures, which a texture leaves before
 /// it is freed.
 pub(crate) fn host_copy_stated(stated: This) -> bool {
-    let alive = textures();
     let key = stated as usize;
-    alive.contains(&key)
-        && crate::descriptor::waits(key)
-        && host_waits(stated)
-        && hosted(stated, true).is_some()
+    with_live_texture(key, || {
+        crate::descriptor::waits(key) && host_waits(stated) && hosted(stated, true).is_some()
+    })
+    .unwrap_or(false)
 }
 
 /// `this`'s host side, if `this` is not null; made now if `make`.

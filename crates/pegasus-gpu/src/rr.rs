@@ -11,8 +11,14 @@
 //! and sanitized `raw_specular_radiance`), plus an optional debug inspector
 //! (`PEGASUS_RR_SHOW`).
 
+pub(crate) mod guides;
+pub(crate) mod object_mvs;
 pub(crate) mod raw_refl;
 
+pub use guides::{
+    DenoiserBackendKind, DenoiserGuideFlags, rr2_guide_passes, rr2_guides_active,
+    rr2_guides_requested, rr2_guides_status, set_rr2_guides,
+};
 pub use raw_refl::{
     raw_reflections_active, raw_reflections_requested, raw_reflections_status, set_raw_reflections,
 };
@@ -683,7 +689,9 @@ pub(crate) fn note_raytrace_vbuffer(
     let kind = state
         .compute_user_data_word(pipeline, 6)
         .or_else(|| state.compute_constant(2, 0));
-    if !is_opaque_raytrace_vbuffer_kind(kind) {
+    let is_opaque = is_opaque_raytrace_vbuffer_kind(kind);
+    let trans_kind = guides::TranslucencyKind::from_raytrace_kind(kind);
+    if !is_opaque && (trans_kind.is_none() || !guides::rr2_guides_active()) {
         return;
     }
     let Some(table) = state.compute_table(1) else {
@@ -711,14 +719,25 @@ pub(crate) fn note_raytrace_vbuffer(
         return;
     };
     let cur_frame = crate::frame::frame_index();
-    let mut cache = HIT_DIST_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    *cache = Some(CapturedHitDistance {
-        guest_ptr: title_res,
-        surface: copy,
-        dims: [desc.Width as u32, desc.Height],
-        srv_format,
-        seen_frame: cur_frame,
-    });
+    if is_opaque {
+        let mut cache = HIT_DIST_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        *cache = Some(CapturedHitDistance {
+            guest_ptr: title_res,
+            surface: copy,
+            dims: [desc.Width as u32, desc.Height],
+            srv_format,
+            seen_frame: cur_frame,
+        });
+    } else if let Some(tk) = trans_kind {
+        guides::note_translucency_hit_distance(
+            tk,
+            title_res,
+            copy,
+            [desc.Width as u32, desc.Height],
+            srv_format,
+            cur_frame,
+        );
+    }
 }
 
 enum HitDistSource {
@@ -813,10 +832,17 @@ pub(crate) fn follow(active: bool) {
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
         }
+        if let Some(Some(rr2_ctx)) = RR2_EXTRACTOR.get() {
+            rr2_ctx
+                .extra_surfaces
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+        }
     }
 }
 
-/// Clears cached G-buffer, hit-distance, and Raw Reflections bindings.
+/// Clears cached G-buffer, hit-distance, translucency, 4-TLAS motion ring, and Raw Reflections snapshots.
 pub(crate) fn forget() {
     let mut cache = GBUFFER_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     cache.clear();
@@ -825,6 +851,8 @@ pub(crate) fn forget() {
     let mut spatial = SPATIAL_TRACK.lock().unwrap_or_else(|p| p.into_inner());
     *spatial = SpatialTrack::default();
     raw_refl::forget_snaps();
+    guides::forget_translucency_caches();
+    object_mvs::reset();
 }
 
 fn is_rgba8_family(fmt: dxgi::DXGI_FORMAT) -> bool {
@@ -1586,15 +1614,671 @@ impl ExtractorContext {
     }
 }
 
-/// Extracted Ray Reconstruction guide handles and camera projection matrices.
-pub(crate) struct Guides {
-    pub(crate) diffuse: *mut c_void,
-    pub(crate) specular: *mut c_void,
-    pub(crate) normals: *mut c_void,
-    pub(crate) specular_hit_distance: Option<*mut c_void>,
-    pub(crate) world_to_view: [f32; 16],
-    pub(crate) view_to_clip: [f32; 16],
-    pub(crate) aspect: f32,
+/// Extracted Ray Reconstruction guide handles and camera projection matrices
+/// backed by the vendor-agnostic [`guides::DenoiserGuideSet`] abstraction.
+pub(crate) type Guides = guides::DenoiserGuideSet;
+
+// === Clean-Room RR 2.0 Guide Suite (4-TLAS Object MVs, Glass/Water Translucency, Firefly/Energy) ===
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Rr2GuideUniforms {
+    cam_right: [f32; 3],
+    half_fov_tan_x: f32,
+    cam_up: [f32; 3],
+    half_fov_tan_y: f32,
+    cam_back: [f32; 3],
+    unpack_flags: u32,
+    cam_origin: [f32; 3],
+    moving_obj_count: u32,
+    inv_render_dims: [f32; 2],
+    hit_dist_scale: [f32; 2],
+    hit_dist_max: [u32; 2],
+    dispatch_dims: [u32; 2],
+    raw_scale: [f32; 2],
+    raw_max: [u32; 2],
+    trans_scale: [f32; 2],
+    trans_max: [u32; 2],
+    firefly_ratio: f32,
+    firefly_floor: f32,
+    energy_min_gain: f32,
+    energy_max_gain: f32,
+    prev_vp_rows: [[f32; 4]; 4],
+    heap_tag: u32,
+    rr2_flags: u32,
+    _pad: [u32; 2],
+}
+
+const RR2_UNIFORM_DWORDS: u32 = (std::mem::size_of::<Rr2GuideUniforms>() / 4) as u32;
+const _: () = assert!(RR2_UNIFORM_DWORDS == 56);
+
+const RR2_SRV_SLOTS: u32 = 7;
+const RR2_UAV_SLOTS: u32 = 8;
+const RR2_SLOTS_PER_DISPATCH: u32 = RR2_SRV_SLOTS + RR2_UAV_SLOTS;
+const RR2_OBJ_STRIDE: u32 = std::mem::size_of::<object_mvs::MovingObjectGpuRecord>() as u32;
+const _: () = assert!(RR2_OBJ_STRIDE == 64);
+
+/// Exact `cs_5_1` FXC fallback matching `rr2_guides_cs66.hlsl` when a driver declines SM 6.6 PSOs.
+const RR2_GUIDES_CS51_HLSL: &str = r#"
+static const uint NULL_SLOT = 999999u;
+
+struct MovingObjectGpuRecord {
+    float4 center_radius_sq;
+    float4 prev_from_curr_row0;
+    float4 prev_from_curr_row1;
+    float4 prev_from_curr_row2;
+};
+
+cbuffer Rr2GuideUniforms : register(b0) {
+    float3 cam_right;       float half_fov_tan_x;
+    float3 cam_up;          float half_fov_tan_y;
+    float3 cam_back;        uint  unpack_flags;
+    float3 cam_origin;      uint  moving_obj_count;
+    float2 inv_render;      float2 hit_scale;
+    uint2  hit_max;         uint2  dispatch_dims;
+    float2 raw_scale;       uint2  raw_max;
+    float2 trans_scale;     uint2  trans_max;
+    float  firefly_ratio;   float  firefly_floor;
+    float  energy_min_gain; float  energy_max_gain;
+    float4 prev_vp_row0;
+    float4 prev_vp_row1;
+    float4 prev_vp_row2;
+    float4 prev_vp_row3;
+    uint   heap_tag;        uint   rr2_flags;
+    uint   _pad0;           uint   _pad1;
+};
+
+Texture2D<float4> src_rt0               : register(t0);
+Texture2D<float4> src_rt1               : register(t1);
+Texture2D<float4> src_rt2               : register(t2);
+Texture2D<float4> src_hit_dist          : register(t3);
+Texture2D<float4> src_raw_refl          : register(t4);
+Texture2D<float4> src_trans_hit_dist    : register(t5);
+StructuredBuffer<MovingObjectGpuRecord> src_moving_objs : register(t6);
+
+RWTexture2D<float4> dst_diffuse            : register(u0);
+RWTexture2D<float4> dst_specular           : register(u1);
+RWTexture2D<float4> dst_norm_rgh           : register(u2);
+RWTexture2D<float>  dst_spec_hit_dist      : register(u3);
+RWTexture2D<float2> dst_spec_mv            : register(u4);
+RWTexture2D<float4> dst_raw_spec_rad       : register(u5);
+RWTexture2D<float4> dst_translucency_guide : register(u6);
+RWTexture2D<float2> dst_firefly_mask       : register(u7);
+
+groupshared float3 gs_raw_tile[10][10];
+groupshared float  gs_hit_tile[10][10];
+groupshared uint   gs_aabb_min_x;
+groupshared uint   gs_aabb_min_y;
+groupshared uint   gs_aabb_min_z;
+groupshared uint   gs_aabb_max_x;
+groupshared uint   gs_aabb_max_y;
+groupshared uint   gs_aabb_max_z;
+groupshared uint   gs_has_hits;
+groupshared uint   gs_tile_obj_count;
+groupshared uint   gs_tile_objs[32];
+
+uint float_to_ordered_u32(float f) {
+    uint u = asuint(f);
+    uint mask = ((u & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+float ordered_u32_to_float(uint u) {
+    uint mask = ((u & 0x80000000u) != 0u) ? 0x80000000u : 0xFFFFFFFFu;
+    return asfloat(u ^ mask);
+}
+float3 decode_oct_world_normal(float3 gba) {
+    uint3 b = uint3(gba * 255.0 + 0.5);
+    uint packed = b.x | (b.y << 8u) | (b.z << 16u);
+    float ox = float(packed & 0xfffu) * (2.0 / 4095.0) - 1.0;
+    float oy = float((packed >> 12u) & 0xfffu) * (2.0 / 4095.0) - 1.0;
+    float oz = 1.0 - abs(ox) - abs(oy);
+    float fold = saturate(-oz);
+    float3 vec = float3(ox + (ox >= 0.0 ? -fold : fold), oy + (oy >= 0.0 ? -fold : fold), oz);
+    return vec * rsqrt(max(dot(vec, vec), 1e-12));
+}
+float2 encode_oct_normal(float3 n) {
+    float denom = max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    float2 p = n.xy * rcp(denom);
+    if (n.z < 0.0) {
+        float2 signs = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+        p = (1.0 - abs(p.yx)) * signs;
+    }
+    return p;
+}
+float3 env_brdf_specular_albedo(float3 f0, float rough, float ndotv) {
+    const float4 k0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 k1 = float4( 1.0,  0.0425,  1.04, -0.04);
+    float4 r = rough * k0 + k1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * ndotv)) * r.x + r.y;
+    float2 term = float2(-1.04, 1.04) * a004 + r.zw;
+    return saturate(f0 * term.x + term.y * saturate(f0.g * 50.0));
+}
+float sample_opaque_hit_dist(int2 px) {
+    if ((unpack_flags & 2u) == 0u) return 0.0;
+    uint2 clamped_px = uint2(clamp(px, int2(0, 0), int2(dispatch_dims) - int2(1, 1)));
+    uint2 hc = ((unpack_flags & 4u) != 0u)
+        ? clamped_px
+        : min(uint2((float2(clamped_px) + 0.5) * hit_scale), hit_max);
+    float raw_t = src_hit_dist.Load(int3(int2(hc), 0)).x;
+    if ((unpack_flags & 8u) != 0u) {
+        if (isfinite(raw_t)) {
+            if (raw_t < 0.0) return min(-raw_t, 65504.0);
+            if (raw_t > 0.0 && raw_t < 9999.0) return min(raw_t, 65504.0);
+        }
+        return 0.0;
+    }
+    return (isfinite(raw_t) && raw_t > 0.0) ? min(raw_t, 65504.0) : 0.0;
+}
+float3 sample_raw_radiance(int2 px) {
+    if ((unpack_flags & 16u) == 0u) return float3(0.0, 0.0, 0.0);
+    uint2 clamped_px = uint2(clamp(px, int2(0, 0), int2(dispatch_dims) - int2(1, 1)));
+    uint2 rc = min(uint2((float2(clamped_px) + 0.5) * raw_scale), raw_max);
+    float3 sample_rad = src_raw_refl.Load(int3(int2(rc), 0)).rgb;
+    return all(isfinite(sample_rad)) ? clamp(sample_rad, 0.0, 65504.0) : float3(0.0, 0.0, 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex) {
+    bool in_bounds = (tid.x < dispatch_dims.x) && (tid.y < dispatch_dims.y);
+    int2 tile_base = int2(gid.xy * 8u) - int2(1, 1);
+    for (uint flat = gidx; flat < 100u; flat += 64u) {
+        uint ty = flat / 10u;
+        uint tx = flat - ty * 10u;
+        int2 px = tile_base + int2(int(tx), int(ty));
+        gs_raw_tile[ty][tx] = sample_raw_radiance(px);
+        gs_hit_tile[ty][tx] = sample_opaque_hit_dist(px);
+    }
+    if (gidx == 0u) {
+        gs_aabb_min_x = 0xFFFFFFFFu;
+        gs_aabb_min_y = 0xFFFFFFFFu;
+        gs_aabb_min_z = 0xFFFFFFFFu;
+        gs_aabb_max_x = 0u;
+        gs_aabb_max_y = 0u;
+        gs_aabb_max_z = 0u;
+        gs_has_hits = 0u;
+        gs_tile_obj_count = 0u;
+    }
+    float3 diffuse = 0.0;
+    float4 rt1 = 0.0;
+    float4 rt2 = 0.0;
+    float3 world_n = 0.0;
+    float rough = 0.0;
+    float3 spec = 0.0;
+    float2 cur_uv = 0.0;
+    float3 view_ray = float3(0.0, 0.0, -1.0);
+    float ndotv = 0.0;
+    float hit_d = 0.0;
+    float4 trans_guide = 0.0;
+    bool is_sky = true;
+
+    if (in_bounds) {
+        int3 coord = int3(int2(tid.xy), 0);
+        diffuse = src_rt0.Load(coord).rgb;
+        if ((unpack_flags & 1u) != 0u) {
+            diffuse = diffuse * (diffuse * (diffuse * 0.305306011 + 0.682171111) + 0.012522878);
+        }
+        rt1 = src_rt1.Load(coord);
+        rt2 = src_rt2.Load(coord);
+        is_sky = (!any(diffuse) && !any(rt1) && !any(rt2.rgb));
+        float3 sq = rt2.rgb * rt2.rgb;
+        float3 f0 = sq * (2.0 - sq);
+        world_n = decode_oct_world_normal(rt1.gba);
+        rough = saturate(1.0 - rt1.r);
+        cur_uv = (float2(tid.xy) + 0.5) * inv_render;
+        float2 ndc = cur_uv * float2(2.0, -2.0) + float2(-1.0, 1.0);
+        view_ray = normalize(cam_right * (ndc.x * half_fov_tan_x) + cam_up * (ndc.y * half_fov_tan_y) - cam_back);
+        ndotv = saturate(dot(world_n, -view_ray));
+        spec = env_brdf_specular_albedo(f0, rough, ndotv);
+        hit_d = sample_opaque_hit_dist(int2(tid.xy));
+
+        bool has_trans_alpha = ((rr2_flags & 2u) != 0u);
+        bool has_trans_water = ((rr2_flags & 4u) != 0u);
+        if (has_trans_alpha || has_trans_water) {
+            uint2 tc = min(uint2((float2(tid.xy) + 0.5) * trans_scale), trans_max);
+            float raw_trans_t = src_trans_hit_dist.Load(int3(int2(tc), 0)).x;
+            float trans_t = (isfinite(raw_trans_t) && raw_trans_t > 0.0 && raw_trans_t < 65000.0) ? min(raw_trans_t, 65504.0) : 0.0;
+            if (trans_t > 0.0) {
+                float trans_rough = has_trans_water ? min(rough, 0.08) : min(rough, 0.14);
+                float3 trans_f0 = has_trans_water ? float3(0.02, 0.02, 0.02) : float3(0.04, 0.04, 0.04);
+                float signed_hit = has_trans_water ? -trans_t : trans_t;
+                trans_guide = float4(encode_oct_normal(world_n), trans_rough, signed_hit);
+                if (rough < 0.25 && (hit_d <= 0.0 || trans_t < hit_d)) {
+                    hit_d = trans_t;
+                    rough = trans_rough;
+                    spec = max(spec, env_brdf_specular_albedo(trans_f0, trans_rough, ndotv));
+                }
+            }
+        }
+    }
+
+    float3 virtual_world_pos = cam_origin + view_ray * hit_d;
+    bool active_obj_mvs = ((rr2_flags & 1u) != 0u) && (moving_obj_count > 0u);
+    if (in_bounds && !is_sky && active_obj_mvs && hit_d > 0.0 && hit_d < 65000.0) {
+        InterlockedMin(gs_aabb_min_x, float_to_ordered_u32(virtual_world_pos.x));
+        InterlockedMin(gs_aabb_min_y, float_to_ordered_u32(virtual_world_pos.y));
+        InterlockedMin(gs_aabb_min_z, float_to_ordered_u32(virtual_world_pos.z));
+        InterlockedMax(gs_aabb_max_x, float_to_ordered_u32(virtual_world_pos.x));
+        InterlockedMax(gs_aabb_max_y, float_to_ordered_u32(virtual_world_pos.y));
+        InterlockedMax(gs_aabb_max_z, float_to_ordered_u32(virtual_world_pos.z));
+        InterlockedOr(gs_has_hits, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (active_obj_mvs && gs_has_hits != 0u) {
+        float3 tile_min = float3(ordered_u32_to_float(gs_aabb_min_x), ordered_u32_to_float(gs_aabb_min_y), ordered_u32_to_float(gs_aabb_min_z));
+        float3 tile_max = float3(ordered_u32_to_float(gs_aabb_max_x), ordered_u32_to_float(gs_aabb_max_y), ordered_u32_to_float(gs_aabb_max_z));
+        for (uint idx = gidx; idx < moving_obj_count; idx += 64u) {
+            float4 cr = src_moving_objs[idx].center_radius_sq;
+            float3 closest = clamp(cr.xyz, tile_min, tile_max);
+            float3 d = cr.xyz - closest;
+            if (dot(d, d) <= cr.w) {
+                uint slot = 0u;
+                InterlockedAdd(gs_tile_obj_count, 1u, slot);
+                if (slot < 32u) gs_tile_objs[slot] = idx;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!in_bounds) return;
+
+    uint lx = gtid.x + 1u;
+    uint ly = gtid.y + 1u;
+    float3 raw_rad = gs_raw_tile[ly][lx];
+    float spark_weight = 0.0;
+    float energy_gain = 1.0;
+
+    if (((unpack_flags & 16u) != 0u) && ((rr2_flags & 8u) != 0u) && !is_sky) {
+        float yc = max(dot(raw_rad, float3(0.2126, 0.7152, 0.0722)), 0.0);
+        float max1 = 0.0;
+        float max2 = 0.0;
+        float luma_sum = 0.0;
+        float valid_hits = 0.0;
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                float3 n_rgb = gs_raw_tile[uint(int(ly) + dy)][uint(int(lx) + dx)];
+                float yn = max(dot(n_rgb, float3(0.2126, 0.7152, 0.0722)), 0.0);
+                luma_sum += yn;
+                if (yn >= max1) { max2 = max1; max1 = yn; } else if (yn > max2) { max2 = yn; }
+                valid_hits += (gs_hit_tile[uint(int(ly) + dy)][uint(int(lx) + dx)] > 0.0) ? 1.0 : 0.0;
+            }
+        }
+        if (yc > firefly_floor) {
+            float mean_y = luma_sum * 0.125;
+            if ((yc > max(max1 * firefly_ratio, firefly_floor)) && (yc > max2 * (firefly_ratio * 1.25))) {
+                float soft_cap = min(yc, max(max1 * 1.5, mean_y * 3.0 + 0.25));
+                float scale = saturate(soft_cap * rcp(max(yc, 1e-6)));
+                raw_rad *= scale;
+                spark_weight = saturate(1.0 - scale);
+            }
+        }
+        float grazing = (1.0 - ndotv) * (1.0 - ndotv);
+        float valid_ratio = valid_hits * 0.125;
+        energy_gain = clamp((1.0 + 0.22 * rough * (0.4 + 0.6 * grazing)) * (1.0 + 0.12 * (1.0 - valid_ratio) * rough), energy_min_gain, energy_max_gain);
+        raw_rad = clamp(raw_rad * energy_gain, 0.0, 65504.0);
+    }
+
+    float2 spec_mv = 0.0;
+    if (((unpack_flags & 32u) != 0u) && !is_sky && hit_d > 0.0 && hit_d < 65000.0) {
+        float3 prev_world_pos = virtual_world_pos;
+        uint tile_n = min(gs_tile_obj_count, 32u);
+        if (active_obj_mvs && tile_n > 0u) {
+            float best_norm_d2 = 1.0;
+            int best_obj = -1;
+            for (uint k = 0u; k < tile_n; ++k) {
+                uint obj_idx = gs_tile_objs[k];
+                float4 cr = src_moving_objs[obj_idx].center_radius_sq;
+                float3 dv = virtual_world_pos - cr.xyz;
+                float norm_d2 = dot(dv, dv) * rcp(max(cr.w, 1e-4));
+                if (norm_d2 < best_norm_d2) {
+                    best_norm_d2 = norm_d2;
+                    best_obj = int(obj_idx);
+                }
+            }
+            if (best_obj >= 0) {
+                MovingObjectGpuRecord rec = src_moving_objs[uint(best_obj)];
+                float4 p4 = float4(virtual_world_pos, 1.0);
+                prev_world_pos = float3(
+                    dot(rec.prev_from_curr_row0, p4),
+                    dot(rec.prev_from_curr_row1, p4),
+                    dot(rec.prev_from_curr_row2, p4));
+            }
+        }
+        float4 prev_clip = prev_vp_row0 * prev_world_pos.x + prev_vp_row1 * prev_world_pos.y + prev_vp_row2 * prev_world_pos.z + prev_vp_row3;
+        if (abs(prev_clip.w) > 1e-5) {
+            float2 prev_ndc = prev_clip.xy * rcp(prev_clip.w);
+            float2 prev_uv = float2(prev_ndc.x * 0.5 + 0.5, prev_ndc.y * -0.5 + 0.5);
+            float2 mv = (prev_uv - cur_uv) * float2(dispatch_dims);
+            if (all(isfinite(mv))) spec_mv = clamp(mv, -2048.0, 2048.0);
+        }
+    }
+
+    if (is_sky) {
+        diffuse = 0.5; spec = 0.0; world_n = 0.0; rough = 0.0; hit_d = 0.0;
+        spec_mv = 0.0; raw_rad = 0.0; trans_guide = 0.0; spark_weight = 0.0; energy_gain = 1.0;
+    }
+    float heap_guard = (heap_tag == NULL_SLOT) ? 0.0 : 1.0;
+    dst_diffuse[tid.xy]            = float4(diffuse, 1.0);
+    dst_specular[tid.xy]           = float4(spec, 1.0);
+    dst_norm_rgh[tid.xy]           = float4(world_n, rough);
+    dst_spec_hit_dist[tid.xy]      = hit_d * heap_guard;
+    dst_spec_mv[tid.xy]            = spec_mv;
+    dst_raw_spec_rad[tid.xy]       = float4(raw_rad, energy_gain);
+    dst_translucency_guide[tid.xy] = trans_guide;
+    dst_firefly_mask[tid.xy]       = float2(spark_weight, energy_gain);
+}
+"#;
+
+struct Rr2ExtraSurfaces {
+    dims: [u32; 2],
+    resources: [d3d12::ID3D12Resource; 2],
+}
+
+// SAFETY: D3D12 committed textures are thread-safe COM objects.
+unsafe impl Send for Rr2ExtraSurfaces {}
+unsafe impl Sync for Rr2ExtraSurfaces {}
+
+struct Rr2ExtractorContext {
+    heap: d3d12::ID3D12DescriptorHeap,
+    cpu_base: usize,
+    gpu_base: u64,
+    desc_stride: u32,
+    ring_cursor: atomic::AtomicU32,
+    root_sig: d3d12::ID3D12RootSignature,
+    pso: OnceLock<Option<d3d12::ID3D12PipelineState>>,
+    extra_surfaces: Mutex<Option<Arc<Rr2ExtraSurfaces>>>,
+    obj_upload_buf: d3d12::ID3D12Resource,
+    obj_upload_mapped: usize,
+}
+
+// SAFETY: D3D12 COM resources and persistently mapped upload ring are accessed per-slot via atomic cursor.
+unsafe impl Send for Rr2ExtractorContext {}
+unsafe impl Sync for Rr2ExtractorContext {}
+
+static RR2_EXTRACTOR: OnceLock<Option<Rr2ExtractorContext>> = OnceLock::new();
+
+fn acquire_rr2_extractor(device: &d3d12::ID3D12Device) -> Option<&'static Rr2ExtractorContext> {
+    RR2_EXTRACTOR
+        .get_or_init(|| {
+            if !guides::all_rr2_formats_supported(device) {
+                tracing::warn!(
+                    "pegasus RR 2.0 guides: adapter lacks typed UAV store for extra guide formats; staying on v3.4.2 path"
+                );
+                return None;
+            }
+            match Rr2ExtractorContext::create(device) {
+                Ok(ctx) => Some(ctx),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "pegasus RR 2.0 guides: failed to initialize context; staying on v3.4.2 path"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+impl Rr2ExtractorContext {
+    fn create(device: &d3d12::ID3D12Device) -> windows::core::Result<Self> {
+        let heap_ty = d3d12::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let table_ranges = [
+            d3d12::D3D12_DESCRIPTOR_RANGE {
+                RangeType: d3d12::D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: RR2_SRV_SLOTS,
+                BaseShaderRegister: 0u32,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 0,
+            },
+            d3d12::D3D12_DESCRIPTOR_RANGE {
+                RangeType: d3d12::D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: RR2_UAV_SLOTS,
+                BaseShaderRegister: 0u32,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: RR2_SRV_SLOTS,
+            },
+        ];
+        let root_params = [
+            crate::host::root_constants(0, RR2_UNIFORM_DWORDS),
+            d3d12::D3D12_ROOT_PARAMETER {
+                ParameterType: d3d12::D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: d3d12::D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: d3d12::D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: table_ranges.len() as u32,
+                        pDescriptorRanges: table_ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let upload_bytes = u64::from(RING_FRAMES)
+            * (object_mvs::MAX_MOVING_OBJECTS as u64)
+            * u64::from(RR2_OBJ_STRIDE);
+        let upload_heap = d3d12::D3D12_HEAP_PROPERTIES {
+            Type: d3d12::D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let upload_desc = d3d12::D3D12_RESOURCE_DESC {
+            Dimension: d3d12::D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: upload_bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: dxgi::DXGI_FORMAT_UNKNOWN,
+            SampleDesc: dxgi::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: d3d12::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: d3d12::D3D12_RESOURCE_FLAG_NONE,
+        };
+        // SAFETY: live device creating RR2 root signature, shader-visible heap, and upload buffer.
+        unsafe {
+            let root_sig = crate::host::root_signature_of(device, &root_params)?;
+            let heap_desc = d3d12::D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: heap_ty,
+                NumDescriptors: RR2_SLOTS_PER_DISPATCH * RING_FRAMES,
+                Flags: d3d12::D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            };
+            let heap: d3d12::ID3D12DescriptorHeap = device.CreateDescriptorHeap(&heap_desc)?;
+            let cpu_base = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let gpu_base = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+            let desc_stride = device.GetDescriptorHandleIncrementSize(heap_ty);
+
+            let mut buf_opt: Option<d3d12::ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &upload_heap,
+                d3d12::D3D12_HEAP_FLAG_NONE,
+                &upload_desc,
+                d3d12::D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buf_opt,
+            )?;
+            let obj_upload_buf = buf_opt.ok_or_else(windows::core::Error::empty)?;
+            crate::hostmem::committed(
+                crate::hostmem::HostPool::Upload,
+                &upload_heap,
+                &obj_upload_buf,
+            );
+            let mut mapped_ptr: *mut c_void = std::ptr::null_mut();
+            let empty_read = d3d12::D3D12_RANGE { Begin: 0, End: 0 };
+            obj_upload_buf.Map(0, Some(&empty_read), Some(&mut mapped_ptr))?;
+            Ok(Self {
+                heap,
+                cpu_base,
+                gpu_base,
+                desc_stride,
+                ring_cursor: atomic::AtomicU32::new(0),
+                root_sig,
+                pso: OnceLock::new(),
+                extra_surfaces: Mutex::new(None),
+                obj_upload_buf,
+                obj_upload_mapped: mapped_ptr as usize,
+            })
+        }
+    }
+
+    fn pso(&self, device: &d3d12::ID3D12Device) -> Option<&d3d12::ID3D12PipelineState> {
+        self.pso
+            .get_or_init(|| {
+                let cs66 = raw_refl::select_cs66_pair(
+                    guides::RR2_GUIDES_CS66_1M,
+                    guides::RR2_GUIDES_CS66_2M,
+                    pegasus_shader::emit::view_heap_limit(),
+                );
+                // SAFETY: live root signature and embedded offline-validated SM 6.6 DXIL.
+                let sm66_res = unsafe {
+                    let desc = d3d12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&self.root_sig),
+                        CS: d3d12::D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: cs66.as_ptr().cast(),
+                            BytecodeLength: cs66.len(),
+                        },
+                        ..Default::default()
+                    };
+                    device.CreateComputePipelineState(&desc)
+                };
+                if let Ok(p) = sm66_res {
+                    return Some(p);
+                }
+                tracing::warn!(
+                    "pegasus RR 2.0 guides: SM 6.6 PSO declined by driver; falling back to cs_5_1"
+                );
+                let cs51 =
+                    crate::host::compile(RR2_GUIDES_CS51_HLSL, s!("cs_main"), s!("cs_5_1")).ok()?;
+                // SAFETY: live root signature and compiled FXC cs_5_1 bytecode.
+                unsafe {
+                    let desc = d3d12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&self.root_sig),
+                        CS: d3d12::D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: cs51.as_ptr().cast(),
+                            BytecodeLength: cs51.len(),
+                        },
+                        ..Default::default()
+                    };
+                    device.CreateComputePipelineState(&desc).ok()
+                }
+            })
+            .as_ref()
+    }
+
+    fn acquire_extra_surfaces(
+        &self,
+        device: &d3d12::ID3D12Device,
+        dims: [u32; 2],
+    ) -> Option<Arc<Rr2ExtraSurfaces>> {
+        let mut guard = self
+            .extra_surfaces
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.as_ref().filter(|s| s.dims == dims) {
+            return Some(Arc::clone(existing));
+        }
+        let heap_props = d3d12::D3D12_HEAP_PROPERTIES {
+            Type: d3d12::D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut built = Vec::with_capacity(2);
+        for fmt in guides::RR2_EXTRA_TARGET_FORMATS {
+            let desc = d3d12::D3D12_RESOURCE_DESC {
+                Dimension: d3d12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: u64::from(dims[0]),
+                Height: dims[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: dxgi::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: d3d12::D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: d3d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            };
+            let mut tex_opt: Option<d3d12::ID3D12Resource> = None;
+            // SAFETY: valid default-heap UAV texture allocation.
+            let hr = unsafe {
+                device.CreateCommittedResource(
+                    &heap_props,
+                    d3d12::D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    d3d12::D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut tex_opt,
+                )
+            };
+            match (hr, tex_opt) {
+                (Ok(()), Some(tex)) => {
+                    crate::hostmem::committed(crate::hostmem::HostPool::Sharpen, &heap_props, &tex);
+                    built.push(tex);
+                }
+                _ => return None,
+            }
+        }
+        let resources: [d3d12::ID3D12Resource; 2] = built.try_into().ok()?;
+        let fresh = Arc::new(Rr2ExtraSurfaces { dims, resources });
+        *guard = Some(Arc::clone(&fresh));
+        Some(fresh)
+    }
+
+    fn alloc_ring_frame(&self) -> u32 {
+        self.ring_cursor.fetch_add(1, Ordering::Relaxed) % RING_FRAMES
+    }
+
+    fn cpu_handle(&self, slot: u32) -> d3d12::D3D12_CPU_DESCRIPTOR_HANDLE {
+        d3d12::D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu_base + (slot * self.desc_stride) as usize,
+        }
+    }
+
+    fn gpu_handle(&self, slot: u32) -> d3d12::D3D12_GPU_DESCRIPTOR_HANDLE {
+        d3d12::D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.gpu_base + u64::from(slot * self.desc_stride),
+        }
+    }
+
+    fn upload_moving_objects(
+        &self,
+        ring_frame: u32,
+        records: &[object_mvs::MovingObjectGpuRecord],
+    ) -> (u64, u32) {
+        let count = records.len().min(object_mvs::MAX_MOVING_OBJECTS);
+        let first_elem = u64::from(ring_frame) * (object_mvs::MAX_MOVING_OBJECTS as u64);
+        if count > 0 && self.obj_upload_mapped != 0 {
+            let byte_off = (first_elem as usize) * (RR2_OBJ_STRIDE as usize);
+            // SAFETY: persistently mapped upload ring holds `RING_FRAMES * MAX_MOVING_OBJECTS`
+            // records; `ring_frame` rotates across 32 in-flight frames.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    records.as_ptr(),
+                    (self.obj_upload_mapped + byte_off) as *mut object_mvs::MovingObjectGpuRecord,
+                    count,
+                );
+            }
+        }
+        (first_elem, count as u32)
+    }
+}
+
+fn structured_srv(first_element: u64, num_elements: u32) -> d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC {
+    d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: dxgi::DXGI_FORMAT_UNKNOWN,
+        ViewDimension: d3d12::D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: d3d12::D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: d3d12::D3D12_BUFFER_SRV {
+                FirstElement: first_element,
+                NumElements: num_elements.max(1),
+                StructureByteStride: RR2_OBJ_STRIDE,
+                Flags: d3d12::D3D12_BUFFER_SRV_FLAG_NONE,
+            },
+        },
+    }
 }
 
 fn tex2d_srv(fmt: dxgi::DXGI_FORMAT) -> d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1781,6 +2465,19 @@ pub(crate) fn record_guide_pass(
         prev_vp_rows: prev_vp_opt.unwrap_or([[0.0; 4]; 4]),
     };
 
+    // Check whether the clean-room RR 2.0 Guide Suite (4-TLAS moving-object specular MVs,
+    // glass/water translucency guides, pre-denoiser energy norm & 3x3 firefly suppression)
+    // is active for this frame. Strictly bypassed when `PEGASUS_RR2_GUIDES=0` or Raw
+    // Reflections is off so v3.4.2 behavior remains bit-for-bit preserved.
+    let rr2_setup = guides::rr2_guides_active()
+        .then(|| {
+            let rr2_ctx = acquire_rr2_extractor(&host.device)?;
+            let rr2_pso = rr2_ctx.pso(&host.device)?;
+            let rr2_extra = rr2_ctx.acquire_extra_surfaces(&host.device, tex_dims)?;
+            Some((rr2_ctx, rr2_pso, rr2_extra))
+        })
+        .flatten();
+
     const STATE_NON_PS_SRV: u32 = 0x40;
     for (guest_ptr, copy) in &gb.surfaces {
         cmd_list.uses(*guest_ptr as crate::object::This, copy, STATE_NON_PS_SRV);
@@ -1793,9 +2490,23 @@ pub(crate) fn record_guide_pass(
         );
     }
 
-    // Stack-allocated enhanced barrier pairs (6 guide UAVs + up to 2 owned snapshots):
-    // zero heap allocations per frame and compute-list safe (`around_for(..., compute)`).
-    const MAX_GUIDE_BARRIERS: usize = UAV_SLOTS as usize + 2;
+    let trans_hit = if rr2_setup.is_some() {
+        let found = guides::find_fresh_translucency_hit(crate::frame::frame_index());
+        if let Some(th) = found.as_ref() {
+            cmd_list.uses(
+                th.guest_ptr as crate::object::This,
+                &th.surface,
+                STATE_NON_PS_SRV,
+            );
+        }
+        found
+    } else {
+        None
+    };
+
+    // Stack-allocated enhanced barrier pairs (6 base guide UAVs + up to 2 RR2 extra UAVs
+    // + up to 2 owned snapshots): zero heap allocations per frame and compute-list safe.
+    const MAX_GUIDE_BARRIERS: usize = UAV_SLOTS as usize + 4;
     let compute = cmd_list.is_compute_type();
     let mut pre_buf: [std::mem::MaybeUninit<crate::barriers::TextureBarrier>; MAX_GUIDE_BARRIERS] =
         [const { std::mem::MaybeUninit::uninit() }; MAX_GUIDE_BARRIERS];
@@ -1813,6 +2524,20 @@ pub(crate) fn record_guide_pass(
         pre_buf[barrier_len].write(enter);
         post_buf[barrier_len].write(exit);
         barrier_len += 1;
+    }
+    if let Some((_, _, rr2_extra)) = rr2_setup.as_ref() {
+        for res in &rr2_extra.resources {
+            let [enter, exit] = crate::barriers::around_for(
+                res,
+                SUBRESOURCE_ZERO,
+                LAYOUT_COMMON,
+                ACCESS_UNORDERED_ACCESS,
+                compute,
+            );
+            pre_buf[barrier_len].write(enter);
+            post_buf[barrier_len].write(exit);
+            barrier_len += 1;
+        }
     }
     match hit_dist.as_ref() {
         Some(HitDistSource::RawOwned(snap)) => {
@@ -1867,72 +2592,267 @@ pub(crate) fn record_guide_pass(
         )
     };
 
-    crate::cardzones::own(
-        cmd_list,
-        "layer: Ray Reconstruction's guides from the G-buffer",
-    );
-    #[cfg(feature = "diagnostics")]
-    cmd_list.note_op(|| {
-        String::from(
-            "pegasus RR guide unpack (FP16 diffuse/specular/normal+rgh/hitdist/specmv/rawrefl)",
-        )
-    });
+    let (hd_tex, hd_fmt) = match hit_dist.as_ref() {
+        Some(hd) => (hd.texture(), hd.srv_format()),
+        None => (&gb.surfaces[0].1.texture, srv_formats[0]),
+    };
+    let (raw_tex, raw_fmt) = match raw_frame.as_ref() {
+        Some(rf) => (&rf.radiance.resource, rf.radiance.srv_format),
+        None => (&gb.surfaces[0].1.texture, srv_formats[0]),
+    };
 
-    let base_slot = ctx.alloc_ring_base();
     let raw_list = cmd_list.d3d_list();
     let v7 = cmd_list.d3d_list_v7();
-    // SAFETY: open command list, live descriptors, and tracked textures kept alive below.
-    unsafe {
-        for (idx, ((_, copy), fmt)) in gb.surfaces.iter().zip(srv_formats).enumerate() {
-            let dst = ctx.cpu_handle(base_slot + idx as u32);
+    let mut guide_flags = guides::DenoiserGuideFlags::NONE;
+    if has_hit_dist {
+        guide_flags = guide_flags.union(guides::DenoiserGuideFlags::SPECULAR_HIT_DISTANCE);
+    }
+    if prev_vp_opt.is_some() {
+        guide_flags = guide_flags.union(guides::DenoiserGuideFlags::SPECULAR_MOTION_VECTORS);
+    }
+    if raw_frame.is_some() {
+        guide_flags = guide_flags.union(guides::DenoiserGuideFlags::RAW_PRE_DENOISER_RADIANCE);
+    }
+
+    let mut out_translucency_ptr: Option<*mut c_void> = None;
+    let mut out_firefly_ptr: Option<*mut c_void> = None;
+
+    if let Some((rr2_ctx, rr2_pso, rr2_extra)) = rr2_setup.as_ref() {
+        let moving_objs = object_mvs::snapshot_for_guide_pass(cam.cam_origin);
+        let ring_frame = rr2_ctx.alloc_ring_frame();
+        let base_slot = ring_frame * RR2_SLOTS_PER_DISPATCH;
+        let (first_elem, moving_obj_count) =
+            rr2_ctx.upload_moving_objects(ring_frame, &moving_objs);
+
+        let (trans_scale, trans_max, trans_flag_bit) = match trans_hit.as_ref() {
+            Some(th) => (
+                [
+                    th.dims[0] as f32 / render_dims[0].max(1) as f32,
+                    th.dims[1] as f32 / render_dims[1].max(1) as f32,
+                ],
+                [th.dims[0].saturating_sub(1), th.dims[1].saturating_sub(1)],
+                th.kind.rr2_flag_bit(),
+            ),
+            None => ([1.0, 1.0], [0, 0], 0u32),
+        };
+
+        let mut rr2_flags = 8u32; // firefly suppression & pre-denoiser energy normalization
+        if moving_obj_count > 0 {
+            rr2_flags |= 1u32;
+            guide_flags = guide_flags.union(guides::DenoiserGuideFlags::OBJECT_SPACE_SPECULAR_MVS);
+        }
+        if trans_flag_bit != 0 {
+            rr2_flags |= trans_flag_bit;
+            guide_flags = guide_flags.union(guides::DenoiserGuideFlags::TRANSLUCENCY_GLASS_WATER);
+        }
+        guide_flags = guide_flags.union(guides::DenoiserGuideFlags::ENERGY_NORM_FIREFLY_MASK);
+
+        let tuning = guides::Rr2GuideTuning::default();
+        let rr2_uniforms = Rr2GuideUniforms {
+            cam_right: cam.axes[0],
+            half_fov_tan_x: cam.tangents[0],
+            cam_up: cam.axes[1],
+            half_fov_tan_y: cam.tangents[1],
+            cam_back: cam.axes[2],
+            unpack_flags,
+            cam_origin: cam.cam_origin,
+            moving_obj_count,
+            inv_render_dims: [
+                1.0 / render_dims[0].max(1) as f32,
+                1.0 / render_dims[1].max(1) as f32,
+            ],
+            hit_dist_scale,
+            hit_dist_max,
+            dispatch_dims: render_dims,
+            raw_scale,
+            raw_max,
+            trans_scale,
+            trans_max,
+            firefly_ratio: tuning.firefly_ratio,
+            firefly_floor: tuning.firefly_floor,
+            energy_min_gain: tuning.energy_min_gain,
+            energy_max_gain: tuning.energy_max_gain,
+            prev_vp_rows: prev_vp_opt.unwrap_or([[0.0; 4]; 4]),
+            heap_tag: 0,
+            rr2_flags,
+            _pad: [0; 2],
+        };
+
+        crate::cardzones::own(
+            cmd_list,
+            "layer: Ray Reconstruction 2.0 guides (4-TLAS MVs + translucency + firefly/energy)",
+        );
+        #[cfg(feature = "diagnostics")]
+        cmd_list.note_op(|| {
+            String::from("pegasus RR 2.0 guide suite (FP16 diffuse/specular/normal+rgh/hitdist/obj-specmv/rawrefl/translucency/firefly)")
+        });
+
+        let (tr_tex, tr_fmt) = match trans_hit.as_ref() {
+            Some(th) => (&th.surface.texture, th.srv_format),
+            None => (&gb.surfaces[0].1.texture, srv_formats[0]),
+        };
+
+        // SAFETY: open command list, live descriptors, and tracked textures kept alive below.
+        unsafe {
+            for (idx, ((_, copy), fmt)) in gb.surfaces.iter().zip(srv_formats).enumerate() {
+                let dst = rr2_ctx.cpu_handle(base_slot + idx as u32);
+                host.device
+                    .CreateShaderResourceView(&copy.texture, Some(&tex2d_srv(fmt)), dst);
+                crate::shows::wrote(dst, Some(&copy.texture), "pegasus RR2 gbuffer SRV");
+            }
+            let hd_dst = rr2_ctx.cpu_handle(base_slot + 3);
             host.device
-                .CreateShaderResourceView(&copy.texture, Some(&tex2d_srv(fmt)), dst);
-            crate::shows::wrote(dst, Some(&copy.texture), "pegasus RR gbuffer SRV");
-        }
-        let (hd_tex, hd_fmt) = match hit_dist.as_ref() {
-            Some(hd) => (hd.texture(), hd.srv_format()),
-            None => (&gb.surfaces[0].1.texture, srv_formats[0]),
-        };
-        let hd_dst = ctx.cpu_handle(base_slot + 3);
-        host.device
-            .CreateShaderResourceView(hd_tex, Some(&tex2d_srv(hd_fmt)), hd_dst);
-        crate::shows::wrote(hd_dst, Some(hd_tex), "pegasus RR specular hit-distance SRV");
-
-        let (raw_tex, raw_fmt) = match raw_frame.as_ref() {
-            Some(rf) => (&rf.radiance.resource, rf.radiance.srv_format),
-            None => (&gb.surfaces[0].1.texture, srv_formats[0]),
-        };
-        let raw_dst = ctx.cpu_handle(base_slot + 4);
-        host.device
-            .CreateShaderResourceView(raw_tex, Some(&tex2d_srv(raw_fmt)), raw_dst);
-        crate::shows::wrote(
-            raw_dst,
-            Some(raw_tex),
-            "pegasus Raw Reflections raw radiance SRV",
-        );
-
-        for (idx, (tex, fmt)) in guides.resources.iter().zip(TARGET_FORMATS).enumerate() {
-            let dst = ctx.cpu_handle(base_slot + SRV_SLOTS + idx as u32);
-            host.device.CreateUnorderedAccessView(
-                tex,
-                None::<&d3d12::ID3D12Resource>,
-                Some(&tex2d_uav(fmt)),
-                dst,
+                .CreateShaderResourceView(hd_tex, Some(&tex2d_srv(hd_fmt)), hd_dst);
+            crate::shows::wrote(
+                hd_dst,
+                Some(hd_tex),
+                "pegasus RR2 specular hit-distance SRV",
             );
-            crate::shows::wrote(dst, Some(tex), "pegasus RR guide UAV");
+
+            let raw_dst = rr2_ctx.cpu_handle(base_slot + 4);
+            host.device
+                .CreateShaderResourceView(raw_tex, Some(&tex2d_srv(raw_fmt)), raw_dst);
+            crate::shows::wrote(raw_dst, Some(raw_tex), "pegasus RR2 raw radiance SRV");
+
+            let tr_dst = rr2_ctx.cpu_handle(base_slot + 5);
+            host.device
+                .CreateShaderResourceView(tr_tex, Some(&tex2d_srv(tr_fmt)), tr_dst);
+            crate::shows::wrote(
+                tr_dst,
+                Some(tr_tex),
+                "pegasus RR2 translucency hit-dist SRV",
+            );
+
+            let obj_dst = rr2_ctx.cpu_handle(base_slot + 6);
+            host.device.CreateShaderResourceView(
+                &rr2_ctx.obj_upload_buf,
+                Some(&structured_srv(first_elem, moving_obj_count)),
+                obj_dst,
+            );
+            crate::shows::wrote(
+                obj_dst,
+                Some(&rr2_ctx.obj_upload_buf),
+                "pegasus RR2 4-TLAS moving objects SRV",
+            );
+
+            for (idx, (tex, fmt)) in guides.resources.iter().zip(TARGET_FORMATS).enumerate() {
+                let dst = rr2_ctx.cpu_handle(base_slot + RR2_SRV_SLOTS + idx as u32);
+                host.device.CreateUnorderedAccessView(
+                    tex,
+                    None::<&d3d12::ID3D12Resource>,
+                    Some(&tex2d_uav(fmt)),
+                    dst,
+                );
+                crate::shows::wrote(dst, Some(tex), "pegasus RR2 base guide UAV");
+            }
+            for (idx, (tex, fmt)) in rr2_extra
+                .resources
+                .iter()
+                .zip(guides::RR2_EXTRA_TARGET_FORMATS)
+                .enumerate()
+            {
+                let dst = rr2_ctx.cpu_handle(base_slot + RR2_SRV_SLOTS + UAV_SLOTS + idx as u32);
+                host.device.CreateUnorderedAccessView(
+                    tex,
+                    None::<&d3d12::ID3D12Resource>,
+                    Some(&tex2d_uav(fmt)),
+                    dst,
+                );
+                crate::shows::wrote(dst, Some(tex), "pegasus RR2 extra guide UAV");
+            }
+
+            crate::barriers::record_textures_v7(v7, pre_barriers);
+            raw_list.SetDescriptorHeaps(&[Some(rr2_ctx.heap.clone())]);
+            raw_list.SetComputeRootSignature(&rr2_ctx.root_sig);
+            raw_list.SetPipelineState(*rr2_pso);
+            raw_list.SetComputeRoot32BitConstants(
+                0,
+                RR2_UNIFORM_DWORDS,
+                (&raw const rr2_uniforms).cast(),
+                0,
+            );
+            raw_list.SetComputeRootDescriptorTable(1, rr2_ctx.gpu_handle(base_slot));
+            raw_list.Dispatch(
+                render_dims[0].div_ceil(GROUP_EDGE),
+                render_dims[1].div_ceil(GROUP_EDGE),
+                1,
+            );
+            crate::barriers::record_textures_v7(v7, post_barriers);
         }
-        crate::barriers::record_textures_v7(v7, pre_barriers);
-        raw_list.SetDescriptorHeaps(&[Some(ctx.heap.clone())]);
-        raw_list.SetComputeRootSignature(&ctx.root_sig);
-        raw_list.SetPipelineState(pso);
-        raw_list.SetComputeRoot32BitConstants(0, UNIFORM_DWORDS, (&raw const uniforms).cast(), 0);
-        raw_list.SetComputeRootDescriptorTable(1, ctx.gpu_handle(base_slot));
-        raw_list.Dispatch(
-            render_dims[0].div_ceil(GROUP_EDGE),
-            render_dims[1].div_ceil(GROUP_EDGE),
-            1,
+
+        for tex in &rr2_extra.resources {
+            cmd_list.keep(tex);
+        }
+        cmd_list.keep(&rr2_ctx.obj_upload_buf);
+        if let Some(th) = trans_hit.as_ref() {
+            cmd_list.hold(Box::new(Arc::clone(&th.surface)));
+        }
+        out_translucency_ptr = Some(rr2_extra.resources[0].as_raw());
+        out_firefly_ptr = Some(rr2_extra.resources[1].as_raw());
+        guides::note_rr2_pass_recorded(trans_hit.is_some());
+    } else {
+        crate::cardzones::own(
+            cmd_list,
+            "layer: Ray Reconstruction's guides from the G-buffer",
         );
-        crate::barriers::record_textures_v7(v7, post_barriers);
+        #[cfg(feature = "diagnostics")]
+        cmd_list.note_op(|| {
+            String::from(
+                "pegasus RR guide unpack (FP16 diffuse/specular/normal+rgh/hitdist/specmv/rawrefl)",
+            )
+        });
+
+        let base_slot = ctx.alloc_ring_base();
+        // SAFETY: open command list, live descriptors, and tracked textures kept alive below.
+        unsafe {
+            for (idx, ((_, copy), fmt)) in gb.surfaces.iter().zip(srv_formats).enumerate() {
+                let dst = ctx.cpu_handle(base_slot + idx as u32);
+                host.device
+                    .CreateShaderResourceView(&copy.texture, Some(&tex2d_srv(fmt)), dst);
+                crate::shows::wrote(dst, Some(&copy.texture), "pegasus RR gbuffer SRV");
+            }
+            let hd_dst = ctx.cpu_handle(base_slot + 3);
+            host.device
+                .CreateShaderResourceView(hd_tex, Some(&tex2d_srv(hd_fmt)), hd_dst);
+            crate::shows::wrote(hd_dst, Some(hd_tex), "pegasus RR specular hit-distance SRV");
+
+            let raw_dst = ctx.cpu_handle(base_slot + 4);
+            host.device
+                .CreateShaderResourceView(raw_tex, Some(&tex2d_srv(raw_fmt)), raw_dst);
+            crate::shows::wrote(
+                raw_dst,
+                Some(raw_tex),
+                "pegasus Raw Reflections raw radiance SRV",
+            );
+
+            for (idx, (tex, fmt)) in guides.resources.iter().zip(TARGET_FORMATS).enumerate() {
+                let dst = ctx.cpu_handle(base_slot + SRV_SLOTS + idx as u32);
+                host.device.CreateUnorderedAccessView(
+                    tex,
+                    None::<&d3d12::ID3D12Resource>,
+                    Some(&tex2d_uav(fmt)),
+                    dst,
+                );
+                crate::shows::wrote(dst, Some(tex), "pegasus RR guide UAV");
+            }
+            crate::barriers::record_textures_v7(v7, pre_barriers);
+            raw_list.SetDescriptorHeaps(&[Some(ctx.heap.clone())]);
+            raw_list.SetComputeRootSignature(&ctx.root_sig);
+            raw_list.SetPipelineState(pso);
+            raw_list.SetComputeRoot32BitConstants(
+                0,
+                UNIFORM_DWORDS,
+                (&raw const uniforms).cast(),
+                0,
+            );
+            raw_list.SetComputeRootDescriptorTable(1, ctx.gpu_handle(base_slot));
+            raw_list.Dispatch(
+                render_dims[0].div_ceil(GROUP_EDGE),
+                render_dims[1].div_ceil(GROUP_EDGE),
+                1,
+            );
+            crate::barriers::record_textures_v7(v7, post_barriers);
+        }
     }
 
     if crate::diag_snapshot::is_recording() {
@@ -2017,9 +2937,15 @@ pub(crate) fn record_guide_pass(
         specular: guides.resources[1].as_raw(),
         normals: guides.resources[2].as_raw(),
         specular_hit_distance: has_hit_dist.then(|| guides.resources[3].as_raw()),
+        specular_motion_vectors: prev_vp_opt.map(|_| guides.resources[4].as_raw()),
+        raw_specular_radiance: raw_frame.as_ref().map(|_| guides.resources[5].as_raw()),
+        translucency_guide: out_translucency_ptr,
+        firefly_mask: out_firefly_ptr,
         world_to_view: cam.world_to_view,
         view_to_clip: cam.view_to_clip,
         aspect: cam.aspect,
+        render_dims,
+        flags: guide_flags,
     })
 }
 
@@ -2441,5 +3367,11 @@ mod tests {
         let clear = crate::host::compile(CLEAR_F10_HLSL, s!("cs_clear"), s!("cs_5_1"))
             .expect("CLEAR_F10_HLSL must compile");
         assert!(!clear.is_empty());
+
+        let rr2_cs51 = crate::host::compile(RR2_GUIDES_CS51_HLSL, s!("cs_main"), s!("cs_5_1"))
+            .expect("RR2_GUIDES_CS51_HLSL fallback must compile cleanly");
+        assert!(!rr2_cs51.is_empty());
+        assert_eq!(RR2_UNIFORM_DWORDS, 56);
+        assert_eq!(RR2_OBJ_STRIDE, 64);
     }
 }

@@ -1,5 +1,5 @@
 // 31d703207b51549a, compute: CS_ShadowRenderTiledMiscAlpha (Xbox Series 1.0.2.1, clean-room HLSL 6.6).
-// Pass 24A Tier-S structured-CFG, branchless-predication & vectorized-load replacement:
+// Clean-room structured-CFG, branchless-predication & vectorized-load replacement:
 // eliminates console Wave64 ballot/readfirstlane overhead, 26-branch shading-model cascade,
 // 48+ raymarch/ALU micro-branches, and dead tile-flag epilogue while preserving bit-exact math,
 // 64-lane s_bcnt1 penumbra parity, and memory side effects.

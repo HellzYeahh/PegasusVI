@@ -153,7 +153,7 @@ fn locate_sdl3_dll() -> DriverResult<PathBuf> {
     {
         PathBuf::from(custom_dir)
     } else {
-        let binary_path = std::env::current_exe()
+        let binary_path = pegasus_core::runtime_exe_path()
             .map_err(|err| format!("failed to locate executable directory for SDL3.dll ({err})"))?;
         binary_path
             .parent()

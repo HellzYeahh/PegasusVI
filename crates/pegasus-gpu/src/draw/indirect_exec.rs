@@ -755,7 +755,7 @@ impl State {
             None => u8::MAX,
         };
 
-        // Pass 22B fast same-state `ExecuteIndirect` path (`PEGASUS_FAST_INDIRECT=1`):
+        // Fast same-state `ExecuteIndirect` path (`PEGASUS_FAST_INDIRECT=1`):
         // When pipeline, roots, heaps, targets, fixed state, inputs, refresh/write epochs,
         // descriptor moves, buffer-object locks, and barrier/fence epochs are 100% unchanged
         // from the immediately preceding eligible indirect call, emit directly with zero
@@ -1378,7 +1378,7 @@ impl State {
             self.settle(list, watched, Some(read));
         }
 
-        // Record full-epoch stamp for Pass 22B zero-rebind fast path on the next matching call.
+        // Record full-epoch stamp for zero-rebind fast path on the next matching call.
         // Never stamp a compute pipeline that may require multi-part 1D splitting when `!wide_1d`.
         let may_split_single = dispatch
             && !wide_1d

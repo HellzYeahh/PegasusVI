@@ -3,30 +3,20 @@
 //! Reads user-supplied title artifacts and confines all writes strictly to
 //! stdout/stderr or configured cache and data roots outside any source tree.
 
-mod advisor;
-mod agility;
 mod census;
-mod heap_feed_bridge;
 mod inspect;
-mod mip_bridge;
-mod mods;
-#[cfg(windows)]
-mod nvprofile;
-mod prepare;
-mod run;
 mod shader;
-mod stream_buffers;
-mod tex_readback;
-mod title_hooks;
-mod title_mem;
 mod translate;
-mod worker_scaling;
 mod ziplogs;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
+
+#[cfg(windows)]
+use pegasus_app::nvprofile;
+use pegasus_app::{Console, Unimplemented, prepare, resolve_loader_mode, run};
 
 #[derive(Parser)]
 #[command(
@@ -38,6 +28,12 @@ struct Cli {
     /// Override UI/diagnostic language (`auto`, `en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW`).
     #[arg(long = "lang", global = true, value_name = "TAG")]
     language: Option<String>,
+    /// Boot the title via the non-destructive cached Native PE64 runner (`PEGASUS_NATIVE_PE=1`).
+    #[arg(long = "native-pe", global = true, conflicts_with = "classic_loader")]
+    native_pe: bool,
+    /// Force the legacy in-process DLL-mapped loader fallback (`PEGASUS_NATIVE_PE=0`).
+    #[arg(long = "classic-loader", global = true, conflicts_with = "native_pe")]
+    classic_loader: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -173,32 +169,6 @@ enum Command {
     NvProfile(NvProfileArgs),
 }
 
-/// Fallback behavior when title code jumps through an unimplemented import thunk.
-#[derive(Clone, Copy, ValueEnum)]
-pub enum Unimplemented {
-    Trap,
-    Zero,
-}
-
-/// CLI selector for the emulated console hardware profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Console {
-    SeriesX,
-    #[value(name = "ps5-pro")]
-    Ps5Pro,
-    SeriesS,
-}
-
-impl From<Console> for pegasus_hle::console::Console {
-    fn from(choice: Console) -> Self {
-        match choice {
-            Console::SeriesX => Self::SeriesX,
-            Console::Ps5Pro => Self::Ps5Pro,
-            Console::SeriesS => Self::SeriesS,
-        }
-    }
-}
-
 fn try_fast_shader_abi_query() -> bool {
     let args: Vec<_> = std::env::args_os().collect();
     let is_abi_flag =
@@ -230,10 +200,20 @@ fn main() -> Result<()> {
     }
     pegasus_core::i18n::initialize(parsed.language.as_deref());
 
-    dispatch_command(parsed.command)
+    dispatch_command(
+        parsed.command,
+        parsed.native_pe,
+        parsed.classic_loader,
+        parsed.language.as_deref(),
+    )
 }
 
-fn dispatch_command(command: Command) -> Result<()> {
+fn dispatch_command(
+    command: Command,
+    native_pe: bool,
+    classic_loader: bool,
+    language: Option<&str>,
+) -> Result<()> {
     match command {
         Command::Inspect(args) => {
             inspect::run(&args.image_path, args.show_imports, args.show_exports)
@@ -247,7 +227,7 @@ fn dispatch_command(command: Command) -> Result<()> {
         ),
         Command::Translate(args) => execute_translate(args),
         Command::Prepare(opts) => std::process::exit(prepare::run(opts)),
-        Command::Run(args) => execute_run(args),
+        Command::Run(args) => execute_run(args, native_pe, classic_loader, language),
         Command::Config => print_environment_config(),
         Command::ShaderAbi => {
             emit_shader_abi_line();
@@ -275,10 +255,25 @@ fn execute_translate(args: TranslateArgs) -> Result<()> {
     )
 }
 
-fn execute_run(args: RunArgs) -> Result<()> {
-    if args.run_title {
-        run_startup_hooks();
-    }
+fn execute_run(
+    args: RunArgs,
+    cli_native_pe: bool,
+    cli_classic_loader: bool,
+    language: Option<&str>,
+) -> Result<()> {
+    let runtime_dll_present = pegasus_core::runtime_bin_dir()
+        .ok()
+        .is_some_and(|dir| dir.join(pegasus_native_pe::RUNTIME_DLL_NAME).is_file());
+    let env_native = pegasus_core::env::var("PEGASUS_NATIVE_PE").ok();
+    let env_classic = pegasus_core::env::var("PEGASUS_CLASSIC_LOADER").ok();
+    let loader_mode = resolve_loader_mode(
+        cli_native_pe,
+        cli_classic_loader,
+        env_native.as_deref(),
+        env_classic.as_deref(),
+        runtime_dll_present,
+    )?;
+
     let launch_cfg = run::LaunchOptions {
         exe: &args.target_exe,
         unimplemented: args.missing_import,
@@ -288,14 +283,10 @@ fn execute_run(args: RunArgs) -> Result<()> {
         stream_budget_mb: args.stream_budget_mb,
         card_budget_mb: args.card_budget_mb,
         title_args: &args.extra_args,
+        loader_mode,
+        language,
     };
     run::launch(launch_cfg)
-}
-
-fn run_startup_hooks() {
-    advisor::check();
-    mods::load_mfg();
-    mods::load_mods();
 }
 
 #[cfg(windows)]
@@ -378,6 +369,33 @@ mod cli_tests {
     }
 
     #[test]
+    fn run_accepts_native_pe_and_classic_loader_flags_exclusively() {
+        let native = Cli::try_parse_from(["pegasus", "run", "game.exe", "--native-pe"]).unwrap();
+        assert!(native.native_pe);
+        assert!(!native.classic_loader);
+
+        let native_prefix =
+            Cli::try_parse_from(["pegasus", "--native-pe", "run", "game.exe"]).unwrap();
+        assert!(native_prefix.native_pe);
+
+        let classic =
+            Cli::try_parse_from(["pegasus", "run", "game.exe", "--classic-loader"]).unwrap();
+        assert!(classic.classic_loader);
+        assert!(!classic.native_pe);
+
+        assert!(
+            Cli::try_parse_from([
+                "pegasus",
+                "run",
+                "game.exe",
+                "--native-pe",
+                "--classic-loader",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn cli_metadata_uses_dynamic_core_version_without_hardcoded_about_version() {
         let cmd = Cli::command();
         assert_eq!(cmd.get_version(), Some(pegasus_core::VERSION));
@@ -446,5 +464,16 @@ mod cli_tests {
         assert!(Cli::try_parse_from(["pegasus", "config"]).is_ok());
         assert!(Cli::try_parse_from(["pegasus", "shader-abi"]).is_ok());
         assert!(Cli::try_parse_from(["pegasus", "zip-logs"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "pegasus",
+                "prepare",
+                "title.exe",
+                "--console",
+                "ps5-pro",
+                "--check",
+            ])
+            .is_ok()
+        );
     }
 }

@@ -538,7 +538,7 @@ fn load_runtime() -> Result<String, String> {
         return Err(String::from("no host D3D12 device"));
     }
     let env_dir = pegasus_core::env::var("PEGASUS_FSR_PATH").ok();
-    let exe_path = std::env::current_exe().ok();
+    let exe_path = pegasus_core::runtime_exe_path().ok();
     let exe_dir = exe_path.as_deref().and_then(std::path::Path::parent);
     let dll_path_buf = resolve_fsr_dll_path(env_dir.as_deref(), exe_dir)?;
     let dll_path = dll_path_buf.to_string_lossy().into_owned();

@@ -242,6 +242,13 @@ pub(crate) fn holds(address: u64, bytes: u64) -> bool {
         .is_some_and(|(lo, hi)| address >= lo && address.saturating_add(bytes) <= hi)
 }
 
+/// Published `[lo, hi)` title virtual address bounds of the fed graphics heap,
+/// if active. Two atomic loads, no lock.
+#[inline]
+pub(crate) fn fed_bounds() -> Option<(u64, u64)> {
+    BOUNDS.get()
+}
+
 /// Whether `[lo, hi)` shares any byte with the fed heap's title address range.
 /// Two atomic loads, no lock.
 #[inline]

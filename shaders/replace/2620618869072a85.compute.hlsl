@@ -1,5 +1,5 @@
 // 2620618869072a85, compute: CS_RTConstantCostShadowsTileClassificationNormalCones (Xbox Series 1.0.2.1).
-// Clean-room Pass 24A HLSL 6.6 replacement:
+// Clean-room HLSL 6.6 replacement:
 // - Eliminates all 16 console Wave64 waterfall loops (6x v_movreld_b32 + 2x v_movrels_b32 local array
 //   switches, 3x descriptor-bit GetDimensions waterfalls, and 5x bindless gobo sampling waterfalls).
 // - Replaces the 2x 16-way fp16 VGPR-packing switches (v23..v30) with clean local uint weights_f16[16].

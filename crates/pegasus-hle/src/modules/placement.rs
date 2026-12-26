@@ -522,7 +522,7 @@ fn parse_cpu_prio_fix_env(raw: Option<&str>) -> bool {
         || token.eq_ignore_ascii_case("no"))
 }
 
-/// Whether Pass 23A OS priority inversion fixes and Windows dynamic priority boost
+/// Whether OS priority inversion fixes and Windows dynamic priority boost
 /// protection are enabled (`PEGASUS_CPU_PRIO_FIX=1` default ON; `=0`/`off` kill-switch).
 #[inline]
 pub fn cpu_prio_fix_enabled() -> bool {
@@ -573,7 +573,7 @@ fn thread_roles() -> &'static Mutex<HashMap<u32, TitleThreadRole>> {
 /// Pure, multi-hardware thread-priority normalization policy.
 ///
 /// Eliminates BOTH the Xbox console priority inversion (13 `Prio +2` `Pool 0/1` workers
-/// preempting `Prio 0` `rage-subrender-w*`) AND the Pass 23.1 reverse priority inversion
+/// preempting `Prio 0` `rage-subrender-w*`) AND reverse priority inversion
 /// (13 `Prio +1` render/replay/submit threads starving `Prio 0` `Pool 0/1` visibility/LOD/
 /// foliage/streaming and `dstorage` workers during high-speed driving):
 /// - `+2 (HIGHEST)`: `pegasus-frame-pacer` (async FG flips) and `Pool 3` audio/DSP.

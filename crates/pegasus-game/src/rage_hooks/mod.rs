@@ -6,18 +6,26 @@
 //! - [`render`]: render phases, descriptor tables, viewports, upscaler, copy-back, heap events
 //! - [`gameplay`]: settings manager, rain height range, audio mix unlock, speech diagnostics
 
+mod crash_shields;
 mod gameplay;
 mod memory;
+mod phoenix_clwb;
+pub mod phoenix_rage;
 mod render;
 mod retail;
 
 pub use crate::mip_catalog::DirectCallSite as CallSite;
+pub use crash_shields::{
+    CrashShieldsSpec as CrashShields, DrawRecordPoolShieldSpec as DrawRecordPoolShield,
+    FrameYieldGuardSpec as FrameYieldGuard, ScriptVmGuardSpec as ScriptVmGuard,
+    VisibleObjectListGuardSpec as VisibleObjectListGuard,
+};
 pub use gameplay::{
-    AudioMixUnlockSpec as AudioMixUnlock, CsmQualitySpec as CsmQuality,
+    AudioMixUnlockSpec as AudioMixUnlock, CpuTurboSpec as CpuTurbo, CsmQualitySpec as CsmQuality,
     GiUltraFixSpec as GiUltraFix, HairTileShadowsSpec as HairTileShadows,
-    RainHeightSpec as RainHeightRange, SettingsMgrSpec as SettingsManager,
-    SharpenMirrorSpec as SharpenMirror, SpeechDiagSpec as Speech, TimecycleHookSpec as Timecycle,
-    TreeLodClampSpec as TreeLodClamp,
+    MipStreamingSpec as MipStreaming, PostFxSpec as PostFx, RainHeightSpec as RainHeightRange,
+    SettingsMgrSpec as SettingsManager, SharpenMirrorSpec as SharpenMirror,
+    SpeechDiagSpec as Speech, TimecycleHookSpec as Timecycle, TreeLodClampSpec as TreeLodClamp,
 };
 pub use memory::{
     BufferPiecesCalls as PiecesCalls, BufferPiecesGlobals as PiecesGlobals,
@@ -26,6 +34,8 @@ pub use memory::{
     StreamPagerSpec as StreamPager, StreamedChunksSpec as StreamedChunks,
     TtdbBudgetSpec as TtdbBudget, WatchedRingSpec as WatchedRings, WcHeapSpec as WcHeapWrites,
 };
+pub use phoenix_clwb::PhoenixClwbSpec as PhoenixClwb;
+pub use phoenix_rage::{GrcCmdBufLayout, GrcContextLayout, PhoenixRageSpec};
 pub use render::{
     CopyBackSpec as CopyBack, CopyBackTitleCalls as CopyBackCalls,
     CopyBackTitleGlobals as CopyBackGlobals, DescriptorTablesSpec as DescriptorTables,
@@ -131,6 +141,12 @@ pub struct BuildHookCatalog {
     pub tree_lod_clamp: Option<gameplay::TreeLodClampSpec>,
     pub csm_quality: Option<gameplay::CsmQualitySpec>,
     pub gi_ultra_fix: Option<gameplay::GiUltraFixSpec>,
+    pub phoenix_clwb: Option<phoenix_clwb::PhoenixClwbSpec>,
+    pub phoenix_rage: Option<phoenix_rage::PhoenixRageSpec>,
+    pub crash_shields: Option<crash_shields::CrashShieldsSpec>,
+    pub cpu_turbo: Option<gameplay::CpuTurboSpec>,
+    pub mip_streaming: Option<gameplay::MipStreamingSpec>,
+    pub postfx: Option<gameplay::PostFxSpec>,
     pub constant_alignments: IndexSlice,
 }
 
@@ -351,10 +367,61 @@ mod tests {
         assert_eq!(lut, [1536, 1280, 2048, 4096]);
 
         let giu = cat.gi_ultra_fix.expect("gi_ultra_fix");
+        verify_detour_target(giu.gi_create);
         verify_detour_target(giu.sr_create);
         verify_detour_target(giu.sr_destroy);
         verify_detour_target(giu.sr_upscale_update);
         assert_eq!(giu.q3_config_rva - giu.q2_config_rva, 0x100);
+        // Verify GI probe clamp load/store RIP displacements point to `gi_probe_clamp_rva`.
+        assert_eq!(giu.gi_probe_clamp_load_verify_bytes.len(), 7);
+        let clamp_ld = i32::from_le_bytes(
+            giu.gi_probe_clamp_load_verify_bytes[3..7]
+                .try_into()
+                .unwrap(),
+        ) as i64;
+        assert_eq!(
+            giu.gi_probe_clamp_load_verify_rva as i64 + 7 + clamp_ld,
+            giu.gi_probe_clamp_rva as i64
+        );
+        assert_eq!(giu.gi_probe_clamp_store_verify_bytes.len(), 6);
+        let clamp_st = i32::from_le_bytes(
+            giu.gi_probe_clamp_store_verify_bytes[2..6]
+                .try_into()
+                .unwrap(),
+        ) as i64;
+        assert_eq!(
+            giu.gi_probe_clamp_store_verify_rva as i64 + 6 + clamp_st,
+            giu.gi_probe_clamp_rva as i64
+        );
+        // Verify SR tile-list 2 alias branch (`0x01EE_CE61`) loads E680, E640, E660.
+        assert_eq!(giu.sr_tile_list2_alias_verify_bytes.len(), 27);
+        let tl1_disp = i32::from_le_bytes(
+            giu.sr_tile_list2_alias_verify_bytes[3..7]
+                .try_into()
+                .unwrap(),
+        ) as i64;
+        let tl2_buf_disp = i32::from_le_bytes(
+            giu.sr_tile_list2_alias_verify_bytes[10..14]
+                .try_into()
+                .unwrap(),
+        ) as i64;
+        let tl2_view_disp = i32::from_le_bytes(
+            giu.sr_tile_list2_alias_verify_bytes[17..21]
+                .try_into()
+                .unwrap(),
+        ) as i64;
+        assert_eq!(
+            giu.sr_tile_list2_alias_verify_rva as i64 + 7 + tl1_disp,
+            giu.sr_tile_list1_buf_rva as i64
+        );
+        assert_eq!(
+            giu.sr_tile_list2_alias_verify_rva as i64 + 14 + tl2_buf_disp,
+            giu.sr_tile_list2_buf_rva as i64
+        );
+        assert_eq!(
+            giu.sr_tile_list2_alias_verify_rva as i64 + 21 + tl2_view_disp,
+            giu.sr_tile_list2_view_rva as i64
+        );
         assert_eq!(giu.sr_upscale_get_verify_bytes.len(), 7);
         let up_disp =
             i32::from_le_bytes(giu.sr_upscale_get_verify_bytes[2..6].try_into().unwrap()) as i64;
@@ -376,5 +443,127 @@ mod tests {
             giu.sr_temporal_enable_rva as i64
         );
         assert!(giu.sr_destroy_slot_arrays.len() >= 4);
+
+        let phoenix = cat.phoenix_clwb.expect("phoenix_clwb");
+        verify_detour_target(phoenix.clwb_range);
+        verify_detour_target(phoenix.clwb_descriptor);
+        verify_detour_target(phoenix.drawpacket_build);
+        verify_detour_target(phoenix.tex_create_resource);
+        verify_detour_target(phoenix.tex_create_placed);
+
+        let pr = cat.phoenix_rage.expect("phoenix_rage");
+        for f in [
+            pr.flush_graphics_state,
+            pr.flush_graphics_root_args,
+            pr.flush_compute_direct,
+            pr.flush_compute_async,
+            pr.dispatch_direct,
+            pr.dispatch_indirect_direct,
+            pr.flush_enhanced_barriers,
+            pr.emit_enhanced_barriers_direct,
+            pr.emit_enhanced_barriers_async,
+        ] {
+            verify_detour_target(f);
+        }
+        assert_eq!(pr.flush_enhanced_barriers_full_bytes.len(), 14);
+        assert_eq!(
+            pr.flush_barriers_jne_target(),
+            Some(pr.emit_enhanced_barriers_direct.rva),
+            "0x04E3_4020 jne must target EmitEnhancedBarriers (0x0003_20E0)"
+        );
+        assert_eq!(
+            pr.expected_dirty_masks(),
+            (0x0000_03FF_FFFD_FFFF, 0x0000_0372_0002_F0FF)
+        );
+        assert_eq!(
+            pr.ctx.direct_cmdbuf + pr.cmdbuf.cmdlist_off,
+            pr.ctx.direct_cmdlist
+        );
+        assert_eq!(
+            pr.ctx.async_cmdbuf + pr.cmdbuf.cmdlist_off,
+            pr.ctx.async_cmdlist
+        );
+
+        // Runtime crash-prevention shields.
+        let cs = cat.crash_shields.expect("crash_shields");
+        verify_detour_target(cs.visible_objects.push_record);
+        assert_eq!(
+            cs.visible_objects.records_base_rva
+                + cs.visible_objects.records_cap * cs.visible_objects.record_stride,
+            cs.visible_objects.records_cursor_rva
+        );
+        let vis_xadd_disp = i32::from_le_bytes(
+            cs.visible_objects.xadd_verify_bytes[5..9]
+                .try_into()
+                .unwrap(),
+        ) as i64;
+        assert_eq!(
+            cs.visible_objects.xadd_verify_rva as i64 + 9 + vis_xadd_disp,
+            cs.visible_objects.records_cursor_rva as i64
+        );
+        verify_detour_target(cs.draw_record_pool.cfg_init);
+        verify_detour_target(cs.draw_record_pool.alloc_record);
+        assert_eq!(cs.draw_record_pool.record_stride, 48);
+        assert_eq!(
+            cs.draw_record_pool.crash_store_verify_bytes,
+            &[0xC5, 0xFC, 0x11, 0x47, 0x10]
+        );
+        verify_detour_target(cs.frame_yield.frame_ctx_alloc);
+        verify_detour_target(cs.frame_yield.frame_pool_alloc);
+        let ctx_je_disp = i32::from_le_bytes(
+            cs.frame_yield.frame_ctx_cmp_verify_bytes[7..11]
+                .try_into()
+                .unwrap(),
+        ) as i64;
+        assert_eq!(
+            cs.frame_yield.frame_ctx_cmp_verify_rva as i64 + 11 + ctx_je_disp,
+            cs.frame_yield.frame_ctx_int3_rva as i64
+        );
+        verify_detour_target(cs.script_vm.null_obj_lookup);
+        assert_eq!(cs.script_vm.null_obj_site_bytes.len(), 6);
+        assert_eq!(cs.script_vm.handle_deref_site_bytes.len(), 10);
+
+        // CPU Turbo (zero-spin fence wait, job worker adaptive pop, XblInitialize stub).
+        let turbo = cat.cpu_turbo.expect("cpu_turbo");
+        verify_detour_target(turbo.fence_wait);
+        verify_detour_target(turbo.xbl_initialize);
+        assert_eq!(turbo.job_worker_pop_call.bytes[0], 0xE8);
+        assert_eq!(turbo.xbl_init_caller_verify_bytes[0], 0xE8);
+        let xbl_call_disp =
+            i32::from_le_bytes(turbo.xbl_init_caller_verify_bytes[1..5].try_into().unwrap()) as i64;
+        assert_eq!(
+            turbo.xbl_init_caller_verify_rva as i64 + 5 + xbl_call_disp,
+            turbo.xbl_initialize.rva as i64
+        );
+
+        // Upscaler mip-streaming scale & 28 m/s fast-driving pop-in bypass.
+        let mip = cat.mip_streaming.expect("mip_streaming");
+        verify_detour_target(mip.mip_update);
+        verify_detour_target(mip.speed_init);
+        let mip_st_disp =
+            i32::from_le_bytes(mip.mip_scale_store_verify_bytes[4..8].try_into().unwrap()) as i64;
+        assert_eq!(
+            mip.mip_scale_store_verify_rva as i64 + 8 + mip_st_disp,
+            mip.mip_scale_rva as i64
+        );
+        assert_eq!(mip.mip_scale_sq_rva, mip.mip_scale_rva + 4);
+        let spd_28 = f32::from_le_bytes(mip.speed_const_verify_bytes[0..4].try_into().unwrap());
+        let spd_100 = f32::from_le_bytes(mip.speed_const_verify_bytes[4..8].try_into().unwrap());
+        assert_eq!(spd_28, 28.0);
+        assert_eq!(spd_100, 100.0);
+
+        // Zero-shader opt-in CPU PostFX toggles.
+        let pfx = cat.postfx.expect("postfx");
+        verify_detour_target(pfx.vignette);
+        verify_detour_target(pfx.dark_edges);
+        verify_detour_target(pfx.heat_haze);
+        verify_detour_target(pfx.cutscene_black_bars);
+        assert_eq!(pfx.lens_flare_call.bytes[0], 0xE8);
+        let lf_disp =
+            i32::from_le_bytes(pfx.lens_flare_call.bytes[1..5].try_into().unwrap()) as i64;
+        assert_eq!(
+            pfx.lens_flare_call.rva as i64 + 5 + lf_disp,
+            pfx.lens_flare_fn_verify_rva as i64
+        );
     }
 }

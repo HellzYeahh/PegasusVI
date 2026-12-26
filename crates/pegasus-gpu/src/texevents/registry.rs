@@ -602,7 +602,18 @@ pub(super) fn find(book: &Placements, view: &View) -> RegistryAnswer {
 /// otherwise why not (counted).
 pub(crate) fn lookup(record_view: &View) -> Served {
     let found = with_placements(|book| find(book, record_view));
-    found.take()
+    let served = found.take();
+    // If a draw/slot actively looks up a texture whose deferred upload is still queued
+    // behind bulk mip streaming, lend it critical upload priority immediately (lock-free
+    // outside `with_placements` to guarantee zero lock inversion).
+    if let Ok((ref hosted, _)) = served
+        && !hosted.has_drained()
+        && hosted.queued.load(Relaxed) > 0
+        && let Some(placement) = Placement::shader(record_view)
+    {
+        crate::texheap::lend_upload(placement.start());
+    }
+    served
 }
 
 /// Which view word holds the minimum LOD clamp, by view dimension (index):

@@ -201,7 +201,14 @@ pub fn raw_reflections_status() -> String {
     }
     let snaps = RAW_REFL_SNAP_COUNT.load(Ordering::Relaxed);
     let bypasses = RAW_REFL_PASSTHROUGH_COUNT.load(Ordering::Relaxed);
-    format!("Active (raw pre-denoiser bypass: {snaps} snaps, {bypasses} passes)")
+    if super::guides::rr2_guides_active() {
+        let rr2_passes = super::guides::rr2_guide_passes();
+        format!(
+            "Active (raw pre-denoiser bypass: {snaps} snaps, {bypasses} passes; RR 2.0 guides: {rr2_passes})"
+        )
+    } else {
+        format!("Active (raw pre-denoiser bypass: {snaps} snaps, {bypasses} passes)")
+    }
 }
 
 #[derive(Clone)]

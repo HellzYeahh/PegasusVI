@@ -514,7 +514,7 @@ fn resolve_wide_for_open(
             std::sync::OnceLock::new();
         RUNTIME_ROOT
             .get_or_init(|| {
-                let exe = std::env::current_exe().ok()?;
+                let exe = pegasus_core::runtime_exe_path().ok()?;
                 let root = runtime_root_from_exe(&exe)?;
                 root.join(r"mods\vfs\data\ttdb").is_dir().then_some(root)
             })
@@ -1083,7 +1083,7 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-// Virtual drive mounting, verbatim path normalization, and Pass 14A TTDB shadow guard tests.
+// Virtual drive mounting, verbatim path normalization, and TTDB shadow guard tests.
 #[cfg(test)]
 mod vfs_tests {
     use super::*;

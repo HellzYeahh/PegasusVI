@@ -49,6 +49,7 @@ extern "system" fn hook_fsr_render_size(
         unsafe { FSR_SIZE_ORIG.load_fn() };
     orig(fsr_obj, out_w_ptr, out_h_ptr, display_w, display_h);
     let (render_w, render_h) = hle_dlss::render_size(display_w, display_h);
+    crate::title_hooks::mip_streaming::note_upscaler_dims(display_w, render_w);
     // SAFETY: Output pointers were just written by the original routine.
     unsafe {
         out_w_ptr.write(render_w);

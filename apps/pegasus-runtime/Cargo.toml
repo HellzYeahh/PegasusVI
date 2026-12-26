@@ -1,0 +1,26 @@
+[package]
+name = "pegasus-runtime"
+description = "Native PE64 runtime DLL exporting PegasusVI Xbox HLE symbols and pre-entry bootstrap."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "pegasus_runtime"
+crate-type = ["cdylib"]
+
+[dependencies]
+pegasus = { path = "../pegasus" }
+pegasus-hle.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
+
+[features]
+diagnostics = ["pegasus/diagnostics"]
+tracy = ["pegasus/tracy"]
+aftermath = ["pegasus/aftermath"]
+pgo-gen = ["pegasus/pgo-gen"]
+
+[lints]
+workspace = true
