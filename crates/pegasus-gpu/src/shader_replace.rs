@@ -1906,7 +1906,7 @@ mod shader_replace_unit_tests {
         if built_dir.join("002e93a6cc2aa355.compute.dxil").is_file() {
             mirror_dir(&built_dir, root);
         } else {
-            const V300_BUNDLES: [(&str, &str, bool); 24] = [
+            const V300_BUNDLES: [(&str, &str, bool); 21] = [
                 ("002e93a6cc2aa355", "compute", true),
                 ("02384a60fda6f2d0", "compute", false),
                 ("07c93bfb77fecebb", "compute", true),
@@ -1916,13 +1916,10 @@ mod shader_replace_unit_tests {
                 ("2620618869072a85", "compute", false),
                 ("31d703207b51549a", "compute", false),
                 ("34fb51b8a0312e82", "compute", false),
-                ("4031c6c05fa7ec48", "compute", false),
                 ("4e9b58cc637d9272", "compute", false),
                 ("65de113e23fa4fdd", "compute", false),
                 ("67353810417f6c19", "compute", false),
-                ("71883e40620a567a", "compute", false),
                 ("7c649c422f6208e4", "pixel", false),
-                ("81c535cf85fd9fd5", "compute", false),
                 ("96ccb14ef981fd85", "compute", true),
                 ("a1bf269d5b19f025", "compute", false),
                 ("b1eb5db361c10621", "compute", false),
@@ -1946,17 +1943,21 @@ mod shader_replace_unit_tests {
 
         let baseline_fp = hash_replacement_tree(root);
 
-        let retired_files: [(&str, &[u8]); 10] = [
+        let retired_files: [(&str, &[u8]); 14] = [
             ("02737aba304c298a.compute.dxil", &cs_dxil),
             ("02737aba304c298a.compute_2m.dxil", &cs_dxil),
             ("02737aba304c298a.compute.views", b"0 1 0\n"),
             ("02737aba304c298a.compute.interface", b"strides\n"),
             ("02737aba304c298a.compute.hlsl", b"// retired\n"),
             ("191ecaed66eea3b1.compute.dxil", &cs_dxil),
+            ("4031c6c05fa7ec48.compute.dxil", &cs_dxil),
+            ("71883e40620a567a.compute.dxil", &cs_dxil),
+            ("81c535cf85fd9fd5.compute.dxil", &cs_dxil),
             ("c3f65a5eb6b8cbb3.pixel.dxil", &ps_dxil),
             ("trace_shadow_rays.hlsli", b"// retired\n"),
             ("rt_tile_classes.hlsli", b"// retired\n"),
             ("classification_list_counts.hlsli", b"// retired\n"),
+            ("sr_temporal_resolve_common.hlsli", b"// retired\n"),
         ];
         for (name, data) in retired_files {
             std::fs::write(root.join(name), data).unwrap();
@@ -1977,7 +1978,7 @@ mod shader_replace_unit_tests {
         assert_eq!(hash_replacement_tree(root), baseline_fp);
 
         let clean = scan_catalog_dir(root).unwrap();
-        assert_eq!(clean.entries.len(), 24);
+        assert_eq!(clean.entries.len(), 21);
         assert_eq!(clean.refused, 0);
         assert_eq!(clean.retired_ignored, retired_files.len() as u64);
         assert_eq!(
@@ -1986,7 +1987,7 @@ mod shader_replace_unit_tests {
                 .values()
                 .filter(|e| e.primary.heap_2m.is_some())
                 .count(),
-            24
+            21
         );
         assert_eq!(
             clean
@@ -2007,6 +2008,9 @@ mod shader_replace_unit_tests {
         for retired_key in [
             (ShaderKeyHash(0x0273_7aba_304c_298a), "compute"),
             (ShaderKeyHash(0x191e_caed_66ee_a3b1), "compute"),
+            (ShaderKeyHash(0x4031_c6c0_5fa7_ec48), "compute"),
+            (ShaderKeyHash(0x7188_3e40_620a_567a), "compute"),
+            (ShaderKeyHash(0x81c5_35cf_85fd_9fd5), "compute"),
             (ShaderKeyHash(0xc3f6_5a5e_b6b8_cbb3), "pixel"),
         ] {
             assert!(!clean.entries.contains_key(&retired_key));
@@ -2015,7 +2019,7 @@ mod shader_replace_unit_tests {
         std::fs::write(root.join("deadbeefcafebabe.compute.dxil"), &cs_dxil).unwrap();
         std::fs::write(heap_2m.join("deadbeefcafebabe.compute.dxil"), &cs_dxil).unwrap();
         let with_mod = scan_catalog_dir(root).unwrap();
-        assert_eq!(with_mod.entries.len(), 25);
+        assert_eq!(with_mod.entries.len(), 22);
         assert_eq!(with_mod.refused, 0);
         assert_eq!(with_mod.retired_ignored, retired_files.len() as u64);
         assert!(

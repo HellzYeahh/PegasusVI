@@ -9,7 +9,7 @@ PegasusVI can be configured through:
 
 ## Recommended GPU Guidelines
 
-- **Global Illumination (`global_illumination_quality`):** **`high`** keeps traced lighting at half resolution (Xbox Series X default); **`ultra`** runs full-resolution traced lighting cleanly across all GPUs with PegasusVI's 4-part clean-room `GI Ultra` fix (Q3 `.data` vector & tile patch, full-res upscale bypass, alias-safe live pointer deduplication, and `3` dual-heap SM 6.6 temporal resolve shaders eliminating stripes, blowout, and motion trails).
+- **Global Illumination (`global_illumination_quality`):** **`high`** keeps traced lighting at half resolution (Xbox Series X default); **`ultra`** runs full-resolution traced lighting cleanly across all GPUs — eliminating blowout, blocky shadows, and motion trails while keeping smooth, console-accurate reflections across NVIDIA, AMD, and Intel.
 - **High-Res Cascaded Shadow Maps (`csm_resolution`, `csm_cascade_lambda`):** Upgrade shadow cascades to `2048`, `3072`, or `4096` and tune PSSM cascade split lambda (`0.78` / `0.85`) cleanly while blocking console low-res cascade downgrades (defaults to exact Stock console shadows).
 - **Clean-Room Raw Reflections (`raw_reflections`):** When DLSS Ray Reconstruction is enabled, feeds sanitized pre-denoiser RT specular radiance and linear hit distance directly into `nvngx_dlssd.dll` (zero double-denoised chrome/water blur; strict no-op when Ray Reconstruction is off).
 - **Hardware Ray Tracing (`ray_tracing`):** Defaults to `on` (Xbox Series X parity); set to `off` (or `PEGASUS_RAY_TRACING=off`) at launch on constrained GPUs to skip DXR BLAS/TLAS builds and ray-query dispatches cleanly.

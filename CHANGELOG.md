@@ -4,6 +4,15 @@ All notable changes to **PegasusVI** are documented in this file.
 
 ---
 
+## [v3.4.2] — 2026-12-25
+
+### Reflection Quality & Upgrade Safety Hotfix
+- **Smooth Non-RR Reflections Across All GPUs:** Fixed shimmering and grainy reflections when DLSS Ray Reconstruction is disabled — restoring smooth, console-accurate reflections across NVIDIA (non-RR), AMD Radeon, and Intel Arc GPUs on Xbox Series S, Xbox Series X, PS5 Pro, and full-res `GI Ultra`.
+- **Automatic Stale-Shader Cleanup on Upgrade (`21` Native Shaders / `46` `.dxil` Variants):** Automatically prunes retired shader binaries during in-place upgrades via both the Launcher updater and runtime startup guard while keeping custom user mods intact.
+- **Zero Cache Rebuild & Full DLSS-RR Parity:** Upgrades cleanly from `v3.4.1` with zero shader cache rebuild required and zero regression to DLSS Ray Reconstruction + Clean-Room Raw Reflections.
+
+---
+
 ## [v3.4.1] — 2026-12-25
 
 ### Core Engine, Compiler 4.0 & Framegraph

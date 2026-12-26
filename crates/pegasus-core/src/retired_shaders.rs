@@ -1,13 +1,13 @@
-//! Authoritative catalog of shipped `v2.8.0` shader replacement stems and headers
-//! retired in `v3.0.0` (replaced by native RDNA2-to-DXIL/RayQuery compilation or
-//! removed after clean-room rewrites).
+//! Authoritative catalog of shipped shader replacement stems and headers retired
+//! across `v3.0.0` (from `v2.8.0`) and `v3.4.2` (from `v3.4.1`, restored to native
+//! Compiler 4.0 RDNA2-to-DXIL translation).
 //!
-//! Shared between the launcher updater (in-place `v2.8.0 -> v3.0.0` pruner) and
+//! Shared between the launcher updater (in-place upgrade pruner) and
 //! `pegasus-gpu` (`shader_replace` startup guard) so manual zip-over-zip upgrades
-//! never allow stale `v2.8.0` `.dxil` files to shadow native compiled shaders while
+//! never allow stale `.dxil` files to shadow native compiled shaders while
 //! preserving unknown third-party user mods.
 
-/// Known `v2.8.0` shipped `(16-hex-hash, stage)` stems retired in `v3.0.0`.
+/// Known retired shipped `(16-hex-hash, stage)` stems (`v2.8.0` and `v3.4.1`).
 /// Kept strictly sorted by `(hash, stage)` for `binary_search`.
 pub const RETIRED_SHADER_REPLACE_STEMS: &[(&str, &str)] = &[
     ("02737aba304c298a", "compute"),
@@ -31,6 +31,7 @@ pub const RETIRED_SHADER_REPLACE_STEMS: &[(&str, &str)] = &[
     ("381ef16494cc782d", "compute"),
     ("3adb6fc86da11a5b", "compute"),
     ("3d121c93c7f9a057", "compute"),
+    ("4031c6c05fa7ec48", "compute"),
     ("41d9434155880e8a", "compute"),
     ("43ce3255529b200a", "compute"),
     ("47c46db387f30d7e", "compute"),
@@ -43,9 +44,11 @@ pub const RETIRED_SHADER_REPLACE_STEMS: &[(&str, &str)] = &[
     ("6871d6e4b3ac9a10", "compute"),
     ("693d1d787d4a22eb", "compute"),
     ("6d7fe7745ab9c6d8", "compute"),
+    ("71883e40620a567a", "compute"),
     ("7c1419b5888b6d38", "compute"),
     ("7ec122fc9eedf367", "compute"),
     ("813783478ebb80e6", "compute"),
+    ("81c535cf85fd9fd5", "compute"),
     ("881646f629ed5b13", "compute"),
     ("8e5d070d8d4793ea", "compute"),
     ("926c46bab3b86bd6", "compute"),
@@ -86,10 +89,11 @@ pub const RETIRED_SHADER_REPLACE_STEMS: &[(&str, &str)] = &[
     ("ffd9788ba9fec033", "compute"),
 ];
 
-/// Retired `.hlsli` helper headers that were removed in `v3.0.0`.
+/// Retired `.hlsli` helper headers that were removed in `v3.0.0` or `v3.4.2`.
 pub const RETIRED_SHADER_REPLACE_HEADERS: &[&str] = &[
     "classification_list_counts.hlsli",
     "rt_tile_classes.hlsli",
+    "sr_temporal_resolve_common.hlsli",
     "trace_shadow_rays.hlsli",
 ];
 
@@ -156,7 +160,7 @@ mod tests {
 
     #[test]
     fn retired_stems_are_sorted_unique_and_valid() {
-        assert_eq!(RETIRED_SHADER_REPLACE_STEMS.len(), 74);
+        assert_eq!(RETIRED_SHADER_REPLACE_STEMS.len(), 77);
         for (idx, &(hash, stage)) in RETIRED_SHADER_REPLACE_STEMS.iter().enumerate() {
             assert_eq!(hash.len(), 16, "bad hash len: {hash}");
             assert!(
@@ -237,6 +241,12 @@ mod tests {
         assert!(is_retired_replace_filename("rt_tile_classes.hlsli"));
         assert!(is_retired_replace_filename(
             "classification_list_counts.hlsli"
+        ));
+        assert!(is_retired_replace_filename("4031c6c05fa7ec48.compute.dxil"));
+        assert!(is_retired_replace_filename("71883e40620a567a.compute.dxil"));
+        assert!(is_retired_replace_filename("81c535cf85fd9fd5.compute.dxil"));
+        assert!(is_retired_replace_filename(
+            "sr_temporal_resolve_common.hlsli"
         ));
     }
 }
