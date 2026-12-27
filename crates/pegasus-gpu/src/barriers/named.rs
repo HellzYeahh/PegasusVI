@@ -24,6 +24,12 @@ static FOLLOWING: AtomicBool = AtomicBool::new(false);
 const MOST_TEXTURES: usize = 64;
 const NOTES_EACH: u32 = 48;
 
+/// Returns `true` iff D3D12 debug message 1417 has named at least one texture to follow.
+#[inline]
+pub(super) fn is_following() -> bool {
+    FOLLOWING.load(Ordering::Relaxed)
+}
+
 /// The debug layer's message 1417 names the host resource at `object`.
 pub(crate) fn named_by_debug_layer(object: usize) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());

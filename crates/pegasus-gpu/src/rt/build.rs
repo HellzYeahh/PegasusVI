@@ -1780,8 +1780,15 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
         if let Some(ref omm) = from_omm {
             omm.keep_on(hl);
         }
-        let copied_top =
-            top.then(|| (into, block.clone(), dest_gpu, mapping.clone(), keep.clone()));
+        let copied_top = top.then(|| {
+            (
+                into,
+                block.clone(),
+                dest_gpu,
+                mapping.clone(),
+                keep.clone(),
+            )
+        });
         let copy = HostStructure {
             buffer: block,
             address: dest_gpu,
@@ -2783,7 +2790,7 @@ fn record_batch(
                             Vec::with_capacity(snap_refs.len() + 1);
                         before_refs.extend_from_slice(&snap_refs);
                         before_refs.push(&snap.resource);
-                        crate::barriers::copy_buffers_before(hl, &before_refs);
+                        crate::barriers::copy_plain_buffers_before(hl, &before_refs);
                     }
                     hl.keep(&snap.resource);
                     let raw_cmd = hl.d3d_list();
@@ -2840,7 +2847,7 @@ fn record_batch(
                     if snap_aliased {
                         crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
                     } else {
-                        crate::barriers::copy_buffers_after(hl, &[&snap.resource], &snap_refs);
+                        crate::barriers::copy_plain_buffers_after(hl, &[&snap.resource], &snap_refs);
                     }
                     crate::pegasus_async::note_inst_snap_copy(total_snap);
                     inst_snapshot = Some(snap);
@@ -4536,7 +4543,7 @@ fn answer_size_asks(
                 crate::barriers::wait(hl, crate::barriers::OwnWait::BehindCopy);
             } else {
                 let dst_refs: Vec<&ID3D12Resource> = copied_dsts.iter().collect();
-                crate::barriers::copy_buffers_after(hl, &dst_refs, &[]);
+                crate::barriers::copy_plain_buffers_after(hl, &dst_refs, &[]);
             }
         }
         // SAFETY: an open list; `uav` is in `COPY_SOURCE` and kept alive on `hl`.
@@ -4560,7 +4567,7 @@ fn answer_size_asks(
             let dst_refs: Vec<&ID3D12Resource> = copied_dsts.iter().collect();
             let src_refs: Vec<&ID3D12Resource> =
                 post.iter().map(|p| &p.readback.resource).collect();
-            crate::barriers::copy_buffers_after(hl, &dst_refs, &src_refs);
+            crate::barriers::copy_plain_buffers_after(hl, &dst_refs, &src_refs);
         }
     }
 }

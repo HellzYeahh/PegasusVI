@@ -7,8 +7,8 @@
 //! class; then it is recorded on the card between the host copies
 //! ([`copy_on_card`]).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Once, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
@@ -350,7 +350,7 @@ fn copy_on_card(host: &HostList, dst: u64, src: u64, len: u64) -> bool {
     if aliased {
         crate::barriers::wait(host, OwnWait::AheadOfCopy);
     } else {
-        crate::barriers::copy_buffers_before(host, &[&source.buffer, &target.buffer]);
+        crate::barriers::copy_plain_buffers_before(host, &[&source.buffer, &target.buffer]);
     }
     if std::sync::Arc::ptr_eq(&source, &target) {
         // Within one buffer: through a buffer of the list's own.
@@ -400,7 +400,7 @@ fn copy_on_card(host: &HostList, dst: u64, src: u64, len: u64) -> bool {
     if aliased {
         crate::barriers::wait(host, OwnWait::BehindCopy);
     } else {
-        crate::barriers::copy_buffers_after(host, &[&target.buffer], &[&source.buffer]);
+        crate::barriers::copy_plain_buffers_after(host, &[&target.buffer], &[&source.buffer]);
     }
     true
 }

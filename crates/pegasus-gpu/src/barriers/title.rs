@@ -674,7 +674,16 @@ impl Translation {
         if after_rar < 2 {
             return;
         }
+        // Fast O(G) FULL collapse when every remaining global is eligible for zero-work
+        // merging (preserving any SYNC_NONE / SYNC_SPLIT / NO_ACCESS barriers intact).
+        if list.contains(&FULL) && list.iter().all(|g| g.is_eligible_for_zero_work_merge()) {
+            list.clear();
+            list.push(FULL);
+            super::record_pruned_globals((after_rar - 1) as u64);
+            return;
+        }
         let mut distinct = 0usize;
+        let mut any_merged = false;
         for i in 0..list.len() {
             let next = list[i];
             let mut merged = false;
@@ -685,12 +694,15 @@ impl Translation {
                     break;
                 }
             }
-            if !merged {
+            if merged {
+                any_merged = true;
+            } else {
                 list[distinct] = next;
                 distinct += 1;
             }
         }
-        if distinct >= 2 {
+        // Pass 2 can only find new transitive unions if pass 1 merged at least one barrier.
+        if any_merged && distinct >= 2 {
             let mut compacted = 0usize;
             for i in 0..distinct {
                 let g = list[i];
@@ -825,7 +837,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, at: *const u8) -> bool {
         call.widen();
         call.dedup_buffers(compute);
         call.fit_globals();
-        if crate::perf_flags::opt_barrier_diet() {
+        let prune = crate::perf_flags::opt_prune_redundant_barriers();
+        // `prune_zero_work_barriers` strictly subsumes `coalesce` on all eligible title globals;
+        // only run legacy `coalesce` when `opt_barrier_diet` is enabled without pruning.
+        if crate::perf_flags::opt_barrier_diet() && !prune {
             call.coalesce();
         }
         // Record every title-named texture in `list.named` / `list.entries` strictly BEFORE
@@ -841,7 +856,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, at: *const u8) -> bool {
                 writes,
             );
         }
-        if crate::perf_flags::opt_prune_redundant_barriers() {
+        if prune {
             call.prune_zero_work_barriers();
         }
         debug_assert_eq!(call.textures.len(), call.tells.len());

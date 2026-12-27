@@ -689,15 +689,10 @@ impl ZeroWorkBarrierBatcher {
                     incoming_needs_preflush = true;
                     break;
                 }
-                let same_ptr = self
-                    .textures
-                    .iter()
-                    .any(|prev| prev.resource_ptr() == t.resource_ptr());
-                if same_ptr
-                    && !self
-                        .textures
-                        .iter()
-                        .any(|prev| prev.same_state_duplicate(&t))
+                // `#1334` guarantees at most one pending barrier per texture pointer.
+                let ptr = t.resource_ptr();
+                if let Some(prev) = self.textures.iter().find(|p| p.resource_ptr() == ptr)
+                    && !prev.same_state_duplicate(&t)
                 {
                     incoming_needs_preflush = true;
                     break;
@@ -748,19 +743,15 @@ impl ZeroWorkBarrierBatcher {
             if t.has_discard() || t.is_aliasing_acquire() {
                 incoming_has_aliasing_or_discard = true;
             }
-            if self
-                .textures
-                .iter()
-                .any(|prev| prev.same_state_duplicate(&t))
-            {
-                pruned_r += 1;
-                continue;
-            }
-            let collides = self
-                .textures
-                .iter()
-                .any(|prev| prev.resource_ptr() == t.resource_ptr());
-            if collides || (self.has_tex_release && t.is_aliasing_acquire()) {
+            // `#1334` guarantees at most one pending barrier per texture pointer.
+            let ptr = t.resource_ptr();
+            if let Some(prev) = self.textures.iter().find(|p| p.resource_ptr() == ptr) {
+                if prev.same_state_duplicate(&t) {
+                    pruned_r += 1;
+                    continue;
+                }
+                self.flush_pending(&mut emit);
+            } else if self.has_tex_release && t.is_aliasing_acquire() {
                 self.flush_pending(&mut emit);
             }
             if t.is_aliasing_release() {
@@ -1644,9 +1635,11 @@ fn record_all(
         group(D3D12_BARRIER_TYPE_BUFFER, buffers.len(), at)
     });
     let texture_group = (!textures.is_empty()).then(|| {
-        let list_id = into.as_raw() as usize;
-        for barrier in textures {
-            named::note("recorded", barrier, None, list_id);
+        if named::is_following() {
+            let list_id = into.as_raw() as usize;
+            for barrier in textures {
+                named::note("recorded", barrier, None, list_id);
+            }
         }
         let at = D3D12_BARRIER_GROUP_0 {
             pTextureBarriers: textures.as_ptr().cast(),
@@ -1921,6 +1914,7 @@ const BUFFER_COPY_WRITE_STAGES: u32 = sync::ALL_SHADING
 
 /// Returns whether `res` was created with `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE`
 /// (allowing `access::RTAS_READ | access::RTAS_WRITE` under D3D12 `#1331`).
+#[allow(dead_code)]
 #[inline]
 fn is_rtas_flagged_buffer(res: &ID3D12Resource) -> bool {
     // SAFETY: live D3D12 buffer resource.
@@ -1973,16 +1967,20 @@ const fn buffer_copy_after_src_pair(is_rtas: bool) -> ([u32; 2], [u32; 2]) {
     )
 }
 
-/// Scoped enhanced buffer barrier before a card-side copy touching `buffers`.
-pub(crate) fn copy_buffers_before(list: &HostList, buffers: &[&ID3D12Resource]) {
+#[inline]
+fn copy_buffers_before_with(
+    list: &HostList,
+    buffers: &[&ID3D12Resource],
+    mut is_rtas_fn: impl FnMut(&ID3D12Resource) -> bool,
+) {
     if buffers.is_empty() {
         return;
     }
     if buffers.len() <= INLINE_SCOPED_BARRIERS {
-        let first_pair = buffer_copy_before_pair(is_rtas_flagged_buffer(buffers[0]));
+        let first_pair = buffer_copy_before_pair(is_rtas_fn(buffers[0]));
         let mut entries = [(buffers[0], first_pair.0, first_pair.1); INLINE_SCOPED_BARRIERS];
         for (idx, &res) in buffers.iter().enumerate().skip(1) {
-            let (stages, accesses) = buffer_copy_before_pair(is_rtas_flagged_buffer(res));
+            let (stages, accesses) = buffer_copy_before_pair(is_rtas_fn(res));
             entries[idx] = (res, stages, accesses);
         }
         emit_scoped_buffers(list, OwnWait::AheadOfCopy, &entries[..buffers.len()]);
@@ -1991,11 +1989,25 @@ pub(crate) fn copy_buffers_before(list: &HostList, buffers: &[&ID3D12Resource]) 
     let entries: Vec<(&ID3D12Resource, [u32; 2], [u32; 2])> = buffers
         .iter()
         .map(|&res| {
-            let (stages, accesses) = buffer_copy_before_pair(is_rtas_flagged_buffer(res));
+            let (stages, accesses) = buffer_copy_before_pair(is_rtas_fn(res));
             (res, stages, accesses)
         })
         .collect();
     emit_scoped_buffers(list, OwnWait::AheadOfCopy, &entries);
+}
+
+/// Scoped enhanced buffer barrier before a card-side copy touching provably plain
+/// (non-`D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE`) host buffers,
+/// avoiding per-copy `ID3D12Resource::GetDesc()` COM virtual calls.
+pub(crate) fn copy_plain_buffers_before(list: &HostList, buffers: &[&ID3D12Resource]) {
+    copy_buffers_before_with(list, buffers, |_| false);
+}
+
+/// Scoped enhanced buffer barrier before a card-side copy touching `buffers` whose
+/// RTAS resource flag is not statically known (queries `GetDesc()` per buffer).
+#[allow(dead_code)]
+pub(crate) fn copy_buffers_before(list: &HostList, buffers: &[&ID3D12Resource]) {
+    copy_buffers_before_with(list, buffers, is_rtas_flagged_buffer);
 }
 
 /// Scoped enhanced buffer barrier between two card-side copies on the same `buffer`.
@@ -2011,16 +2023,12 @@ pub(crate) fn copy_buffer_between(list: &HostList, buffer: &ID3D12Resource) {
     );
 }
 
-/// Scoped enhanced buffer barrier after a card-side copy: synchronizes `dst_buffers`
-/// (`COPY_DEST -> BUFFER_COPY_SYNC_ALL_STAGES`, ensuring shader SRV/UAV/indirect/
-/// 4-byte counter reads and cross-queue RT snapshot promotions see the copy without
-/// stalling ROP/Depth/Resolve stages) and `src_buffers` (strict WAR-only `COPY_SOURCE ->
-/// UNORDERED_ACCESS | COPY_DEST` across shader, copy, clear-UAV, and RTAS write stages
-/// so subsequent read-only consumers never stall).
-pub(crate) fn copy_buffers_after(
+#[inline]
+fn copy_buffers_after_with(
     list: &HostList,
     dst_buffers: &[&ID3D12Resource],
     src_buffers: &[&ID3D12Resource],
+    mut is_rtas_fn: impl FnMut(&ID3D12Resource) -> bool,
 ) {
     let total = dst_buffers.len() + src_buffers.len();
     if total == 0 {
@@ -2036,12 +2044,12 @@ pub(crate) fn copy_buffers_after(
         let mut entries = [(first, placeholder.0, placeholder.1); INLINE_SCOPED_BARRIERS];
         let mut idx = 0usize;
         for &dst in dst_buffers {
-            let (stages, accesses) = buffer_copy_after_dst_pair(is_rtas_flagged_buffer(dst));
+            let (stages, accesses) = buffer_copy_after_dst_pair(is_rtas_fn(dst));
             entries[idx] = (dst, stages, accesses);
             idx += 1;
         }
         for &src in src_buffers {
-            let (stages, accesses) = buffer_copy_after_src_pair(is_rtas_flagged_buffer(src));
+            let (stages, accesses) = buffer_copy_after_src_pair(is_rtas_fn(src));
             entries[idx] = (src, stages, accesses);
             idx += 1;
         }
@@ -2050,14 +2058,40 @@ pub(crate) fn copy_buffers_after(
     }
     let mut entries = Vec::with_capacity(total);
     for &dst in dst_buffers {
-        let (stages, accesses) = buffer_copy_after_dst_pair(is_rtas_flagged_buffer(dst));
+        let (stages, accesses) = buffer_copy_after_dst_pair(is_rtas_fn(dst));
         entries.push((dst, stages, accesses));
     }
     for &src in src_buffers {
-        let (stages, accesses) = buffer_copy_after_src_pair(is_rtas_flagged_buffer(src));
+        let (stages, accesses) = buffer_copy_after_src_pair(is_rtas_fn(src));
         entries.push((src, stages, accesses));
     }
     emit_scoped_buffers(list, OwnWait::BehindCopy, &entries);
+}
+
+/// Scoped enhanced buffer barrier after a card-side copy touching provably plain
+/// (non-`D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE`) host buffers,
+/// avoiding per-copy `ID3D12Resource::GetDesc()` COM virtual calls.
+pub(crate) fn copy_plain_buffers_after(
+    list: &HostList,
+    dst_buffers: &[&ID3D12Resource],
+    src_buffers: &[&ID3D12Resource],
+) {
+    copy_buffers_after_with(list, dst_buffers, src_buffers, |_| false);
+}
+
+/// Scoped enhanced buffer barrier after a card-side copy: synchronizes `dst_buffers`
+/// (`COPY_DEST -> BUFFER_COPY_SYNC_ALL_STAGES`, ensuring shader SRV/UAV/indirect/
+/// 4-byte counter reads and cross-queue RT snapshot promotions see the copy without
+/// stalling ROP/Depth/Resolve stages) and `src_buffers` (strict WAR-only `COPY_SOURCE ->
+/// UNORDERED_ACCESS | COPY_DEST` across shader, copy, clear-UAV, and RTAS write stages
+/// so subsequent read-only consumers never stall).
+#[allow(dead_code)]
+pub(crate) fn copy_buffers_after(
+    list: &HostList,
+    dst_buffers: &[&ID3D12Resource],
+    src_buffers: &[&ID3D12Resource],
+) {
+    copy_buffers_after_with(list, dst_buffers, src_buffers, is_rtas_flagged_buffer);
 }
 
 /// Global enhanced barrier inserted before Fast-path B scattered `ExecuteIndirect`
@@ -2682,26 +2716,16 @@ mod pass22c_tests {
         //    buffers, pure-RAR no-ops, and compatible globals fuse into ONE single Barrier() call!
         let mut batcher = ZeroWorkBarrierBatcher::new();
         let mut emitted: Vec<(usize, usize, usize)> = Vec::new();
-        let (pg1, pr1) =
-            batcher.push_all(&[g_rar_noop], &[b_a1, b_rar], &[t_a1], false, |g, b, t| {
-                emitted.push((g.len(), b.len(), t.len()));
-            });
+        let (pg1, pr1) = batcher.push_all(&[g_rar_noop], &[b_a1, b_rar], &[t_a1], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
         assert_eq!(pg1, 1, "pure-RAR global must be pruned");
         assert_eq!(pr1, 1, "pure-RAR buffer must be pruned");
-        let (pg2, pr2) = batcher.push_all(
-            &[g_uav_srv],
-            &[b_a2],
-            &[t_b1, t_c_rar_noop],
-            false,
-            |g, b, t| {
-                emitted.push((g.len(), b.len(), t.len()));
-            },
-        );
+        let (pg2, pr2) = batcher.push_all(&[g_uav_srv], &[b_a2], &[t_b1, t_c_rar_noop], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
         assert_eq!(pg2, 0);
-        assert_eq!(
-            pr2, 2,
-            "merged same-resource buffer + pure-RAR texture must be pruned"
-        );
+        assert_eq!(pr2, 2, "merged same-resource buffer + pure-RAR texture must be pruned");
         assert!(
             emitted.is_empty(),
             "zero-work disjoint calls must defer until work or conflict"
@@ -2730,11 +2754,7 @@ mod pass22c_tests {
         batcher.push_all(&[], &[], &[t_a2], false, |g, b, t| {
             emitted.push((g.len(), b.len(), t.len()));
         });
-        assert_eq!(
-            emitted,
-            vec![(0, 0, 1)],
-            "same-texture chain must flush first call"
-        );
+        assert_eq!(emitted, vec![(0, 0, 1)], "same-texture chain must flush first call");
         batcher.flush_pending(|g, b, t| emitted.push((g.len(), b.len(), t.len())));
         assert_eq!(emitted, vec![(0, 0, 1), (0, 0, 1)]);
 
@@ -3036,7 +3056,10 @@ mod pass22c_tests {
         use windows::core::Interface;
 
         let host = crate::host::host().expect("D3D12 host");
-        let iq: ID3D12InfoQueue = host.device.cast().expect("run with PEGASUS_D3D12_DEBUG=1");
+        let iq: ID3D12InfoQueue = host
+            .device
+            .cast()
+            .expect("run with PEGASUS_D3D12_DEBUG=1");
         let buf = host
             .uav_buffer(crate::hostmem::HostPool::Geometry, 4096)
             .expect("uav_buffer");
@@ -3048,20 +3071,16 @@ mod pass22c_tests {
                          ab: u32,
                          aa: u32| {
             unsafe { iq.ClearStoredMessages() };
-            let alloc: ID3D12CommandAllocator =
-                unsafe { host.device.CreateCommandAllocator(list_type).unwrap() };
+            let alloc: ID3D12CommandAllocator = unsafe {
+                host.device.CreateCommandAllocator(list_type).unwrap()
+            };
             let list: ID3D12GraphicsCommandList = unsafe {
                 host.device
                     .CreateCommandList(0, list_type, &alloc, None)
                     .unwrap()
             };
             let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
-            let b = BufferBarrier::whole(
-                &buf,
-                [sb, sa],
-                [ab, aa],
-                list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE,
-            );
+            let b = BufferBarrier::whole(&buf, [sb, sa], [ab, aa], list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE);
             record_all_raw(&list7, &[], &[b], &[]);
             let res = unsafe { list.Close() };
             let n = unsafe { iq.GetNumStoredMessages() };
@@ -3073,7 +3092,8 @@ mod pass22c_tests {
                 if unsafe { iq.GetMessage(i, Some(raw.as_mut_ptr().cast()), &mut len) }.is_ok() {
                     let msg = unsafe { &*(raw.as_ptr().cast::<D3D12_MESSAGE>()) };
                     let text = unsafe {
-                        std::ffi::CStr::from_ptr(msg.pDescription.cast()).to_string_lossy()
+                        std::ffi::CStr::from_ptr(msg.pDescription.cast())
+                            .to_string_lossy()
                     };
                     eprintln!("  msg[{i}] sev={} id={}: {text}", msg.Severity.0, msg.ID.0);
                 }
@@ -3198,6 +3218,193 @@ mod pass22c_tests {
     }
 
     #[test]
+    fn title_prune_zero_work_handles_full_split_unmergeable_and_transitive_unions() {
+        let g_uav_srv = GlobalBarrier::between(
+            [sync::COMPUTE_SHADING, sync::COMPUTE_SHADING],
+            [access::UNORDERED_ACCESS, access::SHADER_RESOURCE],
+        );
+        let g_copy_ind = GlobalBarrier::between(
+            [sync::COPY, sync::EXECUTE_INDIRECT],
+            [access::COPY_DEST, access::INDIRECT_ARGUMENT],
+        );
+        let g_depth = GlobalBarrier::between(
+            [sync::DEPTH_STENCIL, sync::DEPTH_STENCIL],
+            [access::DEPTH_WRITE, access::DEPTH_WRITE],
+        );
+        let g_common = GlobalBarrier::between(
+            [sync::COMPUTE_SHADING, sync::COPY],
+            [access::COMMON, access::COMMON],
+        );
+        let g_split = GlobalBarrier::between(
+            [sync::SPLIT, sync::COMPUTE_SHADING],
+            [access::UNORDERED_ACCESS, access::SHADER_RESOURCE],
+        );
+
+        // 1. All-eligible globals containing FULL collapse directly to [FULL] in O(G).
+        let mut full_only = title::Translation {
+            globals: vec![g_uav_srv, FULL, g_copy_ind, g_depth],
+            ..Default::default()
+        };
+        full_only.prune_zero_work_barriers();
+        assert_eq!(full_only.globals, vec![FULL]);
+
+        // 2. FULL alongside SYNC_SPLIT MUST preserve the SYNC_SPLIT barrier (never drop blindly).
+        let mut full_with_split = title::Translation {
+            globals: vec![g_uav_srv, FULL, g_split, g_copy_ind],
+            ..Default::default()
+        };
+        full_with_split.prune_zero_work_barriers();
+        assert_eq!(full_with_split.globals, vec![FULL, g_split]);
+
+        // 3. Mutually incompatible pair (DEPTH_WRITE + UAV/SRV): pass 1 does 0 merges and
+        //    pass 2 is skipped cleanly while preserving both barriers verbatim.
+        let mut unmergeable = title::Translation {
+            globals: vec![g_depth, g_uav_srv],
+            ..Default::default()
+        };
+        unmergeable.prune_zero_work_barriers();
+        assert_eq!(unmergeable.globals, vec![g_depth, g_uav_srv]);
+
+        // 4. Transitive 2-pass union: [DEPTH_WRITE, UAV->SRV, COMMON->COMMON] cannot merge
+        //    (0, 1) on pass 1, merges (0, 2) -> COMMON on pass 1 (`any_merged = true`), then
+        //    pass 2 merges (COMMON, UAV->SRV) into ONE single barrier!
+        let mut transitive = title::Translation {
+            globals: vec![g_depth, g_uav_srv, g_common],
+            ..Default::default()
+        };
+        transitive.prune_zero_work_barriers();
+        assert_eq!(transitive.globals.len(), 1);
+        assert_eq!(
+            transitive.globals[0],
+            GlobalBarrier::between(
+                [
+                    sync::DEPTH_STENCIL | sync::COMPUTE_SHADING,
+                    sync::DEPTH_STENCIL | sync::COMPUTE_SHADING | sync::COPY,
+                ],
+                [access::COMMON, access::COMMON],
+            )
+        );
+    }
+
+    #[test]
+    fn zero_work_barrier_batcher_single_pass_texture_dedup_and_collision() {
+        let tex_a = 0x1100usize as *mut std::ffi::c_void;
+        let tex_b = 0x2200usize as *mut std::ffi::c_void;
+        let tex_c = 0x3300usize as *mut std::ffi::c_void;
+
+        let make_tex = |ptr, l0, l1, a0, a1| TextureBarrier {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::COMPUTE_SHADING,
+            access_before: a0,
+            access_after: a1,
+            layout_before: l0,
+            layout_after: l1,
+            texture: ptr,
+            range: WHOLE,
+            flags: 0,
+        };
+        let t_a_uav = make_tex(
+            tex_a,
+            layout::UNORDERED_ACCESS,
+            layout::UNORDERED_ACCESS,
+            access::UNORDERED_ACCESS,
+            access::UNORDERED_ACCESS,
+        );
+        let t_b_uav = make_tex(
+            tex_b,
+            layout::UNORDERED_ACCESS,
+            layout::UNORDERED_ACCESS,
+            access::UNORDERED_ACCESS,
+            access::UNORDERED_ACCESS,
+        );
+        let t_c_uav = make_tex(
+            tex_c,
+            layout::UNORDERED_ACCESS,
+            layout::UNORDERED_ACCESS,
+            access::UNORDERED_ACCESS,
+            access::UNORDERED_ACCESS,
+        );
+        let t_a_to_srv = make_tex(
+            tex_a,
+            layout::UNORDERED_ACCESS,
+            layout::SHADER_RESOURCE,
+            access::UNORDERED_ACCESS,
+            access::SHADER_RESOURCE,
+        );
+
+        let mut batcher = ZeroWorkBarrierBatcher::new();
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+
+        // Batch 1: [tex_a, tex_b] pending.
+        let (_, pr1) = batcher.push_all(&[], &[], &[t_a_uav, t_b_uav], false, |_, _, ts| {
+            batches.push(ts.iter().map(TextureBarrier::resource_ptr).collect());
+        });
+        assert_eq!(pr1, 0);
+        assert!(batches.is_empty());
+
+        // Batch 2: exact duplicate `tex_a` + disjoint `tex_c` MUST NOT preflush; `tex_a` is
+        // pruned and `tex_c` joins the same single pending batch `[tex_a, tex_b, tex_c]`.
+        let (_, pr2) = batcher.push_all(&[], &[], &[t_a_uav, t_c_uav], false, |_, _, ts| {
+            batches.push(ts.iter().map(TextureBarrier::resource_ptr).collect());
+        });
+        assert_eq!(pr2, 1);
+        assert!(batches.is_empty(), "duplicate texture must not trigger preflush");
+
+        // Batch 3: conflicting transition on `tex_a` MUST preflush `[tex_a, tex_b, tex_c]`
+        // strictly before queuing `t_a_to_srv`.
+        let (_, pr3) = batcher.push_all(&[], &[], &[t_a_to_srv], false, |_, _, ts| {
+            batches.push(ts.iter().map(TextureBarrier::resource_ptr).collect());
+        });
+        assert_eq!(pr3, 0);
+        assert_eq!(batches, vec![vec![tex_a as usize, tex_b as usize, tex_c as usize]]);
+
+        batcher.flush_pending(|_, _, ts| {
+            batches.push(ts.iter().map(TextureBarrier::resource_ptr).collect());
+        });
+        assert_eq!(
+            batches,
+            vec![
+                vec![tex_a as usize, tex_b as usize, tex_c as usize],
+                vec![tex_a as usize],
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_plain_buffers_skips_get_desc_com_calls_on_inline_and_spill_paths() {
+        // `fake_resource::stand_in` panics if `GetDesc()` is ever invoked, proving at test
+        // runtime that `copy_plain_buffers_before` / `copy_plain_buffers_after` issue ZERO
+        // `ID3D12Resource::GetDesc()` COM virtual calls on both inline (<=8) and spill (>8) paths.
+        let (mock, _log) = crate::host::pix_test_support::mock_host_list();
+        mock.coalesce.mark_opened(true);
+
+        let bufs: Vec<ID3D12Resource> = (0..10)
+            .map(|i| crate::host::fake_resource::stand_in(0x50_0000 + i as u64 * 0x100))
+            .collect();
+        let refs_inline: Vec<&ID3D12Resource> = vec![&bufs[0], &bufs[1], &bufs[0]];
+        let refs_spill: Vec<&ID3D12Resource> = bufs.iter().collect();
+
+        copy_plain_buffers_before(&mock, &refs_inline);
+        copy_plain_buffers_after(&mock, &[&bufs[0]], &[&bufs[1]]);
+        copy_plain_buffers_before(&mock, &refs_spill);
+        copy_plain_buffers_after(&mock, &refs_spill[..5], &refs_spill[5..]);
+
+        // Dynamic helper also preserves mixed plain + RTAS barrier flags cleanly.
+        let rtas_ptr = bufs[1].as_raw();
+        copy_buffers_before_with(&mock, &[&bufs[0], &bufs[1]], |r| r.as_raw() == rtas_ptr);
+        copy_buffers_after_with(&mock, &[&bufs[1]], &[&bufs[0]], |r| r.as_raw() == rtas_ptr);
+        // Empty slices stay no-op with zero COM calls.
+        copy_buffers_before(&mock, &[]);
+        copy_buffers_after(&mock, &[], &[]);
+
+        assert_eq!(mock.coalesce.stream_cmd_count(), 6);
+        assert!(mock.coalesce.has_stream_gpu_cmds());
+
+        // Prevent Drop from calling Close() on mock COM list.
+        let _ = mock.coalesce.claim_close();
+    }
+
+    #[test]
     #[ignore = "run alone with PEGASUS_D3D12_DEBUG=1"]
     fn d3d12_debug_probe_aegisdag_v2_disjoint_uav_wavepack() {
         use pegasus_framegraph::dag::{FgGraph, FgNodeKind, FgPlanOp, FgResAccess};
@@ -3207,7 +3414,10 @@ mod pass22c_tests {
         use windows::core::Interface;
 
         let host = crate::host::host().expect("D3D12 host");
-        let iq: ID3D12InfoQueue = host.device.cast().expect("run with PEGASUS_D3D12_DEBUG=1");
+        let iq: ID3D12InfoQueue = host
+            .device
+            .cast()
+            .expect("run with PEGASUS_D3D12_DEBUG=1");
         let buf_a = host
             .uav_buffer(crate::hostmem::HostPool::Geometry, 4096)
             .expect("uav_buffer A");
@@ -3241,12 +3451,7 @@ mod pass22c_tests {
             true,
             1,
             1,
-            &[FgResAccess::buffer(
-                id_a,
-                true,
-                fg_s::COMPUTE_SHADING,
-                fg_a::UNORDERED_ACCESS,
-            )],
+            &[FgResAccess::buffer(id_a, true, fg_s::COMPUTE_SHADING, fg_a::UNORDERED_ACCESS)],
         );
         g.push_barrier(
             true,
@@ -3267,12 +3472,7 @@ mod pass22c_tests {
             true,
             3,
             1,
-            &[FgResAccess::buffer(
-                id_b,
-                true,
-                fg_s::COMPUTE_SHADING,
-                fg_a::UNORDERED_ACCESS,
-            )],
+            &[FgResAccess::buffer(id_b, true, fg_s::COMPUTE_SHADING, fg_a::UNORDERED_ACCESS)],
         );
         g.push_barrier(
             true,
@@ -3302,34 +3502,13 @@ mod pass22c_tests {
 
         for (label, list_type, compute, prefer_global) in [
             ("DIRECT global", D3D12_COMMAND_LIST_TYPE_DIRECT, false, true),
-            (
-                "DIRECT scoped",
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                false,
-                false,
-            ),
-            (
-                "COMPUTE global",
-                D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                true,
-                true,
-            ),
-            (
-                "COMPUTE scoped",
-                D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                true,
-                false,
-            ),
+            ("DIRECT scoped", D3D12_COMMAND_LIST_TYPE_DIRECT, false, false),
+            ("COMPUTE global", D3D12_COMMAND_LIST_TYPE_COMPUTE, true, true),
+            ("COMPUTE scoped", D3D12_COMMAND_LIST_TYPE_COMPUTE, true, false),
         ] {
             let plan = g.compile_in_order_aegis_v2(compute, true, prefer_global, None);
-            assert_eq!(
-                plan.stats.waves_packed, 2,
-                "{label}: D1+D2 wave 0, D3 wave 1"
-            );
-            assert_eq!(
-                plan.stats.uav_barriers_elided, 1,
-                "{label}: 1 UAV drain elided"
-            );
+            assert_eq!(plan.stats.waves_packed, 2, "{label}: D1+D2 wave 0, D3 wave 1");
+            assert_eq!(plan.stats.uav_barriers_elided, 1, "{label}: 1 UAV drain elided");
 
             unsafe { iq.ClearStoredMessages() };
             let alloc: ID3D12CommandAllocator =
@@ -3391,10 +3570,7 @@ mod pass22c_tests {
                 plan.stats.waves_packed, plan.stats.uav_barriers_elided
             );
             assert!(close_res.is_ok(), "{label}: Close() failed: {close_res:?}");
-            assert_eq!(
-                n_msgs, 0,
-                "{label}: expected 0 D3D12 Debug Layer messages, got {n_msgs}"
-            );
+            assert_eq!(n_msgs, 0, "{label}: expected 0 D3D12 Debug Layer messages, got {n_msgs}");
         }
     }
 }

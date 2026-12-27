@@ -459,16 +459,27 @@ impl SlotTable {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct ResTrack {
     /// Generation stamp matching `FgGraph::track_gen` for Pass 2 wave leveling.
     wave_gen: u32,
+    /// Generation stamp matching `FgGraph::acc_gen` for the per-region
+    /// `wave_accesses` intrusive index (independent of Step 3's `emit_gen`).
+    acc_gen: u32,
     /// Original `res_id` stored for barrier synthesis.
     res_id: u64,
     /// Highest wave in current packable region that wrote this resource (`u32::MAX` = none).
     last_write_wave: u32,
     /// Highest wave in current packable region that read this resource (`u32::MAX` = none).
     last_read_wave: u32,
+    /// Minimum wave in current packable region that wrote this resource (`u32::MAX` = none).
+    min_write_wave: u32,
+    /// Minimum wave in current packable region that read this resource (`u32::MAX` = none).
+    min_read_wave: u32,
+    /// Head index into `FgGraph::wave_accesses` for this resource's intrusive list (`u32::MAX` = empty).
+    wave_acc_head: u32,
+    /// `true` iff any recorded `wave_accesses` entry for this resource in this region had `size != 0`.
+    has_subrange: bool,
     /// Accumulated sync/access of writes in `last_write_wave`.
     write_sync: u32,
     write_access: u32,
@@ -496,6 +507,39 @@ struct ResTrack {
     /// Pass 1 back-to-back identical clear tracking (valid iff `clear_gen == pass1_epoch`).
     clear_gen: u32,
     clear_fingerprint: u64,
+}
+
+impl Default for ResTrack {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            wave_gen: 0,
+            acc_gen: 0,
+            res_id: 0,
+            last_write_wave: u32::MAX,
+            last_read_wave: u32::MAX,
+            min_write_wave: u32::MAX,
+            min_read_wave: u32::MAX,
+            wave_acc_head: u32::MAX,
+            has_subrange: false,
+            write_sync: 0,
+            write_access: 0,
+            read_sync: 0,
+            read_access: 0,
+            flushed_write_wave: u32::MAX,
+            flushed_read_wave: u32::MAX,
+            pending_barrier_wave: u32::MAX,
+            pending_barrier_has_range: false,
+            dom_gen: 0,
+            dom_sync_before: 0,
+            dom_sync_after: 0,
+            dom_access_before: 0,
+            dom_access_after: 0,
+            dom_no_work_since: false,
+            clear_gen: 0,
+            clear_fingerprint: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -531,6 +575,7 @@ pub struct FgGraph {
     slots: SlotTable,
     tracks: Vec<ResTrack>,
     track_gen: u32,
+    acc_gen: u32,
     pass1_epoch: u32,
     pruned: Vec<bool>,
     node_wave: Vec<u32>,
@@ -541,6 +586,8 @@ pub struct FgGraph {
     /// Flat per-region ledger of `(assigned_wave, access)` entries for exact sub-range
     /// RAW/WAR/WAW disjointness proofs in AegisDAG 2.0 (reused across frames, zero alloc).
     wave_accesses: Vec<(u32, FgResAccess)>,
+    /// Intrusive per-resource next pointers parallel to `wave_accesses` (`u32::MAX` = end).
+    wave_acc_next: Vec<u32>,
     wave_counts: Vec<u32>,
     wave_offsets: Vec<u32>,
     sorted_work: Vec<u32>,
@@ -565,6 +612,7 @@ impl FgGraph {
             slots: SlotTable::new(),
             tracks: Vec::with_capacity(128),
             track_gen: 1,
+            acc_gen: 1,
             pass1_epoch: 1,
             pruned: Vec::with_capacity(64),
             node_wave: Vec::with_capacity(64),
@@ -573,6 +621,7 @@ impl FgGraph {
             region_barriers: Vec::with_capacity(32),
             absorbed_barriers: Vec::with_capacity(32),
             wave_accesses: Vec::with_capacity(128),
+            wave_acc_next: Vec::with_capacity(128),
             wave_counts: Vec::with_capacity(16),
             wave_offsets: Vec::with_capacity(16),
             sorted_work: Vec::with_capacity(64),
@@ -596,6 +645,7 @@ impl FgGraph {
         self.region_barriers.clear();
         self.absorbed_barriers.clear();
         self.wave_accesses.clear();
+        self.wave_acc_next.clear();
         self.wave_counts.clear();
         self.wave_offsets.clear();
         self.sorted_work.clear();
@@ -604,6 +654,7 @@ impl FgGraph {
         self.plan_ops.clear();
         self.plan_barriers.clear();
         self.bump_track_gen();
+        self.bump_acc_gen();
         self.bump_pass1_epoch();
     }
 
@@ -616,6 +667,72 @@ impl FgGraph {
             }
             self.track_gen = 1;
         }
+    }
+
+    #[inline]
+    fn bump_acc_gen(&mut self) {
+        self.acc_gen = self.acc_gen.wrapping_add(1);
+        if self.acc_gen == 0 {
+            for t in &mut self.tracks {
+                t.acc_gen = 0;
+            }
+            self.acc_gen = 1;
+        }
+    }
+
+    /// Returns `true` iff any prior recorded access on `tracks[slot]` in the current region
+    /// (`tr.acc_gen == region_acc_gen`) occurred at wave `<= max_wave`, conflicts in RAW/WAR/WAW
+    /// with `acc`, and overlaps `acc`'s byte range.
+    ///
+    /// Runs in O(1) for whole-resource accesses (and fast-rejects in O(1) when no conflicting
+    /// access exists at or before `max_wave`), falling back to an O(K_res) walk strictly over
+    /// `acc.res_id`'s intrusive list for sub-range accesses.
+    #[inline]
+    fn has_prior_wave_overlap_slot(
+        &self,
+        slot: usize,
+        region_acc_gen: u32,
+        acc: FgResAccess,
+        max_wave: u32,
+    ) -> bool {
+        let tr = self.tracks[slot];
+        if tr.acc_gen != region_acc_gen {
+            return false;
+        }
+        let has_in_window = (tr.min_write_wave != u32::MAX && tr.min_write_wave <= max_wave)
+            || (acc.is_write && tr.min_read_wave != u32::MAX && tr.min_read_wave <= max_wave);
+        if !has_in_window {
+            return false;
+        }
+        if !tr.has_subrange || acc.size == 0 {
+            return true;
+        }
+        let mut idx = tr.wave_acc_head;
+        while idx != u32::MAX {
+            let (pw, pa) = self.wave_accesses[idx as usize];
+            if pw <= max_wave
+                && (pa.is_write || acc.is_write)
+                && ranges_overlap(pa.offset, pa.size, acc.offset, acc.size)
+            {
+                return true;
+            }
+            idx = self.wave_acc_next[idx as usize];
+        }
+        false
+    }
+
+    /// Keyed wrapper over [`Self::has_prior_wave_overlap_slot`] for Step 3a wave-boundary checks.
+    #[inline]
+    fn has_prior_wave_overlap(
+        &self,
+        region_acc_gen: u32,
+        acc: FgResAccess,
+        max_wave: u32,
+    ) -> bool {
+        let Some(slot) = self.slots.get(acc.res_id) else {
+            return false;
+        };
+        self.has_prior_wave_overlap_slot(slot as usize, region_acc_gen, acc, max_wave)
     }
 
     #[inline]
@@ -1038,10 +1155,7 @@ impl FgGraph {
                     }
                     let cur = self.nodes[i];
                     if cur.kind == FgNodeKind::BarrierOnly && !cur.is_hard_wall() {
-                        if cur.barrier_is_global
-                            && !cur.barrier_is_buffer_global
-                            && is_prunable_barrier(&cur)
-                        {
+                        if cur.barrier_is_global && !cur.barrier_is_buffer_global && is_prunable_barrier(&cur) {
                             record_dom_global(
                                 &mut pre_region_dom,
                                 cur.barrier_sync_before,
@@ -1111,7 +1225,9 @@ impl FgGraph {
                             cur.barrier_access_after,
                         );
                     if !(region_all_complete
-                        && (absorbable_scoped || absorbable_buf_global || absorbable_disjoint_uav))
+                        && (absorbable_scoped
+                            || absorbable_buf_global
+                            || absorbable_disjoint_uav))
                     {
                         break;
                     }
@@ -1420,6 +1536,8 @@ impl FgGraph {
 
         self.bump_track_gen();
         let cur_gen = self.track_gen;
+        self.bump_acc_gen();
+        let region_acc_gen = self.acc_gen;
         let mut region_last_write_wave = u32::MAX;
         let mut region_last_untracked_write_wave = u32::MAX;
         let mut region_last_opaque_read_wave = u32::MAX;
@@ -1429,6 +1547,7 @@ impl FgGraph {
         let mut max_wave = 0u32;
         self.absorbed_barriers.clear();
         self.wave_accesses.clear();
+        self.wave_acc_next.clear();
 
         // 1. O(N + E) program-order wave leveling with exact per-barrier pending-wave tracking.
         //    - Under `allow_reorder == true`: full Kahn leveling over RAW/WAR/WAW + pending barriers.
@@ -1442,9 +1561,8 @@ impl FgGraph {
                     let b_node = self.nodes[bar_idx as usize];
                     let acc_start = b_node.access_start as usize;
                     let acc_len = b_node.access_len as usize;
-                    let is_disjoint_uav = b_node.barrier_is_global
-                        && !b_node.barrier_is_buffer_global
-                        && acc_len == 0;
+                    let is_disjoint_uav =
+                        b_node.barrier_is_global && !b_node.barrier_is_buffer_global && acc_len == 0;
 
                     let barrier_wave = if opts.allow_reorder {
                         let mut bw = 0u32;
@@ -1562,19 +1680,14 @@ impl FgGraph {
                             // AegisDAG 2.0 exact RAW/WAR/WAW sub-range disjointness check across
                             // any active absorbed disjoint-UAV compute barrier.
                             if latest_disjoint_uav_wave != u32::MAX
-                                && (tr.last_write_wave != u32::MAX
-                                    || (acc.is_write && tr.last_read_wave != u32::MAX))
+                                && self.has_prior_wave_overlap_slot(
+                                    slot,
+                                    region_acc_gen,
+                                    acc,
+                                    latest_disjoint_uav_wave,
+                                )
                             {
-                                for &(pw, pa) in &self.wave_accesses {
-                                    if pw <= latest_disjoint_uav_wave
-                                        && pa.res_id == acc.res_id
-                                        && (pa.is_write || acc.is_write)
-                                        && ranges_overlap(pa.offset, pa.size, acc.offset, acc.size)
-                                    {
-                                        dep_wave = dep_wave.max(latest_disjoint_uav_wave + 1);
-                                        break;
-                                    }
-                                }
+                                dep_wave = dep_wave.max(latest_disjoint_uav_wave + 1);
                             }
                             if opts.allow_reorder {
                                 if tr.last_write_wave != u32::MAX {
@@ -1633,20 +1746,41 @@ impl FgGraph {
                         if acc.res_id == 0 {
                             continue;
                         }
+                        let acc_idx = self.wave_accesses.len() as u32;
                         self.wave_accesses.push((assigned, acc));
                         let slot = self.ensure_slot(acc.res_id) as usize;
                         let tr = &mut self.tracks[slot];
                         if tr.wave_gen != cur_gen {
                             reset_wave_track(tr, cur_gen, acc.res_id);
                         }
+                        if tr.acc_gen != region_acc_gen {
+                            tr.acc_gen = region_acc_gen;
+                            tr.has_subrange = false;
+                            tr.min_write_wave = u32::MAX;
+                            tr.min_read_wave = u32::MAX;
+                            tr.wave_acc_head = u32::MAX;
+                        }
+                        self.wave_acc_next.push(tr.wave_acc_head);
+                        tr.wave_acc_head = acc_idx;
+                        if acc.size != 0 {
+                            tr.has_subrange = true;
+                        }
                         if acc.is_write {
+                            if assigned < tr.min_write_wave {
+                                tr.min_write_wave = assigned;
+                            }
                             tr.last_write_wave = assigned;
                             tr.write_sync = acc.sync;
                             tr.write_access = acc.access;
-                        } else if tr.last_read_wave == u32::MAX || assigned >= tr.last_read_wave {
-                            tr.last_read_wave = assigned;
-                            tr.read_sync = acc.sync;
-                            tr.read_access = acc.access;
+                        } else {
+                            if assigned < tr.min_read_wave {
+                                tr.min_read_wave = assigned;
+                            }
+                            if tr.last_read_wave == u32::MAX || assigned >= tr.last_read_wave {
+                                tr.last_read_wave = assigned;
+                                tr.read_sync = acc.sync;
+                                tr.read_access = acc.access;
+                            }
                         }
                     }
                     if writes_any {
@@ -1756,14 +1890,11 @@ impl FgGraph {
                                 (0..w_len).any(|wk| {
                                     let wa = self.accesses[w_start + wk];
                                     wa.res_id != 0
-                                        && self.wave_accesses.iter().any(|&(pw, pa)| {
-                                            pw <= ab.barrier_wave
-                                                && pa.res_id == wa.res_id
-                                                && (pa.is_write || wa.is_write)
-                                                && ranges_overlap(
-                                                    pa.offset, pa.size, wa.offset, wa.size,
-                                                )
-                                        })
+                                        && self.has_prior_wave_overlap(
+                                            region_acc_gen,
+                                            wa,
+                                            ab.barrier_wave,
+                                        )
                                 })
                             })
                     } else {
@@ -4134,5 +4265,451 @@ mod tests {
         let p_alias = g_alias.compile_in_order_aegis_v2(false, true, true, dom);
         assert_eq!(p_alias.stats.waves_packed, 2);
         assert_eq!(p_alias.stats.uav_barriers_elided, 0);
+    }
+
+    #[test]
+    fn aegisdag_v2_multi_wave_min_wave_and_last_write_gt_barrier_wave_edge_cases() {
+        const CS: u32 = sync::COMPUTE_SHADING;
+        const UAV: u32 = access::UNORDERED_ACCESS;
+        const SRV: u32 = access::SHADER_RESOURCE;
+        let dom = Some((sync::ALL, sync::ALL, access::COMMON, access::COMMON));
+
+        // Edge case 1: Wave 0 writes A (D0), disjoint barrier B0 (at wave 0), Wave 1 ALSO
+        // writes A (D1, forced to wave 1 by WAW on A -> A.last_write_wave == 1 > B0.barrier_wave == 0
+        // while A.min_write_wave == 0 <= 0), and Wave 1 also reads A? Actually D2 in Wave 1
+        // writing B + reading A: Step 3a at wave 1 MUST still trigger B0 even though
+        // A.last_write_wave is 1 (from D1) because A was ALSO written at wave 0!
+        let mut g = FgGraph::new();
+        let d0 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer(0xA000, true, CS, UAV)],
+        );
+        let _b0 = g.push_barrier(true, CS, CS, UAV, UAV | SRV, false, 1, 1, &[]);
+        let d1 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer(0xA000, true, CS, UAV)],
+        );
+        let _b1 = g.push_barrier(true, CS, CS, UAV, SRV, false, 3, 1, &[]);
+        let d2 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            4,
+            1,
+            &[FgResAccess::buffer(0xA000, false, CS, SRV)],
+        );
+        let plan = g.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(plan.stats.waves_packed, 3);
+        assert_eq!(plan.stats.wave_barriers_emitted, 2);
+        assert_eq!(
+            plan.ops,
+            &[
+                FgPlanOp::Node(d0),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+                FgPlanOp::Node(d1),
+                FgPlanOp::WaveBarrier { start: 1, len: 1 },
+                FgPlanOp::Node(d2),
+            ]
+        );
+
+        // Edge case 2: Same barrier wave 0 where Wave 0 writes A, B0 is at wave 0, Wave 0
+        // writes X, B_x is at wave 0, Wave 1 reads X and ALSO writes A (so in Pass 2 A has
+        // wave 0 write + wave 1 write, last_write_wave = 1 > barrier_wave = 0), then Wave 1
+        // also contains a node reading A? Wait: an in-order reader of A after B0+D1 without
+        // a barrier between D1 and D2 stays in Wave 1 and checks `B0` at wave 1 boundary!
+        g.clear();
+        let w0_a = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer(0xA000, true, CS, UAV)],
+        );
+        let _b_a = g.push_barrier(true, CS, CS, UAV, SRV, false, 1, 1, &[]);
+        let w1_a_write = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[
+                FgResAccess::buffer(0xA000, true, CS, UAV),
+                FgResAccess::buffer(0xB000, true, CS, UAV),
+            ],
+        );
+        let w1_a_read = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            3,
+            1,
+            &[FgResAccess::buffer(0xA000, false, CS, SRV)],
+        );
+        let plan2 = g.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(plan2.stats.waves_packed, 2);
+        assert_eq!(plan2.stats.wave_barriers_emitted, 1);
+        assert_eq!(
+            plan2.ops,
+            &[
+                FgPlanOp::Node(w0_a),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+                FgPlanOp::Node(w1_a_write),
+                FgPlanOp::Node(w1_a_read),
+            ]
+        );
+
+        // Edge case 3: Wave 0 reads A (NO write), B0 at wave 0, Wave 1 writes X (disjoint ->
+        // actually forces wave 1 via WAW on X), Wave 1 also writes A (so min_read_wave == 0,
+        // min_write_wave == 1). A subsequent read of A in Wave 1 MUST NOT falsely trigger B0
+        // against wave 0's read, whereas a write of A in Wave 1 DOES trigger B0 (WAR)!
+        g.clear();
+        let r0 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[
+                FgResAccess::buffer(0xA000, false, CS, SRV),
+                FgResAccess::buffer(0xC000, true, CS, UAV),
+            ],
+        );
+        let _b_rar = g.push_barrier(true, CS, CS, UAV, SRV, false, 1, 1, &[]);
+        let r1 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer(0xA000, false, CS, SRV)],
+        );
+        // r0 read A and wrote C; r1 ONLY reads A (disjoint from C, RAR on A) -> packs into Wave 0!
+        let plan3 = g.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(plan3.stats.waves_packed, 1);
+        assert_eq!(
+            plan3.ops,
+            &[
+                FgPlanOp::Node(r0),
+                FgPlanOp::Node(r1),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn aegisdag_v2_subrange_intrusive_chain_packs_disjoint_and_triggers_overlap() {
+        const CS: u32 = sync::COMPUTE_SHADING;
+        const UAV: u32 = access::UNORDERED_ACCESS;
+        const SRV: u32 = access::SHADER_RESOURCE;
+        const FEED: u64 = 0xFEED_0000;
+        let dom = Some((sync::ALL, sync::ALL, access::COMMON, access::COMMON));
+
+        // 3 disjoint sub-range writes on the SAME `FEED` backing resource separated by
+        // disjoint-UAV barriers pack into Wave 0; an overlapping reader splits into Wave 1
+        // and triggers the barrier; a disjoint slice writer after Wave 1 packs into Wave 1;
+        // a reader of that slice splits into Wave 2!
+        let mut g = FgGraph::new();
+        let d0 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer_range(FEED, 0, 1024, true, CS, UAV)],
+        );
+        g.push_barrier(true, CS, CS, UAV, UAV | SRV, false, 1, 1, &[]);
+        let d1 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer_range(FEED, 1024, 1024, true, CS, UAV)],
+        );
+        g.push_barrier(true, CS, CS, UAV, UAV | SRV, false, 3, 1, &[]);
+        let d2 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            4,
+            1,
+            &[FgResAccess::buffer_range(FEED, 2048, 1024, true, CS, UAV)],
+        );
+        g.push_barrier(true, CS, CS, UAV, UAV | SRV, false, 5, 1, &[]);
+        let d3_overlap = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            6,
+            1,
+            &[FgResAccess::buffer_range(FEED, 512, 1024, false, CS, SRV)],
+        );
+        g.push_barrier(true, CS, CS, UAV, UAV | SRV, false, 7, 1, &[]);
+        let d4_disjoint = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            8,
+            1,
+            &[FgResAccess::buffer_range(FEED, 4096, 1024, true, CS, UAV)],
+        );
+        g.push_barrier(true, CS, CS, UAV, UAV | SRV, false, 9, 1, &[]);
+        let d5_read_d4 = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            10,
+            1,
+            &[FgResAccess::buffer_range(FEED, 4096, 512, false, CS, SRV)],
+        );
+
+        let plan = g.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(plan.stats.waves_packed, 3);
+        assert_eq!(plan.stats.wave_barriers_emitted, 2);
+        assert_eq!(plan.stats.uav_barriers_elided, 3);
+        assert_eq!(
+            plan.ops,
+            &[
+                FgPlanOp::Node(d0),
+                FgPlanOp::Node(d1),
+                FgPlanOp::Node(d2),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+                FgPlanOp::Node(d3_overlap),
+                FgPlanOp::Node(d4_disjoint),
+                FgPlanOp::WaveBarrier { start: 1, len: 1 },
+                FgPlanOp::Node(d5_read_d4),
+            ]
+        );
+
+        // Mixed sub-range then whole-resource (`size == 0`) on same `res_id` MUST conservatively
+        // overlap and split into Wave 1 (fail closed!).
+        g.clear();
+        let sub_w = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer_range(FEED, 0, 1024, true, CS, UAV)],
+        );
+        g.push_barrier(true, CS, CS, UAV, SRV, false, 1, 1, &[]);
+        let whole_r = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer(FEED, false, CS, SRV)],
+        );
+        let plan_mixed = g.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(plan_mixed.stats.waves_packed, 2);
+        assert_eq!(
+            plan_mixed.ops,
+            &[
+                FgPlanOp::Node(sub_w),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+                FgPlanOp::Node(whole_r),
+            ]
+        );
+
+        // Reverse order: whole-resource write (`size == 0`) then sub-range read (`size != 0`)
+        // MUST also split into Wave 1!
+        g.clear();
+        let whole_w = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer(FEED, true, CS, UAV)],
+        );
+        g.push_barrier(true, CS, CS, UAV, SRV, false, 1, 1, &[]);
+        let sub_r = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer_range(FEED, 8192, 256, false, CS, SRV)],
+        );
+        let plan_rev = g.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(plan_rev.stats.waves_packed, 2);
+        assert_eq!(
+            plan_rev.ops,
+            &[
+                FgPlanOp::Node(whole_w),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+                FgPlanOp::Node(sub_r),
+            ]
+        );
+    }
+
+    #[test]
+    fn aegisdag_v2_large_region_256_dispatches_64_resources_exact_waves_and_oracle_parity() {
+        const CS: u32 = sync::COMPUTE_SHADING;
+        const UAV: u32 = access::UNORDERED_ACCESS;
+        const SRV: u32 = access::SHADER_RESOURCE;
+        let dom = Some((sync::ALL, sync::ALL, access::COMMON, access::COMMON));
+
+        // 1. 256 dispatches over 256 distinct resources with a disjoint-UAV barrier after each:
+        //    packs all 256 dispatches into ONE SM wave and elides 255 barriers in linear time.
+        let mut g = FgGraph::new();
+        let mut nodes_256 = Vec::with_capacity(256);
+        for i in 0u32..256 {
+            let res_id = 0x20_0000 + u64::from(i) * 0x100;
+            let n = g.push_node_tracked(
+                FgNodeKind::Dispatch,
+                FgPassTag::Unknown,
+                false,
+                false,
+                true,
+                i * 2,
+                1,
+                &[FgResAccess::buffer(res_id, true, CS, UAV)],
+            );
+            nodes_256.push(n);
+            g.push_barrier(true, CS, CS, UAV, UAV | SRV, false, i * 2 + 1, 1, &[]);
+        }
+        let plan_256 = g.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(plan_256.stats.waves_packed, 1);
+        assert_eq!(plan_256.stats.wave_barriers_emitted, 1);
+        assert_eq!(plan_256.stats.uav_barriers_elided, 255);
+        assert_eq!(plan_256.ops.len(), 257);
+        for (k, &nid) in nodes_256.iter().enumerate() {
+            assert_eq!(plan_256.ops[k], FgPlanOp::Node(nid));
+        }
+        assert!(matches!(
+            plan_256.ops[256],
+            FgPlanOp::WaveBarrier { start: 0, len: 1 }
+        ));
+
+        // 2. 256 dispatches cycling 64 resources (4 passes, barrier after every dispatch):
+        //    Wave 0 packs all 64 disjoint writes (eliding 63 barriers); subsequent dispatches
+        //    advance past each active `latest_disjoint_uav_wave`, producing exact 193 waves.
+        g.clear();
+        for i in 0u32..256 {
+            let res_id = 0x10_0000 + u64::from(i % 64) * 0x100;
+            let is_write = (i / 64) % 2 == 0;
+            let acc_mask = if is_write { UAV } else { SRV };
+            g.push_node_tracked(
+                FgNodeKind::Dispatch,
+                FgPassTag::Unknown,
+                false,
+                false,
+                true,
+                i * 2,
+                1,
+                &[FgResAccess::buffer(res_id, is_write, CS, acc_mask)],
+            );
+            g.push_barrier(true, CS, CS, UAV | SRV, UAV | SRV, false, i * 2 + 1, 1, &[]);
+        }
+        let plan_64 = g.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(plan_64.stats.waves_packed, 193);
+        assert_eq!(plan_64.stats.uav_barriers_elided, 63);
+        assert_eq!(plan_64.stats.barriers_pruned, 63);
+
+        // Verify `has_prior_wave_overlap` matches a brute-force linear scan across every
+        // resource, read/write polarity, and wave threshold in the compiled 256-dispatch region!
+        let cur_acc_gen = g.acc_gen;
+        assert_eq!(g.wave_accesses.len(), g.wave_acc_next.len());
+        for res_idx in 0u64..66 {
+            let res_id = 0x10_0000 + res_idx * 0x100;
+            for is_write in [false, true] {
+                let probe = FgResAccess::buffer(res_id, is_write, CS, if is_write { UAV } else { SRV });
+                for max_wave in [0u32, 1, 2, 64, 128, 192] {
+                    let expected = g.wave_accesses.iter().any(|&(pw, pa)| {
+                        pw <= max_wave
+                            && pa.res_id == probe.res_id
+                            && (pa.is_write || probe.is_write)
+                            && ranges_overlap(pa.offset, pa.size, probe.offset, probe.size)
+                    });
+                    let actual = g.has_prior_wave_overlap(cur_acc_gen, probe, max_wave);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for res={res_id:#x} is_write={is_write} max_wave={max_wave}"
+                    );
+                }
+            }
+        }
+
+        // 3. Compile a fresh region after clear() to verify generation-stamped `acc_gen` &
+        //    `wave_acc_next` reuse cleanly without stale links.
+        g.clear();
+        let a = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            0,
+            1,
+            &[FgResAccess::buffer(0x10_0000, true, CS, UAV)],
+        );
+        g.push_barrier(true, CS, CS, UAV, SRV, false, 1, 1, &[]);
+        let b = g.push_node_tracked(
+            FgNodeKind::Dispatch,
+            FgPassTag::Unknown,
+            false,
+            false,
+            true,
+            2,
+            1,
+            &[FgResAccess::buffer(0x10_0100, true, CS, UAV)],
+        );
+        let plan_reused = g.compile_in_order_aegis_v2(false, true, true, dom);
+        assert_eq!(plan_reused.stats.waves_packed, 1);
+        assert_eq!(
+            plan_reused.ops,
+            &[
+                FgPlanOp::Node(a),
+                FgPlanOp::Node(b),
+                FgPlanOp::WaveBarrier { start: 0, len: 1 },
+            ]
+        );
     }
 }

@@ -481,6 +481,11 @@ pub(crate) struct CmdStream {
     has_indirect: bool,
     /// True if this stream recorded any `CopyResource`.
     has_copy_resource: bool,
+    /// Fail-closed flag set whenever ANY command that can participate in DAG pruning,
+    /// wave-packing, clear deduplication, or barrier analysis is recorded (`Dispatch`,
+    /// compute `ExecuteIndirect`, clears, copies, or enhanced barriers). Pure-graphics /
+    /// state-only streams leave this `false` and bypass `FgGraph` compilation directly.
+    has_dag_ops: bool,
     /// Per-dispatch metadata & access slice snapshot for DAG compilation.
     dispatch_meta: Vec<DispatchMeta>,
 }
@@ -525,7 +530,47 @@ impl CmdStream {
         self.has_dispatch = false;
         self.has_indirect = false;
         self.has_copy_resource = false;
+        self.has_dag_ops = false;
         self.dispatch_meta.clear();
+    }
+
+    #[inline]
+    fn push_cmd(&mut self, op: StreamCmd) {
+        if is_dag_work_or_barrier(op) {
+            self.has_dag_ops = true;
+        }
+        self.cmds.push(op);
+    }
+
+    #[inline]
+    fn needs_dag_compile(&self) -> bool {
+        self.has_dag_ops || pegasus_framegraph::hooks::has_hooks()
+    }
+
+    /// Resolves a physical resource pointer (`res_id`) inside `self.resources` in O(1)
+    /// amortized time via `scratch.res_ptr_index` (lazily built once per stream only when
+    /// `self.resources.len() > 8`, keeping NVIDIA and small streams at zero overhead).
+    #[inline]
+    fn find_resource_by_ptr<'a>(
+        &'a self,
+        res_id: u64,
+        scratch: &mut ReplayScratch,
+    ) -> Option<&'a ID3D12Resource> {
+        if self.resources.len() <= 8 {
+            return self.resources.iter().find(|r| r.as_raw() as u64 == res_id);
+        }
+        if !scratch.res_ptr_index_built {
+            scratch.res_ptr_index.clear();
+            scratch.res_ptr_index.reserve(self.resources.len());
+            for (idx, r) in self.resources.iter().enumerate() {
+                scratch.res_ptr_index.insert(r.as_raw() as u64, idx as u32);
+            }
+            scratch.res_ptr_index_built = true;
+        }
+        scratch
+            .res_ptr_index
+            .get(&res_id)
+            .and_then(|&idx| self.resources.get(idx as usize))
     }
 
     #[inline]
@@ -601,6 +646,7 @@ impl CmdStream {
         diet: bool,
         compute: bool,
     ) {
+        self.has_dag_ops = true;
         if diet
             && buffers.is_empty()
             && textures.is_empty()
@@ -781,7 +827,7 @@ impl CmdStream {
         } else {
             (0, 0)
         };
-        self.cmds.push(StreamCmd::EnhancedBarrier {
+        self.push_cmd(StreamCmd::EnhancedBarrier {
             g_first,
             g_count: globals.len() as u32,
             b_first,
@@ -848,8 +894,9 @@ impl CmdStream {
         }
 
         let sanitize_barriers = has_prior_work || has_following_work;
+        let dag_enabled = pegasus_framegraph::dag_enabled();
 
-        if pegasus_framegraph::dag_enabled() {
+        if dag_enabled && self.needs_dag_compile() {
             self.replay_onto_dag(
                 target,
                 cmd,
@@ -877,7 +924,7 @@ impl CmdStream {
                 has_prior_work,
                 has_following_work,
                 sanitize_barriers,
-                false,
+                dag_enabled,
             );
         }
     }
@@ -1374,6 +1421,8 @@ impl CmdStream {
                 std::cell::RefCell::new(FgGraph::new());
         }
 
+        scratch.res_ptr_index_built = false;
+
         REPLAY_DAG.with_borrow_mut(|graph| {
             self.build_dag_into(graph);
 
@@ -1493,6 +1542,7 @@ impl CmdStream {
                 );
             }
         });
+        scratch.res_ptr_index_built = false;
     }
 
     fn emit_wave_barriers(
@@ -1573,11 +1623,7 @@ impl CmdStream {
                         push_global(scratch, compute_type, b);
                     }
                     crate::heapfeed::FedWaveExpansion::NotFed => {
-                        if let Some(res) = self
-                            .resources
-                            .iter()
-                            .find(|r| r.as_raw() as u64 == b.res_id)
-                        {
+                        if let Some(res) = self.find_resource_by_ptr(b.res_id, scratch) {
                             push_buf(target, scratch, compute_type, res, b);
                         } else {
                             push_global(scratch, compute_type, b);
@@ -2347,6 +2393,39 @@ const fn is_dag_node_cmd(op: StreamCmd) -> bool {
     )
 }
 
+/// Fail-closed predicate returning `true` for every command that can participate in
+/// AegisDAG barrier/clear pruning, wave-packing, or copy/compute analysis.
+/// Only pure state-setters, `CardZoneMark`, and pure graphics draws return `false`.
+#[inline]
+const fn is_dag_work_or_barrier(op: StreamCmd) -> bool {
+    !matches!(
+        op,
+        StreamCmd::SetDescriptorHeaps { .. }
+            | StreamCmd::SetRootSignature { .. }
+            | StreamCmd::SetPipelineState(_)
+            | StreamCmd::SetRootAddress { .. }
+            | StreamCmd::SetRootConstants { .. }
+            | StreamCmd::SetRootConstant { .. }
+            | StreamCmd::IASetPrimitiveTopology(_)
+            | StreamCmd::IASetVertexBuffers { .. }
+            | StreamCmd::IASetIndexBuffer(_)
+            | StreamCmd::RSSetViewports { .. }
+            | StreamCmd::RSSetScissorRects { .. }
+            | StreamCmd::OMSetBlendFactor(_)
+            | StreamCmd::OMSetStencilRef(_)
+            | StreamCmd::OMSetDepthBounds { .. }
+            | StreamCmd::OMSetRenderTargets { .. }
+            | StreamCmd::CardZoneMark { .. }
+            | StreamCmd::DrawInstanced { .. }
+            | StreamCmd::DrawIndexedInstanced { .. }
+            | StreamCmd::DispatchMesh { .. }
+            | StreamCmd::ExecuteIndirect {
+                is_graphics: true,
+                ..
+            }
+    )
+}
+
 fn clear_rtv_fingerprint(
     res_ptr: u64,
     desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
@@ -2409,6 +2488,7 @@ struct ReplayBarrierVecs {
     tex_barriers: Vec<TextureBarrier>,
     buf_barriers: Vec<BufferBarrier>,
     wave_globals: Vec<GlobalBarrier>,
+    res_ptr_index: crate::host::FastMap<u64, u32>,
 }
 
 thread_local! {
@@ -2423,6 +2503,8 @@ struct ReplayScratch {
     tex_barriers: Vec<TextureBarrier>,
     buf_barriers: Vec<BufferBarrier>,
     wave_globals: Vec<GlobalBarrier>,
+    res_ptr_index: crate::host::FastMap<u64, u32>,
+    res_ptr_index_built: bool,
 }
 
 impl ReplayScratch {
@@ -2440,12 +2522,15 @@ impl ReplayScratch {
         vecs.tex_barriers.clear();
         vecs.buf_barriers.clear();
         vecs.wave_globals.clear();
+        vecs.res_ptr_index.clear();
         Self {
             mesh_iface: None,
             rtv_handles: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8],
             tex_barriers: vecs.tex_barriers,
             buf_barriers: vecs.buf_barriers,
             wave_globals: vecs.wave_globals,
+            res_ptr_index: vecs.res_ptr_index,
+            res_ptr_index_built: false,
         }
     }
 
@@ -2455,11 +2540,14 @@ impl ReplayScratch {
         self.tex_barriers.clear();
         self.buf_barriers.clear();
         self.wave_globals.clear();
+        self.res_ptr_index.clear();
+        self.res_ptr_index_built = false;
         let _ = REPLAY_BARRIER_VECS.try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
                 slot.tex_barriers = self.tex_barriers;
                 slot.buf_barriers = self.buf_barriers;
                 slot.wave_globals = self.wave_globals;
+                slot.res_ptr_index = self.res_ptr_index;
             }
         });
     }
@@ -3033,7 +3121,7 @@ impl ListCoalesce {
                 s.heaps.push(h.clone());
                 count += 1;
             }
-            s.cmds.push(StreamCmd::SetDescriptorHeaps { first, count });
+            s.push_cmd(StreamCmd::SetDescriptorHeaps { first, count });
         })
     }
 
@@ -3045,7 +3133,7 @@ impl ListCoalesce {
     ) -> bool {
         self.with_stream_or_materialize(target, false, false, |s| {
             let idx = s.intern_root(root);
-            s.cmds.push(StreamCmd::SetRootSignature { compute, idx });
+            s.push_cmd(StreamCmd::SetRootSignature { compute, idx });
         })
     }
 
@@ -3056,7 +3144,7 @@ impl ListCoalesce {
     ) -> bool {
         self.with_stream_or_materialize(target, false, false, |s| {
             let idx = s.intern_pso(pso);
-            s.cmds.push(StreamCmd::SetPipelineState(idx));
+            s.push_cmd(StreamCmd::SetPipelineState(idx));
         })
     }
 
@@ -3069,7 +3157,7 @@ impl ListCoalesce {
         value: u64,
     ) -> bool {
         self.with_stream_or_materialize(target, false, false, |s| {
-            s.cmds.push(StreamCmd::SetRootAddress {
+            s.push_cmd(StreamCmd::SetRootAddress {
                 compute,
                 kind,
                 param,
@@ -3089,7 +3177,7 @@ impl ListCoalesce {
         self.with_stream_or_materialize(target, false, false, |s| {
             let start = s.dwords.len() as u32;
             s.dwords.extend_from_slice(words);
-            s.cmds.push(StreamCmd::SetRootConstants {
+            s.push_cmd(StreamCmd::SetRootConstants {
                 compute,
                 param,
                 first_word,
@@ -3108,7 +3196,7 @@ impl ListCoalesce {
         offset: u32,
     ) -> bool {
         self.with_stream_or_materialize(target, false, false, |s| {
-            s.cmds.push(StreamCmd::SetRootConstant {
+            s.push_cmd(StreamCmd::SetRootConstant {
                 compute,
                 param,
                 value,
@@ -3119,7 +3207,7 @@ impl ListCoalesce {
 
     pub(crate) fn push_topology(&self, target: &crate::host::HostList, topo: i32) -> bool {
         self.with_stream_or_materialize(target, false, true, |s| {
-            s.cmds.push(StreamCmd::IASetPrimitiveTopology(topo));
+            s.push_cmd(StreamCmd::IASetPrimitiveTopology(topo));
         })
     }
 
@@ -3132,7 +3220,7 @@ impl ListCoalesce {
         self.with_stream_or_materialize(target, false, true, |s| {
             let first = s.vbvs.len() as u32;
             s.vbvs.extend_from_slice(views);
-            s.cmds.push(StreamCmd::IASetVertexBuffers {
+            s.push_cmd(StreamCmd::IASetVertexBuffers {
                 start_slot,
                 first,
                 count: views.len() as u32,
@@ -3146,7 +3234,7 @@ impl ListCoalesce {
         view: Option<D3D12_INDEX_BUFFER_VIEW>,
     ) -> bool {
         self.with_stream_or_materialize(target, false, true, |s| {
-            s.cmds.push(StreamCmd::IASetIndexBuffer(view));
+            s.push_cmd(StreamCmd::IASetIndexBuffer(view));
         })
     }
 
@@ -3158,7 +3246,7 @@ impl ListCoalesce {
         self.with_stream_or_materialize(target, false, true, |s| {
             let first = s.viewports.len() as u32;
             s.viewports.extend_from_slice(vps);
-            s.cmds.push(StreamCmd::RSSetViewports {
+            s.push_cmd(StreamCmd::RSSetViewports {
                 first,
                 count: vps.len() as u32,
             });
@@ -3169,7 +3257,7 @@ impl ListCoalesce {
         self.with_stream_or_materialize(target, false, true, |s| {
             let first = s.rects.len() as u32;
             s.rects.extend_from_slice(rects);
-            s.cmds.push(StreamCmd::RSSetScissorRects {
+            s.push_cmd(StreamCmd::RSSetScissorRects {
                 first,
                 count: rects.len() as u32,
             });
@@ -3182,13 +3270,13 @@ impl ListCoalesce {
         factor: Option<[f32; 4]>,
     ) -> bool {
         self.with_stream_or_materialize(target, false, true, |s| {
-            s.cmds.push(StreamCmd::OMSetBlendFactor(factor));
+            s.push_cmd(StreamCmd::OMSetBlendFactor(factor));
         })
     }
 
     pub(crate) fn push_stencil_ref(&self, target: &crate::host::HostList, reference: u32) -> bool {
         self.with_stream_or_materialize(target, false, true, |s| {
-            s.cmds.push(StreamCmd::OMSetStencilRef(reference));
+            s.push_cmd(StreamCmd::OMSetStencilRef(reference));
         })
     }
 
@@ -3199,7 +3287,7 @@ impl ListCoalesce {
         high: f32,
     ) -> bool {
         self.with_stream_or_materialize(target, false, true, |s| {
-            s.cmds.push(StreamCmd::OMSetDepthBounds { low, high });
+            s.push_cmd(StreamCmd::OMSetDepthBounds { low, high });
         })
     }
 
@@ -3236,7 +3324,7 @@ impl ListCoalesce {
                 }
                 None => u32::MAX,
             };
-            s.cmds.push(StreamCmd::OMSetRenderTargets {
+            s.push_cmd(StreamCmd::OMSetRenderTargets {
                 first_rtv,
                 rtv_count: rtvs.len() as u8,
                 dsv_idx,
@@ -3264,7 +3352,7 @@ impl ListCoalesce {
                 }
                 None => (false, 0),
             };
-            s.cmds.push(StreamCmd::ClearRenderTargetView {
+            s.push_cmd(StreamCmd::ClearRenderTargetView {
                 rtv_idx,
                 color,
                 first_rect,
@@ -3297,7 +3385,7 @@ impl ListCoalesce {
                 }
                 None => (false, 0),
             };
-            s.cmds.push(StreamCmd::ClearDepthStencilView {
+            s.push_cmd(StreamCmd::ClearDepthStencilView {
                 dsv_idx,
                 flags,
                 depth,
@@ -3319,7 +3407,7 @@ impl ListCoalesce {
     ) -> bool {
         self.with_stream_or_materialize(target, true, true, |s| {
             s.seen_draw = true;
-            s.cmds.push(StreamCmd::DrawInstanced {
+            s.push_cmd(StreamCmd::DrawInstanced {
                 vtx,
                 inst,
                 start_vtx,
@@ -3339,7 +3427,7 @@ impl ListCoalesce {
     ) -> bool {
         self.with_stream_or_materialize(target, true, true, |s| {
             s.seen_draw = true;
-            s.cmds.push(StreamCmd::DrawIndexedInstanced {
+            s.push_cmd(StreamCmd::DrawIndexedInstanced {
                 idx,
                 inst,
                 start_idx,
@@ -3429,7 +3517,7 @@ impl ListCoalesce {
                     access_len: s.fg_bound_access_len,
                 });
             }
-            s.cmds.push(StreamCmd::Dispatch { x, y, z });
+            s.push_cmd(StreamCmd::Dispatch { x, y, z });
         })
     }
 
@@ -3442,7 +3530,7 @@ impl ListCoalesce {
     ) -> bool {
         self.with_stream_or_materialize(target, true, true, |s| {
             s.seen_draw = true;
-            s.cmds.push(StreamCmd::DispatchMesh { x, y, z });
+            s.push_cmd(StreamCmd::DispatchMesh { x, y, z });
         })
     }
 
@@ -3481,7 +3569,7 @@ impl ListCoalesce {
                 Some(c) => s.intern_resource(c),
                 None => u32::MAX,
             };
-            s.cmds.push(StreamCmd::ExecuteIndirect {
+            s.push_cmd(StreamCmd::ExecuteIndirect {
                 is_graphics,
                 sig_idx,
                 max_count,
@@ -3548,7 +3636,7 @@ impl ListCoalesce {
                     access_after: accesses[1],
                 });
             }
-            s.cmds.push(StreamCmd::EnhancedBufferBarrier {
+            s.push_cmd(StreamCmd::EnhancedBufferBarrier {
                 b_first,
                 b_count: entries.len() as u32,
             });
@@ -3567,7 +3655,7 @@ impl ListCoalesce {
         self.with_stream_or_materialize(target, true, false, |s| {
             let dst_idx = s.intern_resource(dst);
             let src_idx = s.intern_resource(src);
-            s.cmds.push(StreamCmd::CopyBufferRegion {
+            s.push_cmd(StreamCmd::CopyBufferRegion {
                 dst_idx,
                 dst_off,
                 src_idx,
@@ -3587,7 +3675,7 @@ impl ListCoalesce {
             s.has_copy_resource = true;
             let dst_idx = s.intern_resource(dst);
             let src_idx = s.intern_resource(src);
-            s.cmds.push(StreamCmd::CopyResource { dst_idx, src_idx });
+            s.push_cmd(StreamCmd::CopyResource { dst_idx, src_idx });
         })
     }
 
@@ -3607,7 +3695,7 @@ impl ListCoalesce {
                 label,
                 is_list_open,
             });
-            s.cmds.push(StreamCmd::CardZoneMark { idx });
+            s.push_cmd(StreamCmd::CardZoneMark { idx });
         })
     }
 
@@ -5579,5 +5667,227 @@ mod tests {
         assert_eq!(s.psos.len(), 18);
         assert_eq!(s.sigs.len(), 18);
         assert_eq!(s.resources.len(), 18);
+    }
+
+    #[test]
+    fn cmd_stream_pure_graphics_fast_skip_is_fail_closed() {
+        let mut s = CmdStream::default();
+        assert!(!s.has_dag_ops);
+        assert!(!s.needs_dag_compile());
+
+        // Every pure state setter, CardZoneMark, and pure graphics draw MUST leave `has_dag_ops == false`.
+        let pure_gfx_cmds = [
+            StreamCmd::SetDescriptorHeaps { first: 0, count: 0 },
+            StreamCmd::SetRootSignature {
+                compute: false,
+                idx: 0,
+            },
+            StreamCmd::SetPipelineState(0),
+            StreamCmd::SetRootAddress {
+                compute: false,
+                kind: ROOT_ARG_CBV,
+                param: 0,
+                value: 0x1000,
+            },
+            StreamCmd::SetRootConstants {
+                compute: false,
+                param: 1,
+                first_word: 0,
+                start: 0,
+                count: 0,
+            },
+            StreamCmd::SetRootConstant {
+                compute: false,
+                param: 1,
+                value: 7,
+                offset: 0,
+            },
+            StreamCmd::IASetPrimitiveTopology(4),
+            StreamCmd::IASetVertexBuffers {
+                start_slot: 0,
+                first: 0,
+                count: 0,
+            },
+            StreamCmd::IASetIndexBuffer(None),
+            StreamCmd::RSSetViewports { first: 0, count: 0 },
+            StreamCmd::RSSetScissorRects { first: 0, count: 0 },
+            StreamCmd::OMSetBlendFactor(None),
+            StreamCmd::OMSetStencilRef(0),
+            StreamCmd::OMSetDepthBounds {
+                low: 0.0,
+                high: 1.0,
+            },
+            StreamCmd::OMSetRenderTargets {
+                first_rtv: 0,
+                rtv_count: 0,
+                dsv_idx: u32::MAX,
+            },
+            StreamCmd::CardZoneMark { idx: 0 },
+            StreamCmd::DrawInstanced {
+                vtx: 3,
+                inst: 1,
+                start_vtx: 0,
+                start_inst: 0,
+            },
+            StreamCmd::DrawIndexedInstanced {
+                idx: 6,
+                inst: 1,
+                start_idx: 0,
+                base_vtx: 0,
+                start_inst: 0,
+            },
+            StreamCmd::DispatchMesh { x: 1, y: 1, z: 1 },
+            StreamCmd::ExecuteIndirect {
+                is_graphics: true,
+                sig_idx: 0,
+                max_count: 1,
+                arg_res_idx: 0,
+                arg_off: 0,
+                count_res_idx: u32::MAX,
+                count_off: 0,
+            },
+        ];
+        for cmd in pure_gfx_cmds {
+            assert!(!is_dag_work_or_barrier(cmd));
+            s.push_cmd(cmd);
+        }
+        assert!(!s.has_dag_ops);
+        assert!(!s.needs_dag_compile());
+
+        // Every barrier, clear, compute dispatch, compute indirect, and copy MUST set `has_dag_ops = true`!
+        let dag_cmds = [
+            StreamCmd::Dispatch { x: 1, y: 1, z: 1 },
+            StreamCmd::ExecuteIndirect {
+                is_graphics: false,
+                sig_idx: 0,
+                max_count: 1,
+                arg_res_idx: 0,
+                arg_off: 0,
+                count_res_idx: u32::MAX,
+                count_off: 0,
+            },
+            StreamCmd::ClearRenderTargetView {
+                rtv_idx: 0,
+                color: [0.0; 4],
+                first_rect: 0,
+                rect_count: 0,
+                has_rects: false,
+            },
+            StreamCmd::ClearDepthStencilView {
+                dsv_idx: 0,
+                flags: 1,
+                depth: 1.0,
+                stencil: 0,
+                first_rect: 0,
+                rect_count: 0,
+                has_rects: false,
+            },
+            StreamCmd::CopyBufferRegion {
+                dst_idx: 0,
+                dst_off: 0,
+                src_idx: 0,
+                src_off: 0,
+                bytes: 64,
+            },
+            StreamCmd::CopyResource {
+                dst_idx: 0,
+                src_idx: 0,
+            },
+            StreamCmd::EnhancedBarrier {
+                g_first: 0,
+                g_count: 1,
+                b_first: 0,
+                b_count: 0,
+                t_first: 0,
+                t_count: 0,
+                bg_first: 0,
+                bg_count: 0,
+            },
+            StreamCmd::EnhancedBufferBarrier {
+                b_first: 0,
+                b_count: 1,
+            },
+        ];
+        for cmd in dag_cmds {
+            assert!(is_dag_work_or_barrier(cmd));
+            s.clear();
+            assert!(!s.has_dag_ops);
+            s.push_cmd(cmd);
+            assert!(s.has_dag_ops);
+            assert!(s.needs_dag_compile());
+        }
+        s.clear();
+        assert!(!s.has_dag_ops);
+    }
+
+    #[test]
+    fn cmd_stream_find_resource_by_ptr_uses_small_linear_and_large_lazy_index() {
+        let mut scratch = ReplayScratch::default();
+
+        // Small stream (<= 8 resources): resolves hits & misses with zero map build.
+        let mut small = CmdStream::default();
+        let small_res: Vec<_> = (0..8)
+            .map(|i| crate::host::fake_resource::stand_in(0x10_0000 + i as u64 * 0x100))
+            .collect();
+        for r in &small_res {
+            small.intern_resource(r);
+        }
+        for r in &small_res {
+            let found = small
+                .find_resource_by_ptr(r.as_raw() as u64, &mut scratch)
+                .expect("small resource must resolve");
+            assert_eq!(found.as_raw(), r.as_raw());
+        }
+        assert!(small.find_resource_by_ptr(0xDEAD_BEEF, &mut scratch).is_none());
+        assert!(
+            !scratch.res_ptr_index_built,
+            "<= 8 resources must stay on tiny linear scan without building FastMap"
+        );
+
+        // Large stream (> 8 resources, including duplicates outside 16-slot tail window):
+        // lazily builds `scratch.res_ptr_index` ONCE and resolves every resource in O(1).
+        let mut large = CmdStream::default();
+        let large_res: Vec<_> = (0..40)
+            .map(|i| crate::host::fake_resource::stand_in(0x20_0000 + i as u64 * 0x100))
+            .collect();
+        for r in &large_res {
+            large.intern_resource(r);
+        }
+        // Re-intern index 0 after 40 entries (past 16-slot tail window -> duplicate COM clone).
+        large.intern_resource(&large_res[0]);
+        assert_eq!(large.resources.len(), 41);
+
+        for r in &large_res {
+            let found = large
+                .find_resource_by_ptr(r.as_raw() as u64, &mut scratch)
+                .expect("large resource must resolve via lazy FastMap");
+            assert_eq!(found.as_raw(), r.as_raw());
+        }
+        assert!(large.find_resource_by_ptr(0xDEAD_BEEF, &mut scratch).is_none());
+        assert!(scratch.res_ptr_index_built);
+        assert_eq!(scratch.res_ptr_index.len(), 40);
+
+        // Resetting `res_ptr_index_built` rebuilds cleanly for a second distinct stream
+        // without leaking stale pointers from the first stream.
+        scratch.res_ptr_index_built = false;
+        let mut large2 = CmdStream::default();
+        let large2_res: Vec<_> = (0..12)
+            .map(|i| crate::host::fake_resource::stand_in(0x30_0000 + i as u64 * 0x100))
+            .collect();
+        for r in &large2_res {
+            large2.intern_resource(r);
+        }
+        assert!(
+            large2
+                .find_resource_by_ptr(large_res[0].as_raw() as u64, &mut scratch)
+                .is_none(),
+            "stale entries from prior stream must not leak after rebuild"
+        );
+        for r in &large2_res {
+            let found = large2
+                .find_resource_by_ptr(r.as_raw() as u64, &mut scratch)
+                .expect("second stream resource must resolve");
+            assert_eq!(found.as_raw(), r.as_raw());
+        }
     }
 }
