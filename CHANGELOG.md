@@ -13,7 +13,7 @@ All notable changes to **PegasusVI** are documented in this file.
 
 ### Memory Efficiency & Lock-Free CPU Core
 - **Dramatic RAM & VRAM Footprint Reduction:** Adds safe lazy memory commitment, GPU-fenced host RAM reclamation, static Ray Tracing compaction, proactive idle VRAM slack trimming, sparse texture-heap compaction, asynchronous game saves and audio DSP, and a unified async timer wheel.
-- **Lock-Free CPU & Submission Core:** Eliminates hot CPU lock contention and mid-frame GPU pipeline drain stalls via lock-free region lookups, thread-local shadow caches, 4-way striped descriptor heaps, batched descriptor copies, pooled mip streaming buffers, unlock-before-wake scheduling, phase-aware synchronization, and cooperative multi-CCD/hybrid CPU placement.
+- **Lock-Free CPU, High-Draw `LOD 4x` Headroom & Submission Core:** Eliminates sudden downtown and bridge CPU FPS drops in dense high-draw scenes (`LOD 4x`) through RAM-scaled transient rendering capacity and pressure-aware worker scheduling, alongside lock-free region lookups, thread-local shadow caches, 4-way striped descriptor heaps, batched descriptor copies, pooled mip streaming buffers, smooth memory-pressure backoff, unlock-before-wake scheduling, phase-aware synchronization, and cooperative multi-CCD/hybrid CPU placement.
 
 ### Visual Breakthroughs, `Compiler 4.1` & Cross-Vendor Hardening
 - **`LOD 4x` Clarity, `PC Ultra` Streaming & Native Mip Fidelity:** Restores full native upscaled texture sharpness, persists custom `LOD` scales up to `4x` across save loads, adds an opt-in **PC Ultra** streaming bundle, live **`16x` Anisotropic Filtering**, live **Texture Mip Bias**, **Full-Rate Distant RT Shadows**, opt-in **Standalone RT Ambient Occlusion**, High-Res `4096` CSM shadow stability & VRAM savings, 4K/Ultrawide `GI Ultra` hardening, `203`-nit HDR10 with selectable tone mapping, and `5` zero-cost post-processing toggles — while keeping pure Xbox Series X, Series S (including native Series S upscaling), and PS5 Pro defaults untouched.
@@ -21,7 +21,7 @@ All notable changes to **PegasusVI** are documented in this file.
 
 ### `F1` Menu Overhaul, `PegasusVI Inquisitor` & Packaging
 - **First-Class `F1` Menu & `Mini` `F2` HUD:** Adds **`Exit Game [F4]`**, **`Hold Space to peek`**, **`Simple / Advanced`** view mode, per-row live/restart badges, pending-restart banner, **`Export Preset`**, and a compact **`Mini` `F2` HUD** localized across all `7` languages (`en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW`).
-- **`PegasusVI Inquisitor` & Launcher `Diagnostics` Command Deck:** Adds an opt-in (`default OFF`) live anomaly watchdog, stack-walking profiler, and dedicated Direct2D Launcher **Diagnostics** tab alongside `Augur Sentinel` and 1-click privacy-scrubbed verdict copying.
+- **`PegasusVI Inquisitor` & Launcher `Diagnostics` Command Deck:** Adds an opt-in (`default OFF`) live anomaly watchdog with calibrated high-impact alerting, zero-copy visual telemetry ring buffers, stack-walking profiler, and a dedicated Direct2D Launcher **Diagnostics** tab alongside `Augur Sentinel` and 1-click privacy-scrubbed verdict copying.
 - **Updated Core Portable Bundle & SLSA Provenance:** Bundles `bin\pegasus_runtime.dll` alongside `bin\pegasus.exe` in the plug-and-play Core archive with full SLSA Build Provenance attestations and seamless atomic Launcher rollbacks.
 
 ---

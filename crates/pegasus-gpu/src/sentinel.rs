@@ -1680,4 +1680,86 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn frame_ring_zero_clone_iterators_and_last_n_handle_partial_full_and_wrapped_states() {
+        use detectors::{FRAME_RING_CAP, FrameRing};
+
+        let mut ring = FrameRing::new();
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.iter_chronological().count(), 0);
+        assert_eq!(ring.iter_last_n(5).count(), 0);
+        assert!(ring.last_n(5).is_empty());
+
+        let make_rec = |seq: u64| FrameRecord {
+            frame_seq: seq,
+            qpc_ns: seq * 16_000_000,
+            frame_ms: 16.0,
+            fps_est: 62.5,
+            draws_total: 4000,
+            ..FrameRecord::default()
+        };
+
+        // Check empty -> partial -> exact-full -> wrapped across multiple wrap offsets.
+        for total in 1..=(FRAME_RING_CAP as u64 + 125) {
+            ring.push(make_rec(total));
+            if matches!(total, 1 | 2 | 5 | 6 | 10 | 119 | 120 | 121 | 122 | 125 | 238 | 239 | 240 | 245)
+            {
+                let expected_len = (total as usize).min(FRAME_RING_CAP);
+                let first_seq = total - expected_len as u64 + 1;
+                let expected_all: Vec<u64> = (first_seq..=total).collect();
+
+                let fwd: Vec<u64> = ring.iter_chronological().map(|r| r.frame_seq).collect();
+                assert_eq!(fwd, expected_all, "iter_chronological fwd mismatch at total={total}");
+
+                let rev: Vec<u64> = ring
+                    .iter_chronological()
+                    .rev()
+                    .map(|r| r.frame_seq)
+                    .collect();
+                let expected_rev: Vec<u64> = expected_all.iter().copied().rev().collect();
+                assert_eq!(rev, expected_rev, "iter_chronological rev mismatch at total={total}");
+
+                for n in [0usize, 1, 2, 5, 6, 30, 119, 120, 200] {
+                    let take = expected_len.min(n);
+                    let exp_slice = &expected_all[expected_len - take..];
+
+                    let iter_fwd: Vec<u64> = ring.iter_last_n(n).map(|r| r.frame_seq).collect();
+                    assert_eq!(
+                        iter_fwd, exp_slice,
+                        "iter_last_n({n}) fwd mismatch at total={total}"
+                    );
+
+                    let iter_rev: Vec<u64> =
+                        ring.iter_last_n(n).rev().map(|r| r.frame_seq).collect();
+                    let exp_slice_rev: Vec<u64> = exp_slice.iter().copied().rev().collect();
+                    assert_eq!(
+                        iter_rev, exp_slice_rev,
+                        "iter_last_n({n}) rev mismatch at total={total}"
+                    );
+
+                    let owned: Vec<u64> = ring.last_n(n).iter().map(|r| r.frame_seq).collect();
+                    assert_eq!(owned, exp_slice, "last_n({n}) mismatch at total={total}");
+                }
+
+                // Zero-clone proof: `iter_last_n(1)` returns the exact in-ring reference as `find`.
+                let latest_ref = ring.iter_last_n(1).next().unwrap();
+                let found_ref = ring.find(total).unwrap();
+                assert!(std::ptr::eq(latest_ref, found_ref));
+            }
+        }
+
+        // Verify attach_gpu_summary updates wrapped ring entries accurately.
+        ring.attach_gpu_summary(
+            FRAME_RING_CAP as u64 + 123,
+            detectors::GpuSummary {
+                has_pre: true,
+                pre_mean_luma: 0.42,
+                ..detectors::GpuSummary::default()
+            },
+        );
+        let updated = ring.find(FRAME_RING_CAP as u64 + 123).unwrap();
+        assert!(updated.gpu.has_pre);
+        assert!((updated.gpu.pre_mean_luma - 0.42).abs() < 1e-6);
+    }
 }

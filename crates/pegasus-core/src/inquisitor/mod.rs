@@ -720,6 +720,7 @@ mod tests {
 
         record_gpu_bottleneck_frame(GpuFrameBreakdown {
             frame_seq: 500,
+            frame_ms: 49.0,
             total_gpu_ms: 48.2,
             top_passes: vec![
                 GpuPassSample {
@@ -1109,6 +1110,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(55));
         record_gpu_bottleneck_frame(GpuFrameBreakdown {
             frame_seq: 11,
+            frame_ms: 1680.0,
             total_gpu_ms: 60.0,
             top_passes: vec![GpuPassSample {
                 pass_name: "layer: diag_snapshot readback".into(),
@@ -1176,6 +1178,7 @@ mod tests {
         for f in 1..=20u64 {
             record_gpu_bottleneck_frame(GpuFrameBreakdown {
                 frame_seq: f,
+                frame_ms: 20.5,
                 total_gpu_ms: 20.0,
                 top_passes: vec![
                     GpuPassSample {
@@ -1206,6 +1209,7 @@ mod tests {
         // CPU stall with 0.8 ms GPU and 1890 ms active divergence MUST NOT trigger GPU_BOTTLENECK!
         record_gpu_bottleneck_frame(GpuFrameBreakdown {
             frame_seq: 21,
+            frame_ms: 1890.9,
             total_gpu_ms: 0.8,
             top_passes: vec![],
             bar_upload_mb: 0.1,
@@ -1217,17 +1221,42 @@ mod tests {
             draws_dropped: 0,
             active_gpu_ms_divergence: 1890.1,
         });
+        // Normal 32.1-48.0 MB pooled BarUpload slab transfers on smooth OR 0.0 ms GPU frames
+        // MUST NOT trigger false GPU_BOTTLENECK::BAR_UPLOAD alerts!
+        for (seq, bar_mb, f_ms, g_ms) in [
+            (22, 32.1_f32, 16.6_f32, 0.0_f32),
+            (23, 48.0, 19.5, 19.1),
+            (24, 48.0, 28.0, 26.0),
+            (25, 72.0, 18.0, 16.5),
+            (26, 72.0, 19.0, 0.0),
+        ] {
+            record_gpu_bottleneck_frame(GpuFrameBreakdown {
+                frame_seq: seq,
+                frame_ms: f_ms,
+                total_gpu_ms: g_ms,
+                top_passes: vec![],
+                bar_upload_mb: bar_mb,
+                rt_build_ms: 1.0,
+                omm_bake_ms: 0.0,
+                barrier_flushes: 1100,
+                que_ms: 2.0,
+                draws_total: 12000,
+                draws_dropped: 0,
+                active_gpu_ms_divergence: 0.0,
+            });
+        }
         flush_reports();
         assert!(
             current_summary_rows().is_empty(),
-            "Healthy 20 ms 4K frames & CPU stalls MUST produce 0 GPU_BOTTLENECK incidents: {:?}",
+            "Healthy 20 ms 4K frames, CPU stalls, normal 32-48 MB BAR slabs, and smooth frames MUST produce 0 GPU_BOTTLENECK incidents: {:?}",
             current_summary_rows()
         );
 
         // 2. Real 45 ms GPU spike (> max(35.0, 2.0 * 20.0) = 40.0 ms) MUST trigger and MUST NOT
         //    blame `layer: diag_snapshot readback`!
         record_gpu_bottleneck_frame(GpuFrameBreakdown {
-            frame_seq: 22,
+            frame_seq: 27,
+            frame_ms: 45.5,
             total_gpu_ms: 45.0,
             top_passes: vec![
                 GpuPassSample {
@@ -1255,12 +1284,14 @@ mod tests {
             active_gpu_ms_divergence: 0.0,
         });
 
-        // 3. Real 40 MB single-frame BAR upload storm (> 32.0 MB) MUST trigger GPU_BOTTLENECK!
+        // 3. Real > 64.0 MB single-frame BAR upload storm on a bottlenecked frame (>= 25 ms)
+        //    MUST trigger GPU_BOTTLENECK::BAR_UPLOAD!
         record_gpu_bottleneck_frame(GpuFrameBreakdown {
-            frame_seq: 23,
-            total_gpu_ms: 20.5,
+            frame_seq: 28,
+            frame_ms: 29.5,
+            total_gpu_ms: 26.5,
             top_passes: vec![],
-            bar_upload_mb: 40.0,
+            bar_upload_mb: 72.0,
             rt_build_ms: 1.0,
             omm_bake_ms: 0.0,
             barrier_flushes: 1100,
@@ -1284,11 +1315,17 @@ mod tests {
                     && r.primary_culprit.contains("RTGI_ScreenProbe")),
             "45 ms GPU spike must blame RTGI_ScreenProbe: {rows:?}"
         );
+        let bar_row = rows
+            .iter()
+            .find(|r| {
+                r.category == IncidentCategory::GpuBottleneck
+                    && r.primary_culprit.contains("BAR upload")
+            })
+            .expect("72 MB BAR storm on 29.5 ms frame must trigger GPU_BOTTLENECK");
         assert!(
-            rows.iter()
-                .any(|r| r.category == IncidentCategory::GpuBottleneck
-                    && r.primary_culprit.contains("BAR upload")),
-            "40 MB BAR storm must trigger GPU_BOTTLENECK: {rows:?}"
+            bar_row.worst_ms >= 25.0,
+            "BAR upload verdict must preserve real >= 25 ms impact, got {}",
+            bar_row.worst_ms
         );
     }
 

@@ -15,7 +15,7 @@
 | :--- | :--- |
 | **Smoothness & Zero Sawtooth** | Silky-flat frame pacing with Frame Generation & VRR, zero compile hitches (`1 ms` cold pipeline cap), and zero heavy driving micro-stutters |
 | **Massive Latency Cut** | True **NVIDIA Reflex On + Boost** synchronization, automatic native monitor Direct-Flip VRR, and live hardware **`PC LATENCY (REFLEX)`** telemetry in the `F2` HUD |
-| **Huge Performance & Memory Upgrade** | Non-destructive **Native PE Mode**, lock-free CPU hot paths, **~8 GB RAM footprint**, compacted Ray Tracing VRAM, and proactive free-VRAM reclamation |
+| **Huge Performance & Memory Upgrade** | Non-destructive **Native PE Mode**, eliminated downtown/bridge high-draw `LOD 4x` CPU cliffs, lock-free CPU hot paths, **~8 GB RAM footprint**, compacted Ray Tracing VRAM, and proactive VRAM reclamation |
 | **Image Stability & `LOD 4x` Clarity** | Razor-sharp upscaled textures, persistent **`LOD 4x`**, opt-in **`PC Ultra`** streaming, live **`16x` Aniso & Mip Bias**, `4096` CSM shadow stability, and hardened `GI Ultra` |
 | **Next-Gen UX & Multi-Vendor Polish** | **`Exit Game [F4]`**, **`Hold Space to peek`**, `Simple / Advanced` `F1` menu, compact **`Mini` `F2` HUD**, **`PegasusVI Inquisitor`** diagnostics, and **Intel Arc B580** hardening |
 
@@ -34,7 +34,8 @@
 
 - **Non-Destructive Native PE Mode (`bin\pegasus_runtime.dll`):** Runs your title natively on Windows with zero modification to retail game files, delivering faster boot times and lower per-frame CPU overhead automatically with instant `--classic-loader` fallback anytime.
 - **Massive RAM & VRAM Efficiency Cut:** Safe lazy memory commitment, GPU-fenced host RAM reclamation, static Ray Tracing acceleration-structure compaction, proactive idle VRAM slack trimming, sparse texture-heap compaction, and off-thread game saves & audio DSP dramatically lower system RAM (`~8–9 GB`) and VRAM pressure across 8–32 GB GPUs.
-- **Lock-Free CPU & Submission Overhaul:** Eliminates hot CPU lock contention and mid-frame GPU drain stalls across resource tracking, shadow lookups, striped descriptor heaps, texture mip streaming, and multi-CCD AMD X3D / Intel hybrid P+E core placement.
+- **High-Draw Downtown & Bridge CPU Cliff Fix (`LOD 4x` Scaling):** Expands per-frame transient rendering headroom proportionally to your system RAM and pairs it with pressure-aware worker scheduling so heavy city corridors and bridge crossings at `LOD 4x` stay smoothly GPU-driven instead of suddenly dropping below `30 FPS`.
+- **Lock-Free CPU & Submission Overhaul:** Eliminates hot CPU lock contention, mid-frame GPU drain stalls, and abrupt memory-pressure downgrade cliffs across resource tracking, shadow lookups, striped descriptor heaps, texture mip streaming, and multi-CCD AMD X3D / Intel hybrid P+E core placement.
 - **`Compiler 4.1`, Smart Prewarm & Resilient `Prepare Game`:** Adds Wave32 mesh shader optimization, an instant memory-mapped full-shader pack, and resilient handling in **Prepare Game** so a single stale local recipe never aborts a full pre-warm.
 
 ---
@@ -50,7 +51,7 @@
 ## 🎛️ $\color{#E8C56C}{\textsf{\textbf{First-Class F1 Menu UX, Mini HUD \& Diagnostics Command Deck}}}$
 
 - **Upgraded 7-Language `F1` Settings Menu:** Adds a working **`Exit Game [F4]`** button with clean save/settings flush, **`Hold Space to peek`** live scene preview, **`Simple / Advanced`** mode toggle, tinted `• Live / • Resets frame / • Restart` row pills, pending-restart banner, **`Export Preset`**, and a clean new **`Mini` `F2` HUD** style.
-- **`PegasusVI Inquisitor` & Launcher `Diagnostics` Tab (Opt-In, Default OFF):** Moves diagnostic tooling cleanly into a dedicated Direct2D Launcher **Diagnostics** tab with live anomaly detection, stack-walking profiler, `Augur Sentinel`, and 1-click privacy-scrubbed report copying (`0` overhead when off).
+- **`PegasusVI Inquisitor` & Launcher `Diagnostics` Tab (Opt-In, Default OFF):** Moves diagnostic tooling cleanly into a dedicated Direct2D Launcher **Diagnostics** tab with calibrated live anomaly detection, zero-copy visual telemetry buffers, stack-walking profiler, `Augur Sentinel`, and 1-click privacy-scrubbed report copying (`0` overhead when off).
 
 > [!TIP]
 > **Upgrading from `v3.4.x` or earlier?** Extract the Core archive over your PegasusVI folder (or use the Launcher's 1-click **Updates** tab). On 1440p and 1080p monitors, leaving **Display Resolution** on **Auto** now automatically unlocks native resolution + Direct-Flip VRR for maximum smoothness and lowest latency!

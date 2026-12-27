@@ -412,30 +412,65 @@ impl FrameRing {
         self.buf.len()
     }
 
+    fn slices(&self) -> (&[FrameRecord], &[FrameRecord]) {
+        if !self.full {
+            (&self.buf[..], &[])
+        } else {
+            (&self.buf[self.head..], &self.buf[..self.head])
+        }
+    }
+
+    /// Zero-clone double-ended iterator over all records in chronological order (oldest first).
+    pub(crate) fn iter_chronological(&self) -> impl DoubleEndedIterator<Item = &FrameRecord> {
+        let (first, second) = self.slices();
+        first.iter().chain(second.iter())
+    }
+
+    /// Zero-clone double-ended iterator over up to the latest `n` records in chronological order.
+    pub(crate) fn iter_last_n(&self, n: usize) -> impl DoubleEndedIterator<Item = &FrameRecord> {
+        let (first, second) = self.slices();
+        let total = first.len() + second.len();
+        let skip = total.saturating_sub(n);
+        let (s1, s2) = if skip < first.len() {
+            (&first[skip..], second)
+        } else {
+            (&[][..], &second[skip - first.len()..])
+        };
+        s1.iter().chain(s2.iter())
+    }
+
     /// Returns all records in strictly chronological order (oldest first).
     pub(crate) fn chronological(&self) -> Vec<FrameRecord> {
-        if !self.full {
-            return self.buf.clone();
-        }
         let mut out = Vec::with_capacity(self.buf.len());
-        out.extend_from_slice(&self.buf[self.head..]);
-        out.extend_from_slice(&self.buf[..self.head]);
+        out.extend(self.iter_chronological().cloned());
         out
     }
 
-    /// Returns up to the latest `n` records in chronological order.
+    /// Returns up to the latest `n` records in chronological order, cloning only those trailing `n`.
     pub(crate) fn last_n(&self, n: usize) -> Vec<FrameRecord> {
-        let all = self.chronological();
-        let skip = all.len().saturating_sub(n);
-        all.into_iter().skip(skip).collect()
+        let mut out = Vec::with_capacity(self.buf.len().min(n));
+        out.extend(self.iter_last_n(n).cloned());
+        out
     }
 
     pub(crate) fn find(&self, frame_seq: u64) -> Option<&FrameRecord> {
-        self.buf.iter().find(|rec| rec.frame_seq == frame_seq)
+        self.iter_chronological()
+            .rev()
+            .find(|rec| rec.frame_seq == frame_seq)
     }
 
     pub(crate) fn attach_gpu_summary(&mut self, frame_seq: u64, summary: GpuSummary) {
-        for rec in &mut self.buf {
+        if !self.full {
+            for rec in self.buf.iter_mut().rev() {
+                if rec.frame_seq == frame_seq {
+                    rec.gpu = summary;
+                    return;
+                }
+            }
+            return;
+        }
+        let (older, newer) = self.buf.split_at_mut(self.head);
+        for rec in older.iter_mut().rev().chain(newer.iter_mut().rev()) {
             if rec.frame_seq == frame_seq {
                 rec.gpu = summary;
                 return;
@@ -607,12 +642,17 @@ impl DetectorEngine {
     pub(crate) fn ingest_cpu_frame(&mut self, rec: FrameRecord) -> Vec<AnomalyEvent> {
         self.summary.record_frame(&rec);
         self.ring.push(rec);
-        let recent = self.ring.last_n(6);
         let mut events = Vec::new();
-        let cur = match recent.last() {
-            Some(c) => c,
-            None => return events,
+        let Some(cur) = self.ring.iter_last_n(1).next() else {
+            return events;
         };
+        let mut recent_buf = [cur; 6];
+        let mut recent_len = 0usize;
+        for r in self.ring.iter_last_n(6) {
+            recent_buf[recent_len] = r;
+            recent_len += 1;
+        }
+        let recent = &recent_buf[..recent_len];
 
         // 1. DRAW_ERROR: any dropped draws OR sudden surge in null-clamped descriptor views.
         let null_surge = cur
@@ -806,10 +846,9 @@ impl DetectorEngine {
         self.ring.attach_gpu_summary(cur.frame_seq, gpu_sum);
 
         let mut events = Vec::new();
-        let recent_5 = self.ring.last_n(5);
 
         // 1. NAN_INF_POISON: any NaN/Inf texel in pre-upscale OR post-upscale world surface.
-        if let Some(ev) = detect_nan_inf(&cur, &recent_5) {
+        if let Some(ev) = detect_nan_inf(&cur, &self.ring) {
             self.summary.record_anomaly(&ev);
             events.push(ev);
         }
@@ -830,7 +869,7 @@ impl DetectorEngine {
             // 2. EXPOSURE_FLASH: sudden clipped-white surge >25% or mean luma >2.2x in 1-2 frames.
             if !is_cut
                 && let Some(ev) =
-                    detect_exposure_flash(prev, &cur, step_cam_deg, step_speed, &recent_5)
+                    detect_exposure_flash(prev, &cur, step_cam_deg, step_speed, &self.ring)
             {
                 self.summary.record_anomaly(&ev);
                 events.push(ev);
@@ -839,7 +878,7 @@ impl DetectorEngine {
             // 3. SHADOW_MASK_DROP: >20% coverage or mean drop in local_shadow_mask without cut/reset.
             if !is_cut
                 && let Some(ev) =
-                    detect_shadow_mask_drop(prev, &cur, step_cam_deg, step_speed, &recent_5)
+                    detect_shadow_mask_drop(prev, &cur, step_cam_deg, step_speed, &self.ring)
             {
                 self.summary.record_anomaly(&ev);
                 events.push(ev);
@@ -873,7 +912,7 @@ impl DetectorEngine {
                     max_pan_deg,
                     max_speed_m_per_f,
                     &mut self.last_post_flicker,
-                    &recent_5,
+                    &self.ring,
                 )
             {
                 self.summary.record_anomaly(&ev);
@@ -952,7 +991,7 @@ fn summarize_gpu(rb: &GpuFrameReadback) -> GpuSummary {
     s
 }
 
-fn detect_nan_inf(cur: &GpuFrameReadback, recent_5: &[FrameRecord]) -> Option<AnomalyEvent> {
+fn detect_nan_inf(cur: &GpuFrameReadback, ring: &FrameRing) -> Option<AnomalyEvent> {
     let scan = |tiles: &[TileStats]| -> (u32, u32, Option<[u32; 4]>, Option<(u32, u32)>) {
         let mut pixels = 0u32;
         let mut bad_tiles = 0u32;
@@ -1028,7 +1067,7 @@ fn detect_nan_inf(cur: &GpuFrameReadback, recent_5: &[FrameRecord]) -> Option<An
         shadow_mask_delta: None,
         nan_pixel_count: pixels,
         culprit_shaders: Vec::new(),
-        recent_5_frames: recent_5.to_vec(),
+        recent_5_frames: ring.last_n(5),
     })
 }
 
@@ -1104,7 +1143,7 @@ fn detect_light_flicker(
     max_pan_deg: f32,
     max_speed_m_per_f: f32,
     last_post_flicker: &mut Option<(u64, (u32, u32), u32)>,
-    recent_5: &[FrameRecord],
+    ring: &FrameRing,
 ) -> Option<AnomalyEvent> {
     let pre_hit = match (&f0.pre_tiles, &f1.pre_tiles, &f2.pre_tiles) {
         (Some(a), Some(b), Some(c)) => scan_flicker_grid(a, b, c, true),
@@ -1150,7 +1189,7 @@ fn detect_light_flicker(
         *last_post_flicker = Some((f1.frame_seq, xy, sustained_frames));
     }
 
-    // Sentinel v2 false-positive gate:
+    // Sentinel v2 + Detour 42A FP gate:
     // - Both pre+post (`both`): genuine scene-space + display strobe -> always accept on
     //   static/slow camera; during fast driving (`max_speed_m_per_f >= 0.25 m/f`), filter
     //   single-frame 1-2 tile highway light-pass-by / specular-glint flashes while keeping
@@ -1198,7 +1237,7 @@ fn detect_light_flicker(
         shadow_mask_delta: shadow_delta,
         nan_pixel_count: 0,
         culprit_shaders: Vec::new(),
-        recent_5_frames: recent_5.to_vec(),
+        recent_5_frames: ring.last_n(5),
     })
 }
 
@@ -1207,7 +1246,7 @@ fn detect_exposure_flash(
     cur: &GpuFrameReadback,
     step_cam_deg: f32,
     step_speed_m_per_f: f32,
-    recent_5: &[FrameRecord],
+    ring: &FrameRing,
 ) -> Option<AnomalyEvent> {
     let check_surface = |stage: &'static str,
                          is_linear_hdr: bool,
@@ -1301,7 +1340,7 @@ fn detect_exposure_flash(
         shadow_mask_delta: None,
         nan_pixel_count: 0,
         culprit_shaders: Vec::new(),
-        recent_5_frames: recent_5.to_vec(),
+        recent_5_frames: ring.last_n(5),
     })
 }
 
@@ -1310,7 +1349,7 @@ fn detect_shadow_mask_drop(
     cur: &GpuFrameReadback,
     step_cam_deg: f32,
     step_speed_m_per_f: f32,
-    recent_5: &[FrameRecord],
+    ring: &FrameRing,
 ) -> Option<AnomalyEvent> {
     let (p, c) = match (&prev.mask_tiles, &cur.mask_tiles) {
         (Some(a), Some(b)) if a.len() == MASK_TILE_COUNT && b.len() == MASK_TILE_COUNT => (a, b),
@@ -1354,7 +1393,7 @@ fn detect_shadow_mask_drop(
             shadow_mask_delta: Some(-worst),
             nan_pixel_count: 0,
             culprit_shaders: Vec::new(),
-            recent_5_frames: recent_5.to_vec(),
+            recent_5_frames: ring.last_n(5),
         });
     }
     None

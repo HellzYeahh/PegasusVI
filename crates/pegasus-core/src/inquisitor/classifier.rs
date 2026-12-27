@@ -69,6 +69,7 @@ pub struct GpuPassSample {
 #[derive(Debug, Clone)]
 pub struct GpuFrameBreakdown {
     pub frame_seq: u64,
+    pub frame_ms: f32,
     pub total_gpu_ms: f32,
     pub top_passes: Vec<GpuPassSample>,
     pub bar_upload_mb: f32,
@@ -565,7 +566,11 @@ impl ClassifierState {
             truncate_str(&verdict.primary_culprit, 96)
         );
 
-        let is_high_severity = verdict.category != IncidentCategory::PacingCollapse || impact >= 35.0;
+        let is_high_severity = match verdict.category {
+            IncidentCategory::PacingCollapse => impact >= 35.0,
+            IncidentCategory::VisualAnomaly => true,
+            _ => impact >= 15.0,
+        };
         let autopsy_trigger = (is_new && is_high_severity && is_enabled() && is_pause_enabled())
             .then(|| AutopsyTriggerInfo {
                 incident_id: inc_id,
@@ -701,11 +706,35 @@ pub(crate) fn adaptive_gpu_threshold_ms(rolling_median_gpu_ms: f32) -> f32 {
     }
 }
 
+/// Single-frame ReBAR `GPU_UPLOAD` surge threshold (MiB).
+///
+/// Pooled `BarUpload` slabs hold `64 MiB` (`48 MiB` max piece size), so normal `32-48 MiB`
+/// streaming slabs must never trigger false `GPU_BOTTLENECK::BAR_UPLOAD` alerts.
+pub(crate) const BAR_UPLOAD_SURGE_MB: f32 = 64.0;
+
+/// Minimum frame or GPU time (ms) required before a `BAR_UPLOAD` surge counts as a real
+/// bottleneck (prevents healthy `0.0 ms` or `16-20 ms` frames from false-firing).
+pub(crate) const BAR_UPLOAD_MIN_BOTTLENECK_MS: f32 = 25.0;
+
+/// Returns `true` only when a single-frame BAR upload exceeds the `64 MiB` slab ceiling AND
+/// the frame actually suffered a real frame/GPU bottleneck (`>= 25.0 ms`).
+#[inline]
+pub(crate) fn is_bar_upload_bottleneck(
+    bar_upload_mb: f32,
+    total_gpu_ms: f32,
+    frame_ms: f32,
+) -> bool {
+    bar_upload_mb > BAR_UPLOAD_SURGE_MB
+        && (total_gpu_ms >= BAR_UPLOAD_MIN_BOTTLENECK_MS
+            || frame_ms >= BAR_UPLOAD_MIN_BOTTLENECK_MS)
+}
+
 /// Strict real-GPU-anomaly gate: NEVER classifies a CPU stall with low `gpu_ms` and high
-/// `active_gpu_ms_divergence` as a `GPU_BOTTLENECK`.
+/// `active_gpu_ms_divergence` or a normal `32-48 MiB` BAR slab upload as a `GPU_BOTTLENECK`.
 #[inline]
 pub(crate) fn is_real_gpu_bottleneck(
     total_gpu_ms: f32,
+    frame_ms: f32,
     draws_dropped: u32,
     bar_upload_mb: f32,
     rt_build_ms: f32,
@@ -714,7 +743,7 @@ pub(crate) fn is_real_gpu_bottleneck(
 ) -> bool {
     total_gpu_ms > adaptive_threshold_ms
         || draws_dropped > 0
-        || bar_upload_mb > 32.0
+        || is_bar_upload_bottleneck(bar_upload_mb, total_gpu_ms, frame_ms)
         || rt_build_ms > 12.0
         || omm_bake_ms > 8.0
 }
@@ -790,6 +819,7 @@ pub fn record_gpu_bottleneck_frame(mut breakdown: GpuFrameBreakdown) {
     let threshold = adaptive_gpu_threshold_ms(rolling_med_gpu);
     let is_bottleneck = is_real_gpu_bottleneck(
         breakdown.total_gpu_ms,
+        breakdown.frame_ms,
         breakdown.draws_dropped,
         breakdown.bar_upload_mb,
         breakdown.rt_build_ms,
@@ -1261,6 +1291,7 @@ fn classify_fused_evidence(
     if let Some(bd) = gpu_breakdown
         && is_real_gpu_bottleneck(
             bd.total_gpu_ms,
+            bd.frame_ms.max(spike_ms),
             bd.draws_dropped,
             bd.bar_upload_mb,
             bd.rt_build_ms,
@@ -1273,6 +1304,7 @@ fn classify_fused_evidence(
 
     if is_real_gpu_bottleneck(
         packet.telemetry.gpu_ms,
+        spike_ms,
         packet.telemetry.draws_dropped,
         packet.telemetry.bar_upload_mb,
         packet.telemetry.rt_build_ms,
@@ -1285,7 +1317,11 @@ fn classify_fused_evidence(
             "RT_AS_BUILD"
         } else if packet.telemetry.omm_bake_ms > 8.0 {
             "OMM_BAKE"
-        } else if packet.telemetry.bar_upload_mb > 32.0 {
+        } else if is_bar_upload_bottleneck(
+            packet.telemetry.bar_upload_mb,
+            packet.telemetry.gpu_ms,
+            spike_ms,
+        ) {
             "BAR_UPLOAD"
         } else {
             "GPU_ACTIVE"
@@ -1476,13 +1512,15 @@ fn build_gpu_bottleneck_verdict(bd: &GpuFrameBreakdown, threshold_ms: f32) -> Cu
             ),
             95u8,
         )
-    } else if bd.bar_upload_mb > 32.0 && bd.total_gpu_ms <= threshold_ms {
+    } else if is_bar_upload_bottleneck(bd.bar_upload_mb, bd.total_gpu_ms, bd.frame_ms)
+        && bd.total_gpu_ms <= threshold_ms
+    {
         (
             "BAR_UPLOAD".to_string(),
             "none".to_string(),
             format!(
-                "Resident BAR upload surge {:.1} MB (total GPU {:.1} ms)",
-                bd.bar_upload_mb, bd.total_gpu_ms
+                "Resident BAR upload surge {:.1} MB (frame {:.1} ms, GPU {:.1} ms)",
+                bd.bar_upload_mb, bd.frame_ms, bd.total_gpu_ms
             ),
             92u8,
         )
@@ -1544,13 +1582,13 @@ fn build_gpu_bottleneck_verdict(bd: &GpuFrameBreakdown, threshold_ms: f32) -> Cu
             ),
             93u8,
         )
-    } else if bd.bar_upload_mb > 32.0 {
+    } else if is_bar_upload_bottleneck(bd.bar_upload_mb, bd.total_gpu_ms, bd.frame_ms) {
         (
             "BAR_UPLOAD".to_string(),
             "none".to_string(),
             format!(
-                "Resident BAR upload surge {:.1} MB (total GPU {:.1} ms)",
-                bd.bar_upload_mb, bd.total_gpu_ms
+                "Resident BAR upload surge {:.1} MB (frame {:.1} ms, GPU {:.1} ms)",
+                bd.bar_upload_mb, bd.frame_ms, bd.total_gpu_ms
             ),
             92u8,
         )
@@ -1580,16 +1618,22 @@ fn build_gpu_bottleneck_verdict(bd: &GpuFrameBreakdown, threshold_ms: f32) -> Cu
         bd.active_gpu_ms_divergence
     ));
 
+    let impact_ms = if subsys_key == "BAR_UPLOAD" {
+        bd.total_gpu_ms
+            .max(bd.frame_ms)
+            .max(bd.rt_build_ms)
+            .max(bd.omm_bake_ms)
+    } else {
+        bd.total_gpu_ms.max(bd.rt_build_ms).max(bd.omm_bake_ms)
+    };
+
     CulpritVerdict {
         category: IncidentCategory::GpuBottleneck,
         confidence,
         culprit_signature: format!("GPU_BOTTLENECK::{subsys_key}::{hash_key}"),
         primary_culprit: headline,
         causal_chain: chain,
-        impact_ms: bd
-            .total_gpu_ms
-            .max(bd.rt_build_ms)
-            .max(bd.omm_bake_ms),
+        impact_ms,
     }
 }
 

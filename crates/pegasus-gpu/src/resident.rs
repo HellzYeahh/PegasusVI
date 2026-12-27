@@ -384,6 +384,47 @@ pub const fn kept_mip_ceiling(soft_ceiling_bytes: u64, explicit_cap: Option<u64>
     }
 }
 
+/// Smoothly tapers the `SoftCapped` kept-mip ceiling as Windows virtual commit spare glides
+/// down from `commit_soft` toward `commit_downgrade`.
+///
+/// - At or above `commit_soft` (e.g. RAM-only `SoftCapped` or recovery hysteresis): `75%` (`hi`).
+/// - Across the upper `5/8` of `[commit_downgrade .. commit_soft]`: gentle linear trim from
+///   `75%` down to `66.7%` (`mid`, preserving healthy VRAM-cache capacity during mild dips).
+/// - Across the lower `3/8` approaching `commit_downgrade`: progressive linear backoff from
+///   `66.7%` down toward `max(35%, floor)` (`lo`), shedding idle textures steadily instead of
+///   holding flat at `75%` until a sudden cliff drop at `commit_downgrade`.
+#[inline]
+const fn soft_capped_commit_taper(
+    vram_cap: u64,
+    floor: u64,
+    spare: u64,
+    commit_down: u64,
+    commit_soft: u64,
+) -> u64 {
+    let hi = max_u64(((vram_cap as u128 * 3) / 4) as u64, floor);
+    let mid = max_u64(((vram_cap as u128 * 2) / 3) as u64, floor);
+    let lo = max_u64(((vram_cap as u128 * 35) / 100) as u64, floor);
+    if spare >= commit_soft || commit_soft <= commit_down {
+        return hi;
+    }
+    if spare <= commit_down {
+        return lo;
+    }
+    let span = commit_soft - commit_down;
+    let above = spare - commit_down;
+    let knee = (span * 3) / 8;
+    if knee == 0 || knee >= span {
+        return lo + (((hi - lo) as u128 * above as u128) / span as u128) as u64;
+    }
+    if above >= knee {
+        let upper_span = span - knee;
+        let num = above - knee;
+        mid + (((hi - mid) as u128 * num as u128) / upper_span as u128) as u64
+    } else {
+        lo + (((mid - lo) as u128 * above as u128) / knee as u128) as u64
+    }
+}
+
 /// VRAM-first kept-mip cache ceiling for Resident Mode (`D3D12_HEAP_TYPE_DEFAULT` GPU VRAM).
 ///
 /// Kept mip textures reside in local GPU VRAM (`texheap`), with only compact Rust metadata in
@@ -393,11 +434,14 @@ pub const fn kept_mip_ceiling(soft_ceiling_bytes: u64, explicit_cap: Option<u64>
 /// - `PriorityDowngrade` -> `<= 512 MiB`.
 /// - `EmergencyEvict` -> `0`.
 ///
-/// Host DDR5/commit pressure applies only a gentle damper: when `vram_pressure == Normal` and
-/// `avail_phys >= 2 GiB` and `commit_spare >= 512 MiB`, the ceiling NEVER slams to `0` and holds
-/// at least `min(base, 2 GiB)` so idle VRAM textures are never storm-evicted. Only genuinely
-/// critical host starvation (`free_ram < 1.5 GiB` or `commit_spare < 512 MiB`) trims down to
-/// `<= 512 MiB`, and imminent OS OOM (`free_ram < 768 MiB` or `commit_spare < 256 MiB`) drops to `0`.
+/// Host DDR5/commit pressure applies a smooth progressive damper: as `commit_spare` glides
+/// between `commit_soft_floor` and `commit_downgrade_floor`, `SoftCapped` smoothly tapers from
+/// `75%` down toward `max(35%, 2 GiB)` so heavy driving sheds commit gradually instead of
+/// holding flat at `75%` until a sudden cliff drop at `commit_downgrade_floor`. When
+/// `vram_pressure == Normal`, `avail_phys >= 2 GiB`, and `commit_spare >= commit_downgrade_floor`,
+/// the ceiling NEVER drops below `min(base, 2 GiB)`. Below `commit_downgrade_floor` (or
+/// `free_ram < 1.5 GiB`) it trims progressively to `<= 1.5 GiB` / `<= 512 MiB`, and imminent
+/// OS OOM (`free_ram < 768 MiB` or `commit_spare < commit_emergency_floor`) drops to `0`.
 #[inline]
 pub const fn kept_mip_ceiling_for_split(
     soft_ceiling_bytes: u64,
@@ -435,6 +479,7 @@ pub const fn kept_mip_ceiling_for_split(
     let ram_abundant = matches!(avail_phys_bytes, Some(a) if a >= 3 * GIB);
     let commit_emerg = commit_emergency_floor(total_phys_bytes);
     let commit_down = commit_downgrade_floor(total_phys_bytes);
+    let commit_soft = commit_soft_floor(total_phys_bytes);
     // Drain kept mips before Windows hits commit exhaustion (< 768 MiB on 32+ GB, < 512 MiB on
     // 16–24 GB) or critical physical RAM exhaustion (< 768 MiB) so pagefile thrashing never starts.
     let commit_oom = matches!(commit_spare_bytes, Some(c) if c < commit_emerg);
@@ -466,17 +511,24 @@ pub const fn kept_mip_ceiling_for_split(
     };
     if matches!(vram_pressure, Pressure::Normal) && ram_healthy && commit_healthy {
         let vram_floor = min_u64(base, RESIDENT_KEPT_MIN_BYTES);
+        let soft_cap = match commit_spare_bytes {
+            Some(c) => soft_capped_commit_taper(vram_cap, vram_floor, c, commit_down, commit_soft),
+            None => max_u64((vram_cap * 3) / 4, vram_floor),
+        };
         match host_pressure {
             Pressure::Normal => vram_cap,
-            Pressure::SoftCapped => max_u64((vram_cap * 3) / 4, vram_floor),
+            Pressure::SoftCapped => soft_cap,
             Pressure::PriorityDowngrade | Pressure::EmergencyEvict => {
-                max_u64(vram_cap / 2, vram_floor)
+                min_u64(max_u64(vram_cap / 2, vram_floor), soft_cap)
             }
         }
     } else {
         match host_pressure {
             Pressure::Normal => vram_cap,
-            Pressure::SoftCapped => (vram_cap * 3) / 4,
+            Pressure::SoftCapped => match commit_spare_bytes {
+                Some(c) => soft_capped_commit_taper(vram_cap, 0, c, commit_down, commit_soft),
+                None => (vram_cap * 3) / 4,
+            },
             Pressure::PriorityDowngrade | Pressure::EmergencyEvict => min_u64(vram_cap, 512 * MIB),
         }
     }
@@ -1472,8 +1524,8 @@ mod tests {
         let soft32 = soft_ceiling(32 * GIB);
         let soft24 = soft_ceiling(24 * GIB);
 
-        // Healthy SoftCapped commit headroom (1,938 MiB >= 1.5 GiB downgrade floor on 32 GB)
-        // trims gently to 75% (4.5 GiB) without storm-evicting VRAM mips.
+        // SoftCapped commit headroom (1,938 MiB between 2.5 GiB soft and 1.5 GiB downgrade on 32 GB)
+        // tapers proactively below 75% (4.5 GiB) while still holding >= 4 GiB without storm-evicting.
         let cap_downtown = kept_mip_ceiling_for_split(
             soft32,
             32 * GIB,
@@ -1483,8 +1535,25 @@ mod tests {
             Some(1938 * MIB),
             None,
         );
-        assert_eq!(cap_downtown, (6 * GIB * 3) / 4);
-        assert!(cap_downtown >= 2 * GIB);
+        assert!(
+            (4 * GIB..(6 * GIB * 3) / 4).contains(&cap_downtown),
+            "expected tapered cap in [4.0 GiB, 4.5 GiB), got {} MiB",
+            cap_downtown >> 20
+        );
+
+        // Pure RAM-triggered SoftCapped (plentiful commit >= commit_soft) retains full 75% (4.5 GiB).
+        assert_eq!(
+            kept_mip_ceiling_for_split(
+                soft32,
+                32 * GIB,
+                Pressure::Normal,
+                Pressure::SoftCapped,
+                Some(4608 * MIB),
+                Some(4 * GIB),
+                None,
+            ),
+            (6 * GIB * 3) / 4
+        );
 
         // Above commit_downgrade_floor with healthy RAM (>= 2 GiB) and Normal VRAM, even
         // elevated host_pressure holds at least the 2 GiB VRAM-backed floor.
@@ -1718,6 +1787,130 @@ mod tests {
         assert_eq!(
             classify_vram_pressure(16 * GIB, 14 * GIB + 1),
             Pressure::SoftCapped
+        );
+    }
+
+    #[test]
+    fn soft_capped_commit_backoff_tapers_smoothly_across_ram_tiers_without_cliff() {
+        let soft32 = soft_ceiling(32 * GIB);
+        let soft24 = soft_ceiling(24 * GIB);
+
+        // Verify strictly monotonic taper from 75% at commit_soft down to max(35%, 2 GiB)
+        // at commit_downgrade across 16 GiB, 24 GiB, 32 GiB, and 64 GiB RAM tiers.
+        for (soft, ram, expected_base) in [
+            (soft24, 16 * GIB, 4 * GIB),
+            (soft24, 24 * GIB, 4 * GIB),
+            (soft32, 32 * GIB, 6 * GIB),
+            (soft32, 64 * GIB, 12 * GIB),
+        ] {
+            let c_soft = commit_soft_floor(ram);
+            let c_down = commit_downgrade_floor(ram);
+            let top = kept_mip_ceiling_for_split(
+                soft,
+                ram,
+                Pressure::Normal,
+                Pressure::SoftCapped,
+                Some(8 * GIB),
+                Some(c_soft),
+                None,
+            );
+            let bottom = kept_mip_ceiling_for_split(
+                soft,
+                ram,
+                Pressure::Normal,
+                Pressure::SoftCapped,
+                Some(8 * GIB),
+                Some(c_down),
+                None,
+            );
+            assert_eq!(top, (expected_base * 3) / 4, "ram={} GiB top", ram >> 30);
+            let expected_bottom = max_u64((expected_base * 35) / 100, 2 * GIB);
+            assert_eq!(
+                bottom,
+                expected_bottom,
+                "ram={} GiB bottom",
+                ram >> 30
+            );
+            assert!(
+                bottom < top,
+                "ram={} GiB must taper downward from {} MiB to {} MiB",
+                ram >> 30,
+                top >> 20,
+                bottom >> 20
+            );
+
+            // Sample 16 evenly spaced points across [c_down .. c_soft] and verify zero inversions
+            // and bounded per-step delta (no flat-plateau cliff).
+            let mut prev_cap = top;
+            let mut prev_spare = c_soft;
+            for step in 1..=16u64 {
+                let spare = c_soft - ((c_soft - c_down) * step) / 16;
+                let cap = kept_mip_ceiling_for_split(
+                    soft,
+                    ram,
+                    Pressure::Normal,
+                    Pressure::SoftCapped,
+                    Some(8 * GIB),
+                    Some(spare),
+                    None,
+                );
+                assert!(
+                    (bottom..=prev_cap).contains(&cap),
+                    "ram={} GiB non-monotonic at spare={} MiB (prev={} MiB -> cap={} MiB)",
+                    ram >> 30,
+                    spare >> 20,
+                    prev_cap >> 20,
+                    cap >> 20
+                );
+                // PriorityDowngrade must never exceed SoftCapped at the same commit spare.
+                let pd_cap = kept_mip_ceiling_for_split(
+                    soft,
+                    ram,
+                    Pressure::Normal,
+                    Pressure::PriorityDowngrade,
+                    Some(2 * GIB),
+                    Some(spare),
+                    None,
+                );
+                assert!(
+                    (2 * GIB..=cap).contains(&pd_cap),
+                    "ram={} GiB PriorityDowngrade ({} MiB) must stay <= SoftCapped ({} MiB) and >= 2 GiB",
+                    ram >> 30,
+                    pd_cap >> 20,
+                    cap >> 20
+                );
+                assert!(spare <= prev_spare);
+                prev_cap = cap;
+                prev_spare = spare;
+            }
+        }
+
+        // 32 GiB live driving regression: transition across 1.5 GiB (1536 -> 1535 MiB) drops by
+        // only ~614 MiB (2,150 -> 1,536 MiB) instead of the old 3,072 MiB eviction cliff!
+        let at_down = kept_mip_ceiling_for_split(
+            soft32,
+            32 * GIB,
+            Pressure::Normal,
+            Pressure::SoftCapped,
+            Some(6 * GIB),
+            Some(1536 * MIB),
+            None,
+        );
+        let below_down = kept_mip_ceiling_for_split(
+            soft32,
+            32 * GIB,
+            Pressure::Normal,
+            Pressure::PriorityDowngrade,
+            Some(6 * GIB),
+            Some(1535 * MIB),
+            None,
+        );
+        assert_eq!(below_down, 1536 * MIB);
+        assert!(
+            at_down.saturating_sub(below_down) < 768 * MIB,
+            "transition across 1.5 GiB downgrade floor must not cliff-drop: {} MiB -> {} MiB",
+            at_down >> 20,
+            below_down >> 20
         );
     }
 }

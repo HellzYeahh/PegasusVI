@@ -174,8 +174,29 @@ pub fn install_autopsy_callback() {
     });
 }
 
+/// Minimum impact (ms) required before timing-based incidents arm Pause-on-Anomaly
+/// deep GPU autopsies (never freeze steady gameplay for sub-15 ms non-hitches).
+const MIN_AUTOPSY_IMPACT_MS: f32 = 15.0;
+
+/// Returns `true` if a new unique high-severity incident warrants arming a 1-frame
+/// Pause-on-Anomaly deep GPU autopsy.
+///
+/// Visual corruption anomalies (`VisualAnomaly`) encode luminance/coverage delta
+/// rather than frametime and remain eligible; all timing/performance incidents must
+/// have finite `impact_ms >= 15.0 ms`.
+#[inline]
+pub(crate) fn should_arm_autopsy_for_incident(info: &AutopsyTriggerInfo) -> bool {
+    if info.category == inquisitor::IncidentCategory::VisualAnomaly {
+        return true;
+    }
+    info.impact_ms.is_finite() && info.impact_ms >= MIN_AUTOPSY_IMPACT_MS
+}
+
 fn on_new_high_severity_incident(info: &AutopsyTriggerInfo) {
     if !inquisitor::is_enabled() || !inquisitor::is_pause_enabled() {
+        return;
+    }
+    if !should_arm_autopsy_for_incident(info) {
         return;
     }
     if inquisitor::autopsy_pauses_remaining() == 0 {
@@ -579,6 +600,7 @@ pub(crate) fn on_frame_presented(frame_seq: u64) {
 
         inquisitor::record_gpu_bottleneck_frame(GpuFrameBreakdown {
             frame_seq,
+            frame_ms,
             total_gpu_ms: gpu_ms,
             top_passes,
             bar_upload_mb,
@@ -894,5 +916,40 @@ mod tests {
             SceneState::Loading
         );
         assert_eq!(consec, 0);
+    }
+
+    #[test]
+    fn pause_on_anomaly_gate_rejects_non_hitch_sub_15ms_incidents() {
+        let make_info = |category: inquisitor::IncidentCategory, impact_ms: f32| AutopsyTriggerInfo {
+            incident_id: 1,
+            frame_seq: 1000,
+            category,
+            confidence: 92,
+            impact_ms,
+            folder_name: String::from("inc_001"),
+            session_dir: None,
+        };
+
+        // Sub-15 ms or non-finite timing incidents MUST NEVER freeze gameplay for autopsy.
+        for cat in [
+            inquisitor::IncidentCategory::GpuBottleneck,
+            inquisitor::IncidentCategory::CpuStall,
+            inquisitor::IncidentCategory::ShaderMiss,
+            inquisitor::IncidentCategory::PsoCompileStall,
+            inquisitor::IncidentCategory::LockContention,
+        ] {
+            assert!(!should_arm_autopsy_for_incident(&make_info(cat, 0.0)));
+            assert!(!should_arm_autopsy_for_incident(&make_info(cat, 8.5)));
+            assert!(!should_arm_autopsy_for_incident(&make_info(cat, 14.99)));
+            assert!(!should_arm_autopsy_for_incident(&make_info(cat, f32::NAN)));
+            assert!(should_arm_autopsy_for_incident(&make_info(cat, 15.0)));
+            assert!(should_arm_autopsy_for_incident(&make_info(cat, 42.0)));
+        }
+
+        // Verified visual corruption anomalies measure tile delta, not frametime, so stay eligible.
+        assert!(should_arm_autopsy_for_incident(&make_info(
+            inquisitor::IncidentCategory::VisualAnomaly,
+            8.0,
+        )));
     }
 }

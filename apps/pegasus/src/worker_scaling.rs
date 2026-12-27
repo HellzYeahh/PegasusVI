@@ -11,7 +11,7 @@
 //!    slot bitmasks, and overflow tracking/shadow-view trampolines.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock, RwLock};
 
 use pegasus_game::subrender::{Act, By, Fill, Site, Subrender, Table};
@@ -35,6 +35,14 @@ struct WorkerTopology {
 }
 
 static TOPOLOGY: OnceLock<WorkerTopology> = OnceLock::new();
+static ACTIVE_WORKER_COUNT: AtomicUsize = AtomicUsize::new(STOCK_WORKERS);
+
+/// Returns the active subrender command-recording worker count (`5` stock or `6..=12` expanded).
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn active_worker_count() -> usize {
+    ACTIVE_WORKER_COUNT.load(Ordering::Acquire)
+}
 
 #[inline]
 fn extra_slot_offset(indexing: By, extra_ord: usize, tls_idx: u8) -> usize {
@@ -723,14 +731,15 @@ fn resolve_requested_workers(
 /// are installed (array relocation rewrites RIP-relative loads across the image),
 /// then installs the deadlock-free LPT Subrender phase scheduler (`PEGASUS_LPT_DISPATCH`).
 pub fn expand_recording_workers(build_hash: &str, img: TitleImage) {
-    expand_recording_workers_inner(build_hash, img);
-    crate::title_hooks::subrender_sched::install(build_hash, img);
+    let active_workers = expand_recording_workers_inner(build_hash, img);
+    ACTIVE_WORKER_COUNT.store(active_workers, Ordering::Release);
+    crate::title_hooks::subrender_sched::install(build_hash, img, active_workers);
 }
 
-fn expand_recording_workers_inner(build_hash: &str, img: TitleImage) {
+fn expand_recording_workers_inner(build_hash: &str, img: TitleImage) -> usize {
     let Some(table_spec) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.subrender) else {
         tracing::warn!("worker_scaling: no build table available; keeping {STOCK_WORKERS} workers");
-        return;
+        return STOCK_WORKERS;
     };
     let wide_enabled = wide_workers_opt_enabled();
     let max_limit = if wide_enabled {
@@ -742,7 +751,7 @@ fn expand_recording_workers_inner(build_hash: &str, img: TitleImage) {
         (STOCK_WORKERS + table_spec.added.len().min(pegasus_loader::MAX_ADDED)).min(max_limit);
     let active_phys = pegasus_hle::modules::placement::active_domain_physical_cores();
     let Some(mut worker_count) = resolve_requested_workers(cap, active_phys, wide_enabled) else {
-        return;
+        return STOCK_WORKERS;
     };
     if worker_count > LEGACY_MAX_SLOT_MASK_WORKERS && !verify_wide_sites(table_spec, img) {
         tracing::warn!(
@@ -757,7 +766,7 @@ fn expand_recording_workers_inner(build_hash: &str, img: TitleImage) {
         tracing::warn!(
             "worker_scaling: title TLS index unavailable; keeping {STOCK_WORKERS} workers"
         );
-        return;
+        return STOCK_WORKERS;
     };
     let peak_idx = *table_spec.added.iter().max().unwrap_or(&0);
 
@@ -780,7 +789,7 @@ fn expand_recording_workers_inner(build_hash: &str, img: TitleImage) {
             tracing::warn!(
                 "worker_scaling: array relocation failed ({err}); keeping {STOCK_WORKERS} workers"
             );
-            return;
+            return STOCK_WORKERS;
         }
     };
 
@@ -807,15 +816,21 @@ fn expand_recording_workers_inner(build_hash: &str, img: TitleImage) {
     }
 
     match apply_worker_patches(table_spec, img, tls_slot, worker_count) {
-        Ok(setter_cnt) => tracing::info!(
-            workers = worker_count,
-            wide_mode = worker_count > LEGACY_MAX_SLOT_MASK_WORKERS,
-            active_physical_cores = active_phys,
-            extra_indices = ?extra_indices,
-            replayed_setters = setter_cnt,
-            "worker_scaling: expanded subrender workers (async compute disabled)"
-        ),
-        Err(err) => tracing::warn!("worker_scaling: {err}; keeping {STOCK_WORKERS} workers"),
+        Ok(setter_cnt) => {
+            tracing::info!(
+                workers = worker_count,
+                wide_mode = worker_count > LEGACY_MAX_SLOT_MASK_WORKERS,
+                active_physical_cores = active_phys,
+                extra_indices = ?extra_indices,
+                replayed_setters = setter_cnt,
+                "worker_scaling: expanded subrender workers (async compute disabled)"
+            );
+            worker_count
+        }
+        Err(err) => {
+            tracing::warn!("worker_scaling: {err}; keeping {STOCK_WORKERS} workers");
+            STOCK_WORKERS
+        }
     }
 }
 

@@ -45,7 +45,7 @@
 //!   `0x1452D22E0`), shared globals (`0x148D422D8`, `0x1450CCAF0`), `tls[+0x973]`, and
 //!   cross-stage register flags (`r14b`, `sil`, `dil`, `bpl` at `0x1415B4E75..0x1415B4ECC`).
 //!   Because mid-function splitting across threads would corrupt TLS/RT/barrier ordering,
-//!   PegasusVI keeps `lighting` atomic and maximizes parallel throughput via
+//!   Operation Crown keeps `lighting` atomic and maximizes parallel throughput via
 //!   unlock-before-wake + LPT + lock-free GPU/CPU paths.
 
 use std::cell::RefCell;
@@ -144,8 +144,12 @@ struct LiveSched {
     slot_table_lo: usize,
     slot_table_hi: usize,
     ring_capacity: usize,
+    slot_stride: usize,
     slot_type_id_offset: usize,
     tls_worker_index_offset: usize,
+    borrow_pool_addr: Option<usize>,
+    borrow_low_watermark: u32,
+    rank_window_slots: usize,
     orig_slot_init: usize,
     orig_ring_lock: usize,
     orig_exec_slot: usize,
@@ -154,6 +158,67 @@ struct LiveSched {
 struct LiveWakeWorker {
     worker_sem_table: usize,
     release_sem_fn: usize,
+}
+
+/// Retail RVA of `mov ecx, dword ptr [rip + 0x9C38DF9]` loading `g_borrow_pool` (`0x149C3D7EC`).
+const BORROW_LOAD_RVA: usize = 0x0000_49ED;
+const BORROW_LOAD_BYTES: [u8; 6] = [0x8B, 0x0D, 0xF9, 0x8D, 0xC3, 0x09];
+/// Retail RVA of `mov dword ptr [rip + 0x946C24C], ecx` storing `g_borrow_pool` (`0x149C3D7EC`).
+const BORROW_STORE_RVA: usize = 0x007D_159A;
+const BORROW_STORE_BYTES: [u8; 6] = [0x89, 0x0D, 0x4C, 0xC2, 0x46, 0x09];
+/// Verified RVA of the global transient chunk borrow pool (`0x149C3D7EC`).
+const BORROW_POOL_RVA: usize = 0x09C3_D7EC;
+/// Retail RVA of `cmp rax, imm8` checking the rank-budget window inside `budget_redistribute`
+/// (`0x144DEB657`: `48 83 F8 <max_rank>`, stock `0x04`, worker-scaled `0x0B`).
+const RANK_BOUND_CHECK_RVA: usize = 0x04DE_B657;
+const RANK_BOUND_PREFIX: [u8; 3] = [0x48, 0x83, 0xF8];
+
+/// Computes the borrow-pool low-watermark (`max(4, workers / 2)`): when available
+/// borrow chunks drop to or below this threshold, non-sweeper LPT workers switch to
+/// Co-Sweeper mode to drain head-of-line slots before starving on `WaitForSingleObject`.
+#[inline]
+#[must_use]
+pub(crate) const fn borrow_low_watermark(worker_count: usize) -> u32 {
+    let half = worker_count / 2;
+    if half > 4 { half as u32 } else { 4 }
+}
+
+/// Byte-verifies `0x1400049ED` (`mov ecx, [rip + disp32]`) and `0x1407D159A`
+/// (`mov [rip + disp32], ecx`) against exact retail bytes and confirms both RIP-relative
+/// operands resolve to `image_base + 0x09C3_D7EC`.
+fn verify_and_resolve_borrow_pool<'a>(
+    image_base: usize,
+    mut read_site: impl FnMut(usize, usize) -> Option<&'a [u8]>,
+) -> Option<usize> {
+    let load_bytes = read_site(BORROW_LOAD_RVA, BORROW_LOAD_BYTES.len())?;
+    let store_bytes = read_site(BORROW_STORE_RVA, BORROW_STORE_BYTES.len())?;
+    if load_bytes != BORROW_LOAD_BYTES || store_bytes != BORROW_STORE_BYTES {
+        return None;
+    }
+    let load_disp =
+        i32::from_le_bytes([load_bytes[2], load_bytes[3], load_bytes[4], load_bytes[5]]) as isize;
+    let store_disp =
+        i32::from_le_bytes([store_bytes[2], store_bytes[3], store_bytes[4], store_bytes[5]])
+            as isize;
+    let from_load = (image_base + BORROW_LOAD_RVA + 6).wrapping_add_signed(load_disp);
+    let from_store = (image_base + BORROW_STORE_RVA + 6).wrapping_add_signed(store_disp);
+    let expected = image_base + BORROW_POOL_RVA;
+    (from_load == expected && from_store == expected).then_some(expected)
+}
+
+/// Reads the live `cmp rax, imm8` rank-window upper bound at `0x04DE_B657` (`budget_redistribute`)
+/// and intersects it with `active_workers` (because `0x1407D1550` populates `ranks[0..active_workers]`).
+fn verify_live_rank_window<'a>(
+    active_workers: usize,
+    mut read_site: impl FnMut(usize, usize) -> Option<&'a [u8]>,
+) -> Option<usize> {
+    let bytes = read_site(RANK_BOUND_CHECK_RVA, 4)?;
+    if bytes[..3] != RANK_BOUND_PREFIX {
+        return None;
+    }
+    let max_rank = usize::from(bytes[3]);
+    let patched_slots = max_rank.saturating_add(1);
+    Some(active_workers.max(1).min(patched_slots))
 }
 
 /// Retail RVA of `call budget_redistribute` inside `exec_slot` (`0x1443C4370`).
@@ -288,6 +353,7 @@ static PHASE_READY_AT: [AtomicU64; MAX_PHASE_TYPES] =
 static STAT_SWEEPER_POPS: AtomicU64 = AtomicU64::new(0);
 static STAT_LPT_POPS: AtomicU64 = AtomicU64::new(0);
 static STAT_REORDERED_POPS: AtomicU64 = AtomicU64::new(0);
+static STAT_BORROW_CO_SWEEPS: AtomicU64 = AtomicU64::new(0);
 static STAT_READY_DEFERRED: AtomicU64 = AtomicU64::new(0);
 static STAT_PRIORITY_BOOSTS: AtomicU64 = AtomicU64::new(0);
 static STAT_BATCH_WAITS: AtomicU64 = AtomicU64::new(0);
@@ -554,15 +620,25 @@ impl Drop for ThreadPriorityBoostGuard {
     }
 }
 
+/// Decision returned by [`select_ring_entry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RingPick {
+    ring_idx: usize,
+    co_swept: bool,
+}
+
 /// Pure ring selection kernel shared by the live hook and offline unit tests.
 ///
 /// Scans the `live` active items `[head .. head + live) mod cap` and returns the
 /// ring index to swap into `head`:
-/// - `is_sweeper == true` (Worker 0): strict FIFO head-of-line sweeper; chooses the
-///   non-null slot with the minimum slot address, guaranteeing deadlock freedom.
-/// - `is_sweeper == false` (Workers `1..W-1`): chooses the non-null slot maximizing
-///   `(is_ready_now, priority_us(type_id), Reverse(slot_ptr))` so phases whose
-///   visibility prerequisites are already ready run ahead of phases that would stall.
+/// - `is_sweeper == true` (Worker 0): strict FIFO head-of-line sweeper; unconditionally
+///   chooses the non-null slot with the minimum slot address, guaranteeing deadlock freedom.
+/// - `is_sweeper == false` and `borrow_avail <= borrow_low_watermark`: Co-Sweeper mode;
+///   chooses the ready non-null slot with the minimum slot address inside the live
+///   `rank_window_slots` head-of-line window so workers help Worker 0 drain early slots
+///   and refill `g_borrow_pool` rather than blocking on far-off late slots.
+/// - `is_sweeper == false` with plentiful borrow chunks: chooses the non-null slot
+///   maximizing `(is_ready_now, priority_us(type_id), Reverse(slot_ptr))`.
 /// - Never chooses a `NULL` sentinel (`0`) while any non-null slot remains in the ring.
 #[allow(clippy::too_many_arguments)]
 fn select_ring_entry<F>(
@@ -571,10 +647,14 @@ fn select_ring_entry<F>(
     live_count: usize,
     is_sweeper: bool,
     batch_elapsed_us: u64,
+    borrow_avail: Option<u32>,
+    borrow_low_watermark: u32,
+    rank_window_slots: usize,
+    slot_stride: usize,
     mut type_id_of: F,
     ewma: &[AtomicU64; MAX_PHASE_TYPES],
     ready_at: &[AtomicU64; MAX_PHASE_TYPES],
-) -> usize
+) -> RingPick
 where
     F: FnMut(usize) -> Option<u32>,
 {
@@ -582,11 +662,31 @@ where
     let head = ring_slot_index(read_idx, 0, cap);
     let live = live_count.min(cap);
     if live <= 1 {
-        return head;
+        return RingPick {
+            ring_idx: head,
+            co_swept: false,
+        };
     }
+
+    let co_sweep_mode =
+        !is_sweeper && borrow_avail.is_some_and(|avail| avail <= borrow_low_watermark);
+    let min_slot_ptr = if co_sweep_mode {
+        let mut min_ptr = usize::MAX;
+        for offset in 0..live {
+            let ptr = ring[(head + offset) % cap];
+            if ptr != 0 && ptr < min_ptr {
+                min_ptr = ptr;
+            }
+        }
+        min_ptr
+    } else {
+        usize::MAX
+    };
+    let rank_window_bytes = rank_window_slots.saturating_mul(slot_stride);
 
     let mut best_ring_idx: Option<usize> = None;
     let mut best_slot_ptr: usize = usize::MAX;
+    let mut best_in_window = false;
     let mut best_ready = false;
     let mut best_priority: u64 = 0;
     let ready_horizon_us = batch_elapsed_us.saturating_add(READY_AT_LOOKAHEAD_US);
@@ -601,6 +701,27 @@ where
             if best_ring_idx.is_none() || ptr < best_slot_ptr {
                 best_ring_idx = Some(idx);
                 best_slot_ptr = ptr;
+            }
+        } else if co_sweep_mode {
+            let in_window =
+                rank_window_bytes > 0 && ptr.saturating_sub(min_slot_ptr) < rank_window_bytes;
+            let ready = type_id_of(ptr).is_none_or(|tid| {
+                !is_late_sink_phase(tid) && phase_ready_at_us(ready_at, tid) <= ready_horizon_us
+            });
+            let better = match best_ring_idx {
+                None => true,
+                Some(_) => {
+                    (in_window && !best_in_window)
+                        || (in_window == best_in_window
+                            && ((ready && !best_ready)
+                                || (ready == best_ready && ptr < best_slot_ptr)))
+                }
+            };
+            if better {
+                best_ring_idx = Some(idx);
+                best_slot_ptr = ptr;
+                best_in_window = in_window;
+                best_ready = ready;
             }
         } else {
             let (ready, prio) = type_id_of(ptr).map_or((true, 0), |tid| {
@@ -631,7 +752,10 @@ where
         }
     }
 
-    best_ring_idx.unwrap_or(head)
+    RingPick {
+        ring_idx: best_ring_idx.unwrap_or(head),
+        co_swept: co_sweep_mode && best_ring_idx.is_some(),
+    }
 }
 
 #[inline]
@@ -748,12 +872,19 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
         if count > 1 {
             let batch_elapsed_us = now_ns().saturating_sub(BATCH_START_NS.load(Ordering::Relaxed))
                 / 1_000;
-            let best_idx = select_ring_entry(
+            let borrow_avail = sched
+                .borrow_pool_addr
+                .map(|addr| TitleImage::read_volatile::<u32>(addr));
+            let pick = select_ring_entry(
                 ring,
                 read_idx,
                 count,
                 sweeper,
                 batch_elapsed_us,
+                borrow_avail,
+                sched.borrow_low_watermark,
+                sched.rank_window_slots,
+                sched.slot_stride,
                 |slot_ptr| {
                     if slot_ptr >= sched.slot_table_lo && slot_ptr < sched.slot_table_hi {
                         Some(TitleImage::read::<u32>(
@@ -766,8 +897,12 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
                 &PHASE_EWMA,
                 &PHASE_READY_AT,
             );
-            if best_idx != head {
+            if pick.co_swept {
+                STAT_BORROW_CO_SWEEPS.fetch_add(1, Ordering::Relaxed);
+            }
+            if pick.ring_idx != head {
                 if !sweeper
+                    && !pick.co_swept
                     && ring[head] >= sched.slot_table_lo
                     && ring[head] < sched.slot_table_hi
                 {
@@ -779,7 +914,7 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
                         STAT_READY_DEFERRED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                ring.swap(head, best_idx);
+                ring.swap(head, pick.ring_idx);
                 STAT_REORDERED_POPS.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1005,7 +1140,7 @@ fn install_atomic_wake_worker(spec: &SubrenderSchedSpec, img: TitleImage) {
 
 /// Installs the deadlock-free LPT Subrender Phase Scheduler if `PEGASUS_LPT_DISPATCH` is
 /// enabled and all four title call sites match their verified byte signatures.
-pub fn install(build_hash: &str, img: TitleImage) {
+pub fn install(build_hash: &str, img: TitleImage, active_workers: usize) {
     if let Some(spec) = pegasus_game::subrender::subrender_sched(build_hash) {
         install_atomic_wake_worker(spec, img);
         install_unlock_before_wake(spec, img);
@@ -1066,6 +1201,24 @@ pub fn install(build_hash: &str, img: TitleImage) {
         parse_lpt_boost_env(pegasus_core::env::var_os("PEGASUS_LPT_PRIORITY_BOOST").as_deref());
     PRIORITY_BOOST_ENABLED.store(boost_enabled, Ordering::Release);
     seed_initial_priors();
+    let borrow_pool_addr = verify_and_resolve_borrow_pool(img.base(), |rva, len| {
+        // SAFETY: `img` is mapped and readable across `.text` before title startup.
+        Some(unsafe { img.code_slice(rva, len) })
+    });
+    let live_rank_window = verify_live_rank_window(active_workers, |rva, len| {
+        // SAFETY: `img` is mapped and readable across `.text` before title startup.
+        Some(unsafe { img.code_slice(rva, len) })
+    })
+    .unwrap_or(active_workers.max(1));
+    let low_watermark = borrow_low_watermark(active_workers);
+    if borrow_pool_addr.is_none() {
+        tracing::warn!(
+            load_rva = format_args!("{BORROW_LOAD_RVA:#x}"),
+            store_rva = format_args!("{BORROW_STORE_RVA:#x}"),
+            "subrender_sched: borrow-pool byte signature mismatch; Co-Sweeper throttling disabled"
+        );
+    }
+
     let slot_table_lo = img.rva(spec.slot_table_rva);
     let slot_table_hi = slot_table_lo + spec.ring_capacity * spec.slot_stride;
     let _ = SCHED.set(LiveSched {
@@ -1075,8 +1228,12 @@ pub fn install(build_hash: &str, img: TitleImage) {
         slot_table_lo,
         slot_table_hi,
         ring_capacity: spec.ring_capacity,
+        slot_stride: spec.slot_stride,
         slot_type_id_offset: spec.slot_type_id_offset,
         tls_worker_index_offset: spec.tls_worker_index_offset,
+        borrow_pool_addr,
+        borrow_low_watermark: low_watermark,
+        rank_window_slots: live_rank_window,
         orig_slot_init,
         orig_ring_lock: orig_pop_lock,
         orig_exec_slot,
@@ -1120,10 +1277,14 @@ pub fn install(build_hash: &str, img: TitleImage) {
 
     tracing::info!(
         ring_cap = spec.ring_capacity,
+        active_workers,
+        rank_window_slots = live_rank_window,
+        borrow_pool = format_args!("{:#x}", borrow_pool_addr.unwrap_or(0)),
+        borrow_low_watermark = low_watermark,
         batch_hold_timeout_us = BATCH_HOLD_TIMEOUT_US,
         seeded_priors = INITIAL_PHASE_PRIORS_US.len(),
         priority_boost = boost_enabled,
-        "subrender_sched: installed deadlock-free LPT scheduler (Worker 0 FIFO sweeper + Workers 1..N EWMA LPT)"
+        "subrender_sched: installed borrow-aware deadlock-free LPT scheduler (Worker 0 FIFO sweeper + Workers 1..N EWMA LPT / Co-Sweeper)"
     );
 }
 
@@ -1165,6 +1326,10 @@ mod tests {
         assert_eq!(ring_slot_index(126, 2, 128), 1);
     }
 
+    const TEST_STRIDE: usize = 0x30;
+    const TEST_RANK_WINDOW: usize = 8;
+    const TEST_WATERMARK: u32 = 4;
+
     #[test]
     fn sweeper_always_picks_min_slot_while_lpt_picks_heaviest_and_defers_nulls() {
         let ewma = fresh_ewma();
@@ -1192,36 +1357,78 @@ mod tests {
             5,
             true,
             0,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
             |p| types.get(&p).copied(),
             &ewma,
             &ready,
         );
-        assert_eq!(pick_w0, 2);
-        assert_eq!(ring[pick_w0], s0);
+        assert_eq!(pick_w0.ring_idx, 2);
+        assert!(!pick_w0.co_swept);
+        assert_eq!(ring[pick_w0.ring_idx], s0);
 
-        // Worker 1 (LPT) must pick phase_78 (s44 at index 1, 12_000 µs > lighting 10_500 µs).
+        // Worker 1 (LPT) with plentiful borrow must pick phase_78 (s44 at index 1, 12_000 µs > lighting 10_500 µs).
         let pick_w1 = select_ring_entry(
             &ring,
             125,
             5,
             false,
             0,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
             |p| types.get(&p).copied(),
             &ewma,
             &ready,
         );
-        assert_eq!(pick_w1, 1);
-        assert_eq!(ring[pick_w1], s44);
+        assert_eq!(pick_w1.ring_idx, 1);
+        assert!(!pick_w1.co_swept);
+        assert_eq!(ring[pick_w1.ring_idx], s44);
 
-        // If only NULL sentinels remain, both pick head (126).
+        // If only NULL sentinels remain, both pick head (126) without co-sweep.
         let nulls = [0usize; 128];
         assert_eq!(
-            select_ring_entry(&nulls, 125, 4, true, 0, |_| None, &ewma, &ready),
-            126
+            select_ring_entry(
+                &nulls,
+                125,
+                4,
+                true,
+                0,
+                Some(0),
+                TEST_WATERMARK,
+                TEST_RANK_WINDOW,
+                TEST_STRIDE,
+                |_| None,
+                &ewma,
+                &ready
+            ),
+            RingPick {
+                ring_idx: 126,
+                co_swept: false
+            }
         );
         assert_eq!(
-            select_ring_entry(&nulls, 125, 4, false, 0, |_| None, &ewma, &ready),
-            126
+            select_ring_entry(
+                &nulls,
+                125,
+                4,
+                false,
+                0,
+                Some(0),
+                TEST_WATERMARK,
+                TEST_RANK_WINDOW,
+                TEST_STRIDE,
+                |_| None,
+                &ewma,
+                &ready
+            ),
+            RingPick {
+                ring_idx: 126,
+                co_swept: false
+            }
         );
     }
 
@@ -1250,11 +1457,15 @@ mod tests {
             2,
             false,
             500,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
             |p| types.get(&p).copied(),
             &ewma,
             &ready,
         );
-        assert_eq!(ring[pick_early], s_light);
+        assert_eq!(ring[pick_early.ring_idx], s_light);
 
         // At t = 4,050 µs (within 250 µs lookahead of 4,200 µs), phase_78 promotes immediately!
         let pick_ready = select_ring_entry(
@@ -1263,11 +1474,15 @@ mod tests {
             2,
             false,
             4_050,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
             |p| types.get(&p).copied(),
             &ewma,
             &ready,
         );
-        assert_eq!(ring[pick_ready], s_bvh);
+        assert_eq!(ring[pick_ready.ring_idx], s_bvh);
 
         // Worker 0 (FIFO sweeper) ignores ready_at and still strictly sweeps minimum slot address.
         let pick_sweeper = select_ring_entry(
@@ -1276,11 +1491,15 @@ mod tests {
             2,
             true,
             500,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
             |p| types.get(&p).copied(),
             &ewma,
             &ready,
         );
-        assert_eq!(ring[pick_sweeper], s_bvh);
+        assert_eq!(ring[pick_sweeper.ring_idx], s_bvh);
     }
 
     #[test]
@@ -1349,8 +1568,21 @@ mod tests {
         ring[2] = s_f;
         ring[3] = s_early;
 
-        let pick = select_ring_entry(&ring, 127, 4, false, 0, |p| types.get(&p).copied(), &ewma, &ready);
-        assert_eq!(ring[pick], s_early);
+        let pick = select_ring_entry(
+            &ring,
+            127,
+            4,
+            false,
+            0,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[pick.ring_idx], s_early);
 
         // Once only late sink phases remain, LPT pops lowest slot address (strict FIFO tail order).
         let mut tail_ring = [0usize; 128];
@@ -1363,11 +1595,15 @@ mod tests {
             3,
             false,
             0,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
             |p| types.get(&p).copied(),
             &ewma,
             &ready,
         );
-        assert_eq!(tail_ring[tail_pick], s_d);
+        assert_eq!(tail_ring[tail_pick.ring_idx], s_d);
     }
 
     #[test]
@@ -1404,9 +1640,183 @@ mod tests {
         ring[0] = 0x2060;
         ring[1] = 0x2000;
         ring[2] = 0x2030;
-        let pick = select_ring_entry(&ring, 127, 3, false, 0, |_| Some(42), &ewma, &ready);
-        assert_eq!(pick, 1);
-        assert_eq!(ring[pick], 0x2000);
+        let pick = select_ring_entry(
+            &ring,
+            127,
+            3,
+            false,
+            0,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
+            |_| Some(42),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(pick.ring_idx, 1);
+        assert_eq!(ring[pick.ring_idx], 0x2000);
+    }
+
+    #[test]
+    fn borrow_low_watermark_switches_lpt_workers_into_co_sweeper_mode() {
+        let ewma = fresh_ewma();
+        let ready = fresh_ready_at();
+        let mut ring = [0usize; 128];
+        let base = 0x10_0000usize;
+        let s2 = base + 2 * TEST_STRIDE;
+        let s3 = base + 3 * TEST_STRIDE;
+        let s44 = base + 44 * TEST_STRIDE; // phase_78 (12 ms, far outside 8-slot rank window)
+        let s77 = base + 77 * TEST_STRIDE; // lighting (10.5 ms, far outside 8-slot rank window)
+        let types: HashMap<usize, u32> = [(s2, 20), (s3, 21), (s44, 78), (s77, 1)].into();
+        ring[0] = s77;
+        ring[1] = s44;
+        ring[2] = s3;
+        ring[3] = s2;
+
+        // Plentiful borrow (> watermark 4): Worker 1 runs full LPT and promotes phase_78 (s44).
+        let plentiful = select_ring_entry(
+            &ring,
+            127,
+            4,
+            false,
+            0,
+            Some(TEST_WATERMARK + 1),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[plentiful.ring_idx], s44);
+        assert!(!plentiful.co_swept);
+
+        // Low borrow (== watermark 4 or 0): Worker 1 enters Co-Sweeper mode and helps drain s2.
+        for low in [TEST_WATERMARK, 1, 0] {
+            let co = select_ring_entry(
+                &ring,
+                127,
+                4,
+                false,
+                0,
+                Some(low),
+                TEST_WATERMARK,
+                TEST_RANK_WINDOW,
+                TEST_STRIDE,
+                |p| types.get(&p).copied(),
+                &ewma,
+                &ready,
+            );
+            assert_eq!(ring[co.ring_idx], s2);
+            assert!(co.co_swept);
+        }
+
+        // If s2 is visibility-deferred while s3 (still inside rank window) and s77 (outside window)
+        // are ready, Co-Sweeper picks s3 inside the rank window rather than stalling on s77!
+        ready[20].store(5_000, Ordering::Relaxed);
+        let co_window = select_ring_entry(
+            &ring,
+            127,
+            4,
+            false,
+            100,
+            Some(0),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[co_window.ring_idx], s3);
+        assert!(co_window.co_swept);
+
+        // Even if ALL in-window slots (s2, s3) are not ready yet, Co-Sweeper still picks s2
+        // instead of promoting out-of-window s77 into a borrow-pool deadlock/sleep!
+        ready[21].store(5_000, Ordering::Relaxed);
+        let co_stay_in_window = select_ring_entry(
+            &ring,
+            127,
+            4,
+            false,
+            100,
+            Some(0),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[co_stay_in_window.ring_idx], s2);
+        assert!(co_stay_in_window.co_swept);
+
+        // Worker 0 always remains strict FIFO sweeper (`co_swept == false`) even when borrow == 0.
+        let w0 = select_ring_entry(
+            &ring,
+            127,
+            4,
+            true,
+            100,
+            Some(0),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[w0.ring_idx], s2);
+        assert!(!w0.co_swept);
+
+        // Verify watermark scaling across host worker counts.
+        assert_eq!(borrow_low_watermark(5), 4);
+        assert_eq!(borrow_low_watermark(8), 4);
+        assert_eq!(borrow_low_watermark(10), 5);
+        assert_eq!(borrow_low_watermark(12), 6);
+    }
+
+    #[test]
+    fn borrow_pool_and_rank_window_byte_verifiers_validate_retail_encodings() {
+        let base = 0x1_4000_0000usize;
+        let resolved = verify_and_resolve_borrow_pool(base, |rva, len| {
+            assert_eq!(len, 6);
+            match rva {
+                BORROW_LOAD_RVA => Some(&BORROW_LOAD_BYTES),
+                BORROW_STORE_RVA => Some(&BORROW_STORE_BYTES),
+                _ => None,
+            }
+        });
+        assert_eq!(resolved, Some(base + BORROW_POOL_RVA));
+
+        // Corrupting either instruction causes clean verification rejection.
+        let mut bad_load = BORROW_LOAD_BYTES;
+        bad_load[2] ^= 0x01;
+        let bad = verify_and_resolve_borrow_pool(base, |rva, _| match rva {
+            BORROW_LOAD_RVA => Some(&bad_load),
+            BORROW_STORE_RVA => Some(&BORROW_STORE_BYTES),
+            _ => None,
+        });
+        assert_eq!(bad, None);
+
+        // Live rank window verification matches stock (0x04 -> 5) and expanded (0x0B -> 8 on 8w, 12 on 12w).
+        let stock_cmp = [0x48, 0x83, 0xF8, 0x04];
+        let expanded_cmp = [0x48, 0x83, 0xF8, 0x0B];
+        assert_eq!(verify_live_rank_window(5, |_, _| Some(&stock_cmp)), Some(5));
+        assert_eq!(verify_live_rank_window(8, |_, _| Some(&stock_cmp)), Some(5));
+        assert_eq!(
+            verify_live_rank_window(8, |_, _| Some(&expanded_cmp)),
+            Some(8)
+        );
+        assert_eq!(
+            verify_live_rank_window(12, |_, _| Some(&expanded_cmp)),
+            Some(12)
+        );
+        assert_eq!(
+            verify_live_rank_window(8, |_, _| Some(&[0x90, 0x90, 0x90, 0x90])),
+            None
+        );
     }
 
     #[test]
@@ -1443,11 +1853,15 @@ mod tests {
                 count,
                 false,
                 0,
+                Some(32),
+                TEST_WATERMARK,
+                TEST_RANK_WINDOW,
+                TEST_STRIDE,
                 |p| types.get(&p).copied(),
                 &ewma,
                 &ready,
             );
-            ring.swap(head, best);
+            ring.swap(head, best.ring_idx);
             stalled_lpt_slots.push((ring[head] - base) / 0x30);
             read_idx = head as u32;
             count -= 1;
@@ -1465,11 +1879,15 @@ mod tests {
                 count,
                 true,
                 0,
+                Some(0),
+                TEST_WATERMARK,
+                TEST_RANK_WINDOW,
+                TEST_STRIDE,
                 |p| types.get(&p).copied(),
                 &ewma,
                 &ready,
             );
-            ring.swap(head, best);
+            ring.swap(head, best.ring_idx);
             let popped = ring[head];
             read_idx = head as u32;
             count -= 1;

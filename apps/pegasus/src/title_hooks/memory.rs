@@ -86,9 +86,11 @@ fn encode_rip_lea7(
     Some(encoded)
 }
 
-/// Expands the write-combined heap reservation (with demand commit) and relocates
-/// the alias pool page table to accommodate 2 GiB (`0x8000` pages).
+/// Expands the write-combined heap reservation (with demand commit), relocates
+/// the alias pool page table to accommodate 2 GiB (`0x8000` pages), and arms
+/// transient draw/constant/descriptor chunk pool expansion (`PEGASUS_TRANSIENT_CHUNKS`).
 pub fn capacities(build_hash: &str, img: TitleImage) {
+    transient_pool(build_hash, img);
     let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.capacities.as_ref())
     else {
         tracing::warn!("title_hooks: no capacity table for this build");
@@ -1455,11 +1457,346 @@ pub fn ttdb_budget(build_hash: &str, img: TitleImage) {
     }
 }
 
+// === Transient Draw/Constant/Descriptor Chunk Pool Scaling ===
+
+const TRANSIENT_KIB: u32 = 1024;
+const TRANSIENT_MIB: u32 = 1024 * 1024;
+const TRANSIENT_GIB: u64 = 1u64 << 30;
+const TRANSIENT_ALIGN_BYTES: u32 = 64 * TRANSIENT_KIB;
+
+/// Hard lower/upper bounds keeping `slot->budget_word` `u8` fields (`[7:0]` budget,
+/// `[15:8]` used, `[23:16]` borrowed) strictly `< 255` and `[0x1475DF1D0]` `u32` total
+/// pool byte count `<= 128 MiB`.
+const TRANSIENT_MIN_CHUNKS: u32 = 32;
+const TRANSIENT_MAX_CHUNKS: u32 = 240;
+const TRANSIENT_MIN_CHUNK_SIZE: u32 = 256 * TRANSIENT_KIB;
+const TRANSIENT_MAX_CHUNK_SIZE: u32 = 1024 * TRANSIENT_KIB;
+const TRANSIENT_MAX_TOTAL_BYTES: u32 = 128 * TRANSIENT_MIB;
+
+const _: () = assert!(
+    TRANSIENT_MIN_CHUNK_SIZE.is_multiple_of(TRANSIENT_ALIGN_BYTES)
+        && TRANSIENT_MAX_CHUNK_SIZE.is_multiple_of(TRANSIENT_ALIGN_BYTES)
+        && TRANSIENT_MAX_CHUNKS < 255
+);
+
+/// Verified retail `game_scarlett_master.exe` (v1.0.2.1) `grcDevice::InitTransientPool`
+/// (`0x145C5FF00`) 17-byte RIP-free prologue:
+/// `push r15; push r14; push rsi; push rdi; push rbx; sub rsp, 0x40; vmovaps [rsp+0x30], xmm6`.
+const RETAIL_INIT_TRANSIENT_POOL: TitleFn = TitleFn {
+    rva: 0x05C5_FF00,
+    entry: &[
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0xC5, 0xF8, 0x29, 0x74,
+        0x24, 0x30,
+    ],
+    rip_fixups: &[],
+};
+/// `grcDevice::sm_InitParams + 0x158` (`chunk_size`; retail `0x1443A485E` sets `128 KiB`).
+const RETAIL_TRANSIENT_CHUNK_SIZE_RVA: usize = 0x0A94_3910;
+/// `grcDevice::sm_InitParams + 0x15C` (`chunk_count`; retail `0x1443A485E` sets `216`).
+const RETAIL_TRANSIENT_CHUNK_COUNT_RVA: usize = 0x0A94_3914;
+/// Cached `chunk_size` copied at `grcDevice::Init` entry (`0x14247846A`) for dynamic batch clamps.
+const RETAIL_TRANSIENT_BATCH_SIZE_RVA: usize = 0x0A94_39A0;
+
+/// Validated transient chunk pool parameters (`chunk_count` x `chunk_size`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransientPoolConfig {
+    pub chunk_count: u32,
+    pub chunk_size: u32,
+}
+
+impl TransientPoolConfig {
+    /// Total transient pool size in bytes (guaranteed `<= 128 MiB`, `u32` safe).
+    #[must_use]
+    pub const fn total_bytes(self) -> u32 {
+        self.chunk_count * self.chunk_size
+    }
+
+    /// Per-chunk size in KiB (`256`, `512`, or `1024`).
+    #[must_use]
+    pub const fn chunk_size_kib(self) -> u32 {
+        self.chunk_size >> 10
+    }
+
+    /// Total transient pool size in MiB.
+    #[must_use]
+    pub const fn total_mib(self) -> u32 {
+        self.total_bytes() >> 20
+    }
+
+    /// Estimated base borrow-pool chunk count computed by `0x1407D1550(total_chunks - 4, workers)`:
+    /// `floor((chunk_count - 4) * 0.2)` (before small per-worker rounding remainder).
+    #[must_use]
+    pub fn est_borrow_pool(self) -> u32 {
+        let usable = self.chunk_count.saturating_sub(4);
+        ((f64::from(usable) * 0.2).floor() as u32).min(usable)
+    }
+}
+
+/// Snaps `raw_bytes` to a 64 KiB-aligned power-of-two chunk size within `256 KiB..=1024 KiB`.
+const fn normalize_chunk_size(raw_bytes: u32) -> u32 {
+    if raw_bytes <= TRANSIENT_MIN_CHUNK_SIZE {
+        return TRANSIENT_MIN_CHUNK_SIZE;
+    }
+    if raw_bytes >= TRANSIENT_MAX_CHUNK_SIZE {
+        return TRANSIENT_MAX_CHUNK_SIZE;
+    }
+    let pow2 = raw_bytes.next_power_of_two();
+    if pow2 > TRANSIENT_MAX_CHUNK_SIZE {
+        TRANSIENT_MAX_CHUNK_SIZE
+    } else if pow2 < TRANSIENT_MIN_CHUNK_SIZE {
+        TRANSIENT_MIN_CHUNK_SIZE
+    } else {
+        pow2
+    }
+}
+
+/// Clamps `(chunk_count, chunk_size)` to every verified ABI invariant:
+/// - `chunk_size` power-of-two, `64 KiB`-aligned, in `256 KiB..=1024 KiB`
+/// - `chunk_count` in `32..=240` (`< 255` for `u8` `slot->budget_word` fields)
+/// - `chunk_count * chunk_size <= 128 MiB` (`u32` safe for `[0x1475DF1D0]`)
+const fn clamp_transient_pool(chunk_count: u32, chunk_size: u32) -> TransientPoolConfig {
+    let size = normalize_chunk_size(chunk_size);
+    let max_by_bytes = TRANSIENT_MAX_TOTAL_BYTES / size;
+    let upper = if max_by_bytes < TRANSIENT_MAX_CHUNKS {
+        max_by_bytes
+    } else {
+        TRANSIENT_MAX_CHUNKS
+    };
+    let count = if chunk_count < TRANSIENT_MIN_CHUNKS {
+        TRANSIENT_MIN_CHUNKS
+    } else if chunk_count > upper {
+        upper
+    } else {
+        chunk_count
+    };
+    TransientPoolConfig {
+        chunk_count: count,
+        chunk_size: size,
+    }
+}
+
+/// Default portable RAM-tiered expansion over retail's `216 x 128 KiB = 27 MiB` stock pool.
+/// Every tier preserves at least retail's `216` chunk slots (required for ~80 slots/frame
+/// across 2-3 frames in flight) while expanding per-chunk capacity to `256 KiB` or `512 KiB`:
+/// - `>= 24 GiB` RAM: `240 x 512 KiB = 120 MiB` (`est_borrow_pool = 47+`, `4.44x` total bytes)
+/// - `16..24 GiB` RAM: `240 x 256 KiB = 60 MiB` (`est_borrow_pool = 47+`, `2.22x` total bytes)
+/// - `< 16 GiB` RAM: `216 x 256 KiB = 54 MiB` (`est_borrow_pool = 42+`, `2.00x` total bytes)
+const fn auto_transient_pool_tier(total_ram_bytes: u64) -> TransientPoolConfig {
+    if total_ram_bytes >= 24 * TRANSIENT_GIB {
+        clamp_transient_pool(240, 512 * TRANSIENT_KIB)
+    } else if total_ram_bytes >= 16 * TRANSIENT_GIB {
+        clamp_transient_pool(240, 256 * TRANSIENT_KIB)
+    } else {
+        clamp_transient_pool(216, 256 * TRANSIENT_KIB)
+    }
+}
+
+fn parse_chunk_size_kib(token: &str) -> Option<u32> {
+    let trimmed = token.trim();
+    let numeric = trimmed
+        .strip_suffix("KiB")
+        .or_else(|| trimmed.strip_suffix("kib"))
+        .or_else(|| trimmed.strip_suffix("KB"))
+        .or_else(|| trimmed.strip_suffix("kb"))
+        .or_else(|| trimmed.strip_suffix('K'))
+        .or_else(|| trimmed.strip_suffix('k'))
+        .unwrap_or(trimmed);
+    let kib: u32 = numeric.trim().parse().ok()?;
+    if kib == 0 {
+        return None;
+    }
+    Some(kib.saturating_mul(TRANSIENT_KIB))
+}
+
+/// Pure portable selector for `PEGASUS_TRANSIENT_CHUNKS`:
+/// - `0` / `off` / `stock` / `false` / `no` -> `None` (keeps retail `216 x 128 KiB = 27 MiB`)
+/// - `None` / `""` / `auto` / `1` / `on` / `true` -> RAM-tiered default expansion
+/// - `<count>` (e.g. `192`, `240`) -> requested chunk count with RAM-tier chunk size
+/// - `<count>x<size_kib>` (e.g. `216x512`, `160x256k`) -> explicit count and chunk size
+/// - Unrecognized text -> safely falls back to the RAM-tiered auto configuration
+#[must_use]
+pub(crate) fn select_transient_pool_config(
+    total_ram_bytes: u64,
+    env_override: Option<&str>,
+) -> Option<TransientPoolConfig> {
+    let auto = auto_transient_pool_tier(total_ram_bytes);
+    let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(auto);
+    };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("stock")
+        || raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+    {
+        return None;
+    }
+    if raw == "1"
+        || raw.eq_ignore_ascii_case("auto")
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        return Some(auto);
+    }
+    if let Some((count_part, size_part)) = raw
+        .split_once('x')
+        .or_else(|| raw.split_once('X'))
+        .or_else(|| raw.split_once('×'))
+    {
+        if let (Ok(count), Some(size_bytes)) =
+            (count_part.trim().parse::<u32>(), parse_chunk_size_kib(size_part))
+            && count > 0
+        {
+            return Some(clamp_transient_pool(count, size_bytes));
+        }
+        return Some(auto);
+    }
+    if let Ok(count) = raw.parse::<u32>()
+        && count > 0
+    {
+        return Some(clamp_transient_pool(count, auto.chunk_size));
+    }
+    Some(auto)
+}
+
+fn query_host_ram_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: Plain Win32 POD struct initialized with `dwLength`.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys != 0 {
+            return pegasus_core::sim::clamp_physical_ram(status.ullTotalPhys, status.ullAvailPhys)
+                .0;
+        }
+    }
+    0
+}
+
+struct TransientPoolState {
+    img: TitleImage,
+    config: TransientPoolConfig,
+}
+
+static TRANSIENT_POOL_STATE: OnceLock<TransientPoolState> = OnceLock::new();
+static TRANSIENT_POOL_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static TRANSIENT_POOL_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+
+extern "system" fn hook_init_transient_pool() -> u8 {
+    // SAFETY: Matches verified 0-arg `bool grcDevice::InitTransientPool()` (`0x145C5FF00`).
+    let orig: extern "system" fn() -> u8 = unsafe { TRANSIENT_POOL_ORIG.load_fn() };
+    let Some(state) = TRANSIENT_POOL_STATE.get() else {
+        return orig();
+    };
+    let count_addr = state.img.rva(RETAIL_TRANSIENT_CHUNK_COUNT_RVA);
+    let size_addr = state.img.rva(RETAIL_TRANSIENT_CHUNK_SIZE_RVA);
+    let batch_size_addr = state.img.rva(RETAIL_TRANSIENT_BATCH_SIZE_RVA);
+    let cfg = state.config;
+
+    // SAFETY: Mapped title `.bss`/`.data` globals read by `0x145C5FF00` on main startup thread.
+    let (orig_count, orig_size, orig_batch_size) = unsafe {
+        let oc = TitleImage::read_volatile::<u32>(count_addr);
+        let os = TitleImage::read_volatile::<u32>(size_addr);
+        let ob = TitleImage::read_volatile::<u32>(batch_size_addr);
+        TitleImage::write_volatile::<u32>(count_addr, cfg.chunk_count);
+        TitleImage::write_volatile::<u32>(size_addr, cfg.chunk_size);
+        if ob == os || ob == 0 {
+            TitleImage::write_volatile::<u32>(batch_size_addr, cfg.chunk_size);
+        }
+        (oc, os, ob)
+    };
+
+    let ok = orig();
+    if ok != 0 {
+        tracing::info!(
+            orig_count,
+            orig_size_kib = orig_size >> 10,
+            chunk_count = cfg.chunk_count,
+            chunk_size_kib = cfg.chunk_size_kib(),
+            total_mib = cfg.total_mib(),
+            est_borrow_pool = cfg.est_borrow_pool(),
+            "title_hooks: transient chunk pool expanded in grcDevice::InitTransientPool"
+        );
+        return ok;
+    }
+
+    tracing::warn!(
+        chunk_count = cfg.chunk_count,
+        chunk_size_kib = cfg.chunk_size_kib(),
+        total_mib = cfg.total_mib(),
+        "title_hooks: expanded transient pool init failed; restoring stock parameters and retrying"
+    );
+    // SAFETY: Restores exact stock values before retrying `grcDevice::InitTransientPool`.
+    unsafe {
+        TitleImage::write_volatile::<u32>(count_addr, orig_count);
+        TitleImage::write_volatile::<u32>(size_addr, orig_size);
+        TitleImage::write_volatile::<u32>(batch_size_addr, orig_batch_size);
+    }
+    orig()
+}
+
+/// Detours `grcDevice::InitTransientPool` (`0x145C5FF00`) on verified retail builds to
+/// expand the global transient draw/constant/descriptor chunk pool (`PEGASUS_TRANSIENT_CHUNKS`).
+pub fn transient_pool(build_hash: &str, img: TitleImage) {
+    if TRANSIENT_POOL_ATTEMPTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let ram_bytes = query_host_ram_bytes();
+    let raw_env = pegasus_core::env::var("PEGASUS_TRANSIENT_CHUNKS").ok();
+    let Some(cfg) = select_transient_pool_config(ram_bytes, raw_env.as_deref()) else {
+        tracing::info!(
+            flag = "PEGASUS_TRANSIENT_CHUNKS",
+            host_ram_gib = ram_bytes >> 30,
+            "title_hooks: transient chunk pool scaling disabled; keeping retail stock pool"
+        );
+        return;
+    };
+    let is_verified_retail = pegasus_game::KNOWN_BUILDS
+        .first()
+        .is_some_and(|b| build_hash.eq_ignore_ascii_case(b.blake3));
+    if !is_verified_retail {
+        tracing::warn!(
+            build_hash,
+            "title_hooks: transient chunk pool detour skipped for unrecognized build hash"
+        );
+        return;
+    }
+    let _ = TRANSIENT_POOL_STATE.set(TransientPoolState { img, config: cfg });
+    // SAFETY: Verified retail build hash and exact 17-byte RIP-free prologue at `0x05C5_FF00`
+    // before title threads start.
+    match unsafe {
+        img.install_detour(
+            &RETAIL_INIT_TRANSIENT_POOL,
+            hook_init_transient_pool as *const () as usize,
+            &TRANSIENT_POOL_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            rva = format_args!("{:#x}", RETAIL_INIT_TRANSIENT_POOL.rva),
+            host_ram_gib = ram_bytes >> 30,
+            chunk_count = cfg.chunk_count,
+            chunk_size_kib = cfg.chunk_size_kib(),
+            total_mib = cfg.total_mib(),
+            est_borrow_pool = cfg.est_borrow_pool(),
+            "title_hooks: armed grcDevice::InitTransientPool chunk pool expansion"
+        ),
+        Err(err) => tracing::warn!(
+            rva = format_args!("{:#x}", RETAIL_INIT_TRANSIENT_POOL.rva),
+            "title_hooks: grcDevice::InitTransientPool detour skipped due to byte mismatch: {err}"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        TTDB_GIB, TTDB_HIGH_VRAM_GAMEPLAY, TTDB_MID_VRAM_GAMEPLAY, TTDB_STOCK_GAMEPLAY,
-        parse_ttdb_budget_env, ttdb_gameplay_tier,
+        RETAIL_INIT_TRANSIENT_POOL, TRANSIENT_ALIGN_BYTES, TRANSIENT_GIB, TRANSIENT_KIB,
+        TRANSIENT_MAX_CHUNK_SIZE, TRANSIENT_MAX_CHUNKS, TRANSIENT_MAX_TOTAL_BYTES,
+        TRANSIENT_MIN_CHUNK_SIZE, TRANSIENT_MIN_CHUNKS, TTDB_GIB, TTDB_HIGH_VRAM_GAMEPLAY,
+        TTDB_MID_VRAM_GAMEPLAY, TTDB_STOCK_GAMEPLAY, TransientPoolConfig, parse_ttdb_budget_env,
+        select_transient_pool_config, ttdb_gameplay_tier,
     };
 
     const RETAIL_BUILD_HASH: &str =
@@ -1592,5 +1929,131 @@ mod tests {
         assert_eq!(spec.set_mode.rva, 0x03BD_D9B0);
         assert_eq!(spec.limits, 0x09C3_E1C0);
         assert_eq!(spec.set_mode.entry.len(), 14);
+    }
+
+    fn assert_transient_invariants(cfg: TransientPoolConfig) {
+        assert!(
+            (TRANSIENT_MIN_CHUNKS..=TRANSIENT_MAX_CHUNKS).contains(&cfg.chunk_count),
+            "chunk_count {} outside safe u8 budget bounds",
+            cfg.chunk_count
+        );
+        assert!(cfg.chunk_count < 255);
+        assert!(
+            (TRANSIENT_MIN_CHUNK_SIZE..=TRANSIENT_MAX_CHUNK_SIZE).contains(&cfg.chunk_size),
+            "chunk_size {} outside allowed range",
+            cfg.chunk_size
+        );
+        assert!(cfg.chunk_size.is_power_of_two());
+        assert!(cfg.chunk_size.is_multiple_of(TRANSIENT_ALIGN_BYTES));
+        assert!(cfg.total_bytes() <= TRANSIENT_MAX_TOTAL_BYTES);
+    }
+
+    #[test]
+    fn transient_pool_config_scales_by_ram_and_respects_stock_kill_switch() {
+        // Explicit stock / off kill switches return None.
+        for off in ["0", "off", "OFF", "stock", "STOCK", "false", "no"] {
+            assert_eq!(
+                select_transient_pool_config(32 * TRANSIENT_GIB, Some(off)),
+                None
+            );
+        }
+
+        // >= 24 GiB RAM -> 240 x 512 KiB = 120 MiB.
+        let high = select_transient_pool_config(32 * TRANSIENT_GIB, None).unwrap();
+        assert_eq!(
+            high,
+            TransientPoolConfig {
+                chunk_count: 240,
+                chunk_size: 512 * TRANSIENT_KIB,
+            }
+        );
+        assert_eq!(high.total_mib(), 120);
+        assert_eq!(high.est_borrow_pool(), 47);
+        assert_transient_invariants(high);
+
+        // 16..24 GiB RAM -> 240 x 256 KiB = 60 MiB.
+        let mid = select_transient_pool_config(16 * TRANSIENT_GIB, Some("auto")).unwrap();
+        assert_eq!(
+            mid,
+            TransientPoolConfig {
+                chunk_count: 240,
+                chunk_size: 256 * TRANSIENT_KIB,
+            }
+        );
+        assert_eq!(mid.total_mib(), 60);
+        assert_transient_invariants(mid);
+
+        // < 16 GiB RAM (and unknown 0 fallback) -> 216 x 256 KiB = 54 MiB (never shrinks below retail 216 chunks).
+        let low = select_transient_pool_config(12 * TRANSIENT_GIB, None).unwrap();
+        assert_eq!(
+            low,
+            TransientPoolConfig {
+                chunk_count: 216,
+                chunk_size: 256 * TRANSIENT_KIB,
+            }
+        );
+        assert_eq!(low.total_mib(), 54);
+        assert_eq!(low.est_borrow_pool(), 42);
+        assert_transient_invariants(low);
+        assert_eq!(select_transient_pool_config(0, None), Some(low));
+    }
+
+    #[test]
+    fn transient_pool_config_clamps_explicit_overrides_to_u8_and_u32_invariants() {
+        // Explicit count-only inherits RAM tier chunk size and clamps to [32, 240].
+        let tiny = select_transient_pool_config(32 * TRANSIENT_GIB, Some("8")).unwrap();
+        assert_eq!(tiny.chunk_count, TRANSIENT_MIN_CHUNKS);
+        assert_eq!(tiny.chunk_size, 512 * TRANSIENT_KIB);
+        assert_transient_invariants(tiny);
+
+        let huge_count = select_transient_pool_config(32 * TRANSIENT_GIB, Some("999")).unwrap();
+        assert_eq!(huge_count.chunk_count, TRANSIENT_MAX_CHUNKS);
+        assert_eq!(huge_count.chunk_size, 512 * TRANSIENT_KIB);
+        assert_transient_invariants(huge_count);
+
+        // Explicit COUNTxSIZE_KIB enforces power-of-two size and <= 128 MiB total cap.
+        let custom = select_transient_pool_config(16 * TRANSIENT_GIB, Some("128x512")).unwrap();
+        assert_eq!(
+            custom,
+            TransientPoolConfig {
+                chunk_count: 128,
+                chunk_size: 512 * TRANSIENT_KIB,
+            }
+        );
+        assert_eq!(custom.total_mib(), 64);
+        assert_transient_invariants(custom);
+
+        // 240 x 1024 KiB would exceed 128 MiB -> clamped to 128 x 1024 KiB = 128 MiB.
+        let capped_total =
+            select_transient_pool_config(32 * TRANSIENT_GIB, Some("240x1024k")).unwrap();
+        assert_eq!(capped_total.chunk_count, 128);
+        assert_eq!(capped_total.chunk_size, 1024 * TRANSIENT_KIB);
+        assert_eq!(capped_total.total_mib(), 128);
+        assert_transient_invariants(capped_total);
+
+        // Non-power-of-two size snaps up cleanly; out-of-range size clamps to [256, 1024] KiB.
+        let snapped = select_transient_pool_config(32 * TRANSIENT_GIB, Some("160x300")).unwrap();
+        assert_eq!(snapped.chunk_size, 512 * TRANSIENT_KIB);
+        assert_eq!(snapped.chunk_count, 160);
+        assert_transient_invariants(snapped);
+
+        let over_size = select_transient_pool_config(32 * TRANSIENT_GIB, Some("64x4096")).unwrap();
+        assert_eq!(over_size.chunk_size, TRANSIENT_MAX_CHUNK_SIZE);
+        assert_eq!(over_size.chunk_count, 64);
+        assert_transient_invariants(over_size);
+
+        // Garbage string falls back safely to auto tier.
+        assert_eq!(
+            select_transient_pool_config(32 * TRANSIENT_GIB, Some("not-a-config")),
+            select_transient_pool_config(32 * TRANSIENT_GIB, None)
+        );
+    }
+
+    #[test]
+    fn init_transient_pool_prologue_fits_detour_constraints() {
+        assert_eq!(RETAIL_INIT_TRANSIENT_POOL.rva, 0x05C5_FF00);
+        assert_eq!(RETAIL_INIT_TRANSIENT_POOL.entry.len(), 17);
+        assert!((5..=19).contains(&RETAIL_INIT_TRANSIENT_POOL.entry.len()));
+        assert!(RETAIL_INIT_TRANSIENT_POOL.rip_fixups.is_empty());
     }
 }
