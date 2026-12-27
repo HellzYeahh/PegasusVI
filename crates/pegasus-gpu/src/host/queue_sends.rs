@@ -161,11 +161,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         {
             let other = q::other(on);
-            let told = self.waited.lock().unwrap_or_else(|e| e.into_inner())[on];
+            let told = self.waited_mirror[on].load(Acquire);
             // SAFETY: reads the fence's completed value, nothing more.
             let finished = unsafe { self.fences[other].GetCompletedValue() };
-            let beside = self.signalled[other].load(std::sync::atomic::Ordering::Acquire)
-                > told.max(finished);
+            let beside = self.signalled[other].load(Acquire) > told.max(finished);
             q::sent(on, beside);
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -212,11 +211,10 @@ impl Host {
         {
             let _ = ran_any_list;
             let other = q::other(on);
-            let told = self.waited.lock().unwrap_or_else(|e| e.into_inner())[on];
+            let told = self.waited_mirror[on].load(Acquire);
             // SAFETY: reads the fence's completed value, nothing more.
             let finished = unsafe { self.fences[other].GetCompletedValue() };
-            let beside = self.signalled[other].load(std::sync::atomic::Ordering::Acquire)
-                > told.max(finished);
+            let beside = self.signalled[other].load(Acquire) > told.max(finished);
             q::sent(on, beside);
         }
         #[cfg(not(feature = "diagnostics"))]

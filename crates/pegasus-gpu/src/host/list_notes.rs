@@ -13,7 +13,11 @@ use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_TIMESTAMP;
 #[cfg(feature = "diagnostics")]
 use super::TIMESTAMP_SLOTS;
 use super::steps::Deferred;
-use super::{HostList, ResubmitMarks, dred_on};
+use super::{
+    DIRTY_BARRIER_BUFFERS, DIRTY_CARD_FILLS, DIRTY_CARD_READS, DIRTY_NAMED, DIRTY_NOTES,
+    DIRTY_PENDING_TLAS_READS, DIRTY_PIPELINES, DIRTY_SCRATCH, DIRTY_TLAS_BUILDS, DIRTY_TWINS,
+    HostList, ResubmitMarks, dred_on,
+};
 
 /// The guard of `cell`, also when a thread panicked while holding it (what
 /// it guards is plain bookkeeping, whole between statements).
@@ -149,7 +153,9 @@ impl HostList {
         // SAFETY: the list is open; the runtime copies the text as it
         // records the marker.
         unsafe { self.list.SetMarker(0, Some(wide.as_ptr().cast()), bytes) };
-        locked(&self.notes).push((text, span));
+        let mut notes = locked(&self.notes);
+        notes.push((text, span));
+        self.mark_dirty(DIRTY_NOTES);
     }
 
     /// The title's PIX marker `label`, as UTF-16 ending in a zero. With
@@ -184,6 +190,7 @@ impl HostList {
         });
         if let Some(kept) = notes.as_mut() {
             kept.push((text.into_owned(), None));
+            self.mark_dirty(DIRTY_NOTES);
         }
     }
 
@@ -328,15 +335,19 @@ impl HostList {
         if !builds.contains(&gpu) {
             builds.push(gpu);
         }
+        self.mark_dirty(DIRTY_TLAS_BUILDS);
     }
 
     /// Returns `true` if this list has already recorded a TLAS build targeting `gpu`.
     pub(crate) fn has_tlas_build(&self, gpu: u64) -> bool {
-        gpu != 0 && locked(&self.tlas_builds).contains(&gpu)
+        gpu != 0 && self.is_dirty(DIRTY_TLAS_BUILDS) && locked(&self.tlas_builds).contains(&gpu)
     }
 
     /// Returns all TLAS GPU addresses built on this list.
     pub(super) fn tlas_builds(&self) -> Vec<u64> {
+        if !self.is_dirty(DIRTY_TLAS_BUILDS) {
+            return Vec::new();
+        }
         let builds = locked(&self.tlas_builds);
         if builds.is_empty() {
             Vec::new()
@@ -360,6 +371,7 @@ impl HostList {
         if !reads.iter().any(|(addr, _, _)| *addr == gpu) {
             reads.push((gpu, buffer, mapping));
         }
+        self.mark_dirty(DIRTY_PENDING_TLAS_READS);
     }
 
     /// Returns all pending live title TLAS reads recorded on this list.
@@ -371,6 +383,9 @@ impl HostList {
         windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         Option<Arc<crate::sparse::ChunkHold>>,
     )> {
+        if !self.is_dirty(DIRTY_PENDING_TLAS_READS) {
+            return Vec::new();
+        }
         let reads = locked(&self.pending_tlas_reads);
         if reads.is_empty() {
             Vec::new()
@@ -385,6 +400,9 @@ impl HostList {
     /// and `Step::Refresh` / `Step::Host` / `deferred.writes` placed on `self`
     /// by offloaded `self.async_rt` work.
     pub(crate) fn is_direct_gpu_empty(&self) -> bool {
+        // Strictly monotonic fields: dirty bit guarantees non-empty without locking.
+        const MONOTONIC_NON_EMPTY: u16 =
+            DIRTY_PIPELINES | DIRTY_TWINS | DIRTY_CARD_READS | DIRTY_NAMED;
         if self.has_barrier.load(Relaxed)
             || self.coalesce.is_non_pure_barrier()
             || self.coalesce.has_pending_barriers()
@@ -393,6 +411,7 @@ impl HostList {
             || self.any_moved.load(Relaxed)
             || self.plane_pass_left.load(Relaxed)
             || self.hudless_copy.load(Relaxed) != 0
+            || self.is_dirty(MONOTONIC_NON_EMPTY)
         {
             return false;
         }
@@ -420,18 +439,18 @@ impl HostList {
                 return false;
             }
         }
-        if !locked(&self.pipelines).is_empty()
-            || !locked(&self.twins).is_empty()
-            || !locked(&self.card_reads).is_empty()
-            || !locked(&self.card_fills).is_empty()
-        {
+        // `card_fills` can be drained by `prelude()`, so inspect under lock when dirty.
+        if self.is_dirty(DIRTY_CARD_FILLS) && !locked(&self.card_fills).is_empty() {
             return false;
         }
-        self.names_no_texture()
+        true
     }
 
     /// True when this list recorded zero GPU commands (ignoring CPU-landed `deferred.writes`).
     pub(super) fn is_gpu_empty(&self) -> bool {
+        // Strictly monotonic fields: dirty bit guarantees non-empty without locking.
+        const MONOTONIC_NON_EMPTY: u16 =
+            DIRTY_TWINS | DIRTY_PIPELINES | DIRTY_CARD_READS | DIRTY_SCRATCH | DIRTY_NAMED;
         if self.has_barrier.load(Relaxed)
             || self.coalesce.is_non_pure_barrier()
             || self.coalesce.has_pending_barriers()
@@ -441,6 +460,7 @@ impl HostList {
             || self.any_moved.load(Relaxed)
             || self.plane_pass_left.load(Relaxed)
             || self.hudless_copy.load(Relaxed) != 0
+            || self.is_dirty(MONOTONIC_NON_EMPTY)
         {
             return false;
         }
@@ -456,15 +476,10 @@ impl HostList {
                 return false;
             }
         }
-        if !locked(&self.twins).is_empty()
-            || !locked(&self.pipelines).is_empty()
-            || !locked(&self.card_reads).is_empty()
-            || !locked(&self.card_fills).is_empty()
-            || !locked(&self.scratch).chunks.is_empty()
-        {
+        if self.is_dirty(DIRTY_CARD_FILLS) && !locked(&self.card_fills).is_empty() {
             return false;
         }
-        self.names_no_texture()
+        true
     }
 
     /// True iff this title command list recorded ONLY shadow-captured pure
@@ -472,6 +487,9 @@ impl HostList {
     /// clears, twins, queries, or uploads), making it legal to fold onto the tail of an
     /// open preceding command list at `Host::submit`.
     pub(super) fn is_pure_barrier_only(&self) -> bool {
+        // Strictly monotonic disqualifiers (`DIRTY_NAMED` is allowed for texture barriers).
+        const MONOTONIC_DISQUALIFIERS: u16 =
+            DIRTY_TWINS | DIRTY_PIPELINES | DIRTY_CARD_READS | DIRTY_SCRATCH;
         if !self.coalesce.has_pending_barriers()
             || self.coalesce.is_non_pure_barrier()
             || self.async_rt.has_recording()
@@ -479,6 +497,7 @@ impl HostList {
             || self.any_moved.load(Relaxed)
             || self.plane_pass_left.load(Relaxed)
             || self.hudless_copy.load(Relaxed) != 0
+            || self.is_dirty(MONOTONIC_DISQUALIFIERS)
         {
             return false;
         }
@@ -494,12 +513,7 @@ impl HostList {
                 return false;
             }
         }
-        if !locked(&self.twins).is_empty()
-            || !locked(&self.pipelines).is_empty()
-            || !locked(&self.card_reads).is_empty()
-            || !locked(&self.card_fills).is_empty()
-            || !locked(&self.scratch).chunks.is_empty()
-        {
+        if self.is_dirty(DIRTY_CARD_FILLS) && !locked(&self.card_fills).is_empty() {
             return false;
         }
         true
@@ -510,9 +524,10 @@ impl HostList {
     /// (those defer a step or name a texture), texture barrier or
     /// bottom-of-pipe write. Bound state alone is not work.
     pub(crate) fn untouched(&self) -> bool {
-        // The deferred work is let go before the named textures are looked at.
-        let nothing_deferred = holds_nothing(&self.deferred());
-        nothing_deferred && self.names_no_texture() && locked(&self.barrier_buffers).is_empty()
+        if self.is_dirty(DIRTY_NAMED | DIRTY_BARRIER_BUFFERS) {
+            return false;
+        }
+        holds_nothing(&self.deferred())
     }
 
     /// Whether the submission may leave the list out: besides holding no
@@ -527,8 +542,9 @@ impl HostList {
         self.names_no_texture()
     }
 
+    #[inline]
     fn names_no_texture(&self) -> bool {
-        locked(&self.named).is_empty()
+        !self.is_dirty(DIRTY_NAMED)
     }
 
     /// Names a pipeline the list binds, once, for the report of a slow
@@ -538,6 +554,7 @@ impl HostList {
         if bound.iter().all(|known| &**known != label) {
             bound.push(Arc::from(label));
         }
+        self.mark_dirty(DIRTY_PIPELINES);
     }
 
     /// As [`HostList::used_pipeline`] for a pipeline's own name
@@ -548,5 +565,6 @@ impl HostList {
         if bound.iter().all(|known| !Arc::ptr_eq(known, label)) {
             bound.push(Arc::clone(label));
         }
+        self.mark_dirty(DIRTY_PIPELINES);
     }
 }

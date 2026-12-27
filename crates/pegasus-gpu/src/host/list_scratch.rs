@@ -16,8 +16,8 @@ use windows::core::{Interface, InterfaceRef};
 use super::list_notes::locked;
 use super::steps::Step;
 use super::{
-    BUDGET_SPENT, CLAMP_NOTES, Host, HostList, MESH_GROUPS, SCRATCH_CHUNK, SCRATCH_FIRST, host,
-    name, scratch_buffer, take_chunk, transition,
+    BUDGET_SPENT, CLAMP_NOTES, DIRTY_SCRATCH, Host, HostList, MESH_GROUPS, SCRATCH_CHUNK,
+    SCRATCH_FIRST, host, name, scratch_buffer, take_chunk, transition,
 };
 use crate::heaps::{self, HeapKind};
 use crate::{hostmem::HostPool, pegasus_record::bump_aligned};
@@ -186,6 +186,7 @@ impl HostList {
                 let chunk = take_chunk(on, size)?;
                 scratch.chunks.push((chunk, size));
                 scratch.used = 0;
+                self.mark_dirty(DIRTY_SCRATCH);
                 bump_aligned(0, size, bytes, packing)?
             }
         };
@@ -199,6 +200,9 @@ impl HostList {
 
     /// The bytes of scratch chunks the list holds now (none after a reset).
     pub(crate) fn scratch_kept(&self) -> u64 {
+        if !self.is_dirty(DIRTY_SCRATCH) {
+            return 0;
+        }
         let scratch = locked(&self.scratch);
         scratch.chunks.iter().map(|(_, size)| size).sum()
     }

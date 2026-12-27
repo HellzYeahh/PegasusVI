@@ -70,7 +70,7 @@ pub(super) mod adapter {
     /// as a submission whose list waits does.
     pub(super) fn hold_value(q: This, address: u64, comparison: u32, reference: u64) {
         let wait = crate::list::ValueWait::pinned(address, comparison, reference, None);
-        lock(&queue(q).line).push(Pending::Memory(wait));
+        lock(&queue(q).line).push_back(Pending::Memory(wait));
         line::stand(q);
     }
 

@@ -15,7 +15,7 @@ use windows::core::{IUnknown, Interface};
 
 use super::list_notes::locked;
 use super::steps::Deferred;
-use super::{HELD_LATELY, HostList};
+use super::{DIRTY_BARRIER_BUFFERS, DIRTY_NAMED, HELD_LATELY, HostList};
 #[cfg(feature = "diagnostics")]
 use crate::bufobj;
 use crate::bufobj::BufferObject;
@@ -196,6 +196,7 @@ impl HostList {
         let mut held = locked(&self.barrier_buffers);
         held.entry(key).or_insert_with(|| buffer.clone());
         place.store(key, Relaxed);
+        self.mark_dirty(DIRTY_BARRIER_BUFFERS);
     }
 
     /// [`HostList::keep`] of two objects (a pipeline and its root
@@ -284,7 +285,7 @@ impl HostList {
     /// or currently sits in a graphics-only / `DIRECT_QUEUE_*` / `UNDEFINED` barrier layout
     /// that is illegal on a hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue.
     pub(crate) fn auto_async_footprint(&self) -> Option<AutoAsyncFootprint> {
-        let textures: Vec<(usize, bool)> = {
+        let textures: Vec<(usize, bool)> = if self.is_dirty(DIRTY_NAMED) {
             let named = locked(&self.named);
             let mut out = Vec::with_capacity(named.len());
             for (&k, u) in named.iter() {
@@ -302,10 +303,14 @@ impl HostList {
                 out.push((k, u.write));
             }
             out
+        } else {
+            Vec::new()
         };
-        let mut buffer_ptrs: Vec<usize> = {
+        let mut buffer_ptrs: Vec<usize> = if self.is_dirty(DIRTY_BARRIER_BUFFERS) {
             let held = locked(&self.barrier_buffers);
             held.keys().copied().collect()
+        } else {
+            Vec::new()
         };
         let written_ranges = self.async_rt.written_ranges();
         let mut has_buffer_writes = !written_ranges.is_empty();
@@ -342,7 +347,7 @@ impl HostList {
     /// Returns `true` if executing `self` concurrently on `MAIN` alongside an offloaded
     /// compute wave carrying `fp` on `ASYNC_RT` could introduce a RAW, WAR, or WAW hazard.
     pub(crate) fn conflicts_with_async_footprint(&self, fp: &AutoAsyncFootprint) -> bool {
-        if !fp.textures.is_empty() {
+        if !fp.textures.is_empty() && self.is_dirty(DIRTY_NAMED) {
             let named = locked(&self.named);
             for &(tex_key, fp_write) in &fp.textures {
                 if let Some(u) = named.get(&tex_key)
@@ -353,11 +358,12 @@ impl HostList {
             }
         }
         if !fp.buffer_ptrs.is_empty() {
-            let held = locked(&self.barrier_buffers);
-            if fp.buffer_ptrs.iter().any(|p| held.contains_key(p)) {
-                return true;
+            if self.is_dirty(DIRTY_BARRIER_BUFFERS) {
+                let held = locked(&self.barrier_buffers);
+                if fp.buffer_ptrs.iter().any(|p| held.contains_key(p)) {
+                    return true;
+                }
             }
-            drop(held);
             let written = self.async_rt.written_ranges();
             if written.iter().any(|(r, _, _)| fp.buffer_ptrs.contains(r)) {
                 return true;

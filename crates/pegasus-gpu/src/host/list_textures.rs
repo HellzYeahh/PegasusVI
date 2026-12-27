@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Once};
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES};
 
 use super::{
-    HostList, TextureUse, WRITE_STATES, legal_for, record_plane_pass, record_twin_copy, transition,
-    use_class,
+    DIRTY_AWAY, DIRTY_ENTRIES, DIRTY_NAMED, DIRTY_TWINS, HostList, TextureUse, WRITE_STATES,
+    legal_for, record_plane_pass, record_twin_copy, transition, use_class,
 };
 use crate::dlssfg::FgProvider;
 use crate::resource::{HostTexture, Twin};
@@ -124,11 +124,13 @@ impl HostList {
     /// time only.
     fn on_named<R>(&self, copy: &Arc<HostTexture>, with: impl FnOnce(&mut TextureUse) -> R) -> R {
         let mut named = held(&self.named);
-        with(
+        let result = with(
             named
                 .entry(key_of(copy))
                 .or_insert_with(|| TextureUse::of(copy)),
-        )
+        );
+        self.mark_dirty(DIRTY_NAMED);
+        result
     }
 
     /// A title command about to be recorded uses title texture `resource`,
@@ -214,6 +216,9 @@ impl HostList {
     /// diagnostics that read a texture within the list.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn last_use(&self, copy: &Arc<HostTexture>) -> Option<u32> {
+        if !self.is_dirty(DIRTY_NAMED) {
+            return None;
+        }
         let named = held(&self.named);
         let last = named.get(&key_of(copy))?.last;
         (last != 0).then_some(last)
@@ -241,13 +246,16 @@ impl HostList {
         title_writes: bool,
     ) {
         self.on_named(host_copy, |entry| entry.write |= title_writes);
-        held(&self.entries).push((Arc::clone(host_copy), range, layout));
+        let mut entries = held(&self.entries);
+        entries.push((Arc::clone(host_copy), range, layout));
+        self.mark_dirty(DIRTY_ENTRIES);
     }
 
     /// The SR binding must have named this exact copy as a shader read.
     pub(crate) fn fg_shader_read(&self, texture: &Arc<HostTexture>) -> bool {
         const SRV: u32 = 0x40;
         legal_for(texture.bind_flags(), SRV) == SRV
+            && self.is_dirty(DIRTY_NAMED)
             && held(&self.named).get(&key_of(texture)).is_some_and(|use_| {
                 Arc::ptr_eq(&use_._copy, texture)
                     && use_.last == super::TEXTURE_READ
@@ -310,6 +318,9 @@ impl HostList {
         if WATCHING.load(Ordering::Relaxed) != 0 {
             self.check_incoming_depth();
         }
+        if !self.is_dirty(DIRTY_ENTRIES) {
+            return;
+        }
         let entries = held(&self.entries);
         for (host_copy, range, layout) in entries.iter() {
             host_copy.stated(*range, *layout);
@@ -326,6 +337,9 @@ impl HostList {
             return None;
         }
         let submitted = host_copy.barrier_ranges().first()?.1;
+        if !self.is_dirty(DIRTY_ENTRIES) {
+            return Some(submitted);
+        }
         let entries = held(&self.entries);
         let own = entries
             .iter()
@@ -336,6 +350,9 @@ impl HostList {
     /// Only an ordered barrier in this recording proves the local before-layout
     /// for a corrective SR transition. Earlier lists may still await submission.
     pub(crate) fn layout_zero_local(&self, host_copy: &Arc<HostTexture>) -> Option<u32> {
+        if !self.is_dirty(DIRTY_ENTRIES) {
+            return None;
+        }
         let entries = held(&self.entries);
         layout_at_zero(entries.iter().filter_map(|(texture, range, layout)| {
             Arc::ptr_eq(texture, host_copy).then_some((*range, *layout))
@@ -405,6 +422,7 @@ impl HostList {
             None => {
                 away.push((Arc::clone(host_copy), target));
                 self.any_moved.store(true, Ordering::Relaxed);
+                self.mark_dirty(DIRTY_AWAY);
             }
             Some(at) if target == resting => {
                 away.swap_remove(at);
@@ -422,6 +440,10 @@ impl HostList {
     /// has out of its resting state goes back to it, in one barrier call.
     /// With list reuse on, nothing is looked at unless one was moved.
     pub(super) fn return_own_textures(&self) {
+        if !self.is_dirty(DIRTY_AWAY) {
+            self.any_moved.store(false, Ordering::Relaxed);
+            return;
+        }
         let nothing_moved = || !self.any_moved.swap(false, Ordering::Relaxed);
         if crate::perf_flags::opt_list_reuse() && nothing_moved() {
             return;
@@ -453,6 +475,7 @@ impl HostList {
         twins
             .entry(key_of(twin))
             .or_insert_with(|| Arc::clone(twin));
+        self.mark_dirty(DIRTY_TWINS);
     }
 
     /// Records the copy of subresources `range` of depth texture `depth` into

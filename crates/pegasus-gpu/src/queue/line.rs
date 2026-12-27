@@ -13,7 +13,8 @@
 //! Locks, always taken in this order: the pass lock ([`PASS`]), a queue's
 //! line, the list of standing queues ([`STANDING`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 
 use super::{Queue, queue};
@@ -77,6 +78,40 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// whoever reads a queue found here holds one of the two.
 static STANDING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
+/// Lock-free mirror of `STANDING.len()`, updated strictly under [`STANDING`]
+/// lock with [`Ordering::SeqCst`] in every mutator so [`release_held`] and
+/// [`release_at_present`] skip locking when no queue stands.
+static STANDING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Stack-inline capacity for snapshotting [`STANDING`] in [`run_lines`].
+const INLINE_STANDING: usize = 8;
+
+enum StandingSnapshot {
+    Inline([usize; INLINE_STANDING], usize),
+    Heap(Vec<usize>),
+}
+
+impl StandingSnapshot {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+fn snapshot_standing() -> StandingSnapshot {
+    let standing = lock(&STANDING);
+    let len = standing.len();
+    if len <= INLINE_STANDING {
+        let mut buf = [0usize; INLINE_STANDING];
+        buf[..len].copy_from_slice(&standing);
+        StandingSnapshot::Inline(buf, len)
+    } else {
+        StandingSnapshot::Heap(standing.clone())
+    }
+}
+
 /// One pass at a time. A single queue's work would keep its order without
 /// it: a pass holds the queue's line lock from taking a part off the front
 /// until the part is sent. What needs the lock is the pass's last word on
@@ -92,8 +127,14 @@ static PASS: Mutex<()> = Mutex::new(());
 /// whoever holds the lock looks again when its own pass is done.
 static LOOK_AGAIN: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
 pub(super) fn standing() -> MutexGuard<'static, Vec<usize>> {
     lock(&STANDING)
+}
+
+#[cfg(test)]
+pub(super) fn standing_count() -> usize {
+    STANDING_COUNT.load(Ordering::SeqCst)
 }
 
 /// Puts a queue on the list of standing queues, if it is not on it.
@@ -102,7 +143,17 @@ pub(super) fn stand(this: This) {
     let at = this as usize;
     if !standing.contains(&at) {
         standing.push(at);
+        STANDING_COUNT.store(standing.len(), Ordering::SeqCst);
     }
+}
+
+/// Removes `this` from [`STANDING`], updates [`STANDING_COUNT`], and returns
+/// the guard so the caller can free the queue before releasing [`STANDING`].
+pub(super) fn remove_standing(this: This) -> MutexGuard<'static, Vec<usize>> {
+    let mut standing = lock(&STANDING);
+    standing.retain(|&q| q != this as usize);
+    STANDING_COUNT.store(standing.len(), Ordering::SeqCst);
+    standing
 }
 
 /// Adds `pending()` to the back of the queue's line if it has one: whether
@@ -115,7 +166,7 @@ pub(super) fn join_if_standing(this: This, pending: impl FnOnce() -> Pending) ->
     if line.is_empty() {
         return false;
     }
-    line.push(pending());
+    line.push_back(pending());
     true
 }
 
@@ -165,8 +216,33 @@ pub(crate) fn pass_waits() -> [u64; 5] {
 /// the condition the memory watcher sleeps on while none is.
 static AT_MEMORY: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
-/// How often the watcher reads the memory a queue stands at.
+/// How often the watcher reads the memory a queue stands at once the short
+/// cooperative poll has not seen the value land.
 const MEMORY_POLL: std::time::Duration = std::time::Duration::from_micros(100);
+const MEMORY_SPIN_ITERS: u32 = 32;
+const MEMORY_YIELD_ITERS: u32 = 2;
+
+/// Short bounded cooperative poll before falling back to [`MEMORY_POLL`] sleep,
+/// so CPU-written gate words wake in microseconds instead of waiting a full
+/// Windows timer tick.
+fn poll_front_memory_met() -> bool {
+    if front_memory_met() {
+        return true;
+    }
+    for _ in 0..MEMORY_SPIN_ITERS {
+        std::hint::spin_loop();
+        if front_memory_met() {
+            return true;
+        }
+    }
+    for _ in 0..MEMORY_YIELD_ITERS {
+        std::thread::yield_now();
+        if front_memory_met() {
+            return true;
+        }
+    }
+    false
+}
 
 /// Records what the last pass found, and starts the watcher the first time a
 /// queue is left standing at a memory value.
@@ -215,18 +291,23 @@ fn watch_memory() {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         }
-        std::thread::sleep(MEMORY_POLL);
+        if !poll_front_memory_met() {
+            std::thread::sleep(MEMORY_POLL);
+            continue;
+        }
+        static TIMES: AtomicU64 = AtomicU64::new(0);
+        let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+        if times <= 4 || times.is_power_of_two() {
+            tracing::debug!(
+                times,
+                "queues: a memory value a queue waited for arrived with no call after it; a pass looks at the lines"
+            );
+        }
+        let asker = PassReleaser::Watcher;
+        release_held(asker);
+        // If another thread held PASS (`WouldBlock`), avoid spinning while it finishes.
         if front_memory_met() {
-            static TIMES: AtomicU64 = AtomicU64::new(0);
-            let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
-            if times <= 4 || times.is_power_of_two() {
-                tracing::debug!(
-                    times,
-                    "queues: a memory value a queue waited for arrived with no call after it; a pass looks at the lines"
-                );
-            }
-            let asker = PassReleaser::Watcher;
-            release_held(asker);
+            std::thread::sleep(MEMORY_POLL);
         }
     }
 }
@@ -235,6 +316,9 @@ fn watch_memory() {
 /// without waiting for any lock: a lock someone holds means that someone is
 /// looking already.
 fn front_memory_met() -> bool {
+    if STANDING_COUNT.load(Ordering::SeqCst) == 0 {
+        return false;
+    }
     let Ok(standing) = STANDING.try_lock() else {
         return false;
     };
@@ -243,7 +327,7 @@ fn front_memory_met() -> bool {
         // this lock, before it is freed (`release`).
         let line = unsafe { &(*(at as *const Queue)).line };
         match line.try_lock() {
-            Ok(line) => matches!(line.first(), Some(Pending::Memory(wait)) if wait.met()),
+            Ok(line) => matches!(line.front(), Some(Pending::Memory(wait)) if wait.met()),
             Err(_) => false,
         }
     })
@@ -275,8 +359,8 @@ enum Front {
 
 /// Looks at a line's front. Unmet fence and memory waits always stop the line
 /// (no forced bypass). Sets `at_memory` when the front is an unmet memory wait.
-fn front(line: &[Pending], at_memory: &mut bool) -> Front {
-    match line.first() {
+fn front(line: &VecDeque<Pending>, at_memory: &mut bool) -> Front {
+    match line.front() {
         None => Front::Stop,
         Some(Pending::Fence { fence, value }) => {
             if crate::fence::value(*fence as This) >= *value {
@@ -305,20 +389,24 @@ fn run_lines(on_mark: &mut impl FnMut(&Queue, Mark)) {
     let mut left_at_memory;
     loop {
         left_at_memory = false;
-        let queues = lock(&STANDING).clone();
+        let queues = snapshot_standing();
         let mut progressed = false;
-        for at in queues {
+        for &at in queues.as_slice() {
             // SAFETY: a queue on the list is alive; it is freed only with
             // [`PASS`] held, which every pass holds (`release`).
             let q = unsafe { &*(at as *const Queue) };
             let mut line = lock(&q.line);
             while let Front::Go(met) = front(&line, &mut left_at_memory) {
-                let taken = line.remove(0);
+                let Some(taken) = line.pop_front() else {
+                    break;
+                };
                 take(q, at, taken, met, &mut line, on_mark);
                 progressed = true;
             }
             if line.is_empty() {
-                lock(&STANDING).retain(|&s| s != at);
+                let mut standing = lock(&STANDING);
+                standing.retain(|&s| s != at);
+                STANDING_COUNT.store(standing.len(), Ordering::SeqCst);
             }
         }
         if !progressed {
@@ -334,7 +422,7 @@ fn take(
     at: usize,
     taken: Pending,
     met: Option<[u64; 2]>,
-    line: &mut [Pending],
+    line: &mut VecDeque<Pending>,
     on_mark: &mut impl FnMut(&Queue, Mark),
 ) {
     match taken {
@@ -375,7 +463,7 @@ fn send_part(
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     follows: [u64; 2],
-    line: &[Pending],
+    line: &VecDeque<Pending>,
 ) {
     // Diagnostics: the fed heap's check names the lists of a part sent from
     // a line (`crate::heapfeed::Released`).
@@ -395,8 +483,9 @@ fn send_part(
         let next_is_part = matches!(line.get(waits), Some(Pending::Lists { .. }));
         if waits > 0
             && next_is_part
-            && line[..waits]
+            && line
                 .iter()
+                .take(waits)
                 .all(|p| matches!(p, Pending::Memory(w) if w.met()))
         {
             crate::copystat::add(crate::copystat::C::PartsTogether, 1);
@@ -434,7 +523,7 @@ fn run_lines_sending() {
 /// once more. Fence signals always wait, so no value a fence passes through is
 /// missed, and presents always wait.
 pub(crate) fn release_held(asker: PassReleaser) {
-    if lock(&STANDING).is_empty() {
+    if STANDING_COUNT.load(Ordering::SeqCst) == 0 {
         return;
     }
     let may_skip = crate::perf_flags::opt_release_held();
@@ -475,7 +564,7 @@ pub(crate) fn release_held(asker: PassReleaser) {
 /// submissions are also drained while unlocked so GPU-produced fences and
 /// bottom-of-pipe writes complete and wake the relay.
 pub(super) fn release_at_present() {
-    if lock(&STANDING).is_empty() {
+    if STANDING_COUNT.load(Ordering::SeqCst) == 0 {
         return;
     }
     let _zone = submitzones::enter(Place::Release);
@@ -487,7 +576,7 @@ pub(super) fn release_at_present() {
         let pass = take_pass(PassReleaser::TitlePresent);
         LOOK_AGAIN.store(false, Ordering::SeqCst);
         run_lines_sending();
-        let still_standing = !lock(&STANDING).is_empty();
+        let still_standing = STANDING_COUNT.load(Ordering::SeqCst) != 0;
         drop(pass);
         if !still_standing {
             drop(stall_note);
@@ -561,8 +650,8 @@ fn fence_text(fence: usize, value: u64) -> String {
     format!("fence {fence:#x} to {value} (at {now})")
 }
 
-fn describe_line(at: usize, kind: u32, line: &[Pending]) -> String {
-    let front = match line.first() {
+fn describe_line(at: usize, kind: u32, line: &VecDeque<Pending>) -> String {
+    let front = match line.front() {
         None => String::from("an empty line"),
         Some(Pending::Fence { fence, value }) => {
             format!("a wait for {}", fence_text(*fence, *value))

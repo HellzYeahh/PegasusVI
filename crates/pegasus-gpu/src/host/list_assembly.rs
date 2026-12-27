@@ -2,7 +2,7 @@
 //! its bookkeeping starts empty. One place for it, so that lists made on
 //! the device and the fake list of the unit tests start out the same.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7};
@@ -30,6 +30,8 @@ impl HostList {
             compute,
             for_title: bool::default(),
             recorded_into: AtomicBool::new(open),
+            dirty_mask: AtomicU16::new(0),
+            list_open: AtomicBool::new(open),
             leases: Mutex::new(leases),
             allocator_raws: [
                 AtomicUsize::new(list_alloc_raw),

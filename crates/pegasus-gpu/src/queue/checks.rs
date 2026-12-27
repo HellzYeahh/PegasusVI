@@ -19,7 +19,7 @@ fn bare_queue(open: bool) -> Queue {
         object: Object::new(&OLDER_TABLE),
         kind: desc.list_type,
         desc,
-        line: Mutex::new(Vec::new()),
+        line: Mutex::new(VecDeque::new()),
         pix,
     }
 }
@@ -324,5 +324,110 @@ fn markers_keep_their_place_between_waits_and_signals() {
 
     for object in [made, first_gate, second_gate, progress] {
         let_go(object);
+    }
+}
+
+#[test]
+fn standing_count_and_vecdeque_fifo_track_stand_drain_overflow_and_release() {
+    let _serial = super::pins::adapter::serial();
+
+    let make_queue = || {
+        let desc = QueueDesc {
+            list_type: 0,
+            priority: 0,
+            flags: 0,
+            node_mask: 0,
+        };
+        let mut made: This = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut made),
+            S_OK
+        );
+        made
+    };
+    let make_fence = |start: u64| {
+        let mut made: This = std::ptr::null();
+        let iid = &crate::fence::FENCE_IIDS[0];
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), start, 0, iid, &mut made),
+            S_OK
+        );
+        made
+    };
+    let let_go = |object: This| {
+        // SAFETY: slot 2 of every object's table is its release.
+        let free: extern "system" fn(This) -> u32 =
+            unsafe { std::mem::transmute(*(*object).table().add(2)) };
+        free(object);
+    };
+
+    assert_eq!(line::standing_count(), 0);
+    assert!(line::standing().is_empty());
+
+    // Spawn 10 queues (> INLINE_STANDING == 8) to cover both stack-inline and heap-fallback snapshots.
+    let queues: Vec<This> = (0..10).map(|_| make_queue()).collect();
+    let gate_a = make_fence(0);
+    let gate_b = make_fence(0);
+    let progress = make_fence(0);
+
+    // Put queues 0..9 behind gate_a, and queue 9 behind gate_b (which will be released while standing).
+    for (idx, &q) in queues.iter().enumerate() {
+        let gate = if idx < 9 { gate_a } else { gate_b };
+        assert_eq!(wait(q, gate, 1), S_OK);
+        // Duplicate stand must not double-count.
+        line::stand(q);
+        assert_eq!(line::standing_count(), idx + 1);
+        assert_eq!(line::standing().len(), idx + 1);
+    }
+
+    // Queue 0 gets multiple markers and signals to verify strict VecDeque FIFO pop order.
+    let named = |label: &str| DecodedMarker {
+        kind: EventKind::SetMarker,
+        name: label.to_string(),
+        ..DecodedMarker::closing()
+    };
+    let order = RefCell::new(Vec::<String>::new());
+    for i in 0..5 {
+        mark_with(queues[0], named(&format!("m{i}")), true, |_, _| {
+            panic!("must remain queued behind gate_a");
+        });
+    }
+    assert_eq!(signal(queues[0], progress, 77), S_OK);
+
+    // Releasing standing queue 9 drops it from STANDING and decrements STANDING_COUNT immediately.
+    let_go(queues[9]);
+    assert_eq!(line::standing_count(), 9);
+    assert_eq!(line::standing().len(), 9);
+
+    // Satisfy gate_a: run_lines exercises the >8 heap snapshot path and drains all 9 remaining queues.
+    crate::fence::set(gate_a, 1);
+    {
+        let _pass = line::take_pass(PassReleaser::Fence);
+        line::run_lines_with(|_, mark| {
+            if let Mark::Point(name) = mark {
+                order.borrow_mut().push(name);
+            }
+        });
+    }
+    assert_eq!(*order.borrow(), ["m0", "m1", "m2", "m3", "m4"]);
+    assert_eq!(crate::fence::value(progress), 77);
+    assert_eq!(line::standing_count(), 0);
+    assert!(line::standing().is_empty());
+
+    // Now test the inline <= 8 path with 2 queues and verify exact count back to 0.
+    let gate_c = make_fence(0);
+    assert_eq!(wait(queues[0], gate_c, 2), S_OK);
+    assert_eq!(wait(queues[1], gate_c, 2), S_OK);
+    assert_eq!(line::standing_count(), 2);
+    crate::fence::set(gate_c, 2);
+    release_held(PassReleaser::Fence);
+    assert_eq!(line::standing_count(), 0);
+    assert!(line::standing().is_empty());
+
+    for &q in &queues[..9] {
+        let_go(q);
+    }
+    for f in [gate_a, gate_b, gate_c, progress] {
+        let_go(f);
     }
 }

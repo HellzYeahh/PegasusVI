@@ -267,7 +267,12 @@ mod list_state;
 mod list_textures;
 #[cfg(feature = "diagnostics")]
 pub(crate) use list_state::TIMESTAMP_SLOTS;
-use list_state::{BEHIND_SLOT, HELD_LATELY, PRELUDE_SLOT, Prelude, TextureUse};
+use list_state::{
+    BEHIND_SLOT, DIRTY_AWAY, DIRTY_BARRIER_BUFFERS, DIRTY_CARD_CONSTANTS, DIRTY_CARD_FILLS,
+    DIRTY_CARD_READS, DIRTY_ENTRIES, DIRTY_NAMED, DIRTY_NOTES, DIRTY_PENDING_TLAS_READS,
+    DIRTY_PIPELINES, DIRTY_SCRATCH, DIRTY_TLAS_BUILDS, DIRTY_TWINS, HELD_LATELY, PRELUDE_SLOT,
+    Prelude, TextureUse,
+};
 pub(crate) use list_state::{HostList, LIST_SLOT, ResubmitMarks};
 mod card_back;
 mod card_back_rules;

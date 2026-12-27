@@ -170,6 +170,23 @@ impl Drop for Twin {
     }
 }
 
+#[cfg(test)]
+impl Twin {
+    /// Stand-in depth twin for unit tests without a live D3D12 device.
+    pub(crate) fn mock_for_test(colour: Arc<HostTexture>) -> Twin {
+        TWINS[0].fetch_add(1, Relaxed);
+        Twin {
+            colour,
+            through: None,
+            through_rows: Box::new([]),
+            plane: None,
+            plane_uav_used: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            asked: [AtomicBool::new(false), AtomicBool::new(false)],
+        }
+    }
+}
+
 /// Which of a depth texture's twins: the one unordered access views of
 /// the texture (or of its stencil plane) get, or that of its depth plane.
 #[derive(Clone, Copy)]

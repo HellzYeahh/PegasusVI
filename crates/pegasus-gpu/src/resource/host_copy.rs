@@ -317,6 +317,23 @@ impl HostTexture {
     pub(crate) fn take_list_wrote(&self) -> bool {
         self.told.unset(LIST_WROTE)
     }
+
+    /// Stand-in texture for unit tests without a live D3D12 device.
+    #[cfg(test)]
+    pub(crate) fn mock_for_test(texture: ID3D12Resource, resting: Option<u32>) -> HostTexture {
+        HOST_TEXTURES[0].fetch_add(1, Relaxed);
+        HostTexture {
+            texture,
+            layouts: Mutex::new(Layouts::All(crate::barriers::LAYOUT_COMMON)),
+            extent: [1, 1, 1],
+            bytes: 0,
+            made_flags: 0,
+            filled: false,
+            told: Notes::none(),
+            castable: Box::default(),
+            resting,
+        }
+    }
 }
 
 impl Drop for HostTexture {

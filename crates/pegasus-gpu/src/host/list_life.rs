@@ -12,7 +12,12 @@ use std::sync::{Mutex, MutexGuard};
 use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 
 use super::clock::next_unique_id;
-use super::{HostList, LIST_SLOT, end_on_gpu_failure, give_chunks};
+use super::{
+    DIRTY_AWAY, DIRTY_BARRIER_BUFFERS, DIRTY_CARD_CONSTANTS, DIRTY_CARD_FILLS, DIRTY_CARD_READS,
+    DIRTY_ENTRIES, DIRTY_NAMED, DIRTY_NOTES, DIRTY_PENDING_TLAS_READS, DIRTY_PIPELINES,
+    DIRTY_SCRATCH, DIRTY_TLAS_BUILDS, DIRTY_TWINS, HostList, LIST_SLOT, end_on_gpu_failure,
+    give_chunks,
+};
 
 /// `mutex` locked, taken over if a panicking holder poisoned it.
 fn seize<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -349,6 +354,7 @@ impl HostList {
         self.forget_recording();
         let mut slots = seize(&self.leases);
         *slots = Default::default();
+        self.list_open.store(false, Ordering::Release);
         for raw in &self.allocator_raws {
             raw.store(0, Ordering::Release);
         }
@@ -366,8 +372,9 @@ impl HostList {
     /// Whether the list was given back ([`HostList::give_back`]) and has not
     /// been opened since. Such a list holds nothing and its allocator may
     /// have been reset: it must not run.
+    #[inline]
     pub(crate) fn given_back(&self) -> bool {
-        seize(&self.leases)[LIST_SLOT].is_none()
+        !self.list_open.load(Ordering::Acquire)
     }
 
     /// Whether the list records for the compute host queue
@@ -411,6 +418,9 @@ impl HostList {
         let mut slots = seize(&self.leases);
         slots[side].take();
         self.allocator_raws[side].store(0, Ordering::Release);
+        if side == LIST_SLOT {
+            self.list_open.store(false, Ordering::Release);
+        }
         let family = self.allocator_kind();
         let fresh = crate::submitzones::host(|| {
             if self.for_title {
@@ -422,6 +432,7 @@ impl HostList {
         self.allocator_raws[side].store(fresh.allocator_raw(), Ordering::Release);
         slots[side] = Some(fresh);
         if side == LIST_SLOT {
+            self.list_open.store(true, Ordering::Release);
             self.recorded_into.store(true, Ordering::Relaxed);
             self.coalesce.mark_opened(self.should_capture_stream());
         }
@@ -443,6 +454,7 @@ impl HostList {
     pub(super) fn forget_recording(&self) {
         self._alive.used();
         self.id.store(next_unique_id(), Ordering::Relaxed);
+        let dirty = self.dirty_mask.swap(0, Ordering::AcqRel);
         {
             // The held-copy hints are written under the deferred lock, so
             // they are zeroed under it too.
@@ -459,16 +471,22 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.card_zones.reset();
-        seize(&self.named).clear();
-        {
+        if (dirty & DIRTY_NAMED) != 0 {
+            seize(&self.named).clear();
+        }
+        if (dirty & DIRTY_BARRIER_BUFFERS) != 0 {
             let mut held = seize(&self.barrier_buffers);
             held.clear();
             self.barrier_held_lately
                 .iter()
                 .for_each(|hint| hint.store(0, Ordering::Relaxed));
         }
-        seize(&self.entries).clear();
-        seize(&self.away).clear();
+        if (dirty & DIRTY_ENTRIES) != 0 {
+            seize(&self.entries).clear();
+        }
+        if (dirty & DIRTY_AWAY) != 0 {
+            seize(&self.away).clear();
+        }
         for flag in [&self.any_moved, &self.has_barrier, &self.recorded_into] {
             flag.store(false, Ordering::Relaxed);
         }
@@ -480,28 +498,47 @@ impl HostList {
         self.recorded_draws.store(0, Ordering::Relaxed);
         self.recorded_dispatches.store(0, Ordering::Relaxed);
         self.async_rt.clear();
-        seize(&self.tlas_builds).clear();
-        seize(&self.pending_tlas_reads).clear();
-        seize(&self.twins).clear();
+        if (dirty & DIRTY_TLAS_BUILDS) != 0 {
+            seize(&self.tlas_builds).clear();
+        }
+        if (dirty & DIRTY_PENDING_TLAS_READS) != 0 {
+            seize(&self.pending_tlas_reads).clear();
+        }
+        if (dirty & DIRTY_TWINS) != 0 {
+            seize(&self.twins).clear();
+        }
         self.plane_pass_left.store(false, Ordering::Relaxed);
-        seize(&self.pipelines).clear();
-        seize(&self.card_reads).clear();
+        if (dirty & DIRTY_PIPELINES) != 0 {
+            seize(&self.pipelines).clear();
+        }
+        if (dirty & DIRTY_CARD_READS) != 0 {
+            seize(&self.card_reads).clear();
+        }
+        if (dirty & DIRTY_CARD_FILLS) != 0 {
+            seize(&self.card_fills).clear();
+        }
         self.repeat_bits.store(0, Ordering::Relaxed);
         self.hudless_copy.store(0, Ordering::Relaxed);
-        if let Some((_, used, readable)) = seize(&self.card_constants).as_mut() {
+        if (dirty & DIRTY_CARD_CONSTANTS) != 0
+            && let Some((_, used, readable)) = seize(&self.card_constants).as_mut()
+        {
             // Every submission of the list has run: the buffer is free and
             // has decayed to the common state.
             *used = 0;
             *readable = false;
         }
-        seize(&self.notes).clear();
+        if (dirty & DIRTY_NOTES) != 0 {
+            seize(&self.notes).clear();
+        }
         self.open_events.store(0, Ordering::Relaxed);
-        let mut scratch = seize(&self.scratch);
-        scratch.current = 0;
-        scratch.used = 0;
-        // Nothing reads the scratch memory any more (every submission has
-        // run): the chunks go back for the next list that asks.
-        give_chunks(std::mem::take(&mut scratch.chunks));
+        if (dirty & DIRTY_SCRATCH) != 0 {
+            let mut scratch = seize(&self.scratch);
+            scratch.current = 0;
+            scratch.used = 0;
+            // Nothing reads the scratch memory any more (every submission has
+            // run): the chunks go back for the next list that asks.
+            give_chunks(std::mem::take(&mut scratch.chunks));
+        }
     }
 
     /// Attaches draws and dispatches recorded on a worker thread onto this host list for

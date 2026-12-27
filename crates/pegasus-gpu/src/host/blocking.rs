@@ -8,6 +8,7 @@
 //! submission waits for them unless the card can do the step in order
 //! (`super::card_order`).
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -46,44 +47,51 @@ pub(super) fn touches_other(
 }
 
 /// Adds `more` to `ranges` (dropping empty ones) and leaves them sorted,
-/// with ranges that overlap or touch merged.
+/// with ranges that overlap or touch merged in place.
 pub(super) fn merge_spans(
     ranges: &mut Vec<(usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize)>,
 ) {
     ranges.extend(more.into_iter().filter(|&(start, end)| start < end));
+    if ranges.len() <= 1 {
+        return;
+    }
     ranges.sort_unstable();
-    let mut merged = Vec::<(usize, usize)>::with_capacity(ranges.len());
-    for &(start, end) in ranges.iter() {
-        if let Some(open) = merged.last_mut().filter(|open| start <= open.1) {
-            open.1 = open.1.max(end);
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (start, end) = ranges[read];
+        if start <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(end);
         } else {
-            merged.push((start, end));
+            write += 1;
+            ranges[write] = (start, end);
         }
     }
-    *ranges = merged;
+    ranges.truncate(write + 1);
 }
 
 /// As [`merge_spans`] for (owner, start, end), merging only within one
-/// owner.
+/// owner in place.
 pub(super) fn merge_copy_spans(
     spans: &mut Vec<(usize, usize, usize)>,
     extra: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
     spans.extend(extra.into_iter().filter(|&(_, start, end)| start < end));
+    if spans.len() <= 1 {
+        return;
+    }
     spans.sort_unstable();
-    let mut merged: Vec<(usize, usize, usize)> = Vec::with_capacity(spans.len());
-    for &(owner, start, end) in spans.iter() {
-        let same = merged
-            .last_mut()
-            .filter(|open| open.0 == owner && start <= open.2);
-        if let Some(open) = same {
-            open.2 = open.2.max(end);
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let (owner, start, end) = spans[read];
+        if spans[write].0 == owner && start <= spans[write].2 {
+            spans[write].2 = spans[write].2.max(end);
         } else {
-            merged.push((owner, start, end));
+            write += 1;
+            spans[write] = (owner, start, end);
         }
     }
-    *spans = merged;
+    spans.truncate(write + 1);
 }
 
 /// Whether anything of ours is in the air: a flight in the line, or a
@@ -96,18 +104,31 @@ pub(super) fn flying() -> bool {
     held.settling || held.line.iter().any(|item| matches!(item, Late::Run(_)))
 }
 
+thread_local! {
+    #[allow(clippy::type_complexity)]
+    static BLOCKED_SCRATCH: RefCell<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
 /// With flights in the air: why `runs` cannot be prepared before they are
 /// settled, if they cannot.
 pub(super) fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let _zone = pegasus_tracy::zone!("blocking::late_blocked");
-    let (in_air, owners) = {
-        let held = line();
-        if held.written.is_empty() {
-            return None;
+    BLOCKED_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let (in_air, owners) = &mut *scratch;
+        {
+            let held = line();
+            if held.written.is_empty() {
+                return None;
+            }
+            in_air.clear();
+            in_air.extend_from_slice(&held.written);
+            owners.clear();
+            owners.extend_from_slice(&held.written_by_owner);
         }
-        (held.written.clone(), held.written_by_owner.clone())
-    };
-    blocked_by(&in_air, &owners, runs, true)
+        blocked_by(in_air, owners, runs, true)
+    })
 }
 
 /// What the flights in the air do to a run of steps ([`blocked_by_steps`]).
@@ -229,4 +250,83 @@ pub(super) fn stale_under_flights(runs: &[&HostList]) -> bool {
     hulls
         .iter()
         .any(|(copy, start, end)| copy.merge_under_writes(*start, *end - *start, &mut budget))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{merge_copy_spans, merge_spans};
+
+    #[test]
+    fn merge_spans_is_in_place_and_reuses_capacity() {
+        let mut ranges = Vec::with_capacity(16);
+        let ptr_before = ranges.as_ptr();
+        let cap_before = ranges.capacity();
+
+        // Degenerate and empty inputs keep allocation intact.
+        merge_spans(&mut ranges, [(5, 5), (20, 10)]);
+        assert!(ranges.is_empty());
+        assert_eq!(ranges.as_ptr(), ptr_before);
+        assert_eq!(ranges.capacity(), cap_before);
+
+        // Single valid span.
+        merge_spans(&mut ranges, [(30, 40)]);
+        assert_eq!(ranges, [(30, 40)]);
+        assert_eq!(ranges.as_ptr(), ptr_before);
+
+        // Overlapping, touching, nested, disjoint, and empty spans merged in place.
+        merge_spans(
+            &mut ranges,
+            [
+                (10, 20),
+                (20, 25),
+                (12, 18),
+                (5, 5),
+                (38, 50),
+                (32, 36),
+                (60, 70),
+            ],
+        );
+        assert_eq!(ranges, [(10, 25), (30, 50), (60, 70)]);
+        assert_eq!(ranges.as_ptr(), ptr_before);
+        assert_eq!(ranges.capacity(), cap_before);
+
+        // Bridge two existing spans into one.
+        merge_spans(&mut ranges, [(25, 30)]);
+        assert_eq!(ranges, [(10, 50), (60, 70)]);
+        assert_eq!(ranges.as_ptr(), ptr_before);
+        assert_eq!(ranges.capacity(), cap_before);
+    }
+
+    #[test]
+    fn merge_copy_spans_is_in_place_per_owner_and_reuses_capacity() {
+        let mut spans = Vec::with_capacity(16);
+        let ptr_before = spans.as_ptr();
+        let cap_before = spans.capacity();
+
+        merge_copy_spans(&mut spans, [(1, 10, 10), (2, 30, 20)]);
+        assert!(spans.is_empty());
+        assert_eq!(spans.as_ptr(), ptr_before);
+
+        merge_copy_spans(
+            &mut spans,
+            [
+                (2, 10, 20),
+                (1, 15, 25),
+                (2, 20, 30),
+                (1, 0, 5),
+                (2, 12, 18),
+                (1, 22, 28),
+                (2, 40, 40),
+            ],
+        );
+        assert_eq!(spans, [(1, 0, 5), (1, 15, 28), (2, 10, 30)]);
+        assert_eq!(spans.as_ptr(), ptr_before);
+        assert_eq!(spans.capacity(), cap_before);
+
+        // Adjacent ranges belonging to different owners must stay separate.
+        merge_copy_spans(&mut spans, [(0, 5, 15), (1, 5, 15)]);
+        assert_eq!(spans, [(0, 5, 15), (1, 0, 28), (2, 10, 30)]);
+        assert_eq!(spans.as_ptr(), ptr_before);
+        assert_eq!(spans.capacity(), cap_before);
+    }
 }

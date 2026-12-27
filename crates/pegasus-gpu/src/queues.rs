@@ -106,16 +106,20 @@ pub(crate) fn graphics_prelude_split_enabled() -> bool {
     *SET.get_or_init(|| switch_default_on("PEGASUS_GRAPHICS_PRELUDE_SPLIT"))
 }
 
+#[cfg(any(feature = "diagnostics", test))]
 static PRELUDE_SPLITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(feature = "diagnostics", test))]
 static NARROWED_WAITS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn note_prelude_split() {
+    #[cfg(any(feature = "diagnostics", test))]
     PRELUDE_SPLITS.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
 pub(crate) fn note_narrowed_wait() {
+    #[cfg(any(feature = "diagnostics", test))]
     NARROWED_WAITS.fetch_add(1, Ordering::Relaxed);
 }
 

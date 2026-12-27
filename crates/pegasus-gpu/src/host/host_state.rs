@@ -38,6 +38,10 @@ pub(crate) struct Host {
     /// to wait for ([`Host::order`]). Locked while such a wait goes on the
     /// queue, so anything sent afterwards by any thread is behind it.
     pub(super) waited: Mutex<[u64; 2]>,
+    /// Lock-free mirror of [`Host::waited`], updated under the `waited` lock
+    /// inside [`Host::order`] (`Release`) and read without locking in
+    /// [`Host::flights`] (`Acquire`).
+    pub(super) waited_mirror: [std::sync::atomic::AtomicU64; 2],
     /// Per queue, the highest value of the other queue's fence that the
     /// title's own waits put its work behind ([`Host::title_ordered`]).
     pub(super) ordered: [std::sync::atomic::AtomicU64; 2],
@@ -58,8 +62,9 @@ pub(crate) struct Host {
     /// submission lock held.
     pub(super) copy_sent: std::sync::atomic::AtomicU64,
     /// Per host queue, the newest `copy_fence` value it waits for or was
-    /// seen to have passed ([`Host::behind_copies`]).
-    pub(super) copy_waited: Mutex<[u64; 2]>,
+    /// seen to have passed ([`Host::behind_copies`]), updated lock-freely
+    /// via monotonic `fetch_max`.
+    pub(super) copy_waited: [std::sync::atomic::AtomicU64; 2],
     /// A fence the graphics queue signals after each send that maps
     /// chunks of the pieces' buffers ([`Host::tiles_mapped_on_graphics`]), its
     /// newest value, and the newest value the copy queue was made to wait

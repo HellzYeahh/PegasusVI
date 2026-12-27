@@ -3,7 +3,9 @@
 //! for reports. Its methods live in the `list_*` modules beside this one;
 //! the fields are open to the `host` module and its children.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "diagnostics")]
@@ -16,6 +18,22 @@ use super::steps::Deferred;
 use super::{Counted, FastMap, Scratch};
 use crate::resource::{HostTexture, Twin};
 use crate::shadow::Shadow;
+
+/// Dirty bits for [`HostList::dirty_mask`], tracking which optional `Mutex`
+/// fields have been written since the last [`HostList::forget_recording`].
+pub(super) const DIRTY_NAMED: u16 = 1 << 0;
+pub(super) const DIRTY_BARRIER_BUFFERS: u16 = 1 << 1;
+pub(super) const DIRTY_ENTRIES: u16 = 1 << 2;
+pub(super) const DIRTY_AWAY: u16 = 1 << 3;
+pub(super) const DIRTY_TLAS_BUILDS: u16 = 1 << 4;
+pub(super) const DIRTY_PENDING_TLAS_READS: u16 = 1 << 5;
+pub(super) const DIRTY_TWINS: u16 = 1 << 6;
+pub(super) const DIRTY_PIPELINES: u16 = 1 << 7;
+pub(super) const DIRTY_CARD_READS: u16 = 1 << 8;
+pub(super) const DIRTY_CARD_FILLS: u16 = 1 << 9;
+pub(super) const DIRTY_CARD_CONSTANTS: u16 = 1 << 10;
+pub(super) const DIRTY_NOTES: u16 = 1 << 11;
+pub(super) const DIRTY_SCRATCH: u16 = 1 << 12;
 
 /// How many places `HostList::held_lately` has.
 pub(super) const HELD_LATELY: usize = 64;
@@ -134,6 +152,14 @@ pub(crate) struct HostList {
     /// list ends, copying out the textures it wrote that are read through
     /// readback buffers; made when first needed.
     pub(super) behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    /// Bitmask of `DIRTY_*` flags recording which optional `Mutex` fields were
+    /// written since the last [`HostList::forget_recording`]. Enables lock-free
+    /// empty/monotonic checks and skips untouched mutexes on reset.
+    pub(super) dirty_mask: AtomicU16,
+    /// Lock-free mirror of `self.leases[LIST_SLOT].is_some()`, updated strictly
+    /// under `self.leases` lock so [`HostList::given_back`] takes zero locks
+    /// while remaining exact even under mock/test leases.
+    pub(super) list_open: AtomicBool,
     /// The allocator leases the last recordings of the list, its prelude
     /// and its list behind were made from (`LIST_SLOT`, `PRELUDE_SLOT`,
     /// `BEHIND_SLOT`), each held until that recording is done with: opened
@@ -240,6 +266,23 @@ pub(crate) struct HostList {
     /// barrier calls.
     #[cfg(feature = "diagnostics")]
     pub(super) barrier_marks: Mutex<crate::barriers::BarrierMarks>,
+}
+
+impl HostList {
+    /// Marks one or more `DIRTY_*` bits as written during this recording.
+    /// Avoids a cache-line RMW when the bit is already set.
+    #[inline]
+    pub(super) fn mark_dirty(&self, bit: u16) {
+        if (self.dirty_mask.load(Ordering::Relaxed) & bit) == 0 {
+            self.dirty_mask.fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    /// Whether any bit in `bits` has been marked dirty since the last reset.
+    #[inline]
+    pub(super) fn is_dirty(&self, bits: u16) -> bool {
+        (self.dirty_mask.load(Ordering::Acquire) & bits) != 0
+    }
 }
 
 /// What a submitted title list holds that its host list does not show;

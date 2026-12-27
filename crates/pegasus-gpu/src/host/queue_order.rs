@@ -8,6 +8,7 @@
 //! under a lock that is held until the `Wait` is on the queue: whatever any
 //! thread sends after the lock is let go is behind the wait.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
@@ -20,6 +21,51 @@ use super::{
 };
 use crate::queues::{self as q, COMPUTE, MAIN};
 use crate::{cardzones, pieces};
+
+/// Stack-inline capacity for collecting in-flight queue summaries in [`Host::flights`].
+const INLINE_FLIGHTS: usize = 64;
+
+/// Collects matching flights into a stack-inline array up to [`INLINE_FLIGHTS`],
+/// spilling to a `Vec` only if more than [`INLINE_FLIGHTS`] flights are
+/// simultaneously in the air, then calls `f` with the slice (or returns `None`
+/// if empty).
+fn with_collected_flights<'a, T: 'a, R>(
+    iter: impl IntoIterator<Item = (u64, Option<&'a T>)>,
+    f: impl FnOnce(&[(u64, Option<&'a T>)]) -> R,
+) -> Option<R> {
+    let mut stack = [(0u64, None); INLINE_FLIGHTS];
+    let mut len = 0usize;
+    let mut heap: Option<Vec<(u64, Option<&'a T>)>> = None;
+    for item in iter {
+        if let Some(vec) = heap.as_mut() {
+            vec.push(item);
+        } else if len < INLINE_FLIGHTS {
+            stack[len] = item;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(INLINE_FLIGHTS * 2);
+            vec.extend_from_slice(&stack);
+            vec.push(item);
+            heap = Some(vec);
+        }
+    }
+    match &heap {
+        Some(vec) => Some(f(vec.as_slice())),
+        None if len > 0 => Some(f(&stack[..len])),
+        None => None,
+    }
+}
+
+/// Atomically raises `watermark` to `sent` if strictly greater, returning
+/// `Some(sent)` iff this call advanced the watermark.
+#[inline]
+fn advance_copy_wait(watermark: &AtomicU64, sent: u64) -> Option<u64> {
+    if sent <= watermark.load(Acquire) {
+        return None;
+    }
+    let prev = watermark.fetch_max(sent, AcqRel);
+    (sent > prev).then_some(sent)
+}
 
 /// A riding submission normally publishes sends at its final signal.
 /// A launch before the first MAIN list reuses the previous MAIN signal,
@@ -53,6 +99,7 @@ impl Host {
             ));
         }
         told[queue] = value;
+        self.waited_mirror[queue].store(value, Release);
         q::waited(queue, why);
         cardzones::behind(queue, cardzones::WAIT_OTHER);
         // The card's clock counts the queue as standing from the end of
@@ -97,28 +144,24 @@ impl Host {
         f: impl FnOnce(&[(u64, Option<&QueueReach>)], u64) -> T,
     ) -> Option<T> {
         let newest = self.signalled[of].load(Acquire);
-        let told = self.waited.lock().unwrap_or_else(|e| e.into_inner())[q::other(of)];
+        if newest <= known_reached {
+            return None;
+        }
         // SAFETY: reads the fence's completed value, nothing more.
         let finished = unsafe { self.fences[of].GetCompletedValue() };
         let above = finished.max(known_reached);
         if newest <= above {
             return None;
         }
+        let told = self.waited_mirror[q::other(of)].load(Acquire);
         let held = line();
-        let mut air: Vec<(u64, Option<&QueueReach>)> = Vec::new();
-        for item in &held.line {
-            if let Late::Run(flight) = item
-                && flight.queue == of
-                && flight.fence > above
-            {
-                air.push((flight.fence, flight.touch_ref()));
+        let matching = held.line.iter().filter_map(|item| match item {
+            Late::Run(flight) if flight.queue == of && flight.fence > above => {
+                Some((flight.fence, flight.touch_ref()))
             }
-        }
-        if air.is_empty() {
-            None
-        } else {
-            Some(f(&air, told))
-        }
+            _ => None,
+        });
+        with_collected_flights(matching, |air| f(air, told))
     }
 
     /// Before the layer sends something of its own to the graphics queue
@@ -346,13 +389,9 @@ impl Host {
     pub(super) fn take_copy_wait(&self, queue: usize) -> Option<u64> {
         self.signal_copy_work();
         let sent = self.copy_sent.load(Acquire);
-        let mut told = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-        if sent <= told[queue] {
-            return None;
-        }
-        told[queue] = sent;
+        let advanced = advance_copy_wait(&self.copy_waited[queue], sent)?;
         COPY_WAITS[0].fetch_add(1, Relaxed);
-        Some(sent)
+        Some(advanced)
     }
 
     /// Host queue `queue` runs nothing sent from here on before the copy
@@ -392,7 +431,10 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    use super::defer_sends;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{INLINE_FLIGHTS, advance_copy_wait, defer_sends, with_collected_flights};
     use crate::pegasus_async::{PlanOp, RtEvent, RtWaitTarget, plan_submit_ops};
 
     #[test]
@@ -417,5 +459,89 @@ mod tests {
             })
         ));
         assert!(defer_sends(0, &[RtEvent::Launch { pos: 1, rec: () }]));
+    }
+
+    #[test]
+    fn copy_wait_watermark_is_strictly_monotonic_and_atomic() {
+        let watermark = AtomicU64::new(0);
+        assert_eq!(advance_copy_wait(&watermark, 0), None);
+        assert_eq!(advance_copy_wait(&watermark, 5), Some(5));
+        assert_eq!(advance_copy_wait(&watermark, 5), None);
+        assert_eq!(advance_copy_wait(&watermark, 3), None);
+        assert_eq!(advance_copy_wait(&watermark, 9), Some(9));
+        assert_eq!(watermark.load(Ordering::Acquire), 9);
+
+        // Concurrent threads racing on the same target must advance it exactly once.
+        let shared = Arc::new(AtomicU64::new(10));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut won = 0usize;
+                    for target in 11..=64 {
+                        barrier.wait();
+                        if advance_copy_wait(&shared, target) == Some(target) {
+                            won += 1;
+                        }
+                    }
+                    won
+                })
+            })
+            .collect();
+        let total_wins: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_wins, 54);
+        assert_eq!(shared.load(Ordering::Acquire), 64);
+    }
+
+    #[test]
+    fn flight_collection_handles_empty_stack_inline_and_heap_overflow() {
+        let none: Option<usize> =
+            with_collected_flights(std::iter::empty::<(u64, Option<&u32>)>(), |s| s.len());
+        assert_eq!(none, None);
+
+        let payload: Vec<u32> = (0..(INLINE_FLIGHTS as u32 + 25)).collect();
+
+        // Exact stack boundary (64 items).
+        let exact = with_collected_flights(
+            (0..INLINE_FLIGHTS).map(|i| (i as u64 + 1, Some(&payload[i]))),
+            |slice| {
+                slice
+                    .iter()
+                    .map(|&(f, p)| (f, p.copied()))
+                    .collect::<Vec<_>>()
+            },
+        )
+        .expect("non-empty stack slice");
+        assert_eq!(exact.len(), INLINE_FLIGHTS);
+        assert_eq!(exact[0], (1, Some(0)));
+        assert_eq!(
+            exact[INLINE_FLIGHTS - 1],
+            (INLINE_FLIGHTS as u64, Some((INLINE_FLIGHTS - 1) as u32))
+        );
+
+        // Overflow past INLINE_FLIGHTS (65 and 89 items) spills seamlessly to Vec in FIFO order.
+        for total in [INLINE_FLIGHTS + 1, INLINE_FLIGHTS + 25] {
+            let collected = with_collected_flights(
+                (0..total).map(|i| {
+                    let item = if i % 3 == 0 { None } else { Some(&payload[i]) };
+                    (i as u64 + 100, item)
+                }),
+                |slice| {
+                    slice
+                        .iter()
+                        .map(|&(f, p)| (f, p.copied()))
+                        .collect::<Vec<_>>()
+                },
+            )
+            .expect("non-empty overflow slice");
+            assert_eq!(collected.len(), total);
+            for (i, &(fence, val)) in collected.iter().enumerate() {
+                assert_eq!(fence, i as u64 + 100);
+                let expected = if i % 3 == 0 { None } else { Some(i as u32) };
+                assert_eq!(val, expected);
+            }
+        }
     }
 }

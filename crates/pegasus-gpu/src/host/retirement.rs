@@ -187,16 +187,22 @@ impl Window {
     /// Takes the held objects whose token has settled.
     fn take_ready(&mut self) -> Settled {
         let upto = self.settled;
-        let due = self
-            .held
-            .extract_if(.., |(token, _)| *token <= upto)
-            .map(|(_, object)| object)
-            .collect();
-        let released = self
-            .held_release
-            .extract_if(.., |(token, _)| *token <= upto)
-            .map(|(_, object)| object)
-            .collect();
+        let due = if self.held.is_empty() {
+            Vec::new()
+        } else {
+            self.held
+                .extract_if(.., |(token, _)| *token <= upto)
+                .map(|(_, object)| object)
+                .collect()
+        };
+        let released = if self.held_release.is_empty() {
+            Vec::new()
+        } else {
+            self.held_release
+                .extract_if(.., |(token, _)| *token <= upto)
+                .map(|(_, object)| object)
+                .collect()
+        };
         Settled {
             kept: due,
             released,

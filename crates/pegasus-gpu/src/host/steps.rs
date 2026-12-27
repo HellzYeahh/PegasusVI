@@ -18,8 +18,8 @@ use pegasus_tracy::Zone;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use super::{
-    ALIVE, CARD_COPIES, CARD_ORDER, CARD_PLAN, CardCopy, ClearKeepingRoom, FILL_LATE, FastMap,
-    FastSet, HostList, PREPARING, Planned, StepSource, copy_mapped,
+    ALIVE, CARD_COPIES, CARD_ORDER, CARD_PLAN, CardCopy, ClearKeepingRoom, DIRTY_CARD_FILLS,
+    FILL_LATE, FastMap, FastSet, HostList, PREPARING, Planned, StepSource, copy_mapped,
 };
 #[cfg(feature = "diagnostics")]
 use crate::askwhy;
@@ -516,7 +516,11 @@ impl HostList {
             // The title's bytes there go up first (the refresh leaves what
             // shaders are writing alone), ahead of the lists.
             refreshes.add(&copy, from, len, Ask::sized(Who::Fill, len as u64));
-            locked(&self.card_fills).push((chunk, offset, copy, at, len as u64));
+            {
+                let mut fills = locked(&self.card_fills);
+                fills.push((chunk, offset, copy, at, len as u64));
+                self.mark_dirty(DIRTY_CARD_FILLS);
+            }
             bump(&FILL_LATE[0], 1);
             bump(&FILL_LATE[4], len as u64);
             #[cfg(feature = "diagnostics")]

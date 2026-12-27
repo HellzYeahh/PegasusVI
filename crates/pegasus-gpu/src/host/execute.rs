@@ -4,6 +4,7 @@
 //! flight (`execute_own`). Also what every submission does before it
 //! starts: the sweep, and waiting for flights to land (`settle`).
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 
@@ -50,6 +51,12 @@ fn into_flight(
         sent_slot: done.sent_slot,
     };
     (flight, done.writes)
+}
+
+thread_local! {
+    #[allow(clippy::type_complexity)]
+    static FLIGHT_SPAN_SCRATCH: RefCell<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// Pure predicate deciding whether `execute_late` should apply `WHY_MOST`
@@ -102,46 +109,69 @@ impl Host {
         };
         let count = order.len();
         let (flight, writes) = into_flight(sent, lists, order);
-        let crowded = {
+        let has_writes =
+            !flight.back.is_empty() || !flight.backs.is_empty() || !flight.closed.is_empty();
+        let crowded = if !has_writes {
             let mut guard = line();
-            let Line {
-                line: items,
-                written,
-                written_by_owner: owners,
-                lists: in_air,
-                ..
-            } = &mut *guard;
-            // Title memory the flight writes when it lands: its declared
-            // ranges, its read-backs, and what its card copies closed.
-            let declared = flight
-                .back
-                .iter()
-                .flat_map(|(_, spans)| spans.iter().copied());
-            let read_back = flight.backs.iter().copied();
-            let closed = closed_in_line(&flight.closed);
-            let landing = declared
-                .chain(read_back)
-                .chain(closed.map(|(_, from, to)| (from, to)));
-            merge_spans(written, landing);
-            // The same, by the copy that writes it (0: no copy).
-            let by_owner = flight.back.iter().flat_map(|(copy, spans)| {
-                let owner = Arc::as_ptr(copy) as usize;
-                spans.iter().map(move |&(from, to)| (owner, from, to))
-            });
-            let read_back = flight.backs.iter().map(|&(from, to)| (0, from, to));
-            let landing = by_owner
-                .chain(read_back)
-                .chain(closed_in_line(&flight.closed));
-            merge_copy_spans(owners, landing);
-            in_air_changed(written, owners);
-            *in_air += count;
-            items.push(Late::Run(flight));
-            items.extend(
+            guard.lists += count;
+            guard.line.push(Late::Run(flight));
+            guard.line.extend(
                 writes
                     .into_iter()
                     .map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)),
             );
-            should_backpressure_in_air(*in_air)
+            should_backpressure_in_air(guard.lists)
+        } else {
+            FLIGHT_SPAN_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let (new_spans, new_owners) = &mut *scratch;
+                new_spans.clear();
+                new_owners.clear();
+                // Pre-collect the flight's declared ranges, read-backs, and closed
+                // card copies before acquiring `LINE`.
+                for (copy, spans) in &flight.back {
+                    let owner = Arc::as_ptr(copy) as usize;
+                    for &(from, to) in spans {
+                        if from < to {
+                            new_spans.push((from, to));
+                            new_owners.push((owner, from, to));
+                        }
+                    }
+                }
+                for &(from, to) in &flight.backs {
+                    if from < to {
+                        new_spans.push((from, to));
+                        new_owners.push((0, from, to));
+                    }
+                }
+                for (owner, from, to) in closed_in_line(&flight.closed) {
+                    if from < to {
+                        new_spans.push((from, to));
+                        new_owners.push((owner, from, to));
+                    }
+                }
+                let mut guard = line();
+                let Line {
+                    line: items,
+                    written,
+                    written_by_owner: owners,
+                    lists: in_air,
+                    ..
+                } = &mut *guard;
+                if !new_spans.is_empty() {
+                    merge_spans(written, new_spans.iter().copied());
+                    merge_copy_spans(owners, new_owners.iter().copied());
+                    in_air_changed(written, owners);
+                }
+                *in_air += count;
+                items.push(Late::Run(flight));
+                items.extend(
+                    writes
+                        .into_iter()
+                        .map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)),
+                );
+                should_backpressure_in_air(*in_air)
+            })
         };
         LATE_STATS[0].fetch_add(1, Relaxed);
         RELAY_MOVED.notify_one();

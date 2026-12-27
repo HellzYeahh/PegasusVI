@@ -409,3 +409,206 @@ fn end_pix_event_materializes_cmd_stream_before_ending_event() {
     );
     journal.assert_clean();
 }
+
+#[test]
+fn dirty_mask_tracks_all_optional_fields_skips_untouched_and_clears_dirty_on_forget() {
+    use std::sync::atomic::Ordering;
+
+    use crate::resource::{HostTexture, Twin};
+
+    let (list, _journal) = mock_host_list();
+    assert_eq!(list.dirty_mask.load(Ordering::Acquire), 0);
+
+    // Proof that `forget_recording` skips untouched optional mutexes when their dirty bit is 0:
+    // plant sentinels directly without marking dirty, then call `forget_recording`.
+    list.tlas_builds.lock().unwrap().push(0xDEAD);
+    list.pipelines.lock().unwrap().push(Arc::from("untouched"));
+    list.notes.lock().unwrap().push(("untouched".into(), None));
+    list.card_reads.lock().unwrap().push((1, 2, 3));
+    {
+        let mut s = list.scratch.lock().unwrap();
+        s.current = 1;
+        s.used = 64;
+    }
+    list.forget_recording();
+    assert_eq!(list.tlas_builds.lock().unwrap().as_slice(), &[0xDEAD]);
+    assert_eq!(list.pipelines.lock().unwrap().len(), 1);
+    assert_eq!(list.notes.lock().unwrap().len(), 1);
+    assert_eq!(list.card_reads.lock().unwrap().len(), 1);
+    assert_eq!(list.scratch.lock().unwrap().used, 64);
+
+    // Clean sentinels and exercise real writers for every tracked optional field.
+    let (list, _journal) = mock_host_list();
+    let tex = Arc::new(HostTexture::mock_for_test(stand_in(0x6000_0000), None));
+    let own_tex = Arc::new(HostTexture::mock_for_test(
+        stand_in(0x6001_0000),
+        Some(0x80),
+    ));
+    let twin = Arc::new(Twin::mock_for_test(Arc::clone(&own_tex)));
+
+    // 1. DIRTY_NAMED + DIRTY_ENTRIES via `stated`.
+    list.stated(&tex, crate::barriers::WHOLE, 0, false);
+    assert!(list.is_dirty(DIRTY_NAMED));
+    assert!(list.is_dirty(DIRTY_ENTRIES));
+    assert!(!list.untouched());
+    assert!(!list.is_gpu_empty());
+    assert!(!list.is_direct_gpu_empty());
+
+    // 2. DIRTY_BARRIER_BUFFERS via `keep_barrier_buffer`.
+    let barrier_buf = stand_in(0x6002_0000);
+    list.keep_barrier_buffer(&barrier_buf);
+    assert!(list.is_dirty(DIRTY_BARRIER_BUFFERS));
+
+    // 3. DIRTY_AWAY via `move_own`.
+    list.move_own(&own_tex, 0x400);
+    assert!(list.is_dirty(DIRTY_AWAY));
+
+    // 4. DIRTY_TLAS_BUILDS + DIRTY_PENDING_TLAS_READS.
+    list.note_tlas_build(0x7000_0000);
+    assert!(list.is_dirty(DIRTY_TLAS_BUILDS));
+    assert!(list.has_tlas_build(0x7000_0000));
+    assert_eq!(list.tlas_builds(), vec![0x7000_0000]);
+
+    list.note_pending_tlas_read(0x7000_1000, stand_in(0x6003_0000), None);
+    assert!(list.is_dirty(DIRTY_PENDING_TLAS_READS));
+    assert_eq!(list.pending_tlas_reads().len(), 1);
+
+    // 5. DIRTY_TWINS via `keep_twin`.
+    list.keep_twin(&twin);
+    assert!(list.is_dirty(DIRTY_TWINS));
+
+    // 6. DIRTY_PIPELINES via `used_pipeline`.
+    list.used_pipeline("pso_a");
+    assert!(list.is_dirty(DIRTY_PIPELINES));
+
+    // 7. DIRTY_CARD_CONSTANTS + DIRTY_CARD_READS via `card_constant_slot`.
+    *list.card_constants.lock().unwrap() = Some((stand_in(0x6004_0000), 0, false));
+    let copy = key_copy(0x20_0000, 0x1000);
+    assert!(list.card_constant_slot(&copy, 0x20_0000, 256).is_some());
+    assert!(list.is_dirty(DIRTY_CARD_CONSTANTS));
+    assert!(list.is_dirty(DIRTY_CARD_READS));
+
+    // 8. DIRTY_CARD_FILLS.
+    list.card_fills
+        .lock()
+        .unwrap()
+        .push((stand_in(0x6005_0000), 0, Arc::clone(&copy), 0, 64));
+    list.mark_dirty(DIRTY_CARD_FILLS);
+    assert!(list.is_dirty(DIRTY_CARD_FILLS));
+
+    // 9. DIRTY_NOTES via `marker`.
+    list.marker("note_a".into(), None);
+    assert!(list.is_dirty(DIRTY_NOTES));
+
+    // 10. DIRTY_SCRATCH.
+    {
+        let mut s = list.scratch.lock().unwrap();
+        s.current = 1;
+        s.used = 128;
+    }
+    list.mark_dirty(DIRTY_SCRATCH);
+    assert!(list.is_dirty(DIRTY_SCRATCH));
+
+    // All 13 bits are now set; `forget_recording` must clear every single one.
+    let all_bits = DIRTY_NAMED
+        | DIRTY_BARRIER_BUFFERS
+        | DIRTY_ENTRIES
+        | DIRTY_AWAY
+        | DIRTY_TLAS_BUILDS
+        | DIRTY_PENDING_TLAS_READS
+        | DIRTY_TWINS
+        | DIRTY_PIPELINES
+        | DIRTY_CARD_READS
+        | DIRTY_CARD_FILLS
+        | DIRTY_CARD_CONSTANTS
+        | DIRTY_NOTES
+        | DIRTY_SCRATCH;
+    assert_eq!(list.dirty_mask.load(Ordering::Acquire), all_bits);
+
+    list.forget_recording();
+    assert_eq!(list.dirty_mask.load(Ordering::Acquire), 0);
+    assert!(list.named.lock().unwrap().is_empty());
+    assert!(list.barrier_buffers.lock().unwrap().is_empty());
+    assert!(
+        list.barrier_held_lately
+            .iter()
+            .all(|h| h.load(Ordering::Relaxed) == 0)
+    );
+    assert!(list.entries.lock().unwrap().is_empty());
+    assert!(list.away.lock().unwrap().is_empty());
+    assert!(list.tlas_builds.lock().unwrap().is_empty());
+    assert!(list.pending_tlas_reads.lock().unwrap().is_empty());
+    assert!(list.twins.lock().unwrap().is_empty());
+    assert!(list.pipelines.lock().unwrap().is_empty());
+    assert!(list.card_reads.lock().unwrap().is_empty());
+    assert!(list.card_fills.lock().unwrap().is_empty());
+    assert!(list.notes.lock().unwrap().is_empty());
+    let (_, cc_used, cc_readable) = list
+        .card_constants
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert_eq!((cc_used, cc_readable), (0, false));
+    assert_eq!(list.scratch.lock().unwrap().current, 0);
+    assert_eq!(list.scratch.lock().unwrap().used, 0);
+    assert!(list.untouched());
+    assert!(list.is_gpu_empty());
+    assert!(list.is_direct_gpu_empty());
+}
+
+#[test]
+fn dirty_mask_preserves_exact_predicate_semantics_and_given_back_mirror() {
+    use std::sync::atomic::Ordering;
+
+    use crate::resource::HostTexture;
+
+    let (mut list, _journal) = mock_host_list();
+    list.mark_for_title();
+
+    // `mock_host_list` starts with `lease = None`, so `given_back()` is true.
+    assert!(list.given_back());
+    // Mirroring `list_open` matches `given_back()` without touching `leases`.
+    list.list_open.store(true, Ordering::Release);
+    assert!(!list.given_back());
+    list.give_back();
+    assert!(list.given_back());
+
+    // Reopen mock for predicate checks.
+    list.coalesce.mark_opened(false);
+    assert!(list.untouched());
+    assert!(list.is_gpu_empty());
+    assert!(list.is_direct_gpu_empty());
+    assert!(!list.is_pure_barrier_only());
+
+    // Pure barrier list WITH a texture barrier (`stated` sets `DIRTY_NAMED` + `DIRTY_ENTRIES`)
+    // MUST still qualify as `is_pure_barrier_only`, while NOT `is_gpu_empty` or `untouched`.
+    let tex = Arc::new(HostTexture::mock_for_test(stand_in(0x6100_0000), None));
+    let g = crate::barriers::test_global_barrier([0x200, 0x200], [0x0, 0x0]);
+    list.barrier_recorded();
+    list.stated(&tex, crate::barriers::WHOLE, 0, false);
+    list.keep_barrier_buffer(&stand_in(0x6101_0000));
+    list.capture_coalesce_barriers(&[g], &[]);
+    assert!(!list.untouched());
+    assert!(!list.is_gpu_empty());
+    assert!(!list.is_direct_gpu_empty());
+    assert!(list.is_pure_barrier_only());
+
+    // Non-monotonic `card_fills`: pushing disqualifies, draining restores exact empty semantics
+    // even while `DIRTY_CARD_FILLS` remains set.
+    let (list2, _journal2) = mock_host_list();
+    let copy = key_copy(0x30_0000, 0x1000);
+    list2
+        .card_fills
+        .lock()
+        .unwrap()
+        .push((stand_in(0x6200_0000), 0, copy, 0, 32));
+    list2.mark_dirty(DIRTY_CARD_FILLS);
+    assert!(!list2.is_gpu_empty());
+    assert!(!list2.is_direct_gpu_empty());
+    list2.card_fills.lock().unwrap().clear();
+    assert!(list2.is_dirty(DIRTY_CARD_FILLS));
+    assert!(list2.is_gpu_empty());
+    assert!(list2.is_direct_gpu_empty());
+}

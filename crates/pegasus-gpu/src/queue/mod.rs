@@ -9,6 +9,7 @@
 //! [`written`].
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -74,7 +75,7 @@ struct Queue {
     kind: u32,
     desc: QueueDesc,
     /// What waits behind an unmet wait, oldest first ([`line`]).
-    line: Mutex<Vec<Pending>>,
+    line: Mutex<VecDeque<Pending>>,
     pix: PixTag,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
@@ -176,7 +177,7 @@ pub(crate) extern "system" fn create(
         object: Object::new(table),
         kind: desc.list_type,
         desc,
-        line: Mutex::new(Vec::new()),
+        line: Mutex::new(VecDeque::new()),
         pix: PixTag::new(),
     });
     object::hand_out(QUEUE, made, iid, &QUEUE_IIDS, out)
@@ -219,8 +220,7 @@ extern "system" fn release(this: This) -> u32 {
     let left = object::release_boxed_held::<Queue, _>(this, || {
         let pass = line::take_pass(PassReleaser::QueueCall);
         took_pass = true;
-        let mut standing = line::standing();
-        standing.retain(|&q| q != this as usize);
+        let standing = line::remove_standing(this);
         (pass, standing)
     });
     // A pass that found the lock taken by this release left a request to
@@ -378,7 +378,7 @@ fn submit(this: This, device: &host::Host, batch: &[This]) {
             let mut queued = lock(&ours.line);
             for (waits, moved, order) in parts {
                 queued.extend(waits.into_iter().map(Pending::Memory));
-                queued.push(Pending::Lists {
+                queued.push_back(Pending::Lists {
                     lists: moved,
                     order,
                     follows: [0; 2],
@@ -472,7 +472,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         let mut queued = lock(&ours.line);
         let must_wait = reached < value || !queued.is_empty();
         if must_wait {
-            queued.push(Pending::Fence {
+            queued.push_back(Pending::Fence {
                 fence: fence as usize,
                 value,
             });
@@ -573,7 +573,7 @@ fn mark_with(
     {
         let mut queued = lock(&ours.line);
         if !queued.is_empty() {
-            queued.push(Pending::Mark(mark));
+            queued.push_back(Pending::Mark(mark));
             return;
         }
     }

@@ -22,7 +22,10 @@ use super::crossing::PreludeTally;
 use super::line::FILL_LATE;
 use super::list_notes::locked;
 use super::steps::Batch;
-use super::{BEHIND_SLOT, HostList, PRELUDE_SLOT, end_on_gpu_failure, host, name, transition};
+use super::{
+    BEHIND_SLOT, DIRTY_CARD_CONSTANTS, DIRTY_CARD_FILLS, DIRTY_CARD_READS, DIRTY_SCRATCH, HostList,
+    PRELUDE_SLOT, end_on_gpu_failure, host, name, transition,
+};
 use crate::askwhy::{self, Ask};
 use crate::vmcalls::{self, SubmitPhase};
 use crate::{hostmem::HostPool, shadow::Shadow};
@@ -89,6 +92,9 @@ impl HostList {
     /// the list; `None` when there are none. The host copies they read are
     /// added to `noted.read` either way.
     pub(super) fn prelude(&self, noted: &mut PreludeTally) -> Option<ID3D12CommandList> {
+        if !self.is_dirty(DIRTY_CARD_FILLS) {
+            return None;
+        }
         let _zone = pegasus_tracy::zone!("prelude of a host list");
         let on_card = std::mem::take(&mut *locked(&self.card_fills));
         for (_, _, copy, _, _) in &on_card {
@@ -243,9 +249,14 @@ impl HostList {
             list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, read_as)]);
         }
         *in_read_state = true;
+        self.mark_dirty(DIRTY_CARD_CONSTANTS);
         let copy_key = std::ptr::from_ref(copy) as usize;
         let span = (address as usize, (address + bytes) as usize);
-        locked(&self.card_reads).push((copy_key, span.0, span.1));
+        {
+            let mut reads = locked(&self.card_reads);
+            reads.push((copy_key, span.0, span.1));
+            self.mark_dirty(DIRTY_CARD_READS);
+        }
         Some((buffer.clone(), offset))
     }
 
@@ -295,6 +306,9 @@ impl HostList {
     /// scratch bytes `[at, at + bytes)`, and their offset in it
     /// ([`fills_on_card`]); `None` if no such chunk does.
     pub(super) fn fill_chunk(&self, at: usize, bytes: usize) -> Option<(ID3D12Resource, u64)> {
+        if !self.is_dirty(DIRTY_SCRATCH) {
+            return None;
+        }
         let scratch = locked(&self.scratch);
         scratch.chunks.iter().find_map(|(chunk, size)| {
             let inside =

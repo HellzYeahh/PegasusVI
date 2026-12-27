@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::{CardPlan, FastMap, HostList, Step, touches};
+use super::{CardPlan, DIRTY_CARD_READS, DIRTY_NAMED, FastMap, HostList, Step, touches};
 use crate::shadow::HeldBatch;
 
 /// Work of the layer's own that a submission did around the title's
@@ -119,8 +119,10 @@ impl QueueReach {
     /// in the order the list's fields are read: textures, deferred work,
     /// declared card writes, card copies between host copies, card reads.
     fn gather(&mut self, list: &HostList) {
-        for (&key, named) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            self.texture(key).write |= named.write;
+        if list.is_dirty(DIRTY_NAMED) {
+            for (&key, named) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                self.texture(key).write |= named.write;
+            }
         }
         {
             let work = list.deferred();
@@ -170,13 +172,15 @@ impl QueueReach {
                 .copied_from
                 .push(span);
         }
-        for &(source, start, end) in list
-            .card_reads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            self.copy(source).copied_from.push((start, end));
+        if list.is_dirty(DIRTY_CARD_READS) {
+            for &(source, start, end) in list
+                .card_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+            {
+                self.copy(source).copied_from.push((start, end));
+            }
         }
     }
 
