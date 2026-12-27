@@ -213,7 +213,7 @@ pub struct CsmQualitySpec {
 /// 3. Detours `SR_DESTROY` (`0x14358D170`) to deduplicate aliased non-zero pointers across
 ///    the verified `SR` resource/view slot tables before freeing, preventing double-free
 ///    crashes on live `global_illumination_quality` switching.
-/// 4. Cooperates with clean-room Raw Reflections to suppress console temporal
+/// 4. Cooperates with clean-room Raw Reflections ("Beer RR") to suppress console temporal
 ///    reflection accumulation (`0x146B4DF28 = 0`) while RR + Raw Reflections are active,
 ///    restoring original retail values whenever turned off.
 /// 5. **4K / Ultrawide 16-Bit GI Probe Overflow Fix (`+0x01EE_7BC0` `GI_CREATE`):**
@@ -357,4 +357,101 @@ pub struct PostFxSpec {
     pub letterbox_heights_rva: ImgRva,
     /// Letterbox auxiliary active flag (`0x148012A2A`, `u8`).
     pub letterbox_flag_rva: ImgRva,
+}
+
+/// Verified `CLodScale::ResetSession` (`0x141DF5040`) persistence hook specification.
+///
+/// Retail `settings_apply` (`0x142243612`) writes user `lod_scale` (`settings[+0xD4]`) to
+/// `0x14A15E200`, but `CLodScale::ResetSession` (`0x141DF5040`) unconditionally overwrites
+/// `0x14A15E200..+0x0C` with `[1.0, 1.0, 1.0, 1.0]` on every save/session load, silently
+/// collapsing user `lod_scale` back to `1.0`. Detouring `ResetSession` preserves any
+/// non-default user `lod_scale` (`0.25..=4.0`) across session loads while remaining a
+/// 100% NO-OP at stock `1.0`.
+#[derive(Debug, Clone, Copy)]
+pub struct LodScalePersistSpec {
+    /// `CLodScale::ResetSession()` (`0x141DF5040`, 13B prologue with RIP fixup at `+9`).
+    pub reset_session: DetourTarget,
+    /// `vmovups xmmword ptr [rip + 0x083691AB], xmm0` (`0x141DF504D`) storing to `0x14A15E200`.
+    pub store_verify_rva: ImgRva,
+    pub store_verify_bytes: &'static [u8],
+    /// Global `CLodScale` base (`0x14A15E200`, lane 0 = global `lod_scale` read by `0x14045F460`).
+    pub lod_scale_rva: ImgRva,
+}
+
+/// Verified retail global sampler table & live rebuild routine (`0x142475F80`) specification.
+///
+/// Calling `sampler_rebuild_all()` (`0x142475F80`) on the render thread rebuilds every active
+/// record in the 128-slot global sampler table (`0x1475B1EE8`, stride `0x24`, active byte `+0x00`)
+/// through `CreateSamplerX`, making `aniso_16` and `texture_bias` apply live with zero restart
+/// and zero overhead when unchanged.
+#[derive(Debug, Clone, Copy)]
+pub struct SamplerRebuildSpec {
+    /// `sampler_rebuild_all()` (`0x142475F80`, `extern "system" fn()`).
+    pub rebuild_all_rva: ImgRva,
+    /// Leading 16 bytes of `0x142475F80` including `lea rbx, [rip + 0x0513BF5A]` -> `0x1475B1EE8`.
+    pub rebuild_verify_bytes: &'static [u8],
+    /// Global 128-entry sampler table (`0x1475B1EE8`, stride `0x24`, active byte at `+0x00`).
+    pub table_base_rva: ImgRva,
+    /// Slot count in `table_base_rva` (`0x80` = 128).
+    pub table_slots: usize,
+    /// Byte stride between adjacent sampler table entries (`0x24`).
+    pub slot_stride: usize,
+}
+
+/// Verified clean-room Full-Rate Distant RT Shadows (`rt_distant_full`) hook specification
+/// (`game_scarlett_master.exe` 1.0.2.1).
+///
+/// Retail `rt_shadow_targets_create(graphics_settings)` (`0x140CD0DA0`) reads
+/// `*(u32*)(graphics_settings + 0x13C)` (`rt_directional_shadows`) solely at `0x140CD1F16`.
+/// When zero, it allocates half-rate tile buffers and sets `g_rt_shadow_half_rate`
+/// (`0x146B53208`) to `1` (`{2, 1}` checkerboard stride at `0x1435D7DA0`). When non-zero,
+/// it allocates full-rate `1x1` distant shadow targets and clears `0x146B53208` to `0`.
+/// Strict NO-OP when `rt_distant_full = off`.
+#[derive(Debug, Clone, Copy)]
+pub struct RtDistantFullSpec {
+    /// `rt_shadow_targets_create(graphics_settings)` (`0x140CD0DA0`, 12B non-RIP push prologue).
+    pub targets_create: DetourTarget,
+    /// Sole read of `rt_directional_shadows` (`mov r12d, dword ptr [r14 + 0x13c]`) at `0x140CD1F16`.
+    pub rt_dir_load_verify_rva: ImgRva,
+    pub rt_dir_load_verify_bytes: &'static [u8],
+    /// `test esi, esi; sete byte ptr [rip + 0x05E80FDE]` (`0x140CD2221`) -> `0x146B53208`.
+    pub half_rate_store_verify_rva: ImgRva,
+    pub half_rate_store_verify_bytes: &'static [u8],
+    /// `rt_shadow_stride()` (`0x1435D7DA0`, 26B): returns `{1, 1}` when `[0x146B53208]==0`, else `{2, 1}`.
+    pub stride_verify_rva: ImgRva,
+    pub stride_verify_bytes: &'static [u8],
+    /// Dispatch permutation bit reader (`0x1435D8D74`): `movzx eax, byte ptr [0x146B53208]`.
+    pub dispatch_verify_rva: ImgRva,
+    pub dispatch_verify_bytes: &'static [u8],
+    /// Shadow resolve pass selector (`0x14142B8D6`): `movzx eax, byte ptr [0x146B53208]`.
+    pub resolve_verify_rva: ImgRva,
+    pub resolve_verify_bytes: &'static [u8],
+    /// `.data` byte flag `g_rt_shadow_half_rate` (`0x146B53208`, stock `.data` byte = `1`).
+    pub half_rate_flag_rva: ImgRva,
+    /// Offset of `rt_directional_shadows` (`u32`) inside `graphics_settings` (`0x13C`).
+    pub rt_dir_field_off: StructOff,
+}
+
+/// Verified clean-room GI Ultra Steady Probe Spacing Latch (`gi_probe_latch`) specification
+/// (`game_scarlett_master.exe` 1.0.2.1).
+///
+/// Locks `g_gi_probe_base_spacing` (`0x146B4DC84`) and `g_gi_probe_clamp` (`0x146B4DC88`)
+/// to the active safe GI Ultra Q3 spacing (`8` up to 1440p/1600p, `16` above the 16-bit
+/// probe-index threshold) so dynamic probe-spacing drift / high-res target ping-pong
+/// (`0x1453C8F10`) cannot destabilize GI Ultra. Strict NO-OP when off or GI < Ultra.
+#[derive(Debug, Clone, Copy)]
+pub struct GiProbeLatchSpec {
+    /// Global `g_gi_probe_base_spacing` (`0x146B4DC84`, `u32`).
+    pub probe_base_spacing_rva: ImgRva,
+    /// Global `g_gi_probe_clamp` (`0x146B4DC88`, `u32`).
+    pub probe_clamp_rva: ImgRva,
+    /// `mov dword ptr [rip + 0x04C633DE], eax` (`0x141EEA8A0`) -> `0x146B4DC84`.
+    pub base_store_verify_rva: ImgRva,
+    pub base_store_verify_bytes: &'static [u8],
+    /// `gi_probe_is_hires()` (`0x1453C8F10`, 16B): compares `[0x146B4DC88] < [0x146B4DC84]`.
+    pub is_hires_verify_rva: ImgRva,
+    pub is_hires_verify_bytes: &'static [u8],
+    /// GI constant-buffer packer read (`0x143567216`): `mov ecx, dword ptr [0x146B4DC84]`.
+    pub cb_read_verify_rva: ImgRva,
+    pub cb_read_verify_bytes: &'static [u8],
 }

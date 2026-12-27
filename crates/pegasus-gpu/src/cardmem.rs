@@ -8,12 +8,338 @@
 use std::{
     sync::{
         LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, SyncSender, TrySendError},
     },
     time::{Duration, Instant},
 };
 
 use crate::hostmem::{HostAccount, HostPool, MemoryPlace};
+
+// === Proactive Age-Tiered VRAM Trim (Multi-Vendor NVIDIA / AMD / Intel) ===
+
+/// Utilization-tiered idle VRAM eviction window across all GPU tiers (8–32+ GiB):
+/// - Calm (`< 70%`): `300s` (zero premature eviction churn)
+/// - Warm (`>= 70%`): `60s`
+/// - Elevated (`>= 80%`): `20s` (activates sparse-heap compaction)
+/// - High (`>= 88%`): `5s` (proactively trims RT caches & spare heaps)
+/// - Critical (`>= 100%`): `2s` (immediate back-off before WDDM spill)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum VramTrimTier {
+    Calm = 0,
+    Warm = 1,
+    Elevated = 2,
+    High = 3,
+    Critical = 4,
+}
+
+impl VramTrimTier {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Calm,
+            1 => Self::Warm,
+            2 => Self::Elevated,
+            3 => Self::High,
+            _ => Self::Critical,
+        }
+    }
+
+    /// Idle retention age in seconds for this VRAM utilization tier.
+    #[inline]
+    pub const fn age_secs(self) -> u64 {
+        match self {
+            Self::Calm => 300,
+            Self::Warm => 60,
+            Self::Elevated => 20,
+            Self::High => 5,
+            Self::Critical => 2,
+        }
+    }
+
+    /// Idle retention age in milliseconds for this VRAM utilization tier.
+    #[inline]
+    pub const fn age_ms(self) -> u64 {
+        self.age_secs() * 1_000
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Calm => "calm-300s",
+            Self::Warm => "warm-60s",
+            Self::Elevated => "elevated-20s",
+            Self::High => "high-5s",
+            Self::Critical => "critical-2s",
+        }
+    }
+}
+
+/// Classifies live local VRAM utilization into its proactive age-tiered trim band
+/// using overflow-free integer arithmetic (`in_use * 100` vs `budget * pct`).
+#[inline]
+pub const fn classify_vram_trim_tier(budget_bytes: u64, in_use_bytes: u64) -> VramTrimTier {
+    if budget_bytes == 0 {
+        return VramTrimTier::Calm;
+    }
+    let used_100 = (in_use_bytes as u128) * 100;
+    let budget = budget_bytes as u128;
+    if used_100 >= budget * 100 {
+        VramTrimTier::Critical
+    } else if used_100 >= budget * 88 {
+        VramTrimTier::High
+    } else if used_100 >= budget * 80 {
+        VramTrimTier::Elevated
+    } else if used_100 >= budget * 70 {
+        VramTrimTier::Warm
+    } else {
+        VramTrimTier::Calm
+    }
+}
+
+static CURRENT_TRIM_TIER: AtomicU8 = AtomicU8::new(VramTrimTier::Calm as u8);
+static LAST_PROACTIVE_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn current_trim_tier() -> VramTrimTier {
+    VramTrimTier::from_u8(CURRENT_TRIM_TIER.load(Ordering::Relaxed))
+}
+
+#[inline]
+pub(crate) fn current_trim_age_ms() -> u64 {
+    current_trim_tier().age_ms()
+}
+
+fn elapsed_ms_since_boot() -> u64 {
+    static BOOT: OnceLock<Instant> = OnceLock::new();
+    BOOT.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+// === Non-Blocking Bounded COM Reaper (prevents `Release()` stalls on submit thread) ===
+
+/// Bounded channel slot count and byte ceiling for deferred COM `Release()` offloading.
+pub(crate) const COM_REAPER_MAX_SLOTS: usize = 128;
+pub(crate) const COM_REAPER_MAX_BYTES: usize = 64 << 20;
+
+/// Cumulative telemetry snapshot for [`BoundedComReaper`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ComReaperStats {
+    pub(crate) enqueued_items: u64,
+    pub(crate) enqueued_bytes: u64,
+    pub(crate) reaped_items: u64,
+    pub(crate) reaped_bytes: u64,
+    pub(crate) inline_fallbacks: u64,
+    pub(crate) queued_bytes: usize,
+    pub(crate) peak_queued_bytes: usize,
+}
+
+enum ReaperMsg {
+    DropItem {
+        bytes: usize,
+        payload: Box<dyn std::any::Any + Send>,
+    },
+    #[cfg(test)]
+    Barrier(SyncSender<()>),
+}
+
+struct ReaperCounters {
+    enqueued_items: AtomicU64,
+    enqueued_bytes: AtomicU64,
+    reaped_items: AtomicU64,
+    reaped_bytes: AtomicU64,
+    inline_fallbacks: AtomicU64,
+    queued_bytes: AtomicUsize,
+    peak_queued_bytes: AtomicUsize,
+}
+
+impl ReaperCounters {
+    const fn zero() -> Self {
+        Self {
+            enqueued_items: AtomicU64::new(0),
+            enqueued_bytes: AtomicU64::new(0),
+            reaped_items: AtomicU64::new(0),
+            reaped_bytes: AtomicU64::new(0),
+            inline_fallbacks: AtomicU64::new(0),
+            queued_bytes: AtomicUsize::new(0),
+            peak_queued_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> ComReaperStats {
+        ComReaperStats {
+            enqueued_items: self.enqueued_items.load(Ordering::Relaxed),
+            enqueued_bytes: self.enqueued_bytes.load(Ordering::Relaxed),
+            reaped_items: self.reaped_items.load(Ordering::Relaxed),
+            reaped_bytes: self.reaped_bytes.load(Ordering::Relaxed),
+            inline_fallbacks: self.inline_fallbacks.load(Ordering::Relaxed),
+            queued_bytes: self.queued_bytes.load(Ordering::Relaxed),
+            peak_queued_bytes: self.peak_queued_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Non-blocking bounded background thread offloading COM `ID3D12Resource` / heap
+/// `Release()` calls off the submit thread so WDDM kernel teardowns never hitch frame pacing.
+pub(crate) struct BoundedComReaper {
+    tx: Option<SyncSender<ReaperMsg>>,
+    byte_cap: usize,
+    counters: std::sync::Arc<ReaperCounters>,
+}
+
+impl BoundedComReaper {
+    pub(crate) fn spawn(thread_name: &str, max_slots: usize, byte_cap: usize) -> Self {
+        let counters = std::sync::Arc::new(ReaperCounters::zero());
+        let (tx, rx) = mpsc::sync_channel::<ReaperMsg>(max_slots.max(1));
+        let worker_counters = std::sync::Arc::clone(&counters);
+        let spawned = std::thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                #[cfg(windows)]
+                {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: pseudo-handle for this reaper worker thread only.
+                    let _ = unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)
+                    };
+                }
+                for msg in rx {
+                    match msg {
+                        ReaperMsg::DropItem { bytes, payload } => {
+                            drop(payload);
+                            if bytes != 0 {
+                                worker_counters
+                                    .queued_bytes
+                                    .fetch_sub(bytes, Ordering::AcqRel);
+                            }
+                            worker_counters.reaped_items.fetch_add(1, Ordering::Relaxed);
+                            worker_counters
+                                .reaped_bytes
+                                .fetch_add(bytes as u64, Ordering::Relaxed);
+                        }
+                        #[cfg(test)]
+                        ReaperMsg::Barrier(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+        Self {
+            tx: spawned.ok().map(|_| tx),
+            byte_cap,
+            counters,
+        }
+    }
+
+    /// Non-blockingly submits `item` (accounting `bytes`) to the background COM reaper.
+    ///
+    /// Returns `true` if queued asynchronously, or `false` if dropped inline due to
+    /// byte-budget or channel-capacity backpressure (never blocks the caller).
+    pub(crate) fn try_reap<T: Send + 'static>(&self, bytes: usize, item: T) -> bool {
+        let Some(tx) = &self.tx else {
+            self.counters
+                .inline_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            drop(item);
+            return false;
+        };
+        if bytes > self.byte_cap {
+            self.counters
+                .inline_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            drop(item);
+            return false;
+        }
+        let prev = self.counters.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
+        let next = prev.saturating_add(bytes);
+        if next > self.byte_cap {
+            self.counters.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            self.counters
+                .inline_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            drop(item);
+            return false;
+        }
+        self.counters
+            .peak_queued_bytes
+            .fetch_max(next, Ordering::Relaxed);
+        let msg = ReaperMsg::DropItem {
+            bytes,
+            payload: Box::new(item),
+        };
+        match tx.try_send(msg) {
+            Ok(()) => {
+                self.counters.enqueued_items.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .enqueued_bytes
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
+                true
+            }
+            Err(TrySendError::Full(ReaperMsg::DropItem { bytes: b, payload }))
+            | Err(TrySendError::Disconnected(ReaperMsg::DropItem { bytes: b, payload })) => {
+                if b != 0 {
+                    self.counters.queued_bytes.fetch_sub(b, Ordering::AcqRel);
+                }
+                self.counters
+                    .inline_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                drop(payload);
+                false
+            }
+            #[cfg(test)]
+            Err(TrySendError::Full(ReaperMsg::Barrier(_)))
+            | Err(TrySendError::Disconnected(ReaperMsg::Barrier(_))) => false,
+        }
+    }
+
+    /// Waits for all previously queued items on this reaper to finish dropping.
+    #[cfg(test)]
+    pub(crate) fn flush(&self, timeout: Duration) -> bool {
+        let Some(tx) = &self.tx else {
+            return true;
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        if tx.send(ReaperMsg::Barrier(ack_tx)).is_err() {
+            return false;
+        }
+        ack_rx.recv_timeout(timeout).is_ok()
+    }
+
+    pub(crate) fn stats(&self) -> ComReaperStats {
+        self.counters.snapshot()
+    }
+}
+
+static GLOBAL_COM_REAPER: OnceLock<BoundedComReaper> = OnceLock::new();
+
+fn global_com_reaper() -> &'static BoundedComReaper {
+    GLOBAL_COM_REAPER.get_or_init(|| {
+        BoundedComReaper::spawn(
+            "pegasus-com-reaper",
+            COM_REAPER_MAX_SLOTS,
+            COM_REAPER_MAX_BYTES,
+        )
+    })
+}
+
+/// Offloads dropping a fence-retired COM object (`ID3D12Resource`, `SlabLease`,
+/// evacuated texture, or unused upload buffer) onto the bounded non-blocking COM reaper.
+pub(crate) fn reap_com<T: Send + 'static>(bytes: usize, item: T) -> bool {
+    if !crate::perf_flags::opt_release_held() {
+        drop(item);
+        return false;
+    }
+    global_com_reaper().try_reap(bytes, item)
+}
+
+/// Returns cumulative telemetry for the global non-blocking bounded COM reaper.
+pub(crate) fn com_reaper_stats() -> ComReaperStats {
+    GLOBAL_COM_REAPER
+        .get()
+        .map_or_else(ComReaperStats::default, BoundedComReaper::stats)
+}
 
 /// How a pool's bytes are shown in the budget line. The value indexes `TIERS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +540,18 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
     drop(guard);
 
     if let Some(f) = fresh_figs {
+        let trim_tier = classify_vram_trim_tier(f.budget_bytes, f.in_use);
+        let prev_tier =
+            VramTrimTier::from_u8(CURRENT_TRIM_TIER.swap(trim_tier as u8, Ordering::Relaxed));
+        if trim_tier != prev_tier {
+            tracing::info!(
+                from = prev_tier.label(),
+                to = trim_tier.label(),
+                in_use_mb = f.in_use >> 20,
+                budget_mb = f.budget_bytes >> 20,
+                "cardmem: proactive VRAM trim tier transition"
+            );
+        }
         crate::resident::update_from_sample(dedicated_bytes, f.budget_bytes, f.in_use);
         crate::low_vram::update_from_sample(
             dedicated_bytes,
@@ -222,6 +560,25 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
             f.shared_in_use,
             crate::resident::is_active(),
         );
+        if trim_tier >= VramTrimTier::High {
+            let now_ms = elapsed_ms_since_boot();
+            let last_ms = LAST_PROACTIVE_TRIM_MS.load(Ordering::Relaxed);
+            let min_interval_ms = if trim_tier == VramTrimTier::Critical {
+                2_000
+            } else {
+                5_000
+            };
+            if trim_tier > prev_tier
+                || last_ms == 0
+                || now_ms.saturating_sub(last_ms) >= min_interval_ms
+            {
+                LAST_PROACTIVE_TRIM_MS.store(now_ms, Ordering::Relaxed);
+                crate::rt::trim_vault();
+                crate::rt::trim_omm();
+                let keep_spares = usize::from(trim_tier != VramTrimTier::Critical);
+                crate::heaps::trim_card_spares(keep_spares);
+            }
+        }
         let _ = crate::texheap::evaluate_compaction_under_pressure(
             cur_frame,
             f.in_use,
@@ -428,9 +785,10 @@ pub(crate) fn line(acct: &HostAccount, kept_mips: u64) -> String {
     } else {
         "off"
     };
+    let trim_tag = current_trim_tier().label();
 
     format!(
-        "; cardmem: target {}MB / budget {}MB{cli_tag} ({delta_word} by {}MB, resident={resident_tag}) | tiers [{tier_summary}]{texheap_summary} | interval: {}/{} samples over, dropped {} kept ({}MB), past_target {}, own_heap {}, placed {} ({} @4K, saved {}MB)",
+        "; cardmem: target {}MB / budget {}MB{cli_tag} ({delta_word} by {}MB, resident={resident_tag}, trim={trim_tag}) | tiers [{tier_summary}]{texheap_summary} | interval: {}/{} samples over, dropped {} kept ({}MB), past_target {}, own_heap {}, placed {} ({} @4K, saved {}MB)",
         to_mb(tgt),
         to_mb(figs.budget_bytes),
         to_mb(figs.in_use.abs_diff(tgt)),
@@ -498,6 +856,128 @@ mod tests {
         assert_eq!(mip_drop(), MAX_MIP_DROP_LEVELS);
         ask_texture_drop(0);
         assert_eq!(mip_drop(), 0);
+    }
+
+    #[test]
+    fn proactive_age_tiered_vram_trim_thresholds_scale_across_8_to_32gb_gpus() {
+        // Pre-probe (0 budget) defaults to Calm 300s.
+        assert_eq!(classify_vram_trim_tier(0, 10 * GIB), VramTrimTier::Calm);
+        assert_eq!(VramTrimTier::Calm.age_secs(), 300);
+        assert_eq!(VramTrimTier::Warm.age_secs(), 60);
+        assert_eq!(VramTrimTier::Elevated.age_secs(), 20);
+        assert_eq!(VramTrimTier::High.age_secs(), 5);
+        assert_eq!(VramTrimTier::Critical.age_secs(), 2);
+
+        for budget_gib in [8u64, 12, 16, 24, 32] {
+            let budget = budget_gib * GIB;
+            // Below 70% -> Calm (300s)
+            assert_eq!(
+                classify_vram_trim_tier(budget, (budget * 69) / 100),
+                VramTrimTier::Calm
+            );
+            // Exact 70% and 79% -> Warm (60s)
+            assert_eq!(
+                classify_vram_trim_tier(budget, (budget * 70).div_ceil(100)),
+                VramTrimTier::Warm
+            );
+            assert_eq!(
+                classify_vram_trim_tier(budget, (budget * 79) / 100),
+                VramTrimTier::Warm
+            );
+            // Exact 80% and 87% -> Elevated (20s)
+            assert_eq!(
+                classify_vram_trim_tier(budget, (budget * 80).div_ceil(100)),
+                VramTrimTier::Elevated
+            );
+            assert_eq!(
+                classify_vram_trim_tier(budget, (budget * 87) / 100),
+                VramTrimTier::Elevated
+            );
+            // Exact 88% and 99% -> High (5s)
+            assert_eq!(
+                classify_vram_trim_tier(budget, (budget * 88).div_ceil(100)),
+                VramTrimTier::High
+            );
+            assert_eq!(
+                classify_vram_trim_tier(budget, (budget * 99) / 100),
+                VramTrimTier::High
+            );
+            // Exact 100% and over-budget -> Critical (2s)
+            assert_eq!(classify_vram_trim_tier(budget, budget), VramTrimTier::Critical);
+            assert_eq!(
+                classify_vram_trim_tier(budget, budget + 256 * MIB),
+                VramTrimTier::Critical
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_com_reaper_offloads_slow_drops_non_blockingly_and_enforces_byte_cap() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        struct SlowDrop {
+            dropped: Arc<AtomicUsize>,
+            drop_thread_differs: Arc<AtomicBool>,
+            caller_tid: std::thread::ThreadId,
+            delay: Duration,
+        }
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                if !self.delay.is_zero() {
+                    std::thread::sleep(self.delay);
+                }
+                if std::thread::current().id() != self.caller_tid {
+                    self.drop_thread_differs.store(true, Ordering::Release);
+                }
+                self.dropped.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let reaper = BoundedComReaper::spawn("test-com-reaper", 8, 4 * (MIB as usize));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let off_thread = Arc::new(AtomicBool::new(false));
+        let caller_tid = std::thread::current().id();
+
+        // Enqueue 3 items of 1 MiB each with a 25 ms Drop delay -> caller returns immediately!
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            assert!(reaper.try_reap(
+                MIB as usize,
+                SlowDrop {
+                    dropped: Arc::clone(&dropped),
+                    drop_thread_differs: Arc::clone(&off_thread),
+                    caller_tid,
+                    delay: Duration::from_millis(25),
+                }
+            ));
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(40),
+            "submitter must never block on slow COM Release()"
+        );
+
+        // Oversized item (> 4 MiB byte cap) falls back cleanly inline without blocking or overflowing cap.
+        let inline_ok = reaper.try_reap(
+            5 * (MIB as usize),
+            SlowDrop {
+                dropped: Arc::clone(&dropped),
+                drop_thread_differs: Arc::clone(&off_thread),
+                caller_tid,
+                delay: Duration::ZERO,
+            },
+        );
+        assert!(!inline_ok);
+
+        assert!(reaper.flush(Duration::from_secs(2)));
+        assert_eq!(dropped.load(Ordering::Acquire), 4);
+        assert!(off_thread.load(Ordering::Acquire));
+
+        let st = reaper.stats();
+        assert_eq!(st.enqueued_items, 3);
+        assert_eq!(st.reaped_items, 3);
+        assert_eq!(st.inline_fallbacks, 1);
+        assert_eq!(st.queued_bytes, 0);
     }
 }
 

@@ -30,10 +30,7 @@ const RANS_LOW_BOUND: u32 = 1 << 24;
 const BYTES_PER_ROUND: usize = 8;
 
 /// Fingerprint over decoder source and embedded compact table archive for cache invalidation.
-pub const IDENTITY: [&[u8]; 2] = [
-    include_bytes!("bcpack.rs"),
-    crate::bcpack_archive::ARCHIVE_BYTES,
-];
+pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), crate::bcpack_archive::ARCHIVE_BYTES];
 
 const fn compute_tables_size() -> usize {
     let model_freqs = MODEL_COUNT * BUCKET_COUNT * size_of::<u16>();
@@ -1006,7 +1003,10 @@ unsafe fn pack_color_plane_avx2_bmi2(
     let pred_vec = unsafe { _mm_loadu_si128(ix_pred.indices[plane_ix_base..].as_ptr().cast()) };
     let cur_ix = _mm_and_si128(_mm_add_epi8(res_vec, pred_vec), _mm_set1_epi8(3));
     unsafe {
-        _mm_storeu_si128(next.indices[plane_ix_base..].as_mut_ptr().cast(), cur_ix);
+        _mm_storeu_si128(
+            next.indices[plane_ix_base..].as_mut_ptr().cast(),
+            cur_ix,
+        );
     }
 
     let b1_top = _mm_slli_epi16(cur_ix, 6);
@@ -1053,7 +1053,10 @@ unsafe fn pack_alpha_plane_avx2_bmi2(
     let pred_vec = unsafe { _mm_loadu_si128(ix_pred.indices[plane_ix_base..].as_ptr().cast()) };
     let cur_ix = _mm_and_si128(_mm_add_epi8(pred_vec, res_vec), _mm_set1_epi8(7));
     unsafe {
-        _mm_storeu_si128(next.indices[plane_ix_base..].as_mut_ptr().cast(), cur_ix);
+        _mm_storeu_si128(
+            next.indices[plane_ix_base..].as_mut_ptr().cast(),
+            cur_ix,
+        );
     }
 
     // Remap through `BC4_INDEX_REMAP = [0, 2, 3, 4, 5, 6, 7, 1]` and bit-pack 16x3 bits.
@@ -3014,41 +3017,11 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     let block_count = dst.len() / block_bytes;
     with_scratch_buffer(block_count * stride, |scratch| {
         match bc {
-            3 => run_lane_schedule_slice::<12, 2>(
-                tables,
-                &BC3_LANE_WIDTHS,
-                block_count,
-                src,
-                scratch,
-            )?,
-            4 => run_lane_schedule_slice::<12, 1>(
-                tables,
-                &BC4_LANE_WIDTHS,
-                block_count,
-                src,
-                scratch,
-            )?,
-            5 => run_lane_schedule_slice::<12, 2>(
-                tables,
-                &BC5_LANE_WIDTHS,
-                block_count,
-                src,
-                scratch,
-            )?,
-            6 => run_lane_schedule_slice::<16, 2>(
-                tables,
-                &BC6_LANE_WIDTHS,
-                block_count,
-                src,
-                scratch,
-            )?,
-            _ => run_lane_schedule_slice::<16, 2>(
-                tables,
-                &BC7_LANE_WIDTHS,
-                block_count,
-                src,
-                scratch,
-            )?,
+            3 => run_lane_schedule_slice::<12, 2>(tables, &BC3_LANE_WIDTHS, block_count, src, scratch)?,
+            4 => run_lane_schedule_slice::<12, 1>(tables, &BC4_LANE_WIDTHS, block_count, src, scratch)?,
+            5 => run_lane_schedule_slice::<12, 2>(tables, &BC5_LANE_WIDTHS, block_count, src, scratch)?,
+            6 => run_lane_schedule_slice::<16, 2>(tables, &BC6_LANE_WIDTHS, block_count, src, scratch)?,
+            _ => run_lane_schedule_slice::<16, 2>(tables, &BC7_LANE_WIDTHS, block_count, src, scratch)?,
         }
         let records = scratch.chunks_exact(stride);
         let blocks = dst.chunks_exact_mut(block_bytes);

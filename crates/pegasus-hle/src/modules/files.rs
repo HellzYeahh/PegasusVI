@@ -1083,7 +1083,7 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-// Virtual drive mounting, verbatim path normalization, and TTDB shadow guard tests.
+// Virtual drive mounting, verbatim path normalization, and Pass 14A TTDB shadow guard tests.
 #[cfg(test)]
 mod vfs_tests {
     use super::*;

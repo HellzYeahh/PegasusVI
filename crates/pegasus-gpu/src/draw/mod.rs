@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use pegasus_shader::ResourceType;
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// Runtime toggle for hot-path draw/bind/descriptor optimizations
+/// Runtime toggle for Pass 23C hot-path draw/bind/descriptor optimizations
 /// (`PEGASUS_BIND_OPT=1` default ON; `=0` or `off` reverts to the baseline bind path).
 #[inline]
 pub(crate) fn bind_opt_enabled() -> bool {
@@ -270,8 +270,8 @@ pub(crate) struct State {
     /// Last `(list_id, compute_pso_raw)` whose static fail-closed framegraph metadata was pushed
     /// onto `list.coalesce.stream`, avoiding repeat stream-mutex locks across identical compute binds.
     last_fg_compute_bind: (u64, usize),
-    /// Phase 4 PegasusVI Frame Graph multi-argument `MegaIndirect` draw collapser.
-    mega_collector: crate::mega_indirect::MegaDrawCollector,
+    /// Phase 4 Omnissiah Frame Graph multi-argument `MegaIndirect` draw collapser.
+    mega_collector: crate::omnissiah_mega_indirect::MegaDrawCollector,
 }
 
 /// The conditions an input buffer recording holds under, besides no new set
@@ -515,9 +515,12 @@ impl State {
                 }
             }
             if next != self.heaps {
-                self.flush_pending_with(list, crate::mega_indirect::FlushReason::HeapChange);
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::HeapChange,
+                );
             } else if !self.mega_collector.is_empty() {
-                crate::mega_indirect::note_noop_flush_elided();
+                crate::omnissiah_mega_indirect::note_noop_flush_elided();
             }
         }
         self.set_heaps(heaps);

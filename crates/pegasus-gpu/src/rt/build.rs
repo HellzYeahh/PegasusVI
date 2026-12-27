@@ -515,6 +515,10 @@ const REHYDRATE_DESC_BYTES: u64 = 48;
 /// ([`title_scratch`]).
 pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
     let Some(setup) = ready() else { return };
+    crate::inquisitor_bridge::ensure_thread_registered(
+        pegasus_core::inquisitor::ThreadRole::RtWorker,
+    );
+    let _inq_rt_timer = crate::inquisitor_bridge::RtBuildTimer::start();
     Counted::BuildCalls.note();
     let n = entries.min(MOST_PER_CALL) as usize;
     if n == 0 {
@@ -528,6 +532,27 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
     });
     let row_at = |i: usize| batch as u64 + (i * BUILD_DESC_BYTES) as u64;
     let superbatch_on = crate::perf_flags::opt_fg_rt_superbatch();
+    let has_tlas_in_batch = (0..n).any(|i| {
+        let kind = if whole {
+            Some(le32(&rows[i], 8))
+        } else {
+            title::<u32>(row_at(i) + 8)
+        };
+        kind == Some(0)
+    });
+    let _inq_rt_span = pegasus_core::inquisitor::span(
+        if has_tlas_in_batch {
+            pegasus_core::inquisitor::SpanKind::RtTlasBuild
+        } else {
+            pegasus_core::inquisitor::SpanKind::RtBlasBuild
+        },
+        if has_tlas_in_batch {
+            "rt::built_tlas"
+        } else {
+            "rt::built_blas"
+        },
+        n as u64,
+    );
     if superbatch_on && crate::list::has_pending_blas(title_list as crate::object::This) {
         let mut incoming_has_top = false;
         let mut incoming_all_top = true;
@@ -998,6 +1023,29 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             }
         }
         if tasks.iter().all(|t| t.top) {
+            // Never defer first-time TLAS builds inside superbatch so `RECORDS` and view-heap
+            // slots publish immediately on first encounter; steady-state rebuilds still fuse.
+            let all_known_tops = map_read().as_ref().is_some_and(|records| {
+                tasks
+                    .iter()
+                    .all(|t| records.get(&t.target_name).is_some_and(|e| e.is_top))
+            });
+            if !all_known_tops {
+                super::superbatch::flush_pending_blas(
+                    title_list,
+                    super::superbatch::SuperBatchFlushReason::Tlas,
+                );
+                record_with_deferred_omm(
+                    setup,
+                    title_list,
+                    tasks,
+                    refreshes,
+                    scratch_refreshes,
+                    title_scratch_spans,
+                    0,
+                );
+                return;
+            }
             match super::superbatch::try_queue_top_call(
                 title_list,
                 tasks,
@@ -1299,11 +1347,7 @@ pub(crate) fn rehydrated(title_list: usize, entries_n: u32, batch: *const u8, he
     let mut reclaim_spans: Vec<(usize, usize)> = Vec::new();
     let mut vault_hits: Vec<(u64, super::vault::VaultKey, super::vault::ParkedBlas)> = Vec::new();
     let vault_on = crate::perf_flags::opt_rt_blas_vault();
-    let vault_cap = if vault_on {
-        super::vault::active_caps().0
-    } else {
-        0
-    };
+    let compact_on = super::blas_compact::is_enabled();
     let omm_policy = super::omm::active_policy();
     let omm_allow_bakes = setup.omm_baker.is_some();
     for (entry, at, dest) in entries {
@@ -1335,11 +1379,13 @@ pub(crate) fn rehydrated(title_list: usize, entries_n: u32, batch: *const u8, he
                     hit = true;
                 } else {
                     task.vault_key = Some(key);
-                    if vault_cap > 0 {
-                        task.flags |= ALLOW_COMPACTION;
-                    }
                 }
             }
+        }
+        // Enable clean-room static BLAS compaction across ALL GPU tiers (including 8 GB GPUs
+        // where BlasVault is inactive) for every static `!ALLOW_UPDATE` rehydrated BLAS.
+        if !hit && !task.top && (task.flags & ALLOW_UPDATE) == 0 && compact_on {
+            task.flags |= ALLOW_COMPACTION;
         }
 
         if crate::perf_flags::opt_uma_reclaim()
@@ -1683,7 +1729,7 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
             if want_async {
                 crate::pegasus_async::note_inline_fallback();
             }
-            let rdna2_safe = crate::host::Host::rdna2_rt_safe_enabled();
+            let rdna2_safe = crate::host::Host::rt_safe_enabled();
             hl.mark_reads_rt();
             let l4 = hl.d3d_list_v7();
             hl.barrier_recorded();
@@ -1734,6 +1780,15 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
         if let Some(ref omm) = from_omm {
             omm.keep_on(hl);
         }
+        let copied_top = top.then(|| {
+            (
+                into,
+                block.clone(),
+                dest_gpu,
+                mapping.clone(),
+                keep.clone(),
+            )
+        });
         let copy = HostStructure {
             buffer: block,
             address: dest_gpu,
@@ -1751,6 +1806,10 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
             omm: from_omm,
         };
         put(records, into, copy);
+        drop(guard);
+        if let Some((name, ref buf, addr, ref map_hold, ref bottom_keep)) = copied_top {
+            shown_built(hl, name, buf, addr, map_hold, bottom_keep);
+        }
         Counted::StructureCopied.note();
         #[cfg(feature = "diagnostics")]
         super::hits::copied(from_name, into, top);
@@ -2800,7 +2859,7 @@ fn record_batch(
     if want_async {
         crate::list::split_before_async_rt(list as crate::object::This);
     }
-    let rdna2_safe = crate::host::Host::rdna2_rt_safe_enabled();
+    let rdna2_safe = crate::host::Host::rt_safe_enabled();
     let recorded = crate::list::with_recording(list as crate::object::This, |hl, state| {
         if rdna2_safe {
             // RDNA 2 errata: materialize any captured stream and flush pending title barriers
@@ -3320,13 +3379,10 @@ pub(super) const fn needs_mid_wave_rt_barrier(build_index: usize, rdna2_rt_safe:
 }
 
 /// Maximum deferred BLAS compactions drained in one call (`4` under RDNA 2 safe mode, `16` otherwise).
+#[cfg(test)]
 #[inline]
 pub(super) const fn deferred_compaction_batch_limit(rdna2_rt_safe: bool) -> usize {
-    if rdna2_rt_safe {
-        super::superbatch::RDNA2_MAX_CONCURRENT_RT_BUILDS
-    } else {
-        16
-    }
+    super::blas_compact::wave_count_limit(rdna2_rt_safe)
 }
 
 /// Pure staging plan for `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE`.
@@ -3379,117 +3435,16 @@ impl PostBuildBuffer {
     }
 }
 
-/// Drains ready static rehydrated BLASes whose postbuild `COMPACTED_SIZE` qword has
-/// landed on the CPU, compacts each into a smaller GDDR7 `SlabLease` (`>= 15%` savings), swaps
-/// its `RECORDS` entry, and emits one UAV barrier so subsequent TLAS builds in the same list see
-/// the compacted structures cleanly.
+/// Drains ready static `ALLOW_COMPACTION` BLASes through [`super::blas_compact`],
+/// verifying build-fence completion before reading `POSTBUILD_INFO_COMPACTED_SIZE`,
+/// executing `CopyRaytracingAccelerationStructure(..., MODE_COMPACT)`, and retiring
+/// uncompacted source buffers strictly after copy-fence completion via the COM reaper.
 fn drain_deferred_compactions(
     hl: &HostList,
     l4: &ID3D12GraphicsCommandList4,
     rdna2_safe: bool,
 ) -> bool {
-    let compact_batch = deferred_compaction_batch_limit(rdna2_safe);
-    if !crate::perf_flags::opt_rt_blas_vault() || super::vault::active_caps().0 == 0 {
-        return false;
-    }
-    let candidates = super::vault::pop_compact_batch(compact_batch);
-    if candidates.is_empty() {
-        return false;
-    }
-    let mut compacted_any = false;
-    let mut compacted_bufs: Vec<ID3D12Resource> = Vec::new();
-    for (name, retries) in candidates {
-        let ready = {
-            let guard = map_read();
-            let Some(record) = guard.as_ref().and_then(|r| r.get(&name)) else {
-                continue;
-            };
-            if record.is_top
-                || record.takes_updates
-                || record.vault_compacted
-                || record.slab_range.is_none()
-            {
-                continue;
-            }
-            match record.compaction.shrunk_size(record.bytes) {
-                Some(shrunk) if shrunk >= 256 && shrunk * 100 <= record.bytes * 85 => {
-                    Some((record.address, record.bytes, shrunk))
-                }
-                Some(_) => None,
-                None => {
-                    drop(guard);
-                    super::vault::requeue_compact(name, retries);
-                    continue;
-                }
-            }
-        };
-        let Some((old_gpu, old_bytes, shrunk)) = ready else {
-            continue;
-        };
-        let Some(new_lease) = SlabLease::for_structure(shrunk) else {
-            continue;
-        };
-        if new_lease.len >= old_bytes {
-            continue;
-        }
-        let new_gpu = new_lease.gpu;
-        let new_len = new_lease.len;
-        let new_buf = new_lease.resource.clone();
-        let new_arc = Arc::new(new_lease);
-        let swapped = {
-            let mut guard = map();
-            if let Some(record) = guard.as_mut().and_then(|r| r.get_mut(&name))
-                && !record.is_top
-                && !record.takes_updates
-                && !record.vault_compacted
-                && record.address == old_gpu
-                && record.slab_range.is_some()
-            {
-                let old_buf = std::mem::replace(&mut record.buffer, new_buf.clone());
-                let old_lease = record.slab_range.replace(Arc::clone(&new_arc));
-                record.address = new_gpu;
-                record.bytes = new_len;
-                record.vault_compacted = true;
-                record.compaction.allowed = false;
-                bump_bottom_generation();
-                Some((old_buf, old_lease))
-            } else {
-                None
-            }
-        };
-        let Some((old_buf, old_lease)) = swapped else {
-            continue;
-        };
-        hl.keep(&old_buf);
-        if let Some(old_l) = old_lease {
-            hl.hold(Box::new(old_l));
-        }
-        hl.keep(&new_buf);
-        hl.hold(Box::new(new_arc));
-        let new_raw = new_buf.as_raw();
-        if compacted_bufs.iter().all(|b| b.as_raw() != new_raw) {
-            compacted_bufs.push(new_buf.clone());
-        }
-        // SAFETY: both `old_gpu` and `new_gpu` are 256-byte aligned addresses inside live
-        // `SlabLease` buffers permanently in `RAYTRACING_ACCELERATION_STRUCTURE` state; the
-        // source BLAS finished building before its postbuild qword became non-zero.
-        unsafe {
-            l4.CopyRaytracingAccelerationStructure(
-                new_gpu,
-                old_gpu,
-                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
-            );
-        }
-        super::vault::note_compacted(old_bytes.saturating_sub(new_len));
-        compacted_any = true;
-    }
-    if compacted_any {
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> =
-            compacted_bufs.iter().map(uav_barrier_for).collect();
-        // SAFETY: open command list; orders compacted BLAS slab writes before subsequent TLAS builds.
-        unsafe { l4.ResourceBarrier(&barriers) };
-    }
-    compacted_any
+    super::blas_compact::drain_and_compact(hl, l4, rdna2_safe, uav_barrier_for)
 }
 
 /// [`record`] onto `cmd` (`hl.list` inline, or `hl.async_rt`'s hardware compute
@@ -3508,7 +3463,7 @@ fn record_jobs_on(
     absorbed_barriers: u32,
 ) -> (bool, bool, u32) {
     let _zone = pegasus_tracy::zone!("ray tracing: record host builds");
-    let rdna2_safe = crate::host::Host::rdna2_rt_safe_enabled();
+    let rdna2_safe = crate::host::Host::rt_safe_enabled();
     if rdna2_safe && async_zones.is_none() {
         // RDNA 2 errata: flush any deferred title barriers and globally drain prior copy/UAV
         // writes on this list before RT host prep (`drain_deferred_compactions`, `decode_inputs`,
@@ -3882,7 +3837,7 @@ fn record_jobs_on(
 
     // Stage 2 (single batched `RECORDS` write lock for the entire build batch).
     let mut blas_shapes_batch: Vec<(u64, super::omm::BlasShape)> = Vec::new();
-    let mut compact_queue: Vec<u64> = Vec::new();
+    let mut compact_queue: Vec<(u64, u64, bool)> = Vec::new();
     let mut diag_built: Vec<(usize, bool)> = Vec::new();
     if !to_forget.is_empty() || !staged.is_empty() {
         let mut guard = map();
@@ -4029,9 +3984,9 @@ fn record_jobs_on(
             let should_compact = !task.top
                 && (flags & ALLOW_UPDATE) == 0
                 && compaction_allowed
-                && task.vault_key.is_some()
                 && slab_range.is_some()
-                && qword.is_some();
+                && qword.is_some()
+                && super::blas_compact::is_enabled();
             let has_omm_meta = task.omm_entries.iter().any(Option::is_some)
                 || task.omm_force_opaque.iter().any(|&f| f);
             let omm_bundle = if !task.top && has_omm_meta {
@@ -4094,10 +4049,10 @@ fn record_jobs_on(
             };
             put(records, task.target_name, record);
             if task.top && task.count >= 256 && pegasus_framegraph::has_hooks() {
-                crate::rt_plugins::note_tlas(address);
+                crate::omnissiah_rt_plugins::note_tlas(address);
             }
             if should_compact {
-                compact_queue.push(task.target_name);
+                compact_queue.push((task.target_name, bytes, task.vault_key.is_some()));
             }
             // The scratch address is filled in once the call's own scratch buffer exists.
             let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -4135,8 +4090,11 @@ fn record_jobs_on(
         #[cfg(not(feature = "diagnostics"))]
         let _ = updating;
     }
-    for name in compact_queue {
-        super::vault::enqueue_compact(name);
+    if !compact_queue.is_empty() {
+        let build_fence = crate::host::submission_marks().0.saturating_add(1);
+        for (name, bytes, has_vault_key) in compact_queue {
+            super::blas_compact::enqueue_built(name, build_fence, bytes, has_vault_key);
+        }
     }
 
     if planned.is_empty() {

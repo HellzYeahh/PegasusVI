@@ -1,4 +1,4 @@
-//! Native `CLWB` exact-dirty bus &
+//! Pass 29C-1 (*Project Phoenix*): Title-side `CLWB` exact-dirty bus &
 //! direct `HostTextureHandle` hook installation for retail `game_scarlett_master.exe`.
 //!
 //! Coordinates cleanly with `crate::heap_feed_bridge`:
@@ -96,8 +96,7 @@ extern "system" fn hook_clwb_descriptor(addr: usize, copy_flag: u32) {
     }
     if let Some(env) = PHOENIX_ENV.get() {
         // SAFETY: Verified `.data +0x075E_7000` global holds descriptor handle increment size.
-        let byte_len =
-            unsafe { env.img.global_volatile::<u32>(env.spec.descriptor_size_rva) } as usize;
+        let byte_len = unsafe { env.img.global_volatile::<u32>(env.spec.descriptor_size_rva) } as usize;
         if addr != 0 && byte_len > 0 {
             route_both_tiers(addr, byte_len, ClwbSource::DescriptorFlush);
         }
@@ -114,6 +113,11 @@ extern "system" fn hook_standalone_clwb_range(addr: usize, byte_len: usize) -> u
     if byte_len == 0 {
         return addr.wrapping_sub(1) as u64;
     }
+    let _inq_clwb = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::ClwbFlush,
+        "phoenix_clwb::range",
+        byte_len as u64,
+    );
     route_both_tiers(addr, byte_len, ClwbSource::RangeWriteback);
     if crate::title_hooks::rage_hooks_on() {
         return addr.wrapping_add(byte_len).wrapping_sub(1) as u64;
@@ -136,6 +140,11 @@ extern "system" fn hook_standalone_drawpacket_build(
     // SAFETY: Matches 5-arg `+0x035A_3B80`.
     let orig: extern "system" fn(usize, usize, u64, u64, u64) -> u64 =
         unsafe { STANDALONE_DRAWPACKET_ORIG.load_fn() };
+    let _inq_clwb = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::ClwbFlush,
+        "phoenix_clwb::drawpacket_build",
+        item as u64,
+    );
     let ret = orig(item, model, arg_a, arg_b, arg_e);
     if item != 0
         && let Some(env) = PHOENIX_ENV.get()
@@ -143,11 +152,7 @@ extern "system" fn hook_standalone_drawpacket_build(
         // SAFETY: `item` remains live upon return to caller; `[item + 0x60]` is `draw_record`.
         let draw_rec = unsafe { TitleImage::read::<usize>(item + env.spec.draw_record_at) };
         if draw_rec != 0 {
-            route_both_tiers(
-                draw_rec,
-                env.spec.draw_record_bytes,
-                ClwbSource::DrawpacketRecord,
-            );
+            route_both_tiers(draw_rec, env.spec.draw_record_bytes, ClwbSource::DrawpacketRecord);
         }
     }
     ret
@@ -177,7 +182,13 @@ extern "system" fn hook_tex_create_resource(grc_tex: usize, init_params: usize) 
 /// Detour for `+0x01E8_6440` (5-arg placed resource initializer calling
 /// `CreatePlacedResourceAtAddressX`). Preserves all 5 arguments verbatim and
 /// registers the resulting resource/base VA in the direct handle cache.
-extern "system" fn hook_tex_create_placed(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u8 {
+extern "system" fn hook_tex_create_placed(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> u8 {
     // SAFETY: Verified 5-arg Win64 fastcall (`rcx, rdx, r8, r9, [rsp+0x20] -> al`).
     let orig: extern "system" fn(u64, u64, u64, u64, u64) -> u8 =
         unsafe { TEX_CREATE_PLACED_ORIG.load_fn() };
@@ -188,10 +199,8 @@ extern "system" fn hook_tex_create_placed(a0: u64, a1: u64, a2: u64, a3: u64, a4
         // SAFETY: Verified globals written on success at `+0x01E8_68AD` and `+0x01E8_64AC`.
         let (d3d_res, base_va) = unsafe {
             (
-                env.img
-                    .global_volatile::<usize>(env.spec.placed_resource_global_rva),
-                env.img
-                    .global_volatile::<u64>(env.spec.placed_base_global_rva),
+                env.img.global_volatile::<usize>(env.spec.placed_resource_global_rva),
+                env.img.global_volatile::<u64>(env.spec.placed_base_global_rva),
             )
         };
         if d3d_res != 0 {
@@ -243,7 +252,7 @@ fn verify_spec_bytes<'a>(
     Ok(())
 }
 
-/// Verifies all `clwb` retail prologues and routine bodies BEFORE
+/// Verifies all Pass 29C-1 retail prologues and `clwb` routine bodies BEFORE
 /// `heap_feed_bridge::install_bridge` patches `+0x04E4_B670` and `+0x035A_3B80`.
 pub fn verify_prologues(build_hash: &str, img: TitleImage) -> bool {
     let Some(spec) = game_hooks::hooks(build_hash).and_then(|h| h.phoenix_clwb) else {
@@ -257,21 +266,21 @@ pub fn verify_prologues(build_hash: &str, img: TitleImage) -> bool {
             let _ = PHOENIX_ENV.set(PhoenixEnv { spec, img });
             VERIFY_STATE.store(VERIFY_OK, Ordering::Release);
             tracing::info!(
-                "phoenix_clwb: byte-verified all 5 CLWB retail targets (+0x04E4_B670, +0x04EC_C830, +0x035A_3B80, +0x0193_DE10, +0x01E8_6440)"
+                "phoenix_clwb: byte-verified all 5 Pass 29C-1 retail targets (+0x04E4_B670, +0x04EC_C830, +0x035A_3B80, +0x0193_DE10, +0x01E8_6440)"
             );
             true
         }
         Err((label, rva)) => {
             VERIFY_STATE.store(VERIFY_FAILED, Ordering::Release);
             tracing::warn!(
-                "phoenix_clwb: prologue/body verification failed for {label} at title+{rva:#x}; skipping CLWB detours"
+                "phoenix_clwb: prologue/body verification failed for {label} at title+{rva:#x}; skipping Pass 29C-1 detours"
             );
             false
         }
     }
 }
 
-/// Installs CLWB exact-dirty detours after `heap_feed_bridge::install_bridge`:
+/// Installs Pass 29C-1 detours after `heap_feed_bridge::install_bridge`:
 /// - Always installs `+0x04EC_C830` (`grc_cache_wb_or_gpu_flush`) when verified.
 /// - Installs standalone `+0x04E4_B670` and `+0x035A_3B80` fallbacks only if
 ///   `heap_feed_bridge` did not already detour them.

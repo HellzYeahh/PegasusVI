@@ -15,6 +15,7 @@
 //!   shaders, while [`slots`] maps title descriptor-heap slots to host TLAS
 //!   views.
 
+pub(crate) mod blas_compact;
 mod build;
 mod compute;
 mod device;
@@ -52,7 +53,10 @@ pub(crate) use self::omm::{
     active_policy as omm_policy_snapshot, telemetry as omm_telemetry,
     telemetry as omm_telemetry_snapshot, trim_to_pressure as trim_omm,
 };
-pub(crate) use self::records::{attach_live_top_keeps, released, size_copied, structure};
+pub(crate) use self::records::{
+    attach_live_top_keeps, is_gpu_built_tlas, note_gpu_built_tlas, record_unbuilt_tlas_inits,
+    released, size_copied, structure,
+};
 #[cfg(feature = "diagnostics")]
 pub(crate) use self::report::report;
 pub(crate) use self::slots::{heap_structures, show};
@@ -65,7 +69,7 @@ pub(crate) use self::superbatch::{
 pub(crate) use self::tallies::{walks_bound, walks_unbuilt};
 pub(crate) use self::vault::{telemetry as vault_telemetry, trim_to_pressure as trim_vault};
 
-/// Runtime toggle for `phase_78` (`DL_BUILD_BVH`) RT/BVH CPU acceleration
+/// Runtime toggle for Pass 23B `phase_78` (`DL_BUILD_BVH`) RT/BVH CPU acceleration
 /// (`PEGASUS_PHASE78_OPT=1` default ON; `0`/`off`/`false` restores legacy paths for A/B).
 #[inline]
 pub(crate) fn phase78_opt_enabled() -> bool {

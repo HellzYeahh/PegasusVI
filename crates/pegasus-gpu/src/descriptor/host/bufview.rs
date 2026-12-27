@@ -287,7 +287,7 @@ pub(in super::super) fn shifts_line(frames: f64) {
 
 /// Whether a dimension's family code `format` is typeless: every family has
 /// more than one member, its typeless one first.
-fn is_typeless(format: u32) -> bool {
+pub(super) fn is_typeless(format: u32) -> bool {
     use crate::resource::family;
     family(format) == format && family(format + 1) == format
 }

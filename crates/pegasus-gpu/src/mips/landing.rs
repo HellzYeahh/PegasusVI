@@ -15,19 +15,112 @@
 //! memory, and no new buffer can start at an address a request still names.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::{Arc, Mutex};
 
 use super::detile::{Read, Target, Wants, detile_read, layout_from};
 use super::report::{Doubt, Tally, doubt, tally};
 use super::stock::{Check, compare, kept_check};
 use super::{Layer, RangeKind, changes, is_handle, with_layer};
 
+/// Minimum pooled buffer size (4 KiB, `1 << 12`).
+const POOL_MIN_SHIFT: u32 = 12;
+/// Maximum pooled buffer size (16 MiB, `1 << 24`); larger reads allocate/drop directly.
+const POOL_MAX_SHIFT: u32 = 24;
+const POOL_BUCKETS: usize = (POOL_MAX_SHIFT - POOL_MIN_SHIFT + 1) as usize;
+const POOL_MAX_BUFFER: usize = 1 << POOL_MAX_SHIFT;
+/// Pool byte caps: 32 MiB on standard systems, 8 MiB on `< 10 GiB` low-VRAM systems.
+const POOL_CAP_NORMAL: usize = 32 << 20;
+const POOL_CAP_LOW_VRAM: usize = 8 << 20;
+
+#[inline]
+fn pool_cap_bytes() -> usize {
+    if crate::low_vram::is_active() {
+        POOL_CAP_LOW_VRAM
+    } else {
+        POOL_CAP_NORMAL
+    }
+}
+
+/// Maps requested `len` to `(bucket_index, allocation_capacity)` when pool-eligible.
+#[inline]
+fn pool_bucket(len: usize) -> Option<(usize, usize)> {
+    if len == 0 || len > POOL_MAX_BUFFER {
+        return None;
+    }
+    let cap = len.max(1 << POOL_MIN_SHIFT).next_power_of_two();
+    let idx = (cap.trailing_zeros() - POOL_MIN_SHIFT) as usize;
+    Some((idx, cap))
+}
+
+struct ReadBufferPool {
+    buckets: [Vec<Box<[u8]>>; POOL_BUCKETS],
+    cached_bytes: usize,
+}
+
+impl ReadBufferPool {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { Vec::new() }; POOL_BUCKETS],
+            cached_bytes: 0,
+        }
+    }
+
+    fn take(&mut self, bucket: usize) -> Option<Box<[u8]>> {
+        let buf = self.buckets[bucket].pop()?;
+        self.cached_bytes = self.cached_bytes.saturating_sub(buf.len());
+        Some(buf)
+    }
+
+    fn give_back(&mut self, bucket: usize, buf: Box<[u8]>, cap_limit: usize) -> bool {
+        let bytes = buf.len();
+        if bytes > cap_limit {
+            return false;
+        }
+        // Evict largest cached buffers first if needed to fit the hot working size.
+        while self.cached_bytes.saturating_add(bytes) > cap_limit {
+            let Some(evicted) = self.evict_one(bucket) else {
+                return false;
+            };
+            drop(evicted);
+        }
+        self.cached_bytes += bytes;
+        self.buckets[bucket].push(buf);
+        true
+    }
+
+    fn evict_one(&mut self, avoid_bucket: usize) -> Option<Box<[u8]>> {
+        for idx in (0..POOL_BUCKETS).rev() {
+            if idx != avoid_bucket
+                && let Some(buf) = self.buckets[idx].pop()
+            {
+                self.cached_bytes = self.cached_bytes.saturating_sub(buf.len());
+                return Some(buf);
+            }
+        }
+        if let Some(buf) = self.buckets[avoid_bucket].pop() {
+            self.cached_bytes = self.cached_bytes.saturating_sub(buf.len());
+            return Some(buf);
+        }
+        None
+    }
+}
+
+static READ_POOL: Mutex<ReadBufferPool> = Mutex::new(ReadBufferPool::new());
+static POOL_CACHED_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+
 /// Heap bytes shared by a buffer and the requests writing into it.
+/// Pooled by power-of-two capacity class to eliminate per-mip `VirtualAlloc`/
+/// `VirtualFree` and page-fault churn while streaming at high speed.
 pub(super) struct HeapBytes {
     ptr: *mut u8,
+    /// Logical read length exposed to `Coverage` and detiling (`<= cap`).
     len: usize,
+    /// Backing allocation capacity returned to [`READ_POOL`] on drop.
+    cap: usize,
 }
 
 // SAFETY: plain heap memory; each storage request writes its own bytes and
@@ -36,10 +129,36 @@ unsafe impl Send for HeapBytes {}
 unsafe impl Sync for HeapBytes {}
 
 impl HeapBytes {
-    fn zeroed(len: usize) -> Arc<HeapBytes> {
-        let boxed: Box<[u8]> = vec![0; len].into_boxed_slice();
+    fn acquire(len: usize) -> Arc<HeapBytes> {
+        let (boxed, cap) = if let Some((bucket, bucket_cap)) = pool_bucket(len) {
+            let reused = if POOL_CACHED_BYTES.load(Acquire) >= bucket_cap {
+                let mut pool = READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let got = pool.take(bucket);
+                POOL_CACHED_BYTES.store(pool.cached_bytes, Release);
+                got
+            } else {
+                None
+            };
+            match reused {
+                Some(buf) => {
+                    #[cfg(test)]
+                    let buf = {
+                        let mut buf = buf;
+                        POOL_HITS.fetch_add(1, Relaxed);
+                        // Synthetic unit tests land claims without writing bytes into `ptr`.
+                        buf[..len].fill(0);
+                        buf
+                    };
+                    (buf, bucket_cap)
+                }
+                None => (vec![0u8; bucket_cap].into_boxed_slice(), bucket_cap),
+            }
+        } else {
+            (vec![0u8; len].into_boxed_slice(), len)
+        };
         Arc::new(HeapBytes {
             len,
+            cap,
             ptr: Box::into_raw(boxed).cast(),
         })
     }
@@ -52,16 +171,25 @@ impl HeapBytes {
     /// Every byte has landed, so only a request repeating bytes already
     /// landed (logged as [`Doubt::OffBuffer`]) can still write here.
     unsafe fn contents(&self) -> &[u8] {
-        // SAFETY: the allocation from `zeroed`, alive with `self`.
+        // SAFETY: `self.len <= self.cap`, backing slice alive with `self`.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 
 impl Drop for HeapBytes {
     fn drop(&mut self) {
-        let whole = std::ptr::slice_from_raw_parts_mut(self.ptr, self.len);
-        // SAFETY: the box made in `zeroed`; this is its only release.
-        drop(unsafe { Box::from_raw(whole) });
+        let whole = std::ptr::slice_from_raw_parts_mut(self.ptr, self.cap);
+        // SAFETY: reconstructed with the exact `self.cap` allocation length from `acquire`.
+        let boxed = unsafe { Box::from_raw(whole) };
+        if let Some((bucket, bucket_cap)) = pool_bucket(self.cap)
+            && bucket_cap == self.cap
+        {
+            let cap_limit = pool_cap_bytes();
+            let mut pool = READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = pool.give_back(bucket, boxed, cap_limit);
+            POOL_CACHED_BYTES.store(pool.cached_bytes, Release);
+            let _ = kept;
+        }
     }
 }
 
@@ -158,7 +286,7 @@ pub fn read_into(id: u64, from: u64, count: u64) -> *mut u8 {
     tally(Tally::ReadBytes, len);
     with_layer(|layer| {
         let (change, check) = claim(layer, handle, offset, len);
-        let scratch = HeapBytes::zeroed(len as usize);
+        let scratch = HeapBytes::acquire(len as usize);
         let ptr = scratch.ptr;
         let pending = Pending {
             owner_handle: handle,
@@ -497,5 +625,75 @@ fn arrive(layer: &mut Layer, hold: &BufferClaim, ok: bool) -> Option<(Pending, N
             changes::settle(&mut layer.store, owner, held);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn read_buffer_pool_reuses_power_of_two_buckets_and_enforces_cap() {
+        let mut pool = ReadBufferPool::new();
+        assert_eq!(pool_bucket(0), None);
+        assert_eq!(pool_bucket(1), Some((0, 4096)));
+        assert_eq!(pool_bucket(4096), Some((0, 4096)));
+        assert_eq!(pool_bucket(4097), Some((1, 8192)));
+        assert_eq!(pool_bucket(POOL_MAX_BUFFER), Some((POOL_BUCKETS - 1, POOL_MAX_BUFFER)));
+        assert_eq!(pool_bucket(POOL_MAX_BUFFER + 1), None);
+
+        let (b0, cap0) = pool_bucket(60_000).unwrap();
+        assert_eq!(cap0, 65_536);
+        let buf = vec![0xABu8; cap0].into_boxed_slice();
+        let raw = buf.as_ptr() as usize;
+        assert!(pool.give_back(b0, buf, 128 << 10));
+        assert_eq!(pool.cached_bytes, 65_536);
+
+        let reused = pool.take(b0).expect("reused from pool");
+        assert_eq!(reused.as_ptr() as usize, raw);
+        assert_eq!(pool.cached_bytes, 0);
+
+        // Cap eviction: storing a 128 KiB buffer evicts an older 64 KiB buffer when cap == 128 KiB.
+        assert!(pool.give_back(b0, reused, 128 << 10));
+        let (b1, cap1) = pool_bucket(128 << 10).unwrap();
+        assert!(pool.give_back(b1, vec![0u8; cap1].into_boxed_slice(), 128 << 10));
+        assert_eq!(pool.cached_bytes, 128 << 10);
+        assert!(pool.take(b0).is_none());
+        assert!(pool.take(b1).is_some());
+    }
+
+    #[test]
+    fn heap_bytes_pool_concurrent_acquire_drop_and_reuse() {
+        let before_hits = POOL_HITS.load(Relaxed);
+        let first = HeapBytes::acquire(20_000);
+        assert_eq!(first.size(), 20_000);
+        assert_eq!(first.cap, 32_768);
+        drop(first);
+
+        let second = HeapBytes::acquire(24_000);
+        assert_eq!(second.size(), 24_000);
+        assert_eq!(second.cap, 32_768);
+        assert!(POOL_HITS.load(Relaxed) > before_hits);
+        drop(second);
+
+        // Concurrent multi-threaded acquire/drop stress across varying mip sizes.
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                s.spawn(move || {
+                    for round in 0..100usize {
+                        let len = 4096 + ((round + t * 17) % 8) * 16_384;
+                        let buf = HeapBytes::acquire(len);
+                        assert_eq!(buf.size(), len);
+                        // SAFETY: unique owner in this test; verify valid writable bounds.
+                        unsafe {
+                            *buf.ptr = (round & 0xFF) as u8;
+                            *buf.ptr.add(len - 1) = 0x5A;
+                        }
+                        drop(buf);
+                    }
+                });
+            }
+        });
+        assert!(POOL_CACHED_BYTES.load(Acquire) <= pool_cap_bytes());
     }
 }

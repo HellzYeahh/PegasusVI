@@ -143,7 +143,18 @@ pub(super) fn slice(len: u64) -> Option<Slice> {
         .get_or_insert_with(Ledger::default)
         .slice(len, Some(fresh))
         .ok()?;
-    // The lock goes first, then the spare buffer.
-    drop((held, spare));
+    // Release the lock first, then offload any unused spare COM buffer to the
+    // non-blocking bounded COM reaper so `Release()` never stalls the caller.
+    drop(held);
+    if let Some(unused) = spare {
+        match unused {
+            Fresh::Alone(buf, _, _) => {
+                let _ = crate::cardmem::reap_com(len as usize, buf);
+            }
+            Fresh::Shared(shared) => {
+                let _ = crate::cardmem::reap_com(shared.capacity as usize, shared.buffer);
+            }
+        }
+    }
     Some(slice)
 }

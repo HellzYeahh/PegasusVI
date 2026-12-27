@@ -1,4 +1,4 @@
-//! O(1) Shard-Indexed Direct `HostTextureHandle`
+//! Pass 29C-1 (*Project Phoenix*): O(1) Shard-Indexed Direct `HostTextureHandle`
 //! Cache & Address Lookup Tables (`TARGETS_AT`, `ADDRESSED`, `TEXTURES`, `BUFFERS`).
 //!
 //! Eliminates hot-path global `Mutex<BTreeMap>` / `Mutex<BTreeSet>` contention
@@ -226,9 +226,7 @@ impl TargetShard {
     fn insert(&self, addr: u64, entry: TargetEntry) {
         let (_, bit) = addr_shard_and_bit(addr);
         let mut guard = self.map.write().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .get_or_insert_with(FastMap::default)
-            .insert(addr, entry);
+        guard.get_or_insert_with(FastMap::default).insert(addr, entry);
         self.bloom.fetch_or(bit, Ordering::Release);
     }
 
@@ -241,10 +239,7 @@ impl TargetShard {
         let Some(map) = guard.as_mut() else {
             return false;
         };
-        if map
-            .get(&addr)
-            .is_some_and(|e| e.resource_key == expected_key)
-        {
+        if map.get(&addr).is_some_and(|e| e.resource_key == expected_key) {
             map.remove(&addr);
             let rebuilt = map
                 .keys()
@@ -698,7 +693,7 @@ pub(super) fn leave_buffer(key: usize) {
     if use_direct_handles() {
         let (shard_idx, _) = key_shard_and_bit(key);
         if BUFFER_SHARDS[shard_idx].remove(key) {
-            let _ = BUFFER_COUNT.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            let _ = BUFFER_COUNT.try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
                 Some(n.saturating_sub(1))
             });
             crate::shadow::bump_barrier_epoch();
@@ -750,8 +745,7 @@ pub(super) fn enter_addressed(address: u64, object: usize) {
 pub(super) fn any_addressed_at(address: u64, mut pred: impl FnMut(usize) -> bool) -> bool {
     if use_direct_handles() {
         let (shard_idx, _) = addr_shard_and_bit(address);
-        ADDRESSED_SHARDS[shard_idx]
-            .with_objects(address, |objs| objs.iter().copied().any(&mut pred))
+        ADDRESSED_SHARDS[shard_idx].with_objects(address, |objs| objs.iter().copied().any(&mut pred))
     } else {
         let addressed = locked(&LEGACY_ADDRESSED);
         objects_in(&addressed, address)
@@ -1096,10 +1090,7 @@ mod direct_handle_tests {
         let h2 = slab.alloc(0x2000, 0xB000_0000, sample_desc(0));
         assert_eq!(h2.slot(), h1.slot());
         assert_ne!(h2.generation(), h1.generation());
-        assert!(
-            slab.resolve(h1).is_none(),
-            "stale handle must never alias reused slot"
-        );
+        assert!(slab.resolve(h1).is_none(), "stale handle must never alias reused slot");
         let info2 = slab.resolve(h2).expect("reused slot resolves cleanly");
         assert_eq!(info2.resource_key, 0x2000);
         assert!(!info2.is_host_target);

@@ -3,7 +3,7 @@
 
 use super::host::MirrorCause;
 use super::records::{record, writing};
-use super::routes::{apart_from_makings, mirror};
+use super::routes::{apart_from_makings, mirror, mirror_copy_range};
 use super::table::{normalize_placed_desc, words_for, words_for_placed_normalized};
 use super::{VIEWS_KIND, View, increment, stage, write_words};
 use crate::object::This;
@@ -221,9 +221,7 @@ pub(crate) extern "system" fn copy_simple(
             )
         };
     }
-    for slot in 0..slots {
-        mirror(dst + slot * step, MirrorCause::Write);
-    }
+    mirror_copy_range(dst, count, step);
     // Copies into a view heap are the only way the title fills its
     // persistent tables, so the table fill tracker hears of each one.
     if heap_type == VIEWS_KIND {

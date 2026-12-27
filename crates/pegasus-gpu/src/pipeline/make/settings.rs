@@ -64,12 +64,110 @@ pub(super) fn drawn_retention_wanted(raw: Option<&str>) -> bool {
     raw.map(reading) != Some(Reading::No)
 }
 
-/// `PEGASUS_PIPELINE_WAIT_MS`: a positive whole number of milliseconds
-/// turns on a per-frame budget for graphics waits; anything else is off.
+/// Default per-frame graphics PSO wait budget (`1 ms`) eliminating mid-drive shader hitches.
+pub(super) const DEFAULT_WAIT_BUDGET_MS: u64 = 1;
+/// Default bounded drop timeout (`3000 ms`) before a repeatedly deferred cold graphics PSO
+/// escalates to a blocking wait so no draw can stay invisible indefinitely.
+pub(super) const DEFAULT_DROP_TIMEOUT_MS: u64 = 3_000;
+
+/// Startup pipeline pre-warming tier (`PEGASUS_PREWARM_TIER=full|smart|fast|off`, default `Smart`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum PrewarmTier {
+    /// Prewarms every listed pipeline in `created-pipelines.bin` plus recorded quad variants.
+    Full,
+    /// Default for fresh setups: prewarms all compute, baked/lasting, and previously drawn
+    /// graphics pipelines (+ recorded quad variants) while deferring cold never-drawn graphics
+    /// PSOs to on-demand background compilation under the 1 ms per-frame wait budget.
+    /// Existing full pre-warmed disk caches (`PEGMAN02` + blobs) remain 100% compatible.
+    #[default]
+    Smart,
+    /// Fast boot: prewarms only compute and baked/lasting graphics pipelines at startup.
+    Fast,
+    /// Skips startup historical catalog pre-warming completely.
+    Off,
+}
+
+impl PrewarmTier {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("full" | "all") => Self::Full,
+            Some("fast" | "minimal" | "compute") => Self::Fast,
+            Some("off" | "none" | "0" | "false" | "no") => Self::Off,
+            _ => Self::Smart,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Smart => "smart",
+            Self::Fast => "fast",
+            Self::Off => "off",
+        }
+    }
+}
+
+pub(super) fn prewarm_tier() -> PrewarmTier {
+    static TIER: OnceLock<PrewarmTier> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let tier = PrewarmTier::parse(env_text("PEGASUS_PREWARM_TIER").as_deref());
+        tracing::info!(
+            tier = tier.as_str(),
+            "pipelines: startup prewarm tier configured (PEGASUS_PREWARM_TIER)"
+        );
+        tier
+    })
+}
+
+/// Offline `PEGASUS_PRELOAD=1` runs always warm the full catalog; normal runs honor `configured`.
+pub(super) const fn effective_prewarm_tier(configured: PrewarmTier, is_preload: bool) -> PrewarmTier {
+    if is_preload {
+        PrewarmTier::Full
+    } else {
+        configured
+    }
+}
+
+/// Pure classifier deciding whether a listed historical pipeline should be eagerly queued
+/// during startup under `tier`.
+pub(super) const fn should_prewarm_listed(
+    tier: PrewarmTier,
+    is_compute: bool,
+    is_loss_lasts: bool,
+    is_drawn: bool,
+    keep_all_graphics: bool,
+) -> bool {
+    match tier {
+        PrewarmTier::Off => false,
+        PrewarmTier::Full => true,
+        PrewarmTier::Smart => keep_all_graphics || is_compute || is_loss_lasts || is_drawn,
+        PrewarmTier::Fast => is_compute || is_loss_lasts,
+    }
+}
+
+/// `PEGASUS_PIPELINE_WAIT_MS`: per-frame wait budget for cold graphics PSOs.
+/// Defaults to `1 ms` when unset/empty so cold mid-drive compiles defer cleanly to background
+/// workers; `0` / `off` / `false` / `no` / `unbounded` opts out to unconditional blocking wait.
 pub(super) fn wait_budget_from(raw: Option<&str>) -> Option<Duration> {
-    match raw?.trim().parse::<u64>() {
+    let Some(text) = raw.map(str::trim) else {
+        return Some(Duration::from_millis(DEFAULT_WAIT_BUDGET_MS));
+    };
+    if text.is_empty() {
+        return Some(Duration::from_millis(DEFAULT_WAIT_BUDGET_MS));
+    }
+    let lower = text.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "0" | "off" | "false" | "no" | "unbounded" | "infinite"
+    ) {
+        return None;
+    }
+    match lower.parse::<u64>() {
         Ok(ms) if ms > 0 => Some(Duration::from_millis(ms)),
-        _ => None,
+        _ => Some(Duration::from_millis(DEFAULT_WAIT_BUDGET_MS)),
     }
 }
 
@@ -77,13 +175,50 @@ pub(super) fn wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let budget = wait_budget_from(env_text("PEGASUS_PIPELINE_WAIT_MS").as_deref());
-        if let Some(per_frame) = budget {
-            tracing::info!(
+        match budget {
+            Some(per_frame) => tracing::info!(
                 ms = per_frame.as_millis() as u64,
-                "pipelines: graphics waits are capped per frame (PEGASUS_PIPELINE_WAIT_MS)"
-            );
+                "pipelines: graphics PSO wait budget active per frame (PEGASUS_PIPELINE_WAIT_MS)"
+            ),
+            None => tracing::info!(
+                "pipelines: graphics PSO wait budget disabled (unbounded blocking wait)"
+            ),
         }
         budget
+    })
+}
+
+/// `PEGASUS_PIPELINE_DROP_TIMEOUT_MS`: maximum milliseconds a cold graphics PSO may defer
+/// draws before escalating to a blocking wait (default `3000 ms`; `0`/`off` = unbounded defer).
+pub(super) fn drop_timeout_from(raw: Option<&str>) -> Option<Duration> {
+    let Some(text) = raw.map(str::trim) else {
+        return Some(Duration::from_millis(DEFAULT_DROP_TIMEOUT_MS));
+    };
+    if text.is_empty() {
+        return Some(Duration::from_millis(DEFAULT_DROP_TIMEOUT_MS));
+    }
+    let lower = text.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "0" | "off" | "false" | "no" | "unbounded" | "infinite"
+    ) {
+        return None;
+    }
+    match lower.parse::<u64>() {
+        Ok(ms) if ms > 0 => Some(Duration::from_millis(ms)),
+        _ => Some(Duration::from_millis(DEFAULT_DROP_TIMEOUT_MS)),
+    }
+}
+
+pub(super) fn drop_timeout() -> Option<Duration> {
+    static TIMEOUT: OnceLock<Option<Duration>> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        let timeout = drop_timeout_from(env_text("PEGASUS_PIPELINE_DROP_TIMEOUT_MS").as_deref());
+        tracing::info!(
+            timeout_ms = timeout.map(|d| d.as_millis() as u64),
+            "pipelines: cold PSO drop timeout configured (PEGASUS_PIPELINE_DROP_TIMEOUT_MS)"
+        );
+        timeout
     })
 }
 
@@ -122,18 +257,16 @@ pub(super) enum WaitPlan {
 
 /// What a draw asking for a pipeline does while it is built.
 ///
-/// Work whose loss would persist (`loss_lasts`) always takes [`WaitPlan::Usual`].
-/// By default (`per_frame_cap = None`, `variants_waited_for = true`), every
-/// pipeline — including quad mask variants — waits unconditionally via
-/// [`WaitPlan::Usual`]. A quad mask variant skips waiting only if explicitly
-/// opted out (`variants_waited_for = false`) or when an opt-in per-frame budget
-/// (`PEGASUS_PIPELINE_WAIT_MS`) is configured. Otherwise a budget caps the wait
-/// until the pipeline has lost one draw to it; after that it is waited for in
-/// full so a one-off draw is lost at most once.
+/// Work whose loss would persist (`loss_lasts`: compute dispatches and baked skin/decoration
+/// draws) always takes [`WaitPlan::Usual`]. Under the default `1 ms` per-frame budget
+/// (`per_frame_cap = Some(1 ms)`), quad mask variants fall back immediately to their base
+/// pipeline (`WaitPlan::NoWait`) while compiling in the background, and cold graphics PSOs
+/// spend at most `per_frame_cap` per frame (`WaitPlan::Capped`) until either the background
+/// worker finishes or `drop_timed_out` exceeds the bounded drop timeout (`3000 ms` default).
 pub(super) fn plan_wait(
     loss_lasts: bool,
     quad_variant: bool,
-    lost_one: bool,
+    drop_timed_out: bool,
     per_frame_cap: Option<Duration>,
     variants_waited_for: bool,
 ) -> WaitPlan {
@@ -144,7 +277,7 @@ pub(super) fn plan_wait(
         return WaitPlan::NoWait;
     }
     match per_frame_cap {
-        Some(cap) if !lost_one => WaitPlan::Capped(cap),
+        Some(cap) if !drop_timed_out => WaitPlan::Capped(cap),
         _ => WaitPlan::Usual,
     }
 }

@@ -2,7 +2,7 @@
 //! view fills, colour-ramp accessors, linear row readers, and wind readbacks.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc as SharedArc, LazyLock, Mutex, RwLock};
 
 use pegasus_game::mips::{ViewLayout as CpuViewLayout, ViewTexture as CpuViewTexture};
@@ -27,8 +27,10 @@ static NO_CPU_IMAGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static PINNED_VIEW_IMAGES: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
 static RAMP_IMAGE_CACHE: LazyLock<RwLock<HashMap<u64, Box<[u8]>>>> =
     LazyLock::new(Default::default);
+static RAMP_CACHE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ROWS_DATA_CACHE: LazyLock<RwLock<HashMap<u64, SharedArc<[u8]>>>> =
     LazyLock::new(Default::default);
+static ROWS_CACHE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Decodes `(row_count, dwords_per_row)` packed in the texture's width field.
 #[inline]
@@ -474,8 +476,18 @@ pub(super) extern "system" fn hook_tex_release(tex_raw: u64) -> u64 {
 
         if hle_mips::is_loaded(mem_field) {
             hle_mips::field_names(mem_field, false);
-            unpoison_write(&RAMP_IMAGE_CACHE).remove(&mem_field);
-            unpoison_write(&ROWS_DATA_CACHE).remove(&mem_field);
+            if RAMP_CACHE_COUNT.load(Ordering::Acquire) != 0 {
+                let mut cache = unpoison_write(&RAMP_IMAGE_CACHE);
+                if cache.remove(&mem_field).is_some() {
+                    RAMP_CACHE_COUNT.store(cache.len(), Ordering::Release);
+                }
+            }
+            if ROWS_CACHE_COUNT.load(Ordering::Acquire) != 0 {
+                let mut cache = unpoison_write(&ROWS_DATA_CACHE);
+                if cache.remove(&mem_field).is_some() {
+                    ROWS_CACHE_COUNT.store(cache.len(), Ordering::Release);
+                }
+            }
         }
     }
     0
@@ -659,7 +671,9 @@ pub(super) extern "system" fn hook_ramp_address(mem_arg: u64, res_arg: u64) -> u
         return unsafe { rt.img.call2(rt.spec.calls.cpu_address_of, mem_arg, res_arg) };
     }
 
-    if let Some(cached) = unpoison_read(&RAMP_IMAGE_CACHE).get(&handle) {
+    if RAMP_CACHE_COUNT.load(Ordering::Acquire) != 0
+        && let Some(cached) = unpoison_read(&RAMP_IMAGE_CACHE).get(&handle)
+    {
         return cached.as_ptr() as u64;
     }
 
@@ -697,7 +711,9 @@ pub(super) extern "system" fn hook_ramp_address(mem_arg: u64, res_arg: u64) -> u
         );
     }
     let mut cache = unpoison_write(&RAMP_IMAGE_CACHE);
-    cache.entry(handle).or_insert(linear).as_ptr() as u64
+    let ptr = cache.entry(handle).or_insert(linear).as_ptr() as u64;
+    RAMP_CACHE_COUNT.store(cache.len(), Ordering::Release);
+    ptr
 }
 
 pub(super) extern "system" fn hook_ramp_layout(desc_block: u64) -> u64 {
@@ -709,7 +725,8 @@ fn resolve_rows_bytes(handle: u64, byte_len: usize) -> SharedArc<[u8]> {
     if let Some(prefix) = hle_mips::placed_row_prefix(handle, byte_len) {
         return prefix;
     }
-    if let Some(cached) = unpoison_read(&ROWS_DATA_CACHE).get(&handle)
+    if ROWS_CACHE_COUNT.load(Ordering::Acquire) != 0
+        && let Some(cached) = unpoison_read(&ROWS_DATA_CACHE).get(&handle)
         && cached.len() >= byte_len
     {
         return SharedArc::clone(cached);
@@ -721,7 +738,9 @@ fn resolve_rows_bytes(handle: u64, byte_len: usize) -> SharedArc<[u8]> {
         );
     };
     let shared: SharedArc<[u8]> = rebuilt.into();
-    unpoison_write(&ROWS_DATA_CACHE).insert(handle, SharedArc::clone(&shared));
+    let mut cache = unpoison_write(&ROWS_DATA_CACHE);
+    cache.insert(handle, SharedArc::clone(&shared));
+    ROWS_CACHE_COUNT.store(cache.len(), Ordering::Release);
     shared
 }
 

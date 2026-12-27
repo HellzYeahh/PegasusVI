@@ -1,7 +1,7 @@
-//! PegasusVI Obsidian & Gold performance HUD overlay (`Simple`, `Medium`, `Extended`).
+//! PegasusVI Obsidian & Gold performance HUD overlay (`Mini`, `Simple`, `Medium`, `Extended`).
 //!
 //! Toggled live via `F2` (`PEGASUS_PERF_OVERLAY=1`), cycled via `Shift+F2`
-//! (`PEGASUS_OVERLAY_STYLE=simple|medium|extended`), and configurable from the
+//! (`PEGASUS_OVERLAY_STYLE=mini|simple|medium|extended`), and configurable from the
 //! `F1` Settings menu. When hidden, [`frame`] checks a single atomic epoch and
 //! returns immediately with zero allocation or lock traffic.
 
@@ -15,6 +15,7 @@ pub enum OverlayStyle {
     Medium = 1,
     #[default]
     Extended = 2,
+    Mini = 3,
 }
 
 impl OverlayStyle {
@@ -22,24 +23,27 @@ impl OverlayStyle {
         match v {
             0 => Self::Simple,
             1 => Self::Medium,
+            3 => Self::Mini,
             _ => Self::Extended,
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "0" | "simple" => Some(Self::Simple),
+            "0" | "simple" | "minimal" => Some(Self::Simple),
             "1" | "medium" | "med" => Some(Self::Medium),
             "2" | "extended" | "ext" | "full" => Some(Self::Extended),
+            "3" | "mini" | "compact" => Some(Self::Mini),
             _ => None,
         }
     }
 
     pub fn next(self) -> Self {
         match self {
+            Self::Mini => Self::Simple,
             Self::Simple => Self::Medium,
             Self::Medium => Self::Extended,
-            Self::Extended => Self::Simple,
+            Self::Extended => Self::Mini,
         }
     }
 
@@ -48,6 +52,7 @@ impl OverlayStyle {
             Self::Simple => "simple",
             Self::Medium => "medium",
             Self::Extended => "extended",
+            Self::Mini => "mini",
         }
     }
 }
@@ -262,6 +267,7 @@ mod telemetry {
         pub(super) fg_generator: Option<&'static str>,
         pub(super) frame_warp_hud: Option<(String, bool)>,
         pub(super) sentinel_hud: Option<(String, bool)>,
+        pub(super) inquisitor_hud: Option<(String, bool)>,
         pub(super) rt_active: bool,
         pub(super) rt_tier: u64,
         pub(super) rt_vram_bytes: u64,
@@ -710,6 +716,7 @@ mod telemetry {
                 fg_generator,
                 frame_warp_hud: crate::latewarp::hud_line(),
                 sentinel_hud: crate::sentinel::hud_line(),
+                inquisitor_hud: crate::hud_telemetry::inquisitor_hud_line(),
                 rt_active,
                 rt_tier,
                 rt_vram_bytes,
@@ -1286,9 +1293,60 @@ mod telemetry {
 
     pub(super) fn build_panel(mode: OverlayStyle, snap: &TelemetrySnapshot) -> Card {
         match mode {
+            OverlayStyle::Mini => build_mini(snap),
             OverlayStyle::Simple => build_simple(snap),
             OverlayStyle::Medium => build_medium(snap),
             OverlayStyle::Extended => build_extended(snap),
+        }
+    }
+
+    fn build_mini(snap: &TelemetrySnapshot) -> Card {
+        let mut segments = Vec::with_capacity(3);
+        let fps_val = match (snap.fps, snap.fg_shown_fps) {
+            (Some(fps), Some(shown)) => format!("{fps:.0} ({shown:.0}) FPS"),
+            (Some(fps), None) => format!("{fps:.1} FPS"),
+            _ => "- FPS".to_owned(),
+        };
+        segments.push(PillSegment {
+            label: String::new(),
+            value: fps_val,
+            value_tone: Shade::Value,
+        });
+        segments.push(PillSegment {
+            label: "FT".to_owned(),
+            value: snap
+                .frame_time_ms
+                .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} ms")),
+            value_tone: Shade::Text,
+        });
+        if snap.fg_each > 0
+            && let Some(name) = snap.fg_generator
+        {
+            segments.push(PillSegment {
+                label: "FG".to_owned(),
+                value: format!("{}x {name}", snap.fg_each + 1),
+                value_tone: Shade::Active,
+            });
+        } else {
+            let gpu_val = snap
+                .gpu_busy
+                .map_or_else(|| "-".to_owned(), |b| format!("{b:.0}%"));
+            segments.push(PillSegment {
+                label: "GPU".to_owned(),
+                value: gpu_val,
+                value_tone: if snap.copyback_mb.is_some_and(|cb| cb >= 5.0) {
+                    Shade::Rgb(ALERT_CRIMSON)
+                } else {
+                    Shade::Text
+                },
+            });
+        }
+        Card {
+            columns: 24,
+            rows: vec![Line {
+                look: RowStyle::Pill(segments),
+                pieces: Vec::new(),
+            }],
         }
     }
 
@@ -1628,6 +1686,18 @@ mod telemetry {
                 },
             ));
         }
+        if let Some((ref inq_text, is_alert)) = snap.inquisitor_hud {
+            rows.push(kv_row(
+                cols,
+                "INQUISITOR",
+                inq_text.as_str(),
+                if is_alert {
+                    Shade::Fixed
+                } else {
+                    Shade::Active
+                },
+            ));
+        }
         let (rt_t, rt_c) = rt_text(snap, true);
         rows.push(kv_row(cols, "RAY TRACING", rt_t, rt_c));
 
@@ -1828,6 +1898,7 @@ mod telemetry {
                 fg_generator: Some("DLSS"),
                 frame_warp_hud: None,
                 sentinel_hud: None,
+                inquisitor_hud: None,
                 rt_active: true,
                 rt_tier: 12,
                 rt_vram_bytes: 343 << 20,
@@ -1955,16 +2026,23 @@ mod telemetry {
         #[test]
         fn overlay_style_parses_and_cycles() {
             assert_eq!(OverlayStyle::default(), OverlayStyle::Extended);
+            assert_eq!(OverlayStyle::parse("mini"), Some(OverlayStyle::Mini));
+            assert_eq!(OverlayStyle::parse("COMPACT"), Some(OverlayStyle::Mini));
+            assert_eq!(OverlayStyle::parse("3"), Some(OverlayStyle::Mini));
             assert_eq!(OverlayStyle::parse("simple"), Some(OverlayStyle::Simple));
+            assert_eq!(OverlayStyle::parse("minimal"), Some(OverlayStyle::Simple));
             assert_eq!(OverlayStyle::parse("MEDIUM"), Some(OverlayStyle::Medium));
             assert_eq!(
                 OverlayStyle::parse("extended"),
                 Some(OverlayStyle::Extended)
             );
             assert_eq!(OverlayStyle::parse("invalid"), None);
+            assert_eq!(OverlayStyle::from_u8(3), OverlayStyle::Mini);
+            assert_eq!(OverlayStyle::Mini.as_str(), "mini");
+            assert_eq!(OverlayStyle::Mini.next(), OverlayStyle::Simple);
             assert_eq!(OverlayStyle::Simple.next(), OverlayStyle::Medium);
             assert_eq!(OverlayStyle::Medium.next(), OverlayStyle::Extended);
-            assert_eq!(OverlayStyle::Extended.next(), OverlayStyle::Simple);
+            assert_eq!(OverlayStyle::Extended.next(), OverlayStyle::Mini);
         }
 
         #[test]
@@ -1981,10 +2059,14 @@ mod telemetry {
         #[test]
         fn simple_medium_extended_panel_layouts_and_png_proof() {
             let snap = sample_snapshot();
+            let mini = build_panel(OverlayStyle::Mini, &snap);
             let simple = build_panel(OverlayStyle::Simple, &snap);
             let medium = build_panel(OverlayStyle::Medium, &snap);
             let extended = build_panel(OverlayStyle::Extended, &snap);
 
+            assert_eq!(mini.rows.len(), 1);
+            assert!(matches!(mini.rows[0].look, RowStyle::Pill(ref segs) if segs.len() == 3));
+            assert!(panel_logical_size(&mini).0 < panel_logical_size(&simple).0);
             assert_eq!(simple.rows.len(), 1);
             assert!(matches!(simple.rows[0].look, RowStyle::Pill(ref segs) if segs.len() >= 6));
             let medium_strips = medium
@@ -2212,6 +2294,7 @@ mod telemetry {
             snap.fg_draws_saved = Some(9999.0);
             snap.fg_waves = Some(450.0);
             for mode in [
+                OverlayStyle::Mini,
                 OverlayStyle::Simple,
                 OverlayStyle::Medium,
                 OverlayStyle::Extended,

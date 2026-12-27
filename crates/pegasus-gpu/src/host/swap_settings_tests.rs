@@ -86,15 +86,32 @@ fn chain_and_present_flags_follow_tearing_and_waitable() {
 fn swap_chain_buffers_and_latency_scale_across_vram_and_fg() {
     assert_eq!(BUFFERS, 3);
     assert_eq!(MAX_SWAPCHAIN_LATENCY, 2);
-    assert_eq!(PRESENT_BUFFERS_LOW_VRAM, 4);
-    assert_eq!(PRESENT_BUFFERS_STANDARD, 5);
-    // Dedicated present-queue FG active: 5 buffers standard, 4 buffers low-VRAM.
-    assert_eq!(swap_chain_buffer_count(false, true), 5);
-    assert_eq!(swap_chain_buffer_count(true, true), 4);
-    // Native (FG OFF) or XeSS proxy on MAIN queue: 3 buffers.
+    assert_eq!(PRESENT_BUFFERS_LOW_VRAM, 3);
+    assert_eq!(PRESENT_BUFFERS_STANDARD, 3);
+    // All swap-chain modes use 3 triple-buffered flip-discard buffers (zero FG bloat).
+    assert_eq!(swap_chain_buffer_count(false, true), 3);
+    assert_eq!(swap_chain_buffer_count(true, true), 3);
     assert_eq!(swap_chain_buffer_count(false, false), 3);
     assert_eq!(swap_chain_buffer_count(true, false), 3);
-    // Dedicated VRAM classifier drops 5 -> 4 cleanly at <= 10 GiB even before first cardmem poll.
+    // VSync defaults off with tearing VRR enabled when tearing is supported.
+    assert!(!swap_chain_settings::vsync_enabled());
+    assert_eq!(
+        swap_chain_settings::present_sync_and_flags(false, true),
+        (0, DXGI_PRESENT_ALLOW_TEARING)
+    );
+    assert_eq!(
+        swap_chain_settings::present_sync_and_flags(false, false),
+        (0, DXGI_PRESENT(0))
+    );
+    assert_eq!(
+        swap_chain_settings::present_sync_and_flags(true, true),
+        (1, DXGI_PRESENT(0))
+    );
+    assert_eq!(
+        swap_chain_settings::present_sync_and_flags(true, false),
+        (1, DXGI_PRESENT(0))
+    );
+    // Dedicated VRAM classifier still identifies <= 10 GiB cards cleanly.
     assert!(!swap_chain_is_low_vram(0, false));
     assert!(swap_chain_is_low_vram(0, true));
     assert!(swap_chain_is_low_vram(8 << 30, false));

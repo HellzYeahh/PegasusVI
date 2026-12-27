@@ -1267,3 +1267,141 @@ fn taken_ranges_meeting_returns_sorted_overlapping_subranges() {
     assert!(untake(BASE + 0x5000));
     assert!(taken_ranges_meeting(BASE + 0x1000, 0x7000).is_empty());
 }
+
+#[test]
+fn owned_seqlock_concurrent_many_ranges_and_overflow_fallback() {
+    const READERS: usize = 4;
+    const BASE: usize = 0x2000_0000;
+    const STRIDE: usize = 0x2_0000;
+    const SIZE: usize = 0x1_0000;
+
+    let index = Owned::new();
+    // Pre-populate 128 taken buffers (well above count==1 so every query exercises RangeSeq)
+    // plus 4 alias pool ranges.
+    index.edit(|b| {
+        for p in 0..4 {
+            let lo = 0x7000_0000 + p * 0x100_0000;
+            b.pool.insert(lo, lo + 0x40_0000);
+        }
+        for i in 0..128 {
+            let lo = BASE + i * STRIDE;
+            assert!(b.take(lo, lo + SIZE, 1));
+        }
+    });
+
+    // Verify exact multi-range seqlock answers before concurrent mutation.
+    for i in 0..128 {
+        let lo = BASE + i * STRIDE;
+        assert!(index.owned(lo, SIZE));
+        assert!(index.in_taken(lo + 0x100, 0x1000));
+        assert!(!index.owned(lo + SIZE, 0x100));
+        assert!(!index.touches_taken(lo + SIZE, 0x1000));
+        assert_eq!(index.taken_meeting(lo, SIZE), vec![lo]);
+        assert_eq!(index.taken_ranges_meeting(lo, SIZE), vec![(lo, lo + SIZE)]);
+    }
+    assert_eq!(
+        index.taken_meeting(BASE, 3 * STRIDE),
+        vec![BASE + 2 * STRIDE, BASE + STRIDE, BASE]
+    );
+    assert_eq!(
+        index.taken_ranges_meeting(BASE, 3 * STRIDE),
+        vec![
+            (BASE, BASE + SIZE),
+            (BASE + STRIDE, BASE + STRIDE + SIZE),
+            (BASE + 2 * STRIDE, BASE + 2 * STRIDE + SIZE),
+        ]
+    );
+    assert_eq!(index.pool_ranges().len(), 4);
+    assert_eq!(
+        index.pool_range_of(0x7200_0100),
+        Some((0x7200_0000, 0x7240_0000))
+    );
+    assert_eq!(index.pool_range_of(0x7240_0000), None);
+
+    // Concurrent read/write stress across RangeSeq (both stable buffers and churning buffers).
+    let stop = AtomicBool::new(false);
+    let gate = Barrier::new(READERS + 1);
+    std::thread::scope(|s| {
+        for reader in 0..READERS {
+            let index = &index;
+            let stop = &stop;
+            let gate = &gate;
+            s.spawn(move || {
+                gate.wait();
+                let mut iter = 0usize;
+                while !stop.load(Acquire) || iter < 128 {
+                    // Even indices 0..64 are never removed.
+                    let stable = BASE + ((iter + reader) & 31) * 2 * STRIDE;
+                    assert!(index.owned(stable + 0x100, 0x400));
+                    assert!(index.in_taken(stable, SIZE));
+                    assert!(index.touches_taken(stable + SIZE - 1, 0x200));
+                    // Gaps between buffers are never owned.
+                    assert!(!index.owned(stable + SIZE + 0x100, 0x400));
+                    assert!(!index.touches_owned(stable + SIZE + 0x100, 0x400));
+                    // Multi-pool lookups stay consistent.
+                    let pool_idx = (iter + reader) & 3;
+                    let plo = 0x7000_0000 + pool_idx * 0x100_0000;
+                    assert_eq!(index.pool_range_of(plo + 0x1000), Some((plo, plo + 0x40_0000)));
+                    // Churning odd indices: taken_ranges_meeting must always be sorted & disjoint.
+                    let probe = BASE + ((iter + reader) & 63) * STRIDE;
+                    let met = index.taken_ranges_meeting(probe, 4 * STRIDE);
+                    assert!(met.windows(2).all(|w| w[0].1 <= w[1].0));
+                    iter += 1;
+                }
+            });
+        }
+        s.spawn(|| {
+            gate.wait();
+            for step in 0..1500 {
+                // Toggle odd slots in 64..128.
+                let slot = 64 + ((step % 32) * 2 + 1);
+                let lo = BASE + slot * STRIDE;
+                index.edit(|b| {
+                    if b.taken.contains_key(&lo) {
+                        assert!(b.taken.remove(&lo).is_some());
+                    } else {
+                        assert!(b.take(lo, lo + SIZE, step as u64));
+                    }
+                });
+            }
+            stop.store(true, Release);
+        });
+    });
+
+    // Overflow past TAKEN_SNAP_CAP (1024): verify seamless fallback to RwLock<Book>.
+    index.edit(|b| {
+        for i in 128..1100 {
+            let lo = BASE + i * STRIDE;
+            assert!(b.take(lo, lo + SIZE, 2));
+        }
+    });
+    let high = BASE + 1099 * STRIDE;
+    assert!(index.owned(high, SIZE));
+    assert!(index.in_taken(high, SIZE));
+    assert!(!index.in_taken(high + SIZE, 0x100));
+    assert_eq!(index.taken_meeting(high, SIZE), vec![high]);
+    assert_eq!(index.taken_ranges_meeting(high, SIZE), vec![(high, high + SIZE)]);
+}
+
+#[test]
+fn res_snap_answers_with_flags_and_overlapped_execute_read_lock_free() {
+    let snap = super::table::ResSnap::new();
+    let table = vec![
+        reservation(0x1000_0000, 0x0400_0000, 0x27, 0x8404),
+        reservation(0x1010_0000, 0x0010_0000, 0x27, 0x2004), // inner non-exec-read cuts hole
+        reservation(0x2000_0000, 0x0200_0000, 0x183, 0x22004),
+    ];
+    snap.post(&table);
+    assert_eq!(
+        snap.with_flags(0x27),
+        Some(vec![(0x1000_0000, 0x0400_0000), (0x1010_0000, 0x0010_0000)])
+    );
+    assert_eq!(snap.with_flags(0x183), Some(vec![(0x2000_0000, 0x0200_0000)]));
+    assert_eq!(snap.execute_read(0x1000_0000, 0x1000_1000), Some(true));
+    // Straddles inner non-execute-read reservation -> false.
+    assert_eq!(snap.execute_read(0x1008_0000, 0x1018_0000), Some(false));
+    // Inside inner non-execute-read reservation -> false.
+    assert_eq!(snap.execute_read(0x1010_0000, 0x1010_1000), Some(false));
+    // Past inner hole -> true again.
+    assert_eq!(snap.execute_read(0x1020_0000, 0x1030_0000), Some(true));
+}

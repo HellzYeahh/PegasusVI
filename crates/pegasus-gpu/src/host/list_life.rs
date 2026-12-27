@@ -480,6 +480,8 @@ impl HostList {
         self.recorded_draws.store(0, Ordering::Relaxed);
         self.recorded_dispatches.store(0, Ordering::Relaxed);
         self.async_rt.clear();
+        seize(&self.tlas_builds).clear();
+        seize(&self.pending_tlas_reads).clear();
         seize(&self.twins).clear();
         self.plane_pass_left.store(false, Ordering::Relaxed);
         seize(&self.pipelines).clear();

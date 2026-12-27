@@ -157,7 +157,7 @@ pub(crate) fn emit_half_bin(s: &mut Shader, c: usize, name: &str, a: V, b: V) ->
 pub(crate) fn emit_half_tri(s: &mut Shader, c: usize, name: &str, a: V, b: V, acc: V) -> V {
     let half_ty = s.m.half();
     match name {
-        "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" | "fma_f16" => {
+        "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" | "fma_f16" | "fmac_f16" => {
             s.op(c, "tertiary.f16", Attr::ReadNone, half_ty, 46, &[a, b, acc])
         }
         "v_max3_f16" => {

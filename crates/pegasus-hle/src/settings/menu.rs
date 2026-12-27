@@ -54,8 +54,79 @@ const LOOK_SENS_CHOICES: [f32; 12] = [
 const ADS_SENS_CHOICES: [f32; 10] = [0.25, 0.35, 0.50, 0.65, 0.75, 0.85, 1.00, 1.25, 1.50, 2.00];
 
 const VK_ESCAPE: u8 = 0x1B;
+const VK_SPACE: u8 = 0x20;
 const VK_DELETE: u8 = 0x2E;
 const VK_F1: u8 = 0x70;
+const VK_F4: u8 = 0x73;
+
+/// Density mode of the F1 Settings Menu (`Simple` curated essentials vs `Advanced` full catalog).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuViewMode {
+    Simple,
+    #[default]
+    Advanced,
+}
+
+impl MenuViewMode {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Simple => Self::Advanced,
+            Self::Advanced => Self::Simple,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Simple => pegasus_core::i18n::text("menu.mode.simple"),
+            Self::Advanced => pegasus_core::i18n::text("menu.mode.advanced"),
+        }
+    }
+}
+
+/// Curated high-impact player settings displayed in `Simple` F1 view mode.
+const SIMPLE_SETTING_KEYS: &[&str] = &[
+    // Display
+    "console_profile",
+    "resolution",
+    "frame_rate",
+    "upscaler",
+    "upscaler_mode",
+    "frame_gen",
+    "frame_generation",
+    "reflex",
+    "hdr10",
+    "hdr_tonemapper",
+    "frame_warp",
+    // Overlay
+    "perf_overlay",
+    "overlay_style",
+    "menu_transparency",
+    "hud_transparency",
+    // Graphics
+    "high_end_pc",
+    "shadows",
+    "reflections",
+    "global_illumination",
+    "rt_shadows",
+    "rt_distant_full",
+    "rtao_enabled",
+    "lod_scale",
+    "aniso_16",
+    "ray_tracing",
+    "ray_reconstruction",
+    // Advanced
+    "texture_bias",
+    "gi_probe_latch",
+    "high_vram_resident",
+    "fast_drive_mip_pop_in",
+    "upscaler_mip_scale",
+    "visual_sentinel",
+    "inquisitor_mode",
+];
+
+fn is_simple_setting_key(key: &str) -> bool {
+    SIMPLE_SETTING_KEYS.contains(&key)
+}
 
 /// Lock-free open flag checked on Win32 window messages.
 static MENU_VISIBLE_FLAG: AtomicBool = AtomicBool::new(false);
@@ -75,6 +146,7 @@ pub fn cursor_is_hand() -> bool {
 pub(super) fn clear_overlay_flags() {
     CURSOR_HAND.store(false, Ordering::Relaxed);
     MENU_VISIBLE_FLAG.store(false, Ordering::Release);
+    overlay::set_menu_peek(false);
     mouse::set_capturing_rebind(false, false);
 }
 
@@ -110,6 +182,16 @@ const CONTROL_SETTING_ROWS: [ControlsEntry; 12] = [
     ControlsEntry::MapMouse,
 ];
 
+const SIMPLE_CONTROL_ROWS_COUNT: usize = 8;
+
+fn controls_row_count_for(mode: MenuViewMode) -> usize {
+    match mode {
+        MenuViewMode::Simple => SIMPLE_CONTROL_ROWS_COUNT.min(CONTROL_SETTING_ROWS.len()),
+        MenuViewMode::Advanced => CONTROL_SETTING_ROWS.len() + mouse::CONTROLS.len(),
+    }
+}
+
+#[cfg(test)]
 fn controls_row_count() -> usize {
     CONTROL_SETTING_ROWS.len() + mouse::CONTROLS.len()
 }
@@ -280,14 +362,19 @@ pub(super) struct MenuState {
     xess: XessFiles,
     // interactive F1 settings menu state
     pub(super) visible: bool,
+    view_mode: MenuViewMode,
+    peeking: bool,
     tab: usize,
     cursor: [usize; TABS_COUNT],
     top: [usize; TABS_COUNT],
     hovered_tab: Option<usize>,
     hovered_slot: Option<usize>,
+    view_mode_hovered: bool,
     close_hovered: bool,
     reset_hovered: bool,
+    export_hovered: bool,
     restart_hovered: bool,
+    exit_hovered: bool,
     footer_close_hovered: bool,
     restart_needed: bool,
     profile_edited: bool,
@@ -308,18 +395,44 @@ fn on_tab(rt: &SettingsRuntime, tab: usize) -> Vec<usize> {
         return Vec::new();
     }
     let page = SETTINGS_TABS[tab];
-    rt.slots
+    let all: Vec<usize> = rt
+        .slots
         .iter()
         .enumerate()
         .filter_map(|(idx, slot)| (slot.spec.page == page).then_some(idx))
-        .collect()
+        .collect();
+    if rt.menu.view_mode == MenuViewMode::Simple {
+        let filtered: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&idx| is_simple_setting_key(rt.slots[idx].spec.key))
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+    }
+    all
 }
 
 fn tab_row_count(rt: &SettingsRuntime, tab: usize) -> usize {
     if tab == TAB_CONTROLS {
-        controls_row_count()
+        controls_row_count_for(rt.menu.view_mode)
     } else {
         on_tab(rt, tab).len()
+    }
+}
+
+fn toggle_view_mode(rt: &mut SettingsRuntime) {
+    rt.menu.view_mode = rt.menu.view_mode.toggle();
+    rt.menu.dropdown = None;
+    rt.menu.hovered_slot = None;
+    cancel_rebind(rt, false);
+    for tab in 0..TABS_COUNT {
+        let total = tab_row_count(rt, tab);
+        let max_cursor = total.saturating_sub(1);
+        let max_top = total.saturating_sub(VISIBLE_ROWS);
+        rt.menu.cursor[tab] = rt.menu.cursor[tab].min(max_cursor);
+        rt.menu.top[tab] = rt.menu.top[tab].min(max_top);
     }
 }
 
@@ -362,6 +475,8 @@ fn is_toggle_setting(def: &Setting) -> bool {
         def.target,
         Target::PerfOverlay
             | Target::VisualSentinel
+            | Target::InquisitorMode
+            | Target::InquisitorPause
             | Target::Field {
                 kind: Kind::Bool,
                 ..
@@ -393,13 +508,17 @@ fn toggle_is_on(opt: &SettingSlot) -> bool {
     match opt.spec.target {
         Target::PerfOverlay => pegasus_gpu::overlay::perf::is_shown(),
         Target::VisualSentinel => pegasus_gpu::sentinel::is_enabled(),
+        Target::InquisitorMode => pegasus_core::inquisitor::is_enabled(),
+        Target::InquisitorPause => pegasus_core::inquisitor::is_pause_enabled(),
         Target::RayTracing
         | Target::RawReflections
         | Target::PostFxVignette
         | Target::PostFxDarkEdges
         | Target::PostFxLensFlare
         | Target::PostFxHeatHaze
-        | Target::CutsceneBlackBars => opt.saved.is_none_or(|i| opt.spec.choices[i].value >= 0.5),
+        | Target::CutsceneBlackBars => opt
+            .saved
+            .is_none_or(|i| opt.spec.choices[i].value >= 0.5),
         Target::FrameGenerationEnabled
         | Target::RayReconstruction
         | Target::DlssNr
@@ -447,6 +566,95 @@ fn selected_dropdown_index(opt: &SettingSlot, menu: &MenuState) -> usize {
 
 fn restart_needed(rt: &SettingsRuntime) -> bool {
     rt.menu.restart_needed || rt.slots.iter().any(SettingSlot::pending_upscaler)
+}
+
+/// Counts modified restart-required settings so the F1 pending-restart banner reports an
+/// exact live tally and hides cleanly if nothing requires a relaunch.
+fn pending_restart_count(rt: &SettingsRuntime) -> usize {
+    if !restart_needed(rt) {
+        return 0;
+    }
+    let sharpen_live = rt.sharpen_mirror_addr.is_some();
+    let slot_count = rt
+        .slots
+        .iter()
+        .filter(|slot| {
+            let eff = slot.effective_when(rt.live_hooks, sharpen_live);
+            if !matches!(eff, When::Start(_)) {
+                return false;
+            }
+            match slot.spec.target {
+                Target::ConsoleProfile => rt.menu.profile_edited,
+                Target::Upscaler => slot.pending_upscaler(),
+                _ => slot.saved != slot.active,
+            }
+        })
+        .count();
+    slot_count.max(1)
+}
+
+fn restart_banner_text(rt: &SettingsRuntime) -> Option<String> {
+    let count = pending_restart_count(rt);
+    (count > 0).then(|| pegasus_core::i18n::format("menu.banner.restart_pending", &[&count]))
+}
+
+/// Writes a clean, timestamped preset INI snapshot to `<PEGASUS_DATA_DIR>/presets/`
+/// (or `<settings_dir>/presets/` when running in a test/temp directory) atomically.
+fn export_preset_to_disk(rt: &SettingsRuntime) -> Result<std::path::PathBuf, String> {
+    let in_temp = rt.path.starts_with(std::env::temp_dir());
+    let presets_dir = if !in_temp
+        && let Ok(data_dir) = pegasus_core::env::var("PEGASUS_DATA_DIR")
+        && !data_dir.trim().is_empty()
+    {
+        std::path::PathBuf::from(data_dir.trim()).join("presets")
+    } else {
+        rt.path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("presets")
+    };
+    std::fs::create_dir_all(&presets_dir)
+        .map_err(|err| format!("Export dir failed: {err}"))?;
+    let unix_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mode_tag = match rt.menu.view_mode {
+        MenuViewMode::Simple => "simple",
+        MenuViewMode::Advanced => "advanced",
+    };
+    let out_path = presets_dir.join(format!("pegasus_preset_{unix_s}.ini"));
+    let mut payload = format!(
+        "# PegasusVI Exported Preset (v{}, mode={mode_tag})\n# Generated from F1 Settings Menu\n\n",
+        pegasus_core::VERSION
+    );
+    payload.push_str(&rt.doc.to_ini_string());
+    write_ini_atomic(&out_path, &payload).map_err(|err| format!("Export failed: {err}"))?;
+    Ok(out_path)
+}
+
+fn trigger_export_preset(rt: &mut SettingsRuntime) {
+    match export_preset_to_disk(rt) {
+        Ok(path) => {
+            let display = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("preset.ini")
+                .to_owned();
+            rt.menu.status_note = Some(pegasus_core::i18n::format(
+                "menu.note.preset_exported",
+                &[&display],
+            ));
+            overlay::show_toast(
+                pegasus_core::i18n::text("menu.btn.export_preset"),
+                &display,
+                Duration::from_secs(4),
+            );
+        }
+        Err(err) => {
+            rt.menu.status_note = Some(err);
+        }
+    }
 }
 
 // The SDK cap and catalog values count additional frames. Only a matching
@@ -885,10 +1093,12 @@ fn clear_rebind(s: &mut SettingsRuntime, action_idx: usize) {
 fn open_menu(rt: &mut SettingsRuntime) {
     rt.menu.xess = XessFiles::detect();
     rt.menu.visible = true;
+    rt.menu.peeking = false;
     rt.menu.close_guard = None;
     rt.menu.rebind_capture = None;
     rt.menu.swallow_rebind_release = false;
     rt.menu.scrollbar_grab = None;
+    overlay::set_menu_peek(false);
     mouse::set_capturing_rebind(false, false);
     MENU_VISIBLE_FLAG.store(true, Ordering::Release);
     present_menu(rt);
@@ -897,6 +1107,7 @@ fn open_menu(rt: &mut SettingsRuntime) {
 
 fn close_menu(rt: &mut SettingsRuntime) {
     rt.menu.visible = false;
+    rt.menu.peeking = false;
     rt.menu.dropdown = None;
     rt.menu.rebind_capture = None;
     rt.menu.swallow_rebind_release = false;
@@ -904,9 +1115,12 @@ fn close_menu(rt: &mut SettingsRuntime) {
     rt.menu.status_note = None;
     rt.menu.hovered_tab = None;
     rt.menu.hovered_slot = None;
+    rt.menu.view_mode_hovered = false;
     rt.menu.close_hovered = false;
     rt.menu.reset_hovered = false;
+    rt.menu.export_hovered = false;
     rt.menu.restart_hovered = false;
+    rt.menu.exit_hovered = false;
     rt.menu.footer_close_hovered = false;
     rt.menu.scrollbar_grab = None;
     let closed_at = Instant::now();
@@ -916,6 +1130,7 @@ fn close_menu(rt: &mut SettingsRuntime) {
         &rt.menu.prev_vks,
         closed_at,
     ));
+    overlay::set_menu_peek(false);
     mouse::set_capturing_rebind(false, false);
     CURSOR_HAND.store(false, Ordering::Relaxed);
     MENU_VISIBLE_FLAG.store(false, Ordering::Release);
@@ -1040,6 +1255,7 @@ enum MouseDownAction {
     Unchanged,
     Redraw,
     SaveAndRestart,
+    ExitGame,
 }
 
 fn finish_save_and_restart(snapshot: (std::path::PathBuf, String)) {
@@ -1060,6 +1276,38 @@ fn finish_save_and_restart(snapshot: (std::path::PathBuf, String)) {
             }
         }
     }
+}
+
+/// Persists settings cleanly, closes the F1 overlay, and requests graceful title shutdown
+/// (running suspend hooks, flushing game saves and PSO caches, then exiting cleanly).
+fn finish_exit_game(snapshot: (std::path::PathBuf, String)) {
+    {
+        let mut rt_guard = lock_runtime();
+        if let Some(rt) = rt_guard.as_mut() {
+            close_menu(rt);
+        }
+    }
+    let (ini_path, ini_contents) = snapshot;
+    crate::modules::lifecycle::request_clean_exit(
+        "exit game from F1 menu",
+        Box::new(move || {
+            if let Err(err) = write_ini_atomic(&ini_path, &ini_contents) {
+                tracing::warn!(error = %err, path = %ini_path.display(), "exit game: failed to flush settings.ini");
+            }
+        }),
+    );
+}
+
+/// Evaluates Space peek hold and F4 Exit Game rising-edge detection for raw held virtual keys.
+/// Returns `true` when `F4` (`VK_F4`) cleanly requests game exit.
+fn update_special_vks(rt: &mut SettingsRuntime, prev_vks: &[u8], down_vks: &[u8]) -> bool {
+    let allow_peek = rt.menu.visible && rt.menu.rebind_capture.is_none() && rt.menu.dropdown.is_none();
+    let want_peek = allow_peek && down_vks.contains(&VK_SPACE);
+    if rt.menu.peeking != want_peek {
+        rt.menu.peeking = want_peek;
+        overlay::set_menu_peek(want_peek);
+    }
+    allow_peek && !want_peek && down_vks.contains(&VK_F4) && !prev_vks.contains(&VK_F4)
 }
 
 /// Polled keyboard + gamepad input handler (backwards-compatible wrapper with no raw VKs).
@@ -1083,12 +1331,14 @@ pub fn input_with_keys(action_bits: u32, any_down: bool, down_vks: &[u8]) -> boo
 /// whenever title input should remain suppressed.
 pub fn input_with_state(action_bits: u32, digital_pad: u32, down_vks: &[u8]) -> bool {
     let mut pending_restart = None;
+    let mut pending_exit = None;
     {
         let mut rt_guard = lock_runtime();
         let Some(rt) = rt_guard.as_mut() else {
             return false;
         };
 
+        let prior_vks = rt.menu.prev_vks.clone();
         rt.menu.prev_pad_mask = digital_pad;
         rt.menu.prev_vks.clear();
         rt.menu.prev_vks.extend_from_slice(down_vks);
@@ -1159,30 +1409,36 @@ pub fn input_with_state(action_bits: u32, digital_pad: u32, down_vks: &[u8]) -> 
             return suppress;
         }
 
-        let now = Instant::now();
-        let mut effective_actions = newly_pressed;
-        let newly_nav = newly_pressed & NAV_DIR_MASK;
-        if newly_nav != 0 {
-            let lowest_bit = newly_nav & newly_nav.wrapping_neg();
-            rt.menu.nav_repeat = Some((lowest_bit, now + KEY_REPEAT_INITIAL));
-        } else if let Some((dir_bit, next_tick)) = rt.menu.nav_repeat {
-            if (action_bits & dir_bit) == 0 {
-                rt.menu.nav_repeat = None;
-            } else if now >= next_tick {
-                effective_actions |= dir_bit;
-                rt.menu.nav_repeat = Some((dir_bit, now + KEY_REPEAT_INTERVAL));
+        if update_special_vks(rt, &prior_vks, down_vks) {
+            pending_exit = Some(super::restart_snapshot(rt));
+        } else if !rt.menu.peeking {
+            let now = Instant::now();
+            let mut effective_actions = newly_pressed;
+            let newly_nav = newly_pressed & NAV_DIR_MASK;
+            if newly_nav != 0 {
+                let lowest_bit = newly_nav & newly_nav.wrapping_neg();
+                rt.menu.nav_repeat = Some((lowest_bit, now + KEY_REPEAT_INITIAL));
+            } else if let Some((dir_bit, next_tick)) = rt.menu.nav_repeat {
+                if (action_bits & dir_bit) == 0 {
+                    rt.menu.nav_repeat = None;
+                } else if now >= next_tick {
+                    effective_actions |= dir_bit;
+                    rt.menu.nav_repeat = Some((dir_bit, now + KEY_REPEAT_INTERVAL));
+                }
             }
-        }
 
-        if effective_actions != 0 {
-            if handle_menu_actions(rt, effective_actions) {
-                pending_restart = Some(super::restart_snapshot(rt));
-            } else if rt.menu.visible {
-                present_menu(rt);
+            if effective_actions != 0 {
+                if handle_menu_actions(rt, effective_actions) {
+                    pending_restart = Some(super::restart_snapshot(rt));
+                } else if rt.menu.visible {
+                    present_menu(rt);
+                }
             }
         }
     }
-    if let Some(snapshot) = pending_restart {
+    if let Some(snapshot) = pending_exit {
+        finish_exit_game(snapshot);
+    } else if let Some(snapshot) = pending_restart {
         finish_save_and_restart(snapshot);
     }
     true
@@ -1194,7 +1450,7 @@ pub fn on_mouse_move(lx: i32, ly: i32) {
     let Some(rt) = rt_guard.as_mut() else {
         return;
     };
-    if !rt.menu.visible || rt.menu.rebind_capture.is_some() {
+    if !rt.menu.visible || rt.menu.peeking || rt.menu.rebind_capture.is_some() {
         return;
     }
     if apply_mouse_move(rt, lx, ly) && rt.menu.visible {
@@ -1205,12 +1461,13 @@ pub fn on_mouse_move(lx: i32, ly: i32) {
 /// Mouse left-button press in logical modal coordinates `(lx, ly)`.
 pub fn on_mouse_down(lx: i32, ly: i32) {
     let mut pending_restart = None;
+    let mut pending_exit = None;
     {
         let mut rt_guard = lock_runtime();
         let Some(rt) = rt_guard.as_mut() else {
             return;
         };
-        if !rt.menu.visible {
+        if !rt.menu.visible || rt.menu.peeking {
             return;
         }
         match apply_mouse_down_action(rt, lx, ly) {
@@ -1223,9 +1480,14 @@ pub fn on_mouse_down(lx: i32, ly: i32) {
             MouseDownAction::SaveAndRestart => {
                 pending_restart = Some(super::restart_snapshot(rt));
             }
+            MouseDownAction::ExitGame => {
+                pending_exit = Some(super::restart_snapshot(rt));
+            }
         }
     }
-    if let Some(snapshot) = pending_restart {
+    if let Some(snapshot) = pending_exit {
+        finish_exit_game(snapshot);
+    } else if let Some(snapshot) = pending_restart {
         finish_save_and_restart(snapshot);
     }
 }
@@ -1338,9 +1600,12 @@ fn apply_mouse_move(s: &mut SettingsRuntime, lx: i32, ly: i32) -> bool {
         return changed;
     }
 
+    let next_mode = hit == MenuHit::ViewModeToggle;
     let next_close = hit == MenuHit::HeaderClose;
     let next_reset = hit == MenuHit::ResetTab;
+    let next_export = hit == MenuHit::ExportPreset;
     let next_restart = hit == MenuHit::SaveAndRestart;
+    let next_exit = hit == MenuHit::ExitGame;
     let next_fclose = hit == MenuHit::FooterClose;
     let next_tab = match hit {
         MenuHit::Tab(i) => Some(i),
@@ -1351,6 +1616,10 @@ fn apply_mouse_move(s: &mut SettingsRuntime, lx: i32, ly: i32) -> bool {
         _ => None,
     };
 
+    if s.menu.view_mode_hovered != next_mode {
+        s.menu.view_mode_hovered = next_mode;
+        changed = true;
+    }
     if s.menu.close_hovered != next_close {
         s.menu.close_hovered = next_close;
         changed = true;
@@ -1359,8 +1628,16 @@ fn apply_mouse_move(s: &mut SettingsRuntime, lx: i32, ly: i32) -> bool {
         s.menu.reset_hovered = next_reset;
         changed = true;
     }
+    if s.menu.export_hovered != next_export {
+        s.menu.export_hovered = next_export;
+        changed = true;
+    }
     if s.menu.restart_hovered != next_restart {
         s.menu.restart_hovered = next_restart;
+        changed = true;
+    }
+    if s.menu.exit_hovered != next_exit {
+        s.menu.exit_hovered = next_exit;
         changed = true;
     }
     if s.menu.footer_close_hovered != next_fclose {
@@ -1420,6 +1697,10 @@ fn apply_mouse_down_action(s: &mut SettingsRuntime, lx: i32, ly: i32) -> MouseDo
 
     s.menu.status_note = None;
     match hit_target {
+        MenuHit::ViewModeToggle => {
+            toggle_view_mode(s);
+            MouseDownAction::Redraw
+        }
         MenuHit::HeaderClose | MenuHit::FooterClose => {
             close_menu(s);
             MouseDownAction::Unchanged
@@ -1438,7 +1719,12 @@ fn apply_mouse_down_action(s: &mut SettingsRuntime, lx: i32, ly: i32) -> MouseDo
             reset_active_tab(s);
             MouseDownAction::Redraw
         }
+        MenuHit::ExportPreset => {
+            trigger_export_preset(s);
+            MouseDownAction::Redraw
+        }
         MenuHit::SaveAndRestart => MouseDownAction::SaveAndRestart,
+        MenuHit::ExitGame => MouseDownAction::ExitGame,
         MenuHit::ScrollbarTrack(rel_y) => {
             if let (Some(track), Some(thumb)) = (layout.scrollbar_track, layout.scrollbar_thumb) {
                 s.menu.scrollbar_grab = Some(if (thumb.y..thumb.bottom()).contains(&ly) {
@@ -1912,9 +2198,13 @@ fn tab_name(tab: usize) -> &'static str {
 
 fn badge_for(opt: &SettingSlot, live: bool, sharpen_live: bool) -> (BadgeKind, String) {
     match opt.effective_when(live, sharpen_live) {
-        When::Now | When::Reset => (
+        When::Now => (
             BadgeKind::Live,
             pegasus_core::i18n::text("menu.badge.live").to_owned(),
+        ),
+        When::Reset => (
+            BadgeKind::ResetsFrame,
+            pegasus_core::i18n::text("menu.badge.resets_frame").to_owned(),
         ),
         When::Start(_) => (
             BadgeKind::Restart,
@@ -1929,7 +2219,7 @@ fn present_menu(rt: &SettingsRuntime) {
 
 fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
     let tab = TAB_CONTROLS;
-    let total_rows = controls_row_count();
+    let total_rows = controls_row_count_for(s.menu.view_mode);
     let top = s.menu.top[tab].min(total_rows.saturating_sub(VISIBLE_ROWS));
     let cursor = s.menu.cursor[tab].min(total_rows.saturating_sub(1));
     let live_badge = pegasus_core::i18n::text("menu.badge.live").to_owned();
@@ -2073,11 +2363,15 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
         tabs,
         active_tab: tab,
         hovered_tab: s.menu.hovered_tab,
+        view_mode_label: s.menu.view_mode.label().to_owned(),
+        view_mode_simple: s.menu.view_mode == MenuViewMode::Simple,
+        view_mode_hovered: s.menu.view_mode_hovered,
         close_hovered: s.menu.close_hovered,
         rows,
         scroll_offset: top,
         total_rows,
         dropdown,
+        restart_banner: restart_banner_text(s),
         footer_description,
         footer_effect,
         footer_effect_is_live: !is_restart_row,
@@ -2085,10 +2379,14 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
         footer_status_amber: status_amber,
         footer_hint,
         reset_label: pegasus_core::i18n::text("menu.btn.reset_tab").to_owned(),
+        export_label: pegasus_core::i18n::text("menu.btn.export_preset").to_owned(),
         restart_label: pegasus_core::i18n::text("menu.btn.save_restart").to_owned(),
+        exit_label: pegasus_core::i18n::text("menu.btn.exit_game").to_owned(),
         close_label: pegasus_core::i18n::text("menu.btn.close").to_owned(),
         reset_hovered: s.menu.reset_hovered,
+        export_hovered: s.menu.export_hovered,
         restart_hovered: s.menu.restart_hovered,
+        exit_hovered: s.menu.exit_hovered,
         footer_close_hovered: s.menu.footer_close_hovered,
         restart_needed: restart_needed(s),
     }
@@ -2287,11 +2585,15 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
         tabs,
         active_tab: tab,
         hovered_tab: s.menu.hovered_tab,
+        view_mode_label: s.menu.view_mode.label().to_owned(),
+        view_mode_simple: s.menu.view_mode == MenuViewMode::Simple,
+        view_mode_hovered: s.menu.view_mode_hovered,
         close_hovered: s.menu.close_hovered,
         rows,
         scroll_offset: top,
         total_rows,
         dropdown,
+        restart_banner: restart_banner_text(s),
         footer_description,
         footer_effect,
         footer_effect_is_live,
@@ -2299,10 +2601,14 @@ fn build_view(s: &SettingsRuntime) -> MenuView {
         footer_status_amber: status_amber,
         footer_hint,
         reset_label: pegasus_core::i18n::text("menu.btn.reset_tab").to_owned(),
+        export_label: pegasus_core::i18n::text("menu.btn.export_preset").to_owned(),
         restart_label: pegasus_core::i18n::text("menu.btn.save_restart").to_owned(),
+        exit_label: pegasus_core::i18n::text("menu.btn.exit_game").to_owned(),
         close_label: pegasus_core::i18n::text("menu.btn.close").to_owned(),
         reset_hovered: s.menu.reset_hovered,
+        export_hovered: s.menu.export_hovered,
         restart_hovered: s.menu.restart_hovered,
+        exit_hovered: s.menu.exit_hovered,
         footer_close_hovered: s.menu.footer_close_hovered,
         restart_needed: restart_needed(s),
     }
@@ -3560,8 +3866,11 @@ mod unit_tests {
                     );
                 }
                 for (r, expected) in [
+                    (l.view_mode_btn, MenuHit::ViewModeToggle),
                     (l.reset_btn, MenuHit::ResetTab),
+                    (l.export_btn, MenuHit::ExportPreset),
                     (l.restart_btn, MenuHit::SaveAndRestart),
+                    (l.exit_btn, MenuHit::ExitGame),
                     (l.footer_close_btn, MenuHit::FooterClose),
                     (l.header_close, MenuHit::HeaderClose),
                 ] {
@@ -4138,5 +4447,129 @@ mod unit_tests {
         crate::timecycle::set_hook_state(false, false);
         pegasus_core::i18n::set_language(None);
         let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn f1_exit_game_peek_simple_advanced_pills_banner_and_export_preset_work_cleanly() {
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pegasus_core::i18n::set_language(Some("en"));
+        let mut s = test_state();
+
+        // 1. Per-row status pills distinguish Live (`When::Now`), ResetsFrame (`When::Reset`),
+        // and Restart (`When::Start`).
+        let mut saw_live = false;
+        let mut saw_reset = false;
+        let mut saw_restart = false;
+        for slot in &s.slots {
+            let (kind, text) = badge_for(slot, true, true);
+            assert!(!text.is_empty());
+            match kind {
+                BadgeKind::Live => saw_live = true,
+                BadgeKind::ResetsFrame => saw_reset = true,
+                BadgeKind::Restart => saw_restart = true,
+                BadgeKind::Bind => {}
+            }
+        }
+        assert!(saw_live, "expected at least one Live setting");
+        assert!(saw_reset, "expected at least one Resets frame setting");
+        assert!(saw_restart, "expected at least one Restart setting");
+
+        // 2. Simple / Advanced header pill toggles view density & clamps scroll safely.
+        let adv_count = on_tab(&s, 0).len();
+        let adv_ctrl_count = controls_row_count_for(s.menu.view_mode);
+        let view_adv = build_view(&s);
+        assert!(!view_adv.view_mode_simple);
+        let layout_adv = compute_layout(&view_adv);
+        let mode_btn = layout_adv.view_mode_btn;
+        assert_eq!(
+            apply_mouse_down_action(&mut s, mode_btn.x + mode_btn.w / 2, mode_btn.y + mode_btn.h / 2),
+            MouseDownAction::Redraw
+        );
+        let view_simple = build_view(&s);
+        assert!(view_simple.view_mode_simple);
+        assert!(on_tab(&s, 0).len() < adv_count);
+        assert!(controls_row_count_for(s.menu.view_mode) < adv_ctrl_count);
+        // Toggle back to Advanced cleanly.
+        toggle_view_mode(&mut s);
+        assert_eq!(s.menu.view_mode, MenuViewMode::Advanced);
+
+        // 3. Hold Space to peek toggles overlay peek on press and clears on release / close.
+        assert!(!overlay::is_menu_peeking());
+        assert!(!update_special_vks(&mut s, &[], &[VK_SPACE]));
+        assert!(s.menu.peeking);
+        assert!(overlay::is_menu_peeking());
+        // Releasing Space exits peek cleanly.
+        assert!(!update_special_vks(&mut s, &[VK_SPACE], &[]));
+        assert!(!s.menu.peeking);
+        assert!(!overlay::is_menu_peeking());
+
+        // 4. Exit Game button click + F4 keyboard shortcut both trigger clean ExitGame action.
+        let view_now = build_view(&s);
+        let layout_now = compute_layout(&view_now);
+        let exit_r = layout_now.exit_btn;
+        assert_eq!(
+            apply_mouse_down_action(&mut s, exit_r.x + exit_r.w / 2, exit_r.y + exit_r.h / 2),
+            MouseDownAction::ExitGame
+        );
+        assert!(update_special_vks(&mut s, &[], &[VK_F4]));
+        // Held F4 does not double-fire on repeat frame.
+        assert!(!update_special_vks(&mut s, &[VK_F4], &[VK_F4]));
+
+        // 5. Pending-restart banner appears when a restart-required setting is modified
+        // and renders cleanly within footer_fit at every scale.
+        assert!(build_view(&s).restart_banner.is_none());
+        let res_idx = s
+            .slots
+            .iter()
+            .position(|o| o.spec.key == "resolution")
+            .expect("resolution slot");
+        commit_setting_change(&mut s, res_idx, Some(1));
+        let view_restart = build_view(&s);
+        assert!(view_restart.restart_needed);
+        assert!(
+            view_restart
+                .restart_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("1"))
+        );
+        for scale in menu_scales() {
+            assert!(overlay::footer_fit(&view_restart, scale).whole());
+        }
+        let png = overlay::encode_menu_png(&view_restart, 1.0);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 6. Export Preset writes a valid preset INI file atomically to `presets/`.
+        let isolated_dir = std::env::temp_dir().join(format!(
+            "pegasus_preset_export_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&isolated_dir);
+        std::fs::create_dir_all(&isolated_dir).expect("create isolated test dir");
+        let orig_path = std::mem::replace(&mut s.path, isolated_dir.join("settings.ini"));
+        let export_r = compute_layout(&view_restart).export_btn;
+        assert_eq!(
+            apply_mouse_down_action(
+                &mut s,
+                export_r.x + export_r.w / 2,
+                export_r.y + export_r.h / 2
+            ),
+            MouseDownAction::Redraw
+        );
+        let presets_dir = isolated_dir.join("presets");
+        let exported: Vec<_> = std::fs::read_dir(&presets_dir)
+            .expect("presets dir created")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        assert!(!exported.is_empty(), "expected exported preset INI");
+        let content = std::fs::read_to_string(&exported[0]).expect("read exported preset");
+        assert!(content.contains("# PegasusVI Exported Preset"));
+        assert!(content.contains("resolution = "));
+
+        let _ = std::fs::remove_dir_all(&isolated_dir);
+        let _ = std::fs::remove_file(&orig_path);
+        pegasus_core::i18n::set_language(None);
     }
 }

@@ -17,7 +17,10 @@ use super::detile::{Detiled, Piece, copyable, host_sub, layout_layers};
 use super::loaded::LoadedState;
 use super::report::{Doubt, Tally, doubt, tally};
 use super::stock::{Hashes, Name, Stock, kept_check};
-use super::{DRAIN, DrainStep, Layer, PlainLevel, RangeAsk, RangeKind, with_layer};
+use super::{
+    DrainStep, Layer, PlainLevel, RangeAsk, RangeKind, lock_drain_and_append, push_drain,
+    with_layer,
+};
 use crate::texevents::{self, LevelShape, RegistryTexture};
 
 /// The texture a handle shows now, and what the store knows of it.
@@ -342,7 +345,7 @@ pub(super) fn filled(
         return;
     };
     if let Some(upload) = made.upload {
-        DRAIN.lock().unwrap_or_else(|e| e.into_inner()).push(upload);
+        push_drain(upload);
     }
     held.level0.slices.extend(made.level0);
     if held.range.cpu_reads_level0 && held.level0.image.is_none() {
@@ -496,6 +499,12 @@ fn finish(store: &mut Stock, handle: u64, held: &mut HandleState, change: Change
         return;
     }
     let mut complete = unfilled == 0;
+    let mut filled_mask = 0u32;
+    for level in from..to.min(laid.desc.mips).min(32) {
+        if (0..layers).all(|slice| change.filled.contains(&(level, slice))) {
+            filled_mask |= 1u32 << level;
+        }
+    }
     let mut before_swap: Vec<DrainStep> = Vec::new();
     let keeps: Vec<u32> = (change.first..laid.desc.mips)
         .filter(|level| !(from..to).contains(level))
@@ -512,15 +521,18 @@ fn finish(store: &mut Stock, handle: u64, held: &mut HandleState, change: Change
             }
             Some(old) => {
                 complete &= old.whole;
+                let old_mask = old.texture.filled_levels();
                 let mut pairs = Vec::new();
                 let mut absent = 0;
                 let mut copy_bytes = 0u64;
                 for &level in &keeps {
+                    let mut level_ok = true;
                     for slice in 0..layers {
                         let src = host_sub(&old.form, &old.texture, level, slice);
                         let dst = host_sub(&shape, &hosted, level, slice);
                         let (Some(src), Some(dst)) = (src, dst) else {
                             absent += 1;
+                            level_ok = false;
                             continue;
                         };
                         pairs.push((src, dst));
@@ -530,6 +542,12 @@ fn finish(store: &mut Stock, handle: u64, held: &mut HandleState, change: Change
                         {
                             hashes.insert((level, slice), known);
                         }
+                    }
+                    if level_ok
+                        && level < 32
+                        && (old_mask == 0 || (old_mask & (1u32 << level)) != 0)
+                    {
+                        filled_mask |= 1u32 << level;
                     }
                 }
                 if absent > 0 {
@@ -552,6 +570,7 @@ fn finish(store: &mut Stock, handle: u64, held: &mut HandleState, change: Change
             }
         }
     }
+    hosted.record_filled_levels(filled_mask);
     show(handle, held.key, change.first, &shape, &hosted, before_swap);
     let shared = kept_check().then(|| Arc::new(hashes));
     let indexed = match change.name {
@@ -602,13 +621,16 @@ pub(super) fn show(
         hosted: Arc::clone(texture),
         handle,
     });
-    let mut queue = DRAIN.lock().unwrap_or_else(|e| e.into_inner());
-    texevents::handle_shows(
-        handle,
-        desc_key,
-        first,
-        Arc::clone(form),
-        Arc::clone(texture),
+    lock_drain_and_append(
+        || {
+            texevents::handle_shows(
+                handle,
+                desc_key,
+                first,
+                Arc::clone(form),
+                Arc::clone(texture),
+            );
+        },
+        &mut ops,
     );
-    queue.append(&mut ops);
 }

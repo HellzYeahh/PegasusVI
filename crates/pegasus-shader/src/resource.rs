@@ -90,6 +90,9 @@ pub enum Source {
     },
     /// Fixed in the code (an immediate sampler, say).
     Constant(Vec<u32>),
+    /// Static sampler delivered directly in 4 user SGPRs via `RootType::ImmediateSampler`
+    /// (defined by the container's `RTS0` static sampler table).
+    ImmediateSampler { base_register: u32, slot: u8 },
     /// Chosen by control flow: one source per predecessor of `block`, in
     /// [`crate::ir::Block::preds`] order.
     Phi { block: usize, args: Vec<Source> },
@@ -1414,6 +1417,9 @@ impl<'a> Tracer<'a> {
         if let Some(src) = self.loaded(words) {
             return Ok(src);
         }
+        if let Some(src) = self.immediate_sampler(words) {
+            return Ok(src);
+        }
         // Avoid allocating a constants vector for mixed descriptors.
         if words.iter().all(|word| matches!(word, Term::Const(_))) {
             let fixed = words
@@ -1452,6 +1458,31 @@ impl<'a> Tracer<'a> {
         } else {
             Err("a descriptor neither loaded nor built")
         }
+    }
+
+    fn immediate_sampler(&self, words: &[Term]) -> Option<Source> {
+        if words.len() != 4 {
+            return None;
+        }
+        let mut matched_param: Option<usize> = None;
+        for (expected_word, term) in words.iter().enumerate() {
+            let v = term.value()?;
+            let reg = self.input(v)?;
+            let (param_idx, word) = self.param_of(reg)?;
+            if word != expected_word as u32 {
+                return None;
+            }
+            match matched_param {
+                None => matched_param = Some(param_idx),
+                Some(prev) if prev == param_idx => {}
+                Some(_) => return None,
+            }
+        }
+        let rp = self.layout.get(matched_param?)?;
+        (rp.root == RootType::ImmediateSampler).then_some(Source::ImmediateSampler {
+            base_register: rp.base_register,
+            slot: rp.slot,
+        })
     }
 
     fn lane_error(&self, t: Term) -> &'static str {
@@ -1513,7 +1544,7 @@ impl<'a> Tracer<'a> {
     // handle at the use site without an edge-local SSA value.
     fn anywhere(&self, source: &Source) -> bool {
         let address = match source {
-            Source::Constant(_) => return true,
+            Source::Constant(_) | Source::ImmediateSampler { .. } => return true,
             Source::Loaded { load, .. } => self
                 .scalar_address(self.inst(*load), IndexMode::LaneAddress)
                 .ok(),
@@ -2141,14 +2172,86 @@ impl<'a> Tracer<'a> {
     fn loaded(&self, words: &[Term]) -> Option<Source> {
         let (load, first) = self.load_word(*words.first()?, Domain::Uniform)?;
         let written = self.inst(load).writes.get(first..first + words.len())?;
-        written
+        if written
             .iter()
             .map(|&(_, id)| Term::Value(id))
             .eq(words.iter().copied())
-            .then_some(Source::Loaded {
+        {
+            return Some(Source::Loaded {
                 load,
                 first: first as u8,
-            })
+            });
+        }
+        // Xbox ACCC/FSPX compute shaders convert a loaded 4-dword structured buffer
+        // descriptor into a raw byte-addressed descriptor in place:
+        //   w0 unchanged (base addr low 32 bits)
+        //   w1 &= 0xC000_FFFF (clears stride while preserving base addr high 16 bits)
+        //   w2 *= max(stride, 1) (scales num_records to byte count)
+        //   w3 = (w3 & 0xCFFF_FFFF) | 0x3000_0000 (sets OOB_SELECT = byte mode)
+        // The underlying heap descriptor and 48-bit GPU VA base are unchanged.
+        if words.len() == 4
+            && words[0] == Term::Value(written[0].1)
+            && self.is_raw_converted_word1(words[1], Term::Value(written[1].1))
+            && self.is_raw_converted_word2(words[2], Term::Value(written[2].1))
+            && self.is_raw_converted_word3(words[3], Term::Value(written[3].1))
+        {
+            return Some(Source::Loaded {
+                load,
+                first: first as u8,
+            });
+        }
+        None
+    }
+
+    fn is_raw_converted_word1(&self, term: Term, orig: Term) -> bool {
+        if term == orig {
+            return true;
+        }
+        let Some(v) = term.value() else {
+            return false;
+        };
+        let Some([a, b]) = self.sop2(v, &["s_and_b32"]) else {
+            return false;
+        };
+        match (a, b) {
+            (x, Term::Const(mask)) | (Term::Const(mask), x) => {
+                x == orig && (mask & 0xFFFF) == 0xFFFF
+            }
+            _ => false,
+        }
+    }
+
+    fn is_raw_converted_word2(&self, term: Term, orig: Term) -> bool {
+        if term == orig {
+            return true;
+        }
+        let Some(v) = term.value() else {
+            return false;
+        };
+        let Some([a, b]) = self.sop2(v, &["s_mul_i32", "s_lshl_b32"]) else {
+            return false;
+        };
+        a == orig || b == orig
+    }
+
+    fn is_raw_converted_word3(&self, term: Term, orig: Term) -> bool {
+        let mut cur = term;
+        for _ in 0..4 {
+            if cur == orig {
+                return true;
+            }
+            let Some(v) = cur.value() else {
+                return false;
+            };
+            let Some([a, b]) = self.sop2(v, &["s_and_b32", "s_or_b32"]) else {
+                return false;
+            };
+            match (a, b) {
+                (x, Term::Const(_)) | (Term::Const(_), x) => cur = x,
+                _ => return false,
+            }
+        }
+        cur == orig
     }
 
     // The console may spill one constant-address descriptor into VGPRs
@@ -2390,6 +2493,7 @@ fn scalar_word(inst: &Inst, op: Operand, word: usize, wide: bool) -> Option<Term
             inst.read(Reg::S(r)).map(Term::Value)
         }
         _ if !wide => immediate(op).map(Term::Const),
+        Operand::Literal(bits) => Some(Term::Const(if word == 0 { bits } else { 0 })),
         Operand::Const(code @ 128..=208) => {
             let bits = inline(code)? as i32 as i64;
             Some(Term::Const(if word == 0 {
@@ -2421,6 +2525,15 @@ fn copy_source(inst: &Inst, word: usize) -> Option<Term> {
             } else {
                 x.reverse_bits()
             }))
+        }
+        "s_bfm_b32" => {
+            let [Operand::Const(wc), Operand::Const(bc), ..] = src.as_slice() else {
+                return None;
+            };
+            let width = inline(*wc)? & 31;
+            let base = inline(*bc)? & 31;
+            let field = 1u32.wrapping_shl(width).wrapping_sub(1);
+            Some(Term::Const(field.wrapping_shl(base)))
         }
         _ => None,
     }
@@ -2543,7 +2656,14 @@ mod tests {
         );
         assert_eq!(copy_source(&mov, 1), Some(Term::Const(u32::MAX)));
         assert_eq!(scalar_word(&mov, Operand::Const(240), 1, true), None);
-        assert_eq!(scalar_word(&mov, Operand::Literal(9), 1, true), None);
+        assert_eq!(
+            scalar_word(&mov, Operand::Literal(9), 0, true),
+            Some(Term::Const(9))
+        );
+        assert_eq!(
+            scalar_word(&mov, Operand::Literal(9), 1, true),
+            Some(Term::Const(0))
+        );
     }
 
     #[test]

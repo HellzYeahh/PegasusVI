@@ -432,6 +432,20 @@ impl Book {
             Book::Placed => &RANGED_ENTRIES,
         }
     }
+
+    fn table(self) -> &'static super::entries::EntryPages {
+        match self {
+            Book::Plain => &TABLE,
+            Book::Placed => &PLACED_TABLE,
+        }
+    }
+
+    fn note_ended(self, number: u32) {
+        match self {
+            Book::Plain => super::sweep::note_ended_table(number),
+            Book::Placed => super::sweep::note_ended_placed(number),
+        }
+    }
 }
 
 /// Publishes `kept`, just made under entry `entry_ref`'s lock `held`, as entry
@@ -472,6 +486,9 @@ fn publish(
             index.remove(number);
         }
         let previous = held.replace(Arc::clone(&kept));
+        if previous.is_none() {
+            book.table().inc_live(number);
+        }
         entry_ref.view.store(Arc::as_ptr(&kept).cast_mut(), Release);
         entry_ref.used.store(now, Relaxed);
         let was = entry_ref.key.swap(key, AcqRel);
@@ -491,6 +508,7 @@ fn publish(
             .is_ok()
     {
         slot_moved();
+        book.note_ended(number);
     }
     ListEntry::InStaging(TakenSlot::of_kept(&kept, FoundBy::Table, true))
 }
@@ -979,6 +997,7 @@ pub(crate) fn forgot(entry_no: u32, gen_word: u32) {
             .is_ok()
     {
         slot_moved();
+        super::sweep::note_ended_table(entry_no);
         tally(Tally::KeysCleared);
     }
 }

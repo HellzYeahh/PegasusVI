@@ -176,12 +176,7 @@ impl HostHeap {
             kept: (0..held_slots).map(|_| Mutex::new(None)).collect(),
             ring: SlotRing::new(ring_base, ring_len, reserved),
             tables,
-            buffers: BufferSlots {
-                bits: (0..sizes.title.div_ceil(64))
-                    .map(|_| AtomicU64::new(0))
-                    .collect(),
-                ..Default::default()
-            },
+            buffers: BufferSlots::new(sizes.title),
             heap_view: super::HeapView::default(),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { held_slots })

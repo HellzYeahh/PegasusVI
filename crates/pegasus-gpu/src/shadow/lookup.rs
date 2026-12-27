@@ -23,65 +23,196 @@ use super::*;
 
 // ---- Answers a thread remembers -------------------------------------------
 
-/// A remembered answer for the fed heap's copy. While the table's change
-/// count is still `given_at`, every ask `[address, end)` with `starts_from <=
-/// address < starts_before` and `end <= ends_by` finds the same buffer, whose copy is `copy`
+/// How many table-validated answers each recording thread remembers in TLS.
+const REMEMBERED: usize = 32;
+
+const FLAG_IS_SMALL: u8 = 1 << 0;
+const FLAG_CHECK_OBJECT_CLASS: u8 = 1 << 1;
+
+/// Compact span key for a remembered answer. While the table's epoch equals
+/// `AnswerCache::epoch`, every ask `[address, end)` with `starts_from <=
+/// address < starts_before` and `end <= ends_by` maps to the same buffer
 /// (see [`table::holding_span`](super::table::holding_span) for why).
-///
-/// The copy is counted through an `Rc` on this thread alone: an ask answered
-/// here bumps a count no other thread touches, where the copy's own count is
-/// one cache line every recording thread would write on every view and every
-/// lookup. A copy the table lets go stays alive with the thread until its
-/// next ask that no answer covers ([`found`]), at most [`REMEMBERED`] of them.
-struct Remembered {
-    given_at: u64,
+#[derive(Clone, Copy)]
+struct AnswerKey {
     starts_from: u64,
     starts_before: u64,
     ends_by: u64,
-    // Thread-local `Rc` avoids atomic refcount contention across recording threads.
-    #[allow(clippy::redundant_allocation)]
-    copy: Rc<Arc<Shadow>>,
+    flags: u8,
 }
 
-impl Remembered {
-    fn covers(&self, stamp: u64, address: u64, end: u64) -> bool {
-        self.given_at == stamp
-            && self.starts_from <= address
-            && address < self.starts_before
-            && end <= self.ends_by
+impl AnswerKey {
+    const EMPTY: Self = Self {
+        starts_from: 0,
+        starts_before: 0,
+        ends_by: 0,
+        flags: 0,
+    };
+
+    #[inline(always)]
+    fn covers(&self, address: u64, end: u64) -> bool {
+        self.starts_from <= address && address < self.starts_before && end <= self.ends_by
+    }
+
+    #[inline(always)]
+    fn check_object_class(&self) -> bool {
+        self.flags & FLAG_CHECK_OBJECT_CLASS != 0
     }
 }
 
-/// How many answers a thread remembers.
-const REMEMBERED: usize = 4;
-
-/// A thread's remembered answers; once full, each new one takes the place
-/// after the one replaced last.
-struct ThreadAnswers {
-    held: Vec<Remembered>,
+/// Fixed-capacity table-validated TLS kept-answer cache.
+///
+/// Validated against the table's monotonic change epoch in O(1): any table
+/// mutation bumps `stamp()`, which invalidates all entries and drops their
+/// thread-local `Rc<Arc<Shadow>>` handles on the thread's next lookup so
+/// retired buffers are never pinned. An MRU `last_hit` slot avoids scanning
+/// when consecutive draws hit the same heap/buffer.
+struct AnswerCache<T, const CAP: usize> {
+    epoch: u64,
+    len: usize,
+    last_hit: usize,
     turn: usize,
+    keys: [AnswerKey; CAP],
+    values: [Option<T>; CAP],
 }
 
-impl ThreadAnswers {
-    /// Forgets the answers given before the table's latest change.
-    fn forget_older(&mut self, stamp: u64) {
-        self.held.retain(|answer| answer.given_at == stamp);
-    }
-
-    fn remember(&mut self, answer: Remembered) {
-        self.forget_older(answer.given_at);
-        if self.held.len() < REMEMBERED {
-            self.held.push(answer);
-            return;
+impl<T, const CAP: usize> AnswerCache<T, CAP> {
+    const fn new() -> Self {
+        Self {
+            epoch: u64::MAX,
+            len: 0,
+            last_hit: 0,
+            turn: 0,
+            keys: [AnswerKey::EMPTY; CAP],
+            values: [const { None }; CAP],
         }
-        let at = self.turn % REMEMBERED;
-        self.held[at] = answer;
-        self.turn = at + 1;
+    }
+
+    #[inline]
+    fn clear(&mut self, epoch: u64) {
+        for slot in &mut self.values[..self.len] {
+            *slot = None;
+        }
+        self.len = 0;
+        self.last_hit = 0;
+        self.turn = 0;
+        self.epoch = epoch;
+    }
+
+    #[inline(always)]
+    fn sync_epoch(&mut self, now: u64) -> bool {
+        if self.epoch == now {
+            return true;
+        }
+        self.clear(now);
+        false
+    }
+
+    #[inline(always)]
+    fn find_slot(&self, address: u64, end: u64) -> Option<usize> {
+        let len = self.len;
+        if len == 0 {
+            return None;
+        }
+        let mru = self.last_hit;
+        if mru < len && self.keys[mru].covers(address, end) {
+            return Some(mru);
+        }
+        (0..len).find(|&i| i != mru && self.keys[i].covers(address, end))
+    }
+
+    #[inline]
+    fn evict(&mut self, idx: usize) {
+        let last = self.len - 1;
+        if idx != last {
+            self.keys[idx] = self.keys[last];
+            self.values[idx] = self.values[last].take();
+        } else {
+            self.values[idx] = None;
+        }
+        self.len = last;
+        if self.last_hit >= self.len {
+            self.last_hit = 0;
+        }
+    }
+
+    /// Looks up `[address, end)` at `now`, checking `still_valid` when the
+    /// entry requires per-object class validation. Returns `(value_ref_result,
+    /// flags)` on hit; clears stale epoch entries in O(1) on mismatch.
+    #[inline]
+    fn lookup<R>(
+        &mut self,
+        now: u64,
+        address: u64,
+        end: u64,
+        still_valid: impl FnOnce(&T) -> bool,
+        use_it: impl FnOnce(&T) -> R,
+    ) -> Option<(R, u8)> {
+        if !self.sync_epoch(now) {
+            return None;
+        }
+        let idx = self.find_slot(address, end)?;
+        let flags = self.keys[idx].flags;
+        if self.keys[idx].check_object_class() {
+            let ok = self.values[idx].as_ref().is_some_and(still_valid);
+            if !ok {
+                self.evict(idx);
+                return None;
+            }
+        }
+        self.last_hit = idx;
+        let value = self.values[idx].as_ref()?;
+        Some((use_it(value), flags))
+    }
+
+    /// Stores a new table-validated answer for `given_at`, replacing the
+    /// oldest entry via clock cursor once full.
+    fn remember(&mut self, given_at: u64, key: AnswerKey, value: T) {
+        if self.epoch != given_at {
+            self.clear(given_at);
+        }
+        // Avoid duplicating an identical span if a lookup raced with itself.
+        for i in 0..self.len {
+            let k = self.keys[i];
+            if k.starts_from == key.starts_from
+                && k.starts_before == key.starts_before
+                && k.ends_by == key.ends_by
+            {
+                self.keys[i] = key;
+                self.values[i] = Some(value);
+                self.last_hit = i;
+                return;
+            }
+        }
+        let at = if self.len < CAP {
+            let idx = self.len;
+            self.len += 1;
+            idx
+        } else {
+            let idx = self.turn % CAP;
+            self.turn = (idx + 1) % CAP;
+            idx
+        };
+        self.keys[at] = key;
+        self.values[at] = Some(value);
+        self.last_hit = at;
     }
 }
+
+// Thread-local `Rc` avoids atomic refcount contention across recording threads.
+#[allow(clippy::redundant_allocation)]
+type ThreadAnswers = AnswerCache<Rc<Arc<Shadow>>, REMEMBERED>;
 
 thread_local! {
-    static ANSWERS: RefCell<ThreadAnswers> = const { RefCell::new(ThreadAnswers { held: Vec::new(), turn: 0 }) };
+    static ANSWERS: RefCell<ThreadAnswers> = const { RefCell::new(AnswerCache::new()) };
+}
+
+#[inline(always)]
+#[allow(clippy::redundant_allocation)]
+fn shadow_object_still_in_class(copy: &Rc<Arc<Shadow>>) -> bool {
+    copy.buffer_object
+        .as_ref()
+        .is_some_and(|object| object.still_in_class())
 }
 
 /// `use_it` applied to the copy one of the calling thread's remembered
@@ -92,13 +223,16 @@ pub(super) fn kept<R>(
     use_it: impl FnOnce(&Rc<Arc<Shadow>>) -> R,
 ) -> Option<R> {
     let now = stamp();
-    ANSWERS.with_borrow(|answers| {
-        let answer = answers
-            .held
-            .iter()
-            .find(|answer| answer.covers(now, address, end))?;
-        Some(use_it(&answer.copy))
-    })
+    ANSWERS
+        .with_borrow_mut(|answers| {
+            answers.lookup(now, address, end, shadow_object_still_in_class, use_it)
+        })
+        .map(|(result, _)| result)
+}
+
+#[inline]
+fn is_small_copy(copy: &Shadow) -> bool {
+    !copy.gpu_only && !copy.bar_mapped && copy.len.next_multiple_of(1 << 16) < CARD_LEAST
 }
 
 /// A copy as [`found`] hands it out: either through one of the thread's
@@ -192,15 +326,17 @@ pub(crate) fn found(at: u64, bytes: u64) -> Option<Found> {
     if crate::pager::in_arena(at as usize, 1) {
         crate::pieces::arena_asked(at, Location::caller());
     }
-    if let Some(local) = kept(at, end, Rc::clone) {
+    let now = stamp();
+    if let Some((local, flags)) = ANSWERS.with_borrow_mut(|answers| {
+        answers.lookup(now, at, end, shadow_object_still_in_class, Rc::clone)
+    }) {
+        if (flags & FLAG_IS_SMALL) != 0 {
+            note_small(&local);
+        }
         #[cfg(feature = "diagnostics")]
         tally::BY_ANSWER.fetch_add(1, Ordering::Relaxed);
         return Some(Found(HeldBy::ThreadLocal(local)));
     }
-    // No answer covered it: whatever this ask finds, the answers a change
-    // has outdated go now, and their copies with them.
-    let now = stamp();
-    ANSWERS.with_borrow_mut(|answers| answers.forget_older(now));
     lookup(at, bytes, end).map(|copy| Found(HeldBy::Counted(copy)))
 }
 
@@ -244,28 +380,33 @@ fn decide(table: &Ledger, address: u64, end: u64) -> Step {
         .slot(key)
         .expect("a key found under this guard is in the table");
     if let Some(copy) = &slot.copy {
-        // The fed heap belongs to no buffer object; its copy stands until
-        // the table changes, so the thread remembers the answer, stamped
-        // with the count as read under this lock.
-        if slot.object().is_none() && copy.heap_fed {
+        let in_class_object = slot.object().is_some_and(|object| object.still_in_class());
+        let stable_non_object = slot.object().is_none() || copy.buffer_object.is_none();
+        if in_class_object || stable_non_object {
+            // Remember the resolved answer in the thread's 32-entry table-validated
+            // TLS cache stamped with the table epoch read under this lock.
             #[cfg(feature = "diagnostics")]
             tally::BY_TABLE.fetch_add(1, Ordering::Relaxed);
-            let answer = Remembered {
-                given_at: stamp(),
+            let mut flags = 0u8;
+            if stable_non_object && is_small_copy(copy) {
+                flags |= FLAG_IS_SMALL;
+            }
+            if copy.buffer_object.is_some() {
+                flags |= FLAG_CHECK_OBJECT_CLASS;
+            }
+            let key = AnswerKey {
                 starts_from: low,
                 starts_before: high,
                 ends_by: slot.end,
-                copy: Rc::new(Arc::clone(copy)),
+                flags,
             };
-            ANSWERS.with_borrow_mut(|answers| answers.remember(answer));
-        }
-        if slot.object().is_some_and(|object| object.still_in_class()) {
-            return Step::Answer(Arc::clone(copy));
-        }
-        // An object that left its class keeps its class copy only until a
-        // lookup replaces it with a mirrored one, below.
-        if slot.object().is_none() || copy.buffer_object.is_none() {
-            note_small(copy);
+            let given_at = stamp();
+            ANSWERS.with_borrow_mut(|answers| {
+                answers.remember(given_at, key, Rc::new(Arc::clone(copy)));
+            });
+            if !in_class_object {
+                note_small(copy);
+            }
             return Step::Answer(Arc::clone(copy));
         }
     }
@@ -458,9 +599,7 @@ const SMALL_ASKED_PC: usize = 2;
 /// Counts a small copy once per frame it is asked for in, by where it lives
 /// ([`SMALL`]).
 fn note_small(copy: &Shadow) {
-    let small =
-        !copy.gpu_only && !copy.bar_mapped && copy.len.next_multiple_of(1 << 16) < CARD_LEAST;
-    if !small {
+    if !is_small_copy(copy) {
         return;
     }
     let frame = crate::frame::frame_index();
@@ -964,4 +1103,182 @@ pub(crate) fn near(va: u64) -> String {
         );
     }
     text
+}
+
+#[cfg(test)]
+mod tls_cache_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
+
+    struct MockCopy {
+        id: u32,
+        in_class: AtomicBool,
+    }
+
+    #[test]
+    fn tls_answer_cache_holds_32_entries_evicts_clock_and_invalidates_in_o1() {
+        let mut cache: AnswerCache<Rc<Arc<MockCopy>>, REMEMBERED> = AnswerCache::new();
+        assert_eq!(REMEMBERED, 32);
+
+        let copies: Vec<Arc<MockCopy>> = (0..34u32)
+            .map(|id| {
+                Arc::new(MockCopy {
+                    id,
+                    in_class: AtomicBool::new(true),
+                })
+            })
+            .collect();
+
+        // Populate all 32 slots at epoch 7.
+        for i in 0..32usize {
+            let base = 0x1000_0000 + (i as u64) * 0x1_0000;
+            cache.remember(
+                7,
+                AnswerKey {
+                    starts_from: base,
+                    starts_before: base + 0x8000,
+                    ends_by: base + 0x1_0000,
+                    flags: if i % 2 == 0 { FLAG_IS_SMALL } else { 0 },
+                },
+                Rc::new(Arc::clone(&copies[i])),
+            );
+        }
+        assert_eq!(cache.len, 32);
+
+        // Every one of the 32 entries hits cleanly at epoch 7, and MRU tracks last_hit.
+        for i in (0..32usize).rev() {
+            let base = 0x1000_0000 + (i as u64) * 0x1_0000;
+            let hit = cache
+                .lookup(7, base + 0x100, base + 0x4000, |_| true, |v| v.id)
+                .expect("cached hit");
+            assert_eq!(hit.0, i as u32);
+            assert_eq!(hit.1 & FLAG_IS_SMALL != 0, i % 2 == 0);
+            assert_eq!(cache.last_hit, i);
+            // Boundary misses: past starts_before or past ends_by.
+            assert!(cache
+                .lookup(7, base + 0x8000, base + 0x8100, |_| true, |v| v.id)
+                .is_none());
+            assert!(cache
+                .lookup(7, base + 0x100, base + 0x1_0001, |_| true, |v| v.id)
+                .is_none());
+        }
+
+        // Inserting 33rd entry replaces slot 0 via clock cursor.
+        let base32 = 0x1000_0000 + 32 * 0x1_0000;
+        cache.remember(
+            7,
+            AnswerKey {
+                starts_from: base32,
+                starts_before: base32 + 0x8000,
+                ends_by: base32 + 0x1_0000,
+                flags: 0,
+            },
+            Rc::new(Arc::clone(&copies[32])),
+        );
+        assert_eq!(cache.len, 32);
+        assert!(cache
+            .lookup(7, 0x1000_0100, 0x1000_0200, |_| true, |v| v.id)
+            .is_none());
+        assert_eq!(
+            cache.lookup(7, base32 + 0x100, base32 + 0x200, |_| true, |v| v.id),
+            Some((32, 0))
+        );
+        // Slot 0's Arc refcount dropped back to 1 when evicted.
+        assert_eq!(Arc::strong_count(&copies[0]), 1);
+
+        // Epoch bump to 8 invalidates all 32 entries in O(1) and drops all cached Arcs.
+        assert!(cache
+            .lookup(8, base32 + 0x100, base32 + 0x200, |_| true, |v| v.id)
+            .is_none());
+        assert_eq!(cache.len, 0);
+        for c in &copies {
+            assert_eq!(Arc::strong_count(c), 1);
+        }
+    }
+
+    #[test]
+    fn tls_answer_cache_evicts_object_entry_when_it_leaves_class() {
+        let mut cache: AnswerCache<Rc<Arc<MockCopy>>, REMEMBERED> = AnswerCache::new();
+        let obj = Arc::new(MockCopy {
+            id: 99,
+            in_class: AtomicBool::new(true),
+        });
+        cache.remember(
+            12,
+            AnswerKey {
+                starts_from: 0x4000_0000,
+                starts_before: 0x4001_0000,
+                ends_by: 0x4001_0000,
+                flags: FLAG_CHECK_OBJECT_CLASS,
+            },
+            Rc::new(Arc::clone(&obj)),
+        );
+        assert_eq!(
+            cache.lookup(
+                12,
+                0x4000_0100,
+                0x4000_0200,
+                |c| c.in_class.load(Ordering::Acquire),
+                |c| c.id
+            ),
+            Some((99, FLAG_CHECK_OBJECT_CLASS))
+        );
+        // Object leaves its class without bumping table epoch -> cache must miss & evict it.
+        obj.in_class.store(false, Ordering::Release);
+        assert!(cache
+            .lookup(
+                12,
+                0x4000_0100,
+                0x4000_0200,
+                |c| c.in_class.load(Ordering::Acquire),
+                |c| c.id
+            )
+            .is_none());
+        assert_eq!(cache.len, 0);
+        assert_eq!(Arc::strong_count(&obj), 1);
+    }
+
+    #[test]
+    fn tls_answer_cache_concurrent_epoch_bumps_never_return_stale_hits() {
+        let shared_epoch = AtomicU64::new(1);
+        let gate = Barrier::new(5);
+        std::thread::scope(|s| {
+            for tid in 0..4u32 {
+                let shared_epoch = &shared_epoch;
+                let gate = &gate;
+                s.spawn(move || {
+                    let mut cache: AnswerCache<u64, REMEMBERED> = AnswerCache::new();
+                    gate.wait();
+                    for round in 0..2000u64 {
+                        let ep = shared_epoch.load(Ordering::Acquire);
+                        let addr = 0x2000_0000 + (u64::from(tid) << 20) + (round & 31) * 0x1000;
+                        if let Some((seen_ep, _)) =
+                            cache.lookup(ep, addr, addr + 0x100, |_| true, |&v| v)
+                        {
+                            assert_eq!(seen_ep, ep, "stale epoch hit");
+                        } else {
+                            cache.remember(
+                                ep,
+                                AnswerKey {
+                                    starts_from: addr,
+                                    starts_before: addr + 0x1000,
+                                    ends_by: addr + 0x1000,
+                                    flags: 0,
+                                },
+                                ep,
+                            );
+                        }
+                    }
+                });
+            }
+            s.spawn(|| {
+                gate.wait();
+                for _ in 0..200 {
+                    shared_epoch.fetch_add(1, Ordering::Release);
+                    std::thread::yield_now();
+                }
+            });
+        });
+    }
 }

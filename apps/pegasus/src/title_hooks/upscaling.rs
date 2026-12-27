@@ -47,7 +47,14 @@ extern "system" fn hook_fsr_render_size(
     // SAFETY: Matches 5-arg `frame_upscaler_fsr_render_size`.
     let orig: extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32 =
         unsafe { FSR_SIZE_ORIG.load_fn() };
-    orig(fsr_obj, out_w_ptr, out_h_ptr, display_w, display_h);
+    let ret = orig(fsr_obj, out_w_ptr, out_h_ptr, display_w, display_h);
+    if !hle_dlss::intercepts_ffx() {
+        // Native console upscaler (`upscaler = off`): preserve the title's own render dimensions.
+        // SAFETY: Output pointers were just written by the original routine.
+        let native_w = unsafe { out_w_ptr.read() };
+        crate::title_hooks::mip_streaming::note_upscaler_dims(display_w, native_w);
+        return ret;
+    }
     let (render_w, render_h) = hle_dlss::render_size(display_w, display_h);
     crate::title_hooks::mip_streaming::note_upscaler_dims(display_w, render_w);
     // SAFETY: Output pointers were just written by the original routine.

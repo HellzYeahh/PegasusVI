@@ -195,7 +195,7 @@ fn current_thread_tag() -> u64 {
     TAG.with(|&tag| tag)
 }
 
-/// Lock-free single-writer `DrawState` cell eliminating ~200k+ uncontended
+/// Pass 29C-1 single-writer `DrawState` cell eliminating ~200k+ uncontended
 /// `Mutex<DrawState>` atomic lock/unlock pairs per frame on command lists.
 ///
 /// D3D12 command lists are strictly single-writer between `Reset` and `Close`,
@@ -276,12 +276,10 @@ impl SingleWriterDrawState {
             }
             let owner = self.recording_owner.load(Ordering::Acquire);
             if owner == 0 {
-                if let Err(actual) = self.recording_owner.compare_exchange(
-                    0,
-                    me,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
+                if let Err(actual) =
+                    self.recording_owner
+                        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+                {
                     self.active_borrower.store(0, Ordering::Release);
                     panic!(
                         "TitleList::draw raced claiming open recording owner (caller_tid={me}, owner_tid={actual})"
@@ -388,7 +386,7 @@ struct TitleList {
     blocks: Mutex<Vec<Vec<u8>>>,
     /// The host list the calls record into now; none without a host GPU.
     host: Option<HostList>,
-    /// The draw state the title has set (lockless single-writer cell).
+    /// The draw state the title has set (Pass 29C-1 lockless single-writer cell).
     draw: SingleWriterDrawState,
     /// The parts recorded before `host`, and the waits in front of it.
     split: Split,
@@ -815,7 +813,7 @@ extern "system" fn close(this: This) -> HRESULT {
         crate::bar_memory::flush_wc();
     }
     with_state_no_blas_flush(this, |host, draw| {
-        draw.flush_pending_with(host, crate::mega_indirect::FlushReason::ListClose);
+        draw.flush_pending_with(host, crate::omnissiah_mega_indirect::FlushReason::ListClose);
         draw.transfer_counts_to_host(host);
         host.close();
     });
@@ -961,6 +959,8 @@ const RUNS: [(usize, &[Method]); 10] = [
             m(draws::targets as *const ()),
             m(copies::clear_dsv as *const ()),
             m(copies::clear_rtv as *const ()),
+            m(copies::clear_uav_uint as *const ()),
+            m(copies::clear_uav_float as *const ()),
         ],
     ),
     (

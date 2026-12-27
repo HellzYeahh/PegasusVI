@@ -440,23 +440,24 @@ fn probe_nvidia_heap_status(runtime_root: &Path) -> Option<(bool, String)> {
         String::from_utf8_lossy(&output.stderr)
     );
     let lower = combined.to_ascii_lowercase();
-    if lower.contains("2048 mib") || lower.contains("1024 mib") {
+    if lower.contains("512 mib")
+        || lower.contains("no custom profile")
+        || lower.contains("driver default")
+        || lower.contains("not found")
+        || lower.contains("no profile")
+    {
+        Some((
+            false,
+            "Driver shader heap is at default 512 MiB for at least one runner (can trigger 0x887A0005 Device Lost)"
+                .to_owned(),
+        ))
+    } else if lower.contains("2048 mib") || lower.contains("1024 mib") {
         let size = if lower.contains("2048 mib") {
             "2048 MiB"
         } else {
             "1024 MiB"
         };
         Some((true, format!("NVIDIA shader heap profile active ({size})")))
-    } else if lower.contains("512")
-        || lower.contains("not found")
-        || lower.contains("default")
-        || lower.contains("no profile")
-    {
-        Some((
-            false,
-            "Driver shader heap is at default 512 MiB (can trigger 0x887A0005 Device Lost)"
-                .to_owned(),
-        ))
     } else {
         None
     }
@@ -627,7 +628,7 @@ pub fn run_health_checks(
             title: "GPU Driver Shader Heap & PSO Guard".to_owned(),
             status: HealthStatus::Ok,
             summary: format!(
-                "{} adapter — PSO SEH Guard auto-active",
+                "{} adapter — Pass 9 PSO SEH Guard auto-active",
                 hw.gpu_vendor.label()
             ),
             detail: "NVIDIA 0x001ABC0F heap override not required on non-NVIDIA GPUs.".to_owned(),
@@ -653,7 +654,7 @@ pub fn run_health_checks(
             title: "CPU Instruction Set (CLZERO / AVX)".to_owned(),
             status: HealthStatus::Ok,
             summary: format!(
-                "Intel/Non-CLZERO CPU — CLZERO Auto-Patcher Enabled ({} threads)",
+                "Intel/Non-CLZERO CPU — Pass 9 Auto-Patcher Enabled ({} threads)",
                 hw.cpu_threads
             ),
             detail: format!(

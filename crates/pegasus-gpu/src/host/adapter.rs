@@ -50,6 +50,8 @@ impl GpuFamily {
 static DETECTED_GPU_FAMILY: OnceLock<GpuFamily> = OnceLock::new();
 /// Latched once at host device creation by [`init_gpu_family`].
 static RDNA2_RT_SAFE_ACTIVE: OnceLock<bool> = OnceLock::new();
+/// Latched once at host device creation by [`init_gpu_family`].
+static INTEL_RT_SAFE_ACTIVE: OnceLock<bool> = OnceLock::new();
 
 const BOOL_SWITCH_TOKENS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
 
@@ -195,8 +197,20 @@ pub(crate) fn resolve_rdna2_rt_safe(raw_env: Option<&OsStr>, family: GpuFamily) 
     }
 }
 
-/// Latches the detected [`GpuFamily`] and `rdna2_rt_safe` state once during host device boot
-/// and emits a structured boot log line.
+/// Resolves whether Intel Arc RT build errata protection should be active given an optional
+/// `PEGASUS_INTEL_RT_SAFE` override and the classified [`GpuFamily`].
+///
+/// Defaults to `true` strictly on [`GpuFamily::Intel`] and `false` on NVIDIA, AMD, and Other.
+pub(crate) fn resolve_intel_rt_safe(raw_env: Option<&OsStr>, family: GpuFamily) -> bool {
+    match pegasus_core::switch::word_in("PEGASUS_INTEL_RT_SAFE", raw_env, &BOOL_SWITCH_TOKENS) {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => family == GpuFamily::Intel,
+    }
+}
+
+/// Latches the detected [`GpuFamily`], `rdna2_rt_safe`, and `intel_rt_safe` state once during
+/// host device boot and emits a structured boot log line.
 pub(super) fn init_gpu_family(desc: Option<&DXGI_ADAPTER_DESC1>) {
     let (vendor_id, device_id, name, family) = match desc {
         Some(d) => {
@@ -213,6 +227,12 @@ pub(super) fn init_gpu_family(desc: Option<&DXGI_ADAPTER_DESC1>) {
             family,
         )
     });
+    let intel_rt_safe = *INTEL_RT_SAFE_ACTIVE.get_or_init(|| {
+        resolve_intel_rt_safe(
+            pegasus_core::env::var_os("PEGASUS_INTEL_RT_SAFE").as_deref(),
+            family,
+        )
+    });
     let is_amd_rdna2 = family == GpuFamily::AmdRdna2;
     let is_radv = on_wine() && vendor_id == AMD;
     pegasus_shader::emit::set_host_amd_rdna2(is_amd_rdna2);
@@ -223,6 +243,7 @@ pub(super) fn init_gpu_family(desc: Option<&DXGI_ADAPTER_DESC1>) {
         device_id = format_args!("{device_id:#06x}"),
         adapter = %name,
         rdna2_rt_safe,
+        intel_rt_safe,
         amd_rdna2_shader_safe = is_amd_rdna2,
         host_radv = is_radv,
         "host adapter: GPU family detected"
@@ -422,6 +443,39 @@ impl Host {
         )
     }
 
+    /// Whether Intel Arc DXR 1.1 RT build errata protections are active.
+    ///
+    /// Strictly `true` by default on [`GpuFamily::Intel`] and `false` on NVIDIA and AMD
+    /// (overridable via `PEGASUS_INTEL_RT_SAFE=0|1`).
+    #[inline]
+    pub(crate) fn intel_rt_safe_enabled() -> bool {
+        if let Some(&active) = INTEL_RT_SAFE_ACTIVE.get() {
+            return active;
+        }
+        if let Some(host) = crate::host::host_if_made() {
+            let family = host.gpu_family();
+            return *INTEL_RT_SAFE_ACTIVE.get_or_init(|| {
+                resolve_intel_rt_safe(
+                    pegasus_core::env::var_os("PEGASUS_INTEL_RT_SAFE").as_deref(),
+                    family,
+                )
+            });
+        }
+        // Pure unit tests without a live D3D12 host: evaluate dynamically without latching.
+        resolve_intel_rt_safe(
+            pegasus_core::env::var_os("PEGASUS_INTEL_RT_SAFE").as_deref(),
+            GpuFamily::Other,
+        )
+    }
+
+    /// Unified conservative DXR 1.1 RT build safety predicate (`rdna2_rt_safe || intel_rt_safe`).
+    ///
+    /// Strictly `false` by default on NVIDIA and AMD RDNA 3/4 (zero overhead).
+    #[inline]
+    pub(crate) fn rt_safe_enabled() -> bool {
+        Self::rdna2_rt_safe_enabled() || Self::intel_rt_safe_enabled()
+    }
+
     /// Whether the host adapter is NVIDIA's.
     pub(crate) fn is_nvidia(&self) -> bool {
         self.adapter_desc1()
@@ -465,7 +519,7 @@ mod tests {
 
     use super::{
         AMD, GpuFamily, INTEL, NVIDIA, budget_moved, classify_gpu_family, description_text,
-        nvidia_version, resolve_rdna2_rt_safe,
+        nvidia_version, resolve_intel_rt_safe, resolve_rdna2_rt_safe,
     };
 
     #[test]
@@ -605,6 +659,54 @@ mod tests {
         assert!(!resolve_rdna2_rt_safe(None, GpuFamily::AmdRdna4));
         assert!(!resolve_rdna2_rt_safe(None, GpuFamily::Nvidia));
         assert!(!resolve_rdna2_rt_safe(None, GpuFamily::Intel));
+    }
+
+    #[test]
+    fn intel_rt_safe_defaults_strictly_to_intel_arc_and_respects_overrides() {
+        // Intel Arc Battlemage (B580: 0xE20B) and Alchemist (A770: 0x56A0) -> intel_rt_safe == true, rdna2_rt_safe == false.
+        for (device_id, name) in [
+            (0xE20B, "Intel(R) Arc(TM) B580 Graphics"),
+            (0xE20C, "Intel(R) Arc(TM) B570 Graphics"),
+            (0x56A0, "Intel(R) Arc(TM) A770 Graphics"),
+            (0x56A1, "Intel(R) Arc(TM) A750 Graphics"),
+        ] {
+            let fam = classify_gpu_family(INTEL, device_id, name);
+            assert_eq!(fam, GpuFamily::Intel, "expected Intel for {name}");
+            assert!(resolve_intel_rt_safe(None, fam));
+            assert!(!resolve_rdna2_rt_safe(None, fam));
+        }
+
+        // NVIDIA and AMD RDNA 3/4 have BOTH rdna2_rt_safe and intel_rt_safe strictly false (zero overhead).
+        for fam in [
+            GpuFamily::Nvidia,
+            GpuFamily::AmdRdna3,
+            GpuFamily::AmdRdna4,
+            GpuFamily::AmdOther,
+            GpuFamily::Other,
+        ] {
+            assert!(!resolve_intel_rt_safe(None, fam));
+            assert!(!resolve_rdna2_rt_safe(None, fam));
+        }
+        // AMD RDNA 2 has rdna2_rt_safe == true and intel_rt_safe == false.
+        assert!(!resolve_intel_rt_safe(None, GpuFamily::AmdRdna2));
+
+        // Explicit env overrides work both ways.
+        assert!(!resolve_intel_rt_safe(
+            Some(OsStr::new("0")),
+            GpuFamily::Intel
+        ));
+        assert!(!resolve_intel_rt_safe(
+            Some(OsStr::new("off")),
+            GpuFamily::Intel
+        ));
+        assert!(resolve_intel_rt_safe(
+            Some(OsStr::new("1")),
+            GpuFamily::Nvidia
+        ));
+        assert!(resolve_intel_rt_safe(
+            Some(OsStr::new("true")),
+            GpuFamily::AmdRdna4
+        ));
     }
 
     #[test]

@@ -11,9 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::builder::{
-    AGILITY_SDK_VERSION, BUILDER_SCHEMA_VERSION, RUNTIME_DLL_NAME, build_native_pe,
-};
+use crate::builder::{AGILITY_SDK_VERSION, BUILDER_SCHEMA_VERSION, RUNTIME_DLL_NAME, build_native_pe};
 use crate::sha256;
 
 /// Result of preparing or validating the cached native PE64 executable.
@@ -174,7 +172,10 @@ pub fn stage_native_runtime_dir(native_dir: &Path, bin_dir: &Path) -> Result<()>
     if d3d12_src_dir.is_dir() {
         let d3d12_dst_dir = native_dir.join("D3D12");
         fs::create_dir_all(&d3d12_dst_dir).with_context(|| {
-            format!("creating Agility SDK directory {}", d3d12_dst_dir.display())
+            format!(
+                "creating Agility SDK directory {}",
+                d3d12_dst_dir.display()
+            )
         })?;
         for name in ["D3D12Core.dll", "d3d12SDKLayers.dll"] {
             let src = d3d12_src_dir.join(name);
@@ -200,8 +201,9 @@ fn sync_linked_file(src: &Path, dst: &Path) -> Result<()> {
     let tmp = dst.with_extension("stage_tmp");
     let _ = fs::remove_file(&tmp);
     if fs::hard_link(src, &tmp).is_err() {
-        fs::copy(src, &tmp)
-            .with_context(|| format!("copying {} -> {}", src.display(), tmp.display()))?;
+        fs::copy(src, &tmp).with_context(|| {
+            format!("copying {} -> {}", src.display(), tmp.display())
+        })?;
     }
     let _ = fs::remove_file(dst);
     fs::rename(&tmp, dst)
@@ -213,6 +215,7 @@ fn write_atomic(dest: &Path, data: &[u8]) -> Result<()> {
     let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
     fs::write(&tmp, data).with_context(|| format!("writing staged file {}", tmp.display()))?;
     let _ = fs::remove_file(dest);
-    fs::rename(&tmp, dest).with_context(|| format!("committing cached file {}", dest.display()))?;
+    fs::rename(&tmp, dest)
+        .with_context(|| format!("committing cached file {}", dest.display()))?;
     Ok(())
 }

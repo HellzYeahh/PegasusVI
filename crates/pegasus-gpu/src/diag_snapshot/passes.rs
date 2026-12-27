@@ -99,8 +99,10 @@ pub(crate) fn clear() {
 }
 
 /// Appends resolved GPU pass entries landed from a single command list.
+/// Ignores late-landing lists once `diag_snapshot` leaves the recording state so stale
+/// entries (including `layer: diag_snapshot readback`) never linger after `take_all()`.
 pub(crate) fn push_landed(batch: Vec<LandedPass>) {
-    if batch.is_empty() {
+    if batch.is_empty() || !super::is_recording() {
         return;
     }
     LANDED_PASSES
@@ -112,6 +114,46 @@ pub(crate) fn push_landed(batch: Vec<LandedPass>) {
 /// Drains all landed passes recorded for the captured frame.
 pub(crate) fn take_all() -> Vec<LandedPass> {
     std::mem::take(&mut *LANDED_PASSES.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+/// Non-blocking snapshot of the top `limit` heaviest landed GPU passes for Inquisitor
+/// `GpuFrameBreakdown` attribution (returns empty if no passes are currently captured).
+pub(crate) fn snapshot_top_gpu_passes(
+    limit: usize,
+) -> Vec<pegasus_core::inquisitor::GpuPassSample> {
+    let Ok(guard) = LANDED_PASSES.try_lock() else {
+        return Vec::new();
+    };
+    if guard.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<&LandedPass> = guard
+        .iter()
+        .filter(|p| {
+            p.gpu_ms > 0.0
+                && p.label != super::targets::ZONE_DIAG_READBACK
+                && !p.label.to_ascii_lowercase().contains("diag_snapshot")
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.gpu_ms.total_cmp(&a.gpu_ms));
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|p| {
+            let shader_hash = p
+                .meta
+                .shaders
+                .first()
+                .and_then(|s| crate::inquisitor_bridge::parse_shader_hash_u64(&s.hash));
+            pegasus_core::inquisitor::GpuPassSample {
+                pass_name: p.label.clone(),
+                gpu_ms: p.gpu_ms as f32,
+                draws: p.meta.draw_count,
+                dispatches: p.meta.dispatch_count,
+                shader_hash,
+            }
+        })
+        .collect()
 }
 
 /// Maps internal stage label (`vertex`, `pixel`, `compute`, `mesh`, ...) to short HLSL token.

@@ -847,6 +847,12 @@ impl ZeroWorkBarrierBatcher {
         if !self.has_pending() {
             return;
         }
+        let _inq_bar = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::BarrierFlush,
+            "BarrierCombiner::flush_pending",
+            u64::from(self.pending_calls),
+        );
+        crate::inquisitor_bridge::note_barrier_flush();
         if self.pending_calls >= 2 {
             record_merged_barrier_calls(u64::from(self.pending_calls - 1));
         }
@@ -2186,14 +2192,14 @@ pub(crate) fn report_framegraph_line(frame_count: f64) {
     let merged_calls = MERGED_ZERO_WORK_BARRIER_CALLS.swap(0, Ordering::Relaxed);
     if pruned_globals > 0 || pruned_noop_res > 0 || merged_calls > 0 {
         tracing::info!(
-            "barriers: zero-work pruned: globals={:.1}/f, noop_resource={:.1}/f, merged_calls={:.1}/f",
+            "barriers: pass26A zero-work pruned: globals={:.1}/f, noop_resource={:.1}/f, merged_calls={:.1}/f",
             pruned_globals as f64 / frame_count,
             pruned_noop_res as f64 / frame_count,
             merged_calls as f64 / frame_count,
         );
     }
     crate::draw::report_space2_raw_srv_line(frame_count);
-    crate::rt_plugins::report_periodic_line(frame_count);
+    crate::omnissiah_rt_plugins::report_periodic_line(frame_count);
 }
 
 #[cfg(test)]
@@ -2262,7 +2268,7 @@ fn merge_barrier_masks_unions_specific_bits_and_preserves_all_or_common() {
 }
 
 #[cfg(test)]
-mod zero_work_barrier_tests {
+mod pass22c_tests {
     use super::*;
 
     #[test]
@@ -2570,7 +2576,11 @@ mod zero_work_barrier_tests {
             "legacy coalesce keeps different syncs separate"
         );
         call.prune_zero_work_barriers();
-        assert_eq!(call.globals.len(), 1, "unions compatible zero-work globals");
+        assert_eq!(
+            call.globals.len(),
+            1,
+            "Pass 22C unions compatible zero-work globals"
+        );
         assert_eq!(
             call.globals[0],
             GlobalBarrier::between(
@@ -2672,26 +2682,16 @@ mod zero_work_barrier_tests {
         //    buffers, pure-RAR no-ops, and compatible globals fuse into ONE single Barrier() call!
         let mut batcher = ZeroWorkBarrierBatcher::new();
         let mut emitted: Vec<(usize, usize, usize)> = Vec::new();
-        let (pg1, pr1) =
-            batcher.push_all(&[g_rar_noop], &[b_a1, b_rar], &[t_a1], false, |g, b, t| {
-                emitted.push((g.len(), b.len(), t.len()));
-            });
+        let (pg1, pr1) = batcher.push_all(&[g_rar_noop], &[b_a1, b_rar], &[t_a1], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
         assert_eq!(pg1, 1, "pure-RAR global must be pruned");
         assert_eq!(pr1, 1, "pure-RAR buffer must be pruned");
-        let (pg2, pr2) = batcher.push_all(
-            &[g_uav_srv],
-            &[b_a2],
-            &[t_b1, t_c_rar_noop],
-            false,
-            |g, b, t| {
-                emitted.push((g.len(), b.len(), t.len()));
-            },
-        );
+        let (pg2, pr2) = batcher.push_all(&[g_uav_srv], &[b_a2], &[t_b1, t_c_rar_noop], false, |g, b, t| {
+            emitted.push((g.len(), b.len(), t.len()));
+        });
         assert_eq!(pg2, 0);
-        assert_eq!(
-            pr2, 2,
-            "merged same-resource buffer + pure-RAR texture must be pruned"
-        );
+        assert_eq!(pr2, 2, "merged same-resource buffer + pure-RAR texture must be pruned");
         assert!(
             emitted.is_empty(),
             "zero-work disjoint calls must defer until work or conflict"
@@ -2720,11 +2720,7 @@ mod zero_work_barrier_tests {
         batcher.push_all(&[], &[], &[t_a2], false, |g, b, t| {
             emitted.push((g.len(), b.len(), t.len()));
         });
-        assert_eq!(
-            emitted,
-            vec![(0, 0, 1)],
-            "same-texture chain must flush first call"
-        );
+        assert_eq!(emitted, vec![(0, 0, 1)], "same-texture chain must flush first call");
         batcher.flush_pending(|g, b, t| emitted.push((g.len(), b.len(), t.len())));
         assert_eq!(emitted, vec![(0, 0, 1), (0, 0, 1)]);
 
@@ -3026,7 +3022,10 @@ mod zero_work_barrier_tests {
         use windows::core::Interface;
 
         let host = crate::host::host().expect("D3D12 host");
-        let iq: ID3D12InfoQueue = host.device.cast().expect("run with PEGASUS_D3D12_DEBUG=1");
+        let iq: ID3D12InfoQueue = host
+            .device
+            .cast()
+            .expect("run with PEGASUS_D3D12_DEBUG=1");
         let buf = host
             .uav_buffer(crate::hostmem::HostPool::Geometry, 4096)
             .expect("uav_buffer");
@@ -3038,20 +3037,16 @@ mod zero_work_barrier_tests {
                          ab: u32,
                          aa: u32| {
             unsafe { iq.ClearStoredMessages() };
-            let alloc: ID3D12CommandAllocator =
-                unsafe { host.device.CreateCommandAllocator(list_type).unwrap() };
+            let alloc: ID3D12CommandAllocator = unsafe {
+                host.device.CreateCommandAllocator(list_type).unwrap()
+            };
             let list: ID3D12GraphicsCommandList = unsafe {
                 host.device
                     .CreateCommandList(0, list_type, &alloc, None)
                     .unwrap()
             };
             let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
-            let b = BufferBarrier::whole(
-                &buf,
-                [sb, sa],
-                [ab, aa],
-                list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE,
-            );
+            let b = BufferBarrier::whole(&buf, [sb, sa], [ab, aa], list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE);
             record_all_raw(&list7, &[], &[b], &[]);
             let res = unsafe { list.Close() };
             let n = unsafe { iq.GetNumStoredMessages() };
@@ -3063,7 +3058,8 @@ mod zero_work_barrier_tests {
                 if unsafe { iq.GetMessage(i, Some(raw.as_mut_ptr().cast()), &mut len) }.is_ok() {
                     let msg = unsafe { &*(raw.as_ptr().cast::<D3D12_MESSAGE>()) };
                     let text = unsafe {
-                        std::ffi::CStr::from_ptr(msg.pDescription.cast()).to_string_lossy()
+                        std::ffi::CStr::from_ptr(msg.pDescription.cast())
+                            .to_string_lossy()
                     };
                     eprintln!("  msg[{i}] sev={} id={}: {text}", msg.Severity.0, msg.ID.0);
                 }
@@ -3197,7 +3193,10 @@ mod zero_work_barrier_tests {
         use windows::core::Interface;
 
         let host = crate::host::host().expect("D3D12 host");
-        let iq: ID3D12InfoQueue = host.device.cast().expect("run with PEGASUS_D3D12_DEBUG=1");
+        let iq: ID3D12InfoQueue = host
+            .device
+            .cast()
+            .expect("run with PEGASUS_D3D12_DEBUG=1");
         let buf_a = host
             .uav_buffer(crate::hostmem::HostPool::Geometry, 4096)
             .expect("uav_buffer A");
@@ -3231,12 +3230,7 @@ mod zero_work_barrier_tests {
             true,
             1,
             1,
-            &[FgResAccess::buffer(
-                id_a,
-                true,
-                fg_s::COMPUTE_SHADING,
-                fg_a::UNORDERED_ACCESS,
-            )],
+            &[FgResAccess::buffer(id_a, true, fg_s::COMPUTE_SHADING, fg_a::UNORDERED_ACCESS)],
         );
         g.push_barrier(
             true,
@@ -3257,12 +3251,7 @@ mod zero_work_barrier_tests {
             true,
             3,
             1,
-            &[FgResAccess::buffer(
-                id_b,
-                true,
-                fg_s::COMPUTE_SHADING,
-                fg_a::UNORDERED_ACCESS,
-            )],
+            &[FgResAccess::buffer(id_b, true, fg_s::COMPUTE_SHADING, fg_a::UNORDERED_ACCESS)],
         );
         g.push_barrier(
             true,
@@ -3292,34 +3281,13 @@ mod zero_work_barrier_tests {
 
         for (label, list_type, compute, prefer_global) in [
             ("DIRECT global", D3D12_COMMAND_LIST_TYPE_DIRECT, false, true),
-            (
-                "DIRECT scoped",
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                false,
-                false,
-            ),
-            (
-                "COMPUTE global",
-                D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                true,
-                true,
-            ),
-            (
-                "COMPUTE scoped",
-                D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                true,
-                false,
-            ),
+            ("DIRECT scoped", D3D12_COMMAND_LIST_TYPE_DIRECT, false, false),
+            ("COMPUTE global", D3D12_COMMAND_LIST_TYPE_COMPUTE, true, true),
+            ("COMPUTE scoped", D3D12_COMMAND_LIST_TYPE_COMPUTE, true, false),
         ] {
             let plan = g.compile_in_order_aegis_v2(compute, true, prefer_global, None);
-            assert_eq!(
-                plan.stats.waves_packed, 2,
-                "{label}: D1+D2 wave 0, D3 wave 1"
-            );
-            assert_eq!(
-                plan.stats.uav_barriers_elided, 1,
-                "{label}: 1 UAV drain elided"
-            );
+            assert_eq!(plan.stats.waves_packed, 2, "{label}: D1+D2 wave 0, D3 wave 1");
+            assert_eq!(plan.stats.uav_barriers_elided, 1, "{label}: 1 UAV drain elided");
 
             unsafe { iq.ClearStoredMessages() };
             let alloc: ID3D12CommandAllocator =
@@ -3381,10 +3349,7 @@ mod zero_work_barrier_tests {
                 plan.stats.waves_packed, plan.stats.uav_barriers_elided
             );
             assert!(close_res.is_ok(), "{label}: Close() failed: {close_res:?}");
-            assert_eq!(
-                n_msgs, 0,
-                "{label}: expected 0 D3D12 Debug Layer messages, got {n_msgs}"
-            );
+            assert_eq!(n_msgs, 0, "{label}: expected 0 D3D12 Debug Layer messages, got {n_msgs}");
         }
     }
 }

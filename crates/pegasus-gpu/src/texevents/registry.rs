@@ -496,7 +496,7 @@ pub(crate) fn slot_writing(slot: u64, key: u64) {
 /// The record of an event was written at `slot`: the slot is made at the
 /// next drain, after the event's copy.
 pub(crate) fn slot_written(slot: u64) {
-    with_queue(|q| q.mirrors.push(slot));
+    with_queue(|q| q.push_mirror(slot));
 }
 
 /// A placed texture view left to the texture object at its address at its
@@ -583,8 +583,14 @@ pub(super) fn find(book: &Placements, view: &View) -> RegistryAnswer {
     let moved = (entry.first != placement.first_level()).then_some(LEVEL_CLAMPED);
     let mut host_words = placement.view_words();
     let (top, first_read) = entry.shape.top_and_first_read();
-    let held =
-        first_read == 0 || from_level(&mut host_words, top, first_read, entry.shape.host_levels());
+    let effective_first = entry.hosted.first_populated_level(first_read);
+    let held = (effective_first == 0 && top == 0)
+        || from_level(
+            &mut host_words,
+            top,
+            effective_first,
+            entry.shape.host_levels(),
+        );
     let texture = match held {
         true => Ok((Arc::clone(&entry.hosted), host_words)),
         false => Err(NoTexture::Other),
@@ -835,7 +841,7 @@ fn release(from: u64, len: u64, cause: usize) -> u64 {
             // Before the memory goes: a read of it still running is thrown
             // away (`read_late`), and none starts.
             queue.drop_uploads_in(from, end);
-            queue.unbind.extend(slots_out);
+            queue.extend_unbind(slots_out);
         });
         gone
     })

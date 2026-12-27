@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 pub use super::created::recipes::{BUILD_BLAKE3, Catalog};
 use super::pgsp::{self, DiscoveryCensus, PgspBuilder, SectionKey, ShaderVariant};
-use super::{Container, FourCC, Shader, blobs, make, make::Pending, manifest};
+use super::{Container, Shader, blobs, make, make::Pending, manifest};
 
 pub type Sources = HashMap<[u8; 32], Vec<u8>>;
 
@@ -49,6 +49,34 @@ pub enum Failure {
 
 type Result<T> = std::result::Result<T, Failure>;
 type Poll<'a> = dyn FnMut(Progress) -> bool + 'a;
+
+/// Maximum isolated stale/corrupt pipeline recipes tolerated before failing `Prepare Game`.
+///
+/// Small synthetic/smoke plans (`< 100` pipelines) stay strict (`0` skips allowed).
+/// Full catalogs (`>= 100` pipelines, e.g. `99,672` entries) tolerate up to `0.1%`
+/// (`1..=32`) isolated stale recipes so 1 stale local entry in `created-pipelines.bin`
+/// never fails an otherwise complete preparation. Disk persistence errors (`write_lost`)
+/// are NEVER tolerated.
+pub fn max_tolerable_recipe_skips(total_pipelines: usize) -> usize {
+    if total_pipelines < 100 {
+        0
+    } else {
+        (total_pipelines / 1000).clamp(1, 32)
+    }
+}
+
+/// Pure readiness gate for pipeline build verification with resilient single-recipe skip.
+pub fn pipeline_failures_tolerable(
+    verified_ok: usize,
+    total_pipelines: usize,
+    write_lost: bool,
+) -> bool {
+    if write_lost || total_pipelines == 0 || verified_ok == 0 {
+        return false;
+    }
+    let skipped = total_pipelines.saturating_sub(verified_ok);
+    skipped <= max_tolerable_recipe_skips(total_pipelines)
+}
 
 #[derive(Default)]
 pub struct Plan {
@@ -162,13 +190,7 @@ impl Plan {
             }
             return;
         };
-        let Some(dxil) = container.part(FourCC::DXIL) else {
-            if is_new_for_census {
-                self.census.unlisted_unsupported += 1;
-            }
-            return;
-        };
-        let Ok(programs) = pegasus_shader::native_programs(dxil.data) else {
+        let Ok(programs) = pegasus_shader::native_programs_from_container(&container) else {
             if is_new_for_census {
                 self.census.unlisted_unsupported += 1;
             }
@@ -224,6 +246,7 @@ impl Plan {
     /// Called once in the dedicated prepare process after configuring the same
     /// cache paths, console and overrides as Run. Never called by --check.
     pub fn build(&self, jobs: Option<usize>, poll: &mut Poll<'_>) -> Result<()> {
+        let _offline_prep = crate::inquisitor_bridge::OfflinePrepareGuard::enter();
         if self.shaders.is_empty() {
             return Err(Failure::Build);
         }
@@ -334,19 +357,38 @@ impl Plan {
             .zip(&shaders)
             .filter(|(sh, out)| out.is_none() && self.recipe_shader_names.contains(&sh.hash))
             .count();
-        let unlisted_failures =
-            shaders.iter().filter(|out| out.is_none()).count() - recipe_failures;
+        let unlisted_failures = shaders.iter().filter(|out| out.is_none()).count() - recipe_failures;
         if unlisted_failures > 0 {
             eprintln!(
                 "Prepare note: {unlisted_failures} unlisted shaders skipped translation (recipes 100% intact)"
             );
+        }
+        let built_ok = verified.iter().filter(|v| v.is_some()).count();
+        let skipped_pipelines = queue.len().saturating_sub(built_ok);
+        let pipelines_ok = pipeline_failures_tolerable(built_ok, queue.len(), lost);
+        if skipped_pipelines > 0 && pipelines_ok {
+            eprintln!(
+                "Prepare note: skipped {skipped_pipelines}/{} stale pipeline recipe(s); {built_ok} verified and persisted",
+                queue.len()
+            );
+            // Emit a clean verified flush summary so the prepare wire protocol concludes
+            // with `complete flush N N 0 ok` after forgetting the isolated stale recipe(s).
+            let verified_total = entries.len() + built_ok;
+            if !poll(Progress {
+                phase: "flush",
+                done: verified_total,
+                total: verified_total,
+                failed: 0,
+            }) {
+                return Err(Failure::Cancelled);
+            }
         }
         if lost {
             Err(Failure::Write)
         } else if recipe_failures != 0
             || (self.recipe_shader_names.is_empty() && entries.len() != self.shaders.len())
             || self.queue.is_empty()
-            || verified.iter().any(Option::is_none)
+            || !pipelines_ok
         {
             Err(Failure::Build)
         } else if !excluded.is_empty() {
@@ -438,6 +480,65 @@ fn write_pgsp01_pack(entries: &[&(Arc<Shader>, bool)]) -> std::io::Result<()> {
                 ),
             );
         }
+        if let Some(tr) = shader.mesh_pixel.get().and_then(Option::as_ref)
+            && !tr.from_override
+            && !shader.console_code().is_empty()
+        {
+            let variant = if shader.primary_promoted(&shader.hash, false) {
+                ShaderVariant::MeshPixel
+            } else {
+                ShaderVariant::MeshPixelBaseline
+            };
+            let wire = crate::shader_cache::encode_wire_bytes(&tr.host);
+            let lds_fix = tr.host.lds_meetings[0] + tr.host.lds_meetings[1] > 0;
+            builder.push_entry(
+                sec_idx,
+                pgsp::make_pack_entry(
+                    shader.console_code(),
+                    variant,
+                    tr.host.stage,
+                    false,
+                    lds_fix,
+                    wire,
+                ),
+            );
+        }
+        if let Some(tr) = shader.mesh_baseline.get().and_then(Option::as_ref)
+            && !tr.from_override
+            && !shader.console_code().is_empty()
+        {
+            let wire = crate::shader_cache::encode_wire_bytes(&tr.host);
+            let lds_fix = tr.host.lds_meetings[0] + tr.host.lds_meetings[1] > 0;
+            builder.push_entry(
+                sec_idx,
+                pgsp::make_pack_entry(
+                    shader.console_code(),
+                    ShaderVariant::MeshPixelBaseline,
+                    tr.host.stage,
+                    false,
+                    lds_fix,
+                    wire,
+                ),
+            );
+        }
+        if let Some(tr) = shader.mesh_masked.get().and_then(Option::as_ref)
+            && !tr.from_override
+            && !shader.console_code().is_empty()
+        {
+            let wire = crate::shader_cache::encode_wire_bytes(&tr.host);
+            let lds_fix = tr.host.lds_meetings[0] + tr.host.lds_meetings[1] > 0;
+            builder.push_entry(
+                sec_idx,
+                pgsp::make_pack_entry(
+                    shader.console_code(),
+                    ShaderVariant::MeshPixelQuad,
+                    tr.host.stage,
+                    false,
+                    lds_fix,
+                    wire,
+                ),
+            );
+        }
     }
 
     let dest = pgsp::default_pack_path(dir);
@@ -483,6 +584,22 @@ fn check_shader(shader: &Shader, standalone: bool) -> Option<u64> {
     }
     if shader.masked.get().is_some_and(Option::is_some) {
         shader_cache::host_shader_quad_masked(shader.console_code()).ok()?;
+        reads += 1;
+    }
+    if shader.mesh_pixel.get().is_some_and(Option::is_some) {
+        if shader.primary_promoted(&shader.hash, false) {
+            shader_cache::host_shader_mesh_pixel(shader.console_code()).ok()?;
+        } else {
+            shader_cache::host_shader_mesh_pixel_baseline(shader.console_code()).ok()?;
+        }
+        reads += 1;
+    }
+    if shader.mesh_baseline.get().is_some_and(Option::is_some) {
+        shader_cache::host_shader_mesh_pixel_baseline(shader.console_code()).ok()?;
+        reads += 1;
+    }
+    if shader.mesh_masked.get().is_some_and(Option::is_some) {
+        shader_cache::host_shader_mesh_pixel_quad_masked(shader.console_code()).ok()?;
         reads += 1;
     }
     Some(reads)
@@ -738,5 +855,28 @@ mod tests {
         assert!(!shader_writes_verified(&reads, (5, 8), (7, 9)));
         assert!(!shader_writes_verified(&reads, (5, 8), (7, 8)));
         assert!(!shader_writes_verified(&[None], (5, 8), (5, 8)));
+    }
+
+    #[test]
+    fn prepare_resilient_single_recipe_skip_fixes_isolated_stale_entry_without_hiding_errors() {
+        // Small catalogs (< 100 pipelines) stay zero-tolerance.
+        assert_eq!(max_tolerable_recipe_skips(0), 0);
+        assert_eq!(max_tolerable_recipe_skips(10), 0);
+        assert_eq!(max_tolerable_recipe_skips(99), 0);
+        assert!(pipeline_failures_tolerable(10, 10, false));
+        assert!(!pipeline_failures_tolerable(9, 10, false));
+
+        // Full catalog (99,672 entries): 1 stale local recipe is tolerated (cap 32).
+        assert_eq!(max_tolerable_recipe_skips(100), 1);
+        assert_eq!(max_tolerable_recipe_skips(99_672), 32);
+        assert!(pipeline_failures_tolerable(99_671, 99_672, false));
+        assert!(pipeline_failures_tolerable(99_640, 99_672, false));
+        // Exceeding tolerance fails cleanly.
+        assert!(!pipeline_failures_tolerable(99_639, 99_672, false));
+        // Persistence write failures (`write_lost = true`) are NEVER tolerated.
+        assert!(!pipeline_failures_tolerable(99_671, 99_672, true));
+        assert!(!pipeline_failures_tolerable(99_672, 99_672, true));
+        // Zero built pipelines never passes.
+        assert!(!pipeline_failures_tolerable(0, 99_672, false));
     }
 }

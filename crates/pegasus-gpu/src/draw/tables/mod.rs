@@ -1226,25 +1226,40 @@ impl State {
             Some(root) if root.table == table => root.described,
             _ => TableSource::Unknown,
         };
-        let list_owner = match described {
-            TableSource::Filled(_) => Owner::Root(slot),
-            TableSource::Global(i) => Owner::Global(i),
-            TableSource::Unknown => {
-                once!(
-                    slot,
-                    address = format_args!("{table:#x}"),
-                    "descriptor table: undescribed (neither filled last on this thread nor a persistent \
-                     table), so the draw or dispatch reading it is dropped"
-                );
-                tally(Tally::DroppedUndescribed, 1);
-                return None;
-            }
-        };
         let picks = self.picks(tp, compute, slot, picked);
         let reads = StageReads {
             named: &tp.entry_kinds,
             bits: &tp.named_mask,
             extra: picks,
+        };
+        let list_owner = match described {
+            TableSource::Filled(_) => Owner::Root(slot),
+            TableSource::Global(i) => Owner::Global(i),
+            TableSource::Unknown => {
+                // Standard D3D12 middleware (such as native Xbox FidelityFX upscaler DLLs)
+                // populates its own shader-visible descriptor heap via `Create*View` /
+                // `CopyDescriptors*` without calling RAGE's private `tablefill` hooks.
+                // When the translated stage declares explicit table entries, synthesize
+                // the layout directly from `reads` and rebuild freshly every bind.
+                let has_stage_reads =
+                    reads.named.iter().any(Option::is_some) || !reads.extra.is_empty();
+                if !has_stage_reads {
+                    once!(
+                        slot,
+                        address = format_args!("{table:#x}"),
+                        "descriptor table: undescribed (neither filled last on this thread nor a persistent \
+                         table), so the draw or dispatch reading it is dropped"
+                    );
+                    tally(Tally::DroppedUndescribed, 1);
+                    return None;
+                }
+                let side = usize::from(compute);
+                let slot_idx = usize::from(slot);
+                if slot_idx >= self.tables.roots[side].len() {
+                    self.tables.roots[side].resize_with(slot_idx + 1, RootTable::default);
+                }
+                Owner::Root(slot)
+            }
         };
         let write_count = match described {
             TableSource::Global(i) => crate::tablefill::writes(i),
@@ -1257,7 +1272,8 @@ impl State {
             heap: bind.heap_id,
             writes: write_count,
         };
-        let untouched = bind.fast
+        let untouched = !matches!(described, TableSource::Unknown)
+            && bind.fast
             && self
                 .tables
                 .find(compute, list_owner)
@@ -1292,8 +1308,11 @@ impl State {
         };
         let tl = self.tables.list(compute, list_owner);
         let len = tl.words.len();
-        let tl_clean_for_cache =
-            tl.owed == 0 && tl.made && tp.root_picked.is_empty() && tp.half_entry_dwords.is_empty();
+        let tl_clean_for_cache = !matches!(described, TableSource::Unknown)
+            && tl.owed == 0
+            && tl.made
+            && tp.root_picked.is_empty()
+            && tp.half_entry_dwords.is_empty();
         // Byte-place entries the stage reads whose word its program takes as
         // a plain slot, each with its layout class.
         viewed.clear();

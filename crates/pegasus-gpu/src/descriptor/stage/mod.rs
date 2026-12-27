@@ -93,7 +93,7 @@ pub(crate) use region::{numbered, region_in, set_up_region};
 pub(crate) use report::carry_ways;
 #[cfg(feature = "diagnostics")]
 pub(crate) use report::line;
-pub(crate) use sweep::sweep_idle;
+pub(crate) use sweep::{sweep_ended, sweep_idle};
 
 /// A kept view that no list used for this many frames is let go.
 const IDLE_FRAMES: u64 = 4;

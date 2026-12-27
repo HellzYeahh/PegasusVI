@@ -227,7 +227,7 @@ fn drains_both_pipes_and_delivers_controls_while_backend_waits() {
     .creation_flags(0x0800_0000);
     let (tx, rx) = mpsc::channel();
     let mut commands = [Control::Pause, Control::Resume, Control::Cancel].into_iter();
-    let outcome = drive(&mut cmd, rx, |p| {
+    let outcome = drive(&mut cmd, None, rx, |p| {
         if let Some(command) = commands.next() {
             assert_eq!(p.paused, command == Control::Resume);
             tx.send(command).unwrap();
@@ -236,4 +236,36 @@ fn drains_both_pipes_and_delivers_controls_while_backend_waits() {
     .unwrap();
     assert_eq!(outcome, Outcome::Cancelled);
     assert_eq!(commands.len(), 0);
+}
+
+#[test]
+fn resilient_single_recipe_skip_tolerates_isolated_stale_entry_but_rejects_systemic_failures() {
+    // The real-world `99672/99672 · 1 failed` bug from 1 stale local created-pipelines.bin entry
+    // must resolve cleanly to Ready instead of failing Prepare Game.
+    let stale_one = "PEGASUS_PREPARE_V1 partial pipelines 99672 99672 1 build_failed\n";
+    assert_eq!(result(stale_one, 3), Outcome::Ready);
+    assert_eq!(result(stale_one, 0), INVALID);
+
+    let stale_flush = "PEGASUS_PREPARE_V1 partial flush 99672 99672 3 build_failed\n";
+    assert_eq!(result(stale_flush, 3), Outcome::Ready);
+
+    // Small catalogs (< 100 entries) remain strictly zero-tolerance.
+    let small_fail = "PEGASUS_PREPARE_V1 partial pipelines 3 3 1 build_failed\n";
+    assert!(matches!(result(small_fail, 3), Outcome::Partial(_)));
+
+    // Systemic failures (> 32 or > 0.1%) still report Partial.
+    let systemic = "PEGASUS_PREPARE_V1 partial pipelines 99672 99672 500 build_failed\n";
+    assert!(matches!(result(systemic, 3), Outcome::Partial(_)));
+
+    // Non-build_failed partial reasons (e.g. missing_shaders / incomplete_catalog) stay Partial.
+    let missing = "PEGASUS_PREPARE_V1 partial pipelines 99672 99672 1 missing_shaders\n";
+    assert!(matches!(result(missing, 3), Outcome::Partial(_)));
+
+    // Smart Prewarm Tier defaults to Smart and roundtrips all 4 tiers.
+    assert_eq!(PrewarmTier::default(), PrewarmTier::Smart);
+    for tier in PrewarmTier::ALL {
+        assert_eq!(PrewarmTier::parse(Some(tier.as_env())), tier);
+        assert!(!tier.label().is_empty());
+    }
+    assert_eq!(PrewarmTier::parse(None), PrewarmTier::Smart);
 }

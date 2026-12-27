@@ -23,7 +23,7 @@ use pegasus_shader::{Container, FourCC, HwStage, NativeProgram, UsedResource};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 
-mod blobs;
+pub(crate) mod blobs;
 mod created;
 pub(crate) mod dxcache_trim;
 pub(crate) mod host;
@@ -89,6 +89,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     baseline: OnceLock<Option<Translated>>,
     masked: OnceLock<Option<Translated>>,
+    mesh_pixel: OnceLock<Option<Translated>>,
+    mesh_baseline: OnceLock<Option<Translated>>,
+    mesh_masked: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -164,6 +167,9 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], digest: blake3::Hash) -> Arc
             translated: OnceLock::new(),
             baseline: OnceLock::new(),
             masked: OnceLock::new(),
+            mesh_pixel: OnceLock::new(),
+            mesh_baseline: OnceLock::new(),
+            mesh_masked: OnceLock::new(),
         })
     });
     Arc::clone(entry)
@@ -283,7 +289,7 @@ impl Shader {
         };
 
         let promote = self.primary_promoted(eff_hash, twin.is_some());
-        let mut outcome = translate_container(eff_bytes, false, promote);
+        let mut outcome = translate_container(eff_bytes, false, promote, false);
         drop(span);
 
         if let Err(err) = &outcome
@@ -455,7 +461,7 @@ impl Shader {
                 Some((h, sh)) => (h, &sh.console_code),
                 None => (&self.hash, &self.console_code),
             };
-            let mut outcome = translate_container(eff_bytes, false, false);
+            let mut outcome = translate_container(eff_bytes, false, false, false);
             drop(span);
             if let Ok(tr) = &mut outcome {
                 let ov_path = crate::shader_replace::apply(eff_hash, self.stage, &mut tr.host);
@@ -484,7 +490,7 @@ impl Shader {
                 return None;
             }
             let span = pegasus_tracy::zone!("pipeline::translate_quad_variant", "{}", self.hash);
-            let res = translate_container(&self.console_code, true, false);
+            let res = translate_container(&self.console_code, true, false, false);
             drop(span);
             match res {
                 Ok(tr) => {
@@ -509,6 +515,107 @@ impl Shader {
                     None
                 }
             }
+        })
+    }
+    /// Selects the host translation variant matching `(quad, force_baseline, mesh_paired)`.
+    /// When `nv_mesh_ps_cbv_mode_tag() == 1` (`MeshOnly` default on NVIDIA), pixel shaders paired
+    /// with a mesh shader resolve through the dedicated `USER_ZERO`-scoped cache variants while
+    /// vertex-paired pixel shaders and non-NVIDIA/AMD/Intel hosts pay zero extra overhead.
+    #[inline(always)]
+    pub(crate) fn translated_for(
+        &self,
+        quad: bool,
+        force_baseline: bool,
+        mesh_paired: bool,
+    ) -> Option<&Translated> {
+        if mesh_paired
+            && self.stage == "pixel"
+            && !self.console_code.is_empty()
+            && pegasus_shader::emit::nv_mesh_ps_cbv_mode_tag() == 1
+        {
+            if quad {
+                self.mesh_masked_translated()
+            } else if force_baseline {
+                self.mesh_baseline_translated()
+            } else {
+                self.mesh_translated()
+            }
+        } else if quad {
+            self.masked_translated()
+        } else if force_baseline {
+            self.translated_baseline()
+        } else {
+            self.translated()
+        }
+    }
+
+    #[inline(always)]
+    fn mesh_translated(&self) -> Option<&Translated> {
+        if let Some(cached) = self.mesh_pixel.get() {
+            return cached.as_ref();
+        }
+        self.translate_mesh_primary_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn translate_mesh_primary_cold(&self) -> Option<&Translated> {
+        get_or_translate_timed(&self.mesh_pixel, || {
+            let span = pegasus_tracy::zone!("pipeline::translate_mesh_ps", "{}", self.hash);
+            let promote = self.primary_promoted(&self.hash, false);
+            let mut outcome = translate_container(&self.console_code, false, promote, true);
+            drop(span);
+            if let Ok(tr) = &mut outcome {
+                let ov_path = crate::shader_replace::apply(&self.hash, self.stage, &mut tr.host);
+                tr.from_override = ov_path.is_some();
+                tr.override_variant = classify_override_path(ov_path);
+            }
+            outcome.ok()
+        })
+    }
+
+    #[inline(always)]
+    fn mesh_baseline_translated(&self) -> Option<&Translated> {
+        if let Some(cached) = self.mesh_baseline.get() {
+            return cached.as_ref();
+        }
+        self.translate_mesh_baseline_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn translate_mesh_baseline_cold(&self) -> Option<&Translated> {
+        get_or_translate_timed(&self.mesh_baseline, || {
+            let span =
+                pegasus_tracy::zone!("pipeline::translate_mesh_ps_baseline", "{}", self.hash);
+            let mut outcome = translate_container(&self.console_code, false, false, true);
+            drop(span);
+            if let Ok(tr) = &mut outcome {
+                let ov_path = crate::shader_replace::apply(&self.hash, self.stage, &mut tr.host);
+                tr.from_override = ov_path.is_some();
+                tr.override_variant = classify_override_path(ov_path);
+                tr.host.promoted.clear();
+            }
+            outcome.ok()
+        })
+    }
+
+    #[inline(always)]
+    fn mesh_masked_translated(&self) -> Option<&Translated> {
+        if let Some(cached) = self.mesh_masked.get() {
+            return cached.as_ref();
+        }
+        self.translate_mesh_quad_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn translate_mesh_quad_cold(&self) -> Option<&Translated> {
+        get_or_translate_timed(&self.mesh_masked, || {
+            let span = pegasus_tracy::zone!("pipeline::translate_mesh_ps_quad", "{}", self.hash);
+            let res = translate_container(&self.console_code, true, false, true);
+            drop(span);
+            res.ok()
         })
     }
 }
@@ -546,6 +653,9 @@ pub(crate) fn synthetic_compute_shader(hash: &str, translated: Translated) -> Ar
         translated: cell,
         baseline: OnceLock::new(),
         masked: OnceLock::new(),
+        mesh_pixel: OnceLock::new(),
+        mesh_baseline: OnceLock::new(),
+        mesh_masked: OnceLock::new(),
     })
 }
 
@@ -601,6 +711,9 @@ pub(crate) fn quad_mask_stage(front: &Shader) -> Option<Arc<Shader>> {
         translated: cell,
         baseline: OnceLock::new(),
         masked: OnceLock::new(),
+        mesh_pixel: OnceLock::new(),
+        mesh_baseline: OnceLock::new(),
+        mesh_masked: OnceLock::new(),
     }))
 }
 
@@ -614,8 +727,7 @@ fn synthesize_standalone_override(
     stage_name: &str,
 ) -> Option<Translated> {
     let parsed = Container::parse(container_bytes).ok()?;
-    let dxil = parsed.part(FourCC::DXIL)?;
-    let programs = pegasus_shader::native_programs(dxil.data).ok()?;
+    let programs = pegasus_shader::native_programs_from_container(&parsed).ok()?;
     let primary = programs.iter().find(|p| is_primary_hw_stage(p.stage))?;
     let host = crate::shader_replace::without_translation(hash_hex, stage_name, primary)?;
     Some(assemble_translated(host, programs))
@@ -625,14 +737,26 @@ fn translate_container(
     container_bytes: &[u8],
     quad_mask: bool,
     allow_space2: bool,
+    mesh_paired_ps: bool,
 ) -> Result<Translated, String> {
     crate::descriptor::host::probe_view_limit();
     let parsed = Container::parse(container_bytes).map_err(|e| e.to_string())?;
-    let programs = match parsed.part(FourCC::DXIL) {
-        Some(part) => pegasus_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
+    let programs = match pegasus_shader::native_programs_from_container(&parsed) {
+        Ok(progs) => progs,
+        Err(_) if parsed.part(FourCC::DXIL).is_none() && parsed.part(FourCC::ACCC).is_none() => {
+            Vec::new()
+        }
+        Err(err) => return Err(err.to_string()),
     };
-    let host = if quad_mask {
+    let host = if mesh_paired_ps {
+        if quad_mask {
+            crate::shader_cache::host_shader_mesh_pixel_quad_masked(container_bytes)?
+        } else if allow_space2 {
+            crate::shader_cache::host_shader_mesh_pixel(container_bytes)?
+        } else {
+            crate::shader_cache::host_shader_mesh_pixel_baseline(container_bytes)?
+        }
+    } else if quad_mask {
         crate::shader_cache::host_shader_quad_masked(container_bytes)?
     } else if allow_space2 {
         crate::shader_cache::host_shader(container_bytes)?
@@ -1168,11 +1292,26 @@ extern "system" fn release(ptr: This) -> u32 {
     object::release_boxed::<ConsolePipeline>(ptr)
 }
 
+extern "system" fn get_information_x(
+    _this: This,
+    _info: u32,
+    _extra_options: u64,
+    pp_blob: *mut This,
+) -> HRESULT {
+    if !pp_blob.is_null() {
+        // SAFETY: caller provides a writable `ID3DBlob**` out pointer.
+        unsafe { *pp_blob = std::ptr::null() };
+    }
+    object::E_NOTIMPL
+}
+
 const fn build_pso_vtable() -> Table<24> {
     let mut slots = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     slots[0] = com_query_pso as *const ();
     slots[2] = release as *const ();
     slots[7] = object::parent_device as *const ();
+    // `ID3D12PipelineState::GetInformationX` (Xbox D3D12.X slot 11, offset 0x58).
+    slots[11] = get_information_x as *const ();
     Table(slots)
 }
 

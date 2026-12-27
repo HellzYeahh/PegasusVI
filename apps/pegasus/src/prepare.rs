@@ -308,7 +308,7 @@ fn discover(
                 plan.note_discovered_container(hash, bytes, true);
                 found.insert(hash, bytes.to_vec());
             } else {
-                // Full-pack preparation: NEVER discard unlisted archive/EXE shaders (`6,811` gap);
+                // Pass 29C-2: NEVER discard unlisted archive/EXE shaders (`6,811` gap);
                 // stage them for full `25,899`-shader `PGSP01` offline pre-translation.
                 unlisted.insert(hash, bytes.to_vec());
             }
@@ -621,8 +621,7 @@ mod tests {
             let mut data = vec![0u8; 72];
             data[..4].copy_from_slice(b"DXBC");
             data[4..8].copy_from_slice(&tag.to_le_bytes());
-            let set =
-                |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let set = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
             set(&mut data, 20, 1);
             set(&mut data, 24, 72);
             set(&mut data, 28, 1);

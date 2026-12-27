@@ -224,6 +224,14 @@ pub(crate) struct HostList {
     pub(super) recorded_dispatches: AtomicU64,
     /// Clean-room Strike 7B hardware async-compute RT recording and hazard tracking.
     pub(crate) async_rt: crate::pegasus_async::ListAsyncRt,
+    /// Live title TLAS GPU addresses built on this list (inline or via `async_rt`),
+    /// committed into `crate::rt::note_gpu_built_tlas` in strict GPU submission order.
+    pub(super) tlas_builds: Mutex<Vec<u64>>,
+    /// Live title TLAS GPU addresses read by this list that were not yet marked GPU-built
+    /// at record time: `(gpu_addr, backing_block_buffer, optional_sparse_hold)`.
+    #[allow(clippy::type_complexity)]
+    pub(super) pending_tlas_reads:
+        Mutex<Vec<(u64, ID3D12Resource, Option<Arc<crate::sparse::ChunkHold>>)>>,
     /// With `PEGASUS_GPU_TIMING`: a timestamp before each noted command
     /// and one at the end, and the buffer they are resolved into.
     #[cfg(feature = "diagnostics")]

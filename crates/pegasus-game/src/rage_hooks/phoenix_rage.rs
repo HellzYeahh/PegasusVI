@@ -1,4 +1,4 @@
-//! Byte-verified retail RAGE `grcContext` flush/emit hook catalog.
+//! Byte-verified retail RAGE `grcContext` flush/emit hook catalog (`Pass 29C-2`).
 //!
 //! Covers the compact `grcContext` graphics state flush, graphics root-arg flush,
 //! direct/async compute flushes, direct dispatch (`352` callers), dispatch-indirect
@@ -121,7 +121,7 @@ pub struct GrcCmdBufLayout {
     pub clear_tail_bytes: usize,
 }
 
-/// Verified retail Direct RAGE `grcContext` hook specification.
+/// Verified retail `Pass 29C-2` Direct RAGE `grcContext` hook specification.
 #[derive(Debug, Clone, Copy)]
 pub struct PhoenixRageSpec {
     /// `0x0003_2520`: `grcContext::FlushGraphicsState(ctx, dirty_mask)`.

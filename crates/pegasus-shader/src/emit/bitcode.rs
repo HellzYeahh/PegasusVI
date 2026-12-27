@@ -438,7 +438,7 @@ pub(crate) struct Module {
     pub(crate) opt_umin_bounds: bool,
     /// Disable Compiler 3.0 VGPR occupancy diet (`PEGASUS_OPT_VGPR_DIET=0` kill-switch).
     pub(crate) opt_vgpr_diet_off: bool,
-    /// Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`).
+    /// Pass 24B Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`).
     pub(crate) opt_p24_mask: u32,
     /// Compiler 4.0 optimization bitmask (`PEGASUS_C4_OPT`).
     pub(crate) opt_c4_mask: u32,

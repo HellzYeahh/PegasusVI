@@ -29,15 +29,28 @@ pub(crate) const FRAME_RING_CAP: usize = 120;
 /// `LIGHT_FLICKER` / `EXPOSURE_FLASH` hits).
 const MIN_3D_SCENE_DRAWS: u32 = 500;
 
-/// Maximum frame delta (ms) considered steady gameplay; frames above this threshold
-/// indicate a scene-load or shader/disk stall rather than steady-state flickering.
-const MAX_STEADY_FRAME_MS: f32 = 250.0;
+/// Minimum world-space camera translation per frame (`m/frame`, ~45-54 km/h at 50-60 FPS)
+/// classified as fast driving so single-frame 1-2 tile highway light-pass-by / specular-glint
+/// flashes are cleanly filtered without hiding real multi-tile strobes or static-camera flickers.
+pub(crate) const FAST_DRIVE_SPEED_M_PER_FRAME: f32 = 0.25;
+
+/// Single-frame world-space translation threshold (`m/frame`) treated as a camera teleport/cut.
+const TELEPORT_POS_DELTA_M: f32 = 25.0;
 
 /// Exact 8-hex-char prefixes for key lighting/shadow/cloud/foliage/GI shaders
 /// tracked every frame when Sentinel is enabled for `OBJECT_POP_OUT` attribution.
 pub(crate) const WATCHED_SHADER_PREFIXES: [&str; 11] = [
-    "b1eb5db3", "c0782359", "96ccb14e", "0e64f14f", "002e93a6", "dbdbf362", "7c649c42", "34fb51b8",
-    "915ed81e", "8bbcbda6", "a3d1a26a",
+    "b1eb5db3",
+    "c0782359",
+    "96ccb14e",
+    "0e64f14f",
+    "002e93a6",
+    "dbdbf362",
+    "7c649c42",
+    "34fb51b8",
+    "915ed81e",
+    "8bbcbda6",
+    "a3d1a26a",
 ];
 
 /// Binary ABI matching `struct TileStats` in `shaders/sentinel_reduce.hlsl` (32 bytes).
@@ -153,6 +166,10 @@ pub struct FrameRecord {
     pub cam_jitter: [f32; 2],
     pub cam_yaw_deg: f32,
     pub cam_pitch_deg: f32,
+    /// Frame-to-frame camera rotation delta (deg) derived directly from `world_to_view`.
+    pub cam_delta_deg: f32,
+    /// Frame-to-frame world-space camera translation distance (`m/frame`).
+    pub cam_speed_m_per_f: f32,
     pub warp_turn_latency_ms: f32,
     pub warp_delta_deg: f32,
     pub warp_bypass: &'static str,
@@ -175,6 +192,8 @@ pub struct FrameRecord {
     pub reset_marker: bool,
     pub non_default_settings: Vec<(String, String)>,
     pub gpu: GpuSummary,
+    /// Per-subsystem CPU/sync/streaming/RT stall breakdown (populated only on `frame_ms > 40ms`).
+    pub stall_breakdown: Option<crate::stall_prof::FrameStallSnapshot>,
 }
 
 impl FrameRecord {
@@ -225,6 +244,8 @@ impl FrameRecord {
         j.key_f64("jitter_y", f64::from(self.cam_jitter[1]));
         j.key_f64("yaw_deg", f64::from(self.cam_yaw_deg));
         j.key_f64("pitch_deg", f64::from(self.cam_pitch_deg));
+        j.key_f64("delta_deg", f64::from(self.cam_delta_deg));
+        j.key_f64("speed_m_per_f", f64::from(self.cam_speed_m_per_f));
         j.end_object();
         j.key_object("warpforge");
         j.key_f64("turn_latency_ms", f64::from(self.warp_turn_latency_ms));
@@ -271,8 +292,16 @@ impl FrameRecord {
                 f64::from(self.gpu.post_clipped_white_frac),
             );
             j.key_f64("mask_mean_val", f64::from(self.gpu.mask_mean_val));
-            j.key_f64("mask_nonzero_frac", f64::from(self.gpu.mask_nonzero_frac));
+            j.key_f64(
+                "mask_nonzero_frac",
+                f64::from(self.gpu.mask_nonzero_frac),
+            );
             j.key_u64("nan_inf_pixels", u64::from(self.gpu.nan_inf_pixels));
+            j.end_object();
+        }
+        if let Some(stall) = &self.stall_breakdown {
+            j.key_object("stall_attribution");
+            stall.write_json_fields(j);
             j.end_object();
         }
         j.end_object();
@@ -291,6 +320,11 @@ pub struct AnomalyEvent {
     pub tile_bbox: Option<[u32; 4]>,
     pub cluster_tiles: u32,
     pub delta_metric: f32,
+    pub pre_delta: f32,
+    pub post_delta: f32,
+    pub camera_delta_deg: f32,
+    pub cam_speed_m_per_f: f32,
+    pub sustained_frames: u32,
     pub shadow_mask_delta: Option<f32>,
     pub nan_pixel_count: u32,
     pub culprit_shaders: Vec<(String, u32, u32, u32)>,
@@ -314,6 +348,8 @@ impl AnomalyEvent {
         }
         j.key_u64("cluster_tiles", u64::from(self.cluster_tiles));
         j.key_f64("delta_metric", f64::from(self.delta_metric));
+        j.key_f64("cam_delta_deg", f64::from(self.camera_delta_deg));
+        j.key_f64("cam_speed_m_per_f", f64::from(self.cam_speed_m_per_f));
         if let Some(sm) = self.shadow_mask_delta {
             j.key_f64("shadow_mask_delta", f64::from(sm));
         }
@@ -447,7 +483,8 @@ impl SessionSummary {
                     .is_some_and(|&(_, ms)| rec.frame_ms > ms))
         {
             self.worst_frame_spikes.push((rec.frame_seq, rec.frame_ms));
-            self.worst_frame_spikes.sort_by(|a, b| b.1.total_cmp(&a.1));
+            self.worst_frame_spikes
+                .sort_by(|a, b| b.1.total_cmp(&a.1));
             self.worst_frame_spikes.truncate(10);
         }
         let changed = self
@@ -549,6 +586,9 @@ pub(crate) struct DetectorEngine {
     pub(crate) summary: SessionSummary,
     gpu_hist: Vec<GpuFrameReadback>,
     last_null_views: u32,
+    /// Tracks recent single/dual-tile post-upscale flicker candidate `(frame_seq, tile_xy, streak)`
+    /// so genuine sustained multi-frame flickers fire while 1-frame DLSS-RR specular glints are rejected.
+    last_post_flicker: Option<(u64, (u32, u32), u32)>,
 }
 
 impl DetectorEngine {
@@ -558,6 +598,7 @@ impl DetectorEngine {
             summary: SessionSummary::default(),
             gpu_hist: Vec::with_capacity(4),
             last_null_views: 0,
+            last_post_flicker: None,
         }
     }
 
@@ -574,7 +615,10 @@ impl DetectorEngine {
         };
 
         // 1. DRAW_ERROR: any dropped draws OR sudden surge in null-clamped descriptor views.
-        let null_surge = cur.null_clamped_views.saturating_sub(self.last_null_views) >= 64;
+        let null_surge = cur
+            .null_clamped_views
+            .saturating_sub(self.last_null_views)
+            >= 64;
         if cur.draws_dropped > 0 || null_surge {
             let ev = AnomalyEvent {
                 kind: AnomalyKind::DrawError,
@@ -591,6 +635,11 @@ impl DetectorEngine {
                 tile_bbox: None,
                 cluster_tiles: 0,
                 delta_metric: cur.draws_dropped as f32,
+                pre_delta: 0.0,
+                post_delta: 0.0,
+                camera_delta_deg: cur.cam_delta_deg.max(cur.warp_delta_deg),
+                cam_speed_m_per_f: cur.cam_speed_m_per_f,
+                sustained_frames: 1,
                 shadow_mask_delta: None,
                 nan_pixel_count: 0,
                 culprit_shaders: Vec::new(),
@@ -601,8 +650,9 @@ impl DetectorEngine {
         }
         self.last_null_views = cur.null_clamped_views;
 
-        // 2. OBJECT_POP_OUT: total draws OR a major watched shader bucket drops >25% for
-        //    1-3 frames and snaps back to >=85% of baseline (without reset_marker).
+        // 2. OBJECT_POP_OUT & DRAW-SPLIT DETECTION: total draws OR a major watched shader
+        //    bucket drops >25% for 1-3 frames and snaps back (including severe draw-split
+        //    collapse -> double-draw recovery like `316 -> 17,104`, even across >250ms hitches!).
         if recent.len() >= 3 && !cur.reset_marker {
             let max_gap = (recent.len() - 2).min(3);
             'pop: for gap in 1..=max_gap {
@@ -614,30 +664,36 @@ impl DetectorEngine {
                 }
                 let mut culprits: Vec<(String, u32, u32, u32)> = Vec::new();
                 let mut worst_drop_frac = 0.0f32;
+                let mut is_draw_split_double = false;
 
                 // Only run draw/shader pop-out detection on active 3D world frames
                 // (loading screens and 2D menus naturally fluctuate between 4 and 90 draws).
-                if before.draws_total < MIN_3D_SCENE_DRAWS || cur.draws_total < MIN_3D_SCENE_DRAWS {
+                if before.draws_total < MIN_3D_SCENE_DRAWS || cur.draws_total < MIN_3D_SCENE_DRAWS
+                {
                     continue;
                 }
 
                 // Check total draw count dip: ALL frames in `during_slice` must be
                 // depressed so a single 1-3f dip fires ONCE on the exact recovery frame.
-                // Compare against `min(before, cur)` and reject zero-sum pipelined worker
-                // boundary shifts where `before` absorbed `+Δ` and `during` absorbed `-Δ`.
+                // Reject minor zero-sum pipelined worker boundary shifts (<45% drop) while
+                // ALWAYS catching severe draw-split collapses (`316 -> 17,104`).
                 let baseline_draws = before.draws_total.min(cur.draws_total);
-                if cur.draws_total as f32 >= before.draws_total as f32 * 0.85 {
-                    let max_during = during_slice
-                        .iter()
-                        .map(|f| f.draws_total)
-                        .max()
-                        .unwrap_or(baseline_draws);
+                let max_during = during_slice
+                    .iter()
+                    .map(|f| f.draws_total)
+                    .max()
+                    .unwrap_or(baseline_draws);
+                let drop_frac = 1.0 - (max_during as f32 / baseline_draws.max(1) as f32);
+                let double_recovery = cur.draws_total as f32 >= before.draws_total as f32 * 1.45
+                    && drop_frac > 0.45;
+                if cur.draws_total as f32 >= before.draws_total as f32 * 0.85 || double_recovery {
                     let boundary_conserved = gap == 1
+                        && drop_frac < 0.45
                         && (before.draws_total.saturating_add(max_during) as f32)
                             >= (cur.draws_total as f32 * 1.85);
-                    let drop_frac = 1.0 - (max_during as f32 / baseline_draws.max(1) as f32);
                     if !boundary_conserved && drop_frac > 0.25 {
                         worst_drop_frac = worst_drop_frac.max(drop_frac);
+                        is_draw_split_double = double_recovery;
                         culprits.push((
                             String::from("draws_total"),
                             before.draws_total,
@@ -666,22 +722,45 @@ impl DetectorEngine {
                 }
 
                 if !culprits.is_empty() {
-                    let names: Vec<&str> = culprits.iter().map(|(s, _, _, _)| s.as_str()).collect();
-                    let ev = AnomalyEvent {
-                        kind: AnomalyKind::ObjectPopOut,
-                        frame_seq: cur.frame_seq,
-                        qpc_ns: cur.qpc_ns,
-                        stage: "cpu_draws",
-                        summary: format!(
+                    let names: Vec<&str> =
+                        culprits.iter().map(|(s, _, _, _)| s.as_str()).collect();
+                    let stage = if is_draw_split_double {
+                        "cpu_draw_split"
+                    } else {
+                        "cpu_draws"
+                    };
+                    let summary = if is_draw_split_double {
+                        format!(
+                            "draw-split collapse -> double-draw recovery ({} -> {} -> {}, -{:.0}%): {}",
+                            before.draws_total,
+                            max_during,
+                            cur.draws_total,
+                            worst_drop_frac * 100.0,
+                            names.join(",")
+                        )
+                    } else {
+                        format!(
                             "1-{}f draw/shader dip -{:.0}% recovered: {}",
                             gap,
                             worst_drop_frac * 100.0,
                             names.join(",")
-                        ),
+                        )
+                    };
+                    let ev = AnomalyEvent {
+                        kind: AnomalyKind::ObjectPopOut,
+                        frame_seq: cur.frame_seq,
+                        qpc_ns: cur.qpc_ns,
+                        stage,
+                        summary,
                         tile_xy: None,
                         tile_bbox: None,
                         cluster_tiles: culprits.len() as u32,
                         delta_metric: worst_drop_frac,
+                        pre_delta: worst_drop_frac,
+                        post_delta: worst_drop_frac,
+                        camera_delta_deg: cur.cam_delta_deg.max(cur.warp_delta_deg),
+                        cam_speed_m_per_f: cur.cam_speed_m_per_f,
+                        sustained_frames: gap as u32,
                         shadow_mask_delta: None,
                         nan_pixel_count: 0,
                         culprit_shaders: culprits,
@@ -698,15 +777,27 @@ impl DetectorEngine {
     }
 
     fn is_steady_3d_scene(&self, rb: &GpuFrameReadback) -> bool {
-        if rb.pre_tiles.is_none() {
+        if rb.pre_tiles.is_none() || rb.reset_marker {
             return false;
         }
+        // Keep loading screens and 2D menus gated strictly by 3D draw count without
+        // imposing a `250 ms` ceiling that would blind Sentinel to severe gameplay hitches!
         match self.ring.find(rb.frame_seq) {
-            Some(rec) => {
-                rec.draws_total >= MIN_3D_SCENE_DRAWS && rec.frame_ms <= MAX_STEADY_FRAME_MS
-            }
+            Some(rec) => rec.draws_total >= MIN_3D_SCENE_DRAWS && !rec.reset_marker,
             None => true,
         }
+    }
+
+    fn frame_cam_delta_deg(&self, frame_seq: u64) -> f32 {
+        self.ring
+            .find(frame_seq)
+            .map_or(0.0, |rec| rec.cam_delta_deg.max(rec.warp_delta_deg))
+    }
+
+    fn frame_cam_speed(&self, frame_seq: u64) -> f32 {
+        self.ring
+            .find(frame_seq)
+            .map_or(0.0, |rec| rec.cam_speed_m_per_f)
     }
 
     /// Evaluates one completed lagged GPU tile readback against the preceding 2 GPU frames.
@@ -727,38 +818,63 @@ impl DetectorEngine {
 
         if let Some(prev) = self.gpu_hist.last() {
             let prev_3d = self.is_steady_3d_scene(prev);
-            let step_cam_deg = camera_step_deg(prev, &cur);
-            let is_cut =
-                cur.reset_marker || prev.reset_marker || step_cam_deg > 12.0 || !cur_3d || !prev_3d;
+            let step_cam_deg = camera_step_deg(prev, &cur).max(self.frame_cam_delta_deg(cur.frame_seq));
+            let step_speed = self.frame_cam_speed(cur.frame_seq);
+            let is_cut = cur.reset_marker
+                || prev.reset_marker
+                || step_cam_deg > 12.0
+                || step_speed > TELEPORT_POS_DELTA_M
+                || !cur_3d
+                || !prev_3d;
 
             // 2. EXPOSURE_FLASH: sudden clipped-white surge >25% or mean luma >2.2x in 1-2 frames.
-            if !is_cut && let Some(ev) = detect_exposure_flash(prev, &cur, &recent_5) {
+            if !is_cut
+                && let Some(ev) =
+                    detect_exposure_flash(prev, &cur, step_cam_deg, step_speed, &recent_5)
+            {
                 self.summary.record_anomaly(&ev);
                 events.push(ev);
             }
 
             // 3. SHADOW_MASK_DROP: >20% coverage or mean drop in local_shadow_mask without cut/reset.
-            if !is_cut && let Some(ev) = detect_shadow_mask_drop(prev, &cur, &recent_5) {
+            if !is_cut
+                && let Some(ev) =
+                    detect_shadow_mask_drop(prev, &cur, step_cam_deg, step_speed, &recent_5)
+            {
                 self.summary.record_anomaly(&ev);
                 events.push(ev);
             }
         }
 
         // 4. LIGHT_FLICKER: 3-frame V-shape or Lambda-shape tile luminance strobe,
-        //    camera-pan and 3D-scene gated so menus, loading fades, and fast panning
-        //    do not false-positive.
+        //    camera-pan, driving-speed, 3D-scene, and Sentinel-v2 cluster/sustained gated so
+        //    menus, loading fades, fast panning, and 1-2 tile highway specular glints do
+        //    not false-positive.
         if cur_3d && self.gpu_hist.len() >= 2 {
             let f0 = &self.gpu_hist[self.gpu_hist.len() - 2];
             let f1 = &self.gpu_hist[self.gpu_hist.len() - 1];
             let all_3d = self.is_steady_3d_scene(f0) && self.is_steady_3d_scene(f1);
-            let pan01 = camera_step_deg(f0, f1);
-            let pan12 = camera_step_deg(f1, &cur);
+            let pan01 = camera_step_deg(f0, f1).max(self.frame_cam_delta_deg(f1.frame_seq));
+            let pan12 = camera_step_deg(f1, &cur).max(self.frame_cam_delta_deg(cur.frame_seq));
             let max_pan_deg = pan01.max(pan12);
+            let max_speed_m_per_f = self
+                .frame_cam_speed(f0.frame_seq)
+                .max(self.frame_cam_speed(f1.frame_seq))
+                .max(self.frame_cam_speed(cur.frame_seq));
             let any_reset = f0.reset_marker || f1.reset_marker || cur.reset_marker;
             if all_3d
                 && !any_reset
                 && max_pan_deg <= 1.5
-                && let Some(ev) = detect_light_flicker(f0, f1, &cur, &recent_5)
+                && max_speed_m_per_f <= TELEPORT_POS_DELTA_M
+                && let Some(ev) = detect_light_flicker(
+                    f0,
+                    f1,
+                    &cur,
+                    max_pan_deg,
+                    max_speed_m_per_f,
+                    &mut self.last_post_flicker,
+                    &recent_5,
+                )
             {
                 self.summary.record_anomaly(&ev);
                 events.push(ev);
@@ -904,6 +1020,11 @@ fn detect_nan_inf(cur: &GpuFrameReadback, recent_5: &[FrameRecord]) -> Option<An
         tile_bbox: bbox,
         cluster_tiles: bad_tiles,
         delta_metric: pixels as f32,
+        pre_delta: if pre.0 > 0 { 1.0 } else { 0.0 },
+        post_delta: if post.0 > 0 { 1.0 } else { 0.0 },
+        camera_delta_deg: 0.0,
+        cam_speed_m_per_f: 0.0,
+        sustained_frames: 1,
         shadow_mask_delta: None,
         nan_pixel_count: pixels,
         culprit_shaders: Vec::new(),
@@ -980,6 +1101,9 @@ fn detect_light_flicker(
     f0: &GpuFrameReadback,
     f1: &GpuFrameReadback,
     f2: &GpuFrameReadback,
+    max_pan_deg: f32,
+    max_speed_m_per_f: f32,
+    last_post_flicker: &mut Option<(u64, (u32, u32), u32)>,
     recent_5: &[FrameRecord],
 ) -> Option<AnomalyEvent> {
     let pre_hit = match (&f0.pre_tiles, &f1.pre_tiles, &f2.pre_tiles) {
@@ -1007,15 +1131,49 @@ fn detect_light_flicker(
         _ => None,
     };
 
-    // Pre-upscale-only hits invisible on the tonemapped display output require a coherent
-    // multi-tile cluster (>=3 tiles) or a correlated shadow-mask drop so wind-swayed single
-    // foliage/specular tiles do not spam false positives.
     let shadow_correlated = shadow_delta.is_some_and(|d| d.abs() >= 0.05);
+    let pre_delta = pre_hit.map_or(0.0, |p| p.2);
+    let post_delta = post_hit.map_or(0.0, |q| q.2);
+
+    // Track multi-frame sustained post-upscale flicker streaks on the same/adjacent tile
+    // so genuine persistent post-upscale strobes fire while 1-frame single/dual-tile
+    // DLSS-RR specular glints during driving are cleanly rejected.
+    let mut sustained_frames = 1u32;
+    if let Some((_, xy, _, _)) = post_hit {
+        if let Some((prev_seq, prev_xy, prev_streak)) = *last_post_flicker
+            && f1.frame_seq.saturating_sub(prev_seq) <= 3
+            && xy.0.abs_diff(prev_xy.0) <= 1
+            && xy.1.abs_diff(prev_xy.1) <= 1
+        {
+            sustained_frames = prev_streak.saturating_add(1);
+        }
+        *last_post_flicker = Some((f1.frame_seq, xy, sustained_frames));
+    }
+
+    // Sentinel v2 false-positive gate:
+    // - Both pre+post (`both`): genuine scene-space + display strobe -> always accept on
+    //   static/slow camera; during fast driving (`max_speed_m_per_f >= 0.25 m/f`), filter
+    //   single-frame 1-2 tile highway light-pass-by / specular-glint flashes while keeping
+    //   100% sensitivity to multi-tile (`>= 3`), shadow-correlated, or sustained strobes.
+    // - Pre-upscale-only: require coherent cluster >= 3 tiles or shadow correlation.
+    // - Post-upscale-only: require coherent cluster >= 3 tiles OR shadow correlation OR
+    //   sustained multi-frame persistence (>= 2 frames), eliminating single-tile DLSS-RR
+    //   specular glint spam while keeping 100% sensitivity to real flicker!
+    let fast_driving = max_speed_m_per_f >= FAST_DRIVE_SPEED_M_PER_FRAME;
     let (stage, (cluster, xy, delta, polarity)) = match (pre_hit, post_hit) {
-        (Some(p), Some(q)) => ("both", if p.2 >= q.2 { p } else { q }),
+        (Some(p), Some(q)) => {
+            let max_cluster = p.0.max(q.0);
+            if fast_driving && max_cluster < 3 && !shadow_correlated && sustained_frames < 2 {
+                return None;
+            }
+            ("both", if p.2 >= q.2 { p } else { q })
+        }
         (Some(p), None) if p.0 >= 3 || shadow_correlated => ("pre_upscale", p),
         (Some(_), None) => return None,
-        (None, Some(q)) => ("post_upscale", q),
+        (None, Some(q)) if q.0 >= 3 || shadow_correlated || sustained_frames >= 2 => {
+            ("post_upscale", q)
+        }
+        (None, Some(_)) => return None,
         (None, None) => return None,
     };
 
@@ -1032,6 +1190,11 @@ fn detect_light_flicker(
         tile_bbox: None,
         cluster_tiles: cluster,
         delta_metric: delta,
+        pre_delta,
+        post_delta,
+        camera_delta_deg: max_pan_deg,
+        cam_speed_m_per_f: max_speed_m_per_f,
+        sustained_frames,
         shadow_mask_delta: shadow_delta,
         nan_pixel_count: 0,
         culprit_shaders: Vec::new(),
@@ -1042,6 +1205,8 @@ fn detect_light_flicker(
 fn detect_exposure_flash(
     prev: &GpuFrameReadback,
     cur: &GpuFrameReadback,
+    step_cam_deg: f32,
+    step_speed_m_per_f: f32,
     recent_5: &[FrameRecord],
 ) -> Option<AnomalyEvent> {
     let check_surface = |stage: &'static str,
@@ -1116,6 +1281,8 @@ fn detect_exposure_flash(
         (None, Some(hit)) => hit,
         (None, None) => return None,
     };
+    let pre_d = pre_hit.map_or(0.0, |h| h.1);
+    let post_d = post_hit.map_or(0.0, |h| h.1);
     Some(AnomalyEvent {
         kind: AnomalyKind::ExposureFlash,
         frame_seq: cur.frame_seq,
@@ -1126,6 +1293,11 @@ fn detect_exposure_flash(
         tile_bbox: None,
         cluster_tiles: COLOR_TILE_COUNT as u32,
         delta_metric: metric,
+        pre_delta: pre_d,
+        post_delta: post_d,
+        camera_delta_deg: step_cam_deg,
+        cam_speed_m_per_f: step_speed_m_per_f,
+        sustained_frames: 1,
         shadow_mask_delta: None,
         nan_pixel_count: 0,
         culprit_shaders: Vec::new(),
@@ -1136,6 +1308,8 @@ fn detect_exposure_flash(
 fn detect_shadow_mask_drop(
     prev: &GpuFrameReadback,
     cur: &GpuFrameReadback,
+    step_cam_deg: f32,
+    step_speed_m_per_f: f32,
     recent_5: &[FrameRecord],
 ) -> Option<AnomalyEvent> {
     let (p, c) = match (&prev.mask_tiles, &cur.mask_tiles) {
@@ -1172,6 +1346,11 @@ fn detect_shadow_mask_drop(
             tile_bbox: None,
             cluster_tiles: MASK_TILE_COUNT as u32,
             delta_metric: worst,
+            pre_delta: worst,
+            post_delta: 0.0,
+            camera_delta_deg: step_cam_deg,
+            cam_speed_m_per_f: step_speed_m_per_f,
+            sustained_frames: 1,
             shadow_mask_delta: Some(-worst),
             nan_pixel_count: 0,
             culprit_shaders: Vec::new(),

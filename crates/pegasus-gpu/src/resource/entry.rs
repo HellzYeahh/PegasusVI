@@ -48,6 +48,7 @@ impl Asked<'_> {
             heap_flags: self.heap_flags,
             backing: self.backing,
             host,
+            gpu_only_taken: false,
         };
         Box::new(fresh)
     }
@@ -56,7 +57,7 @@ impl Asked<'_> {
     /// title through `out` as interface `iid`. A texture's host copy waits
     /// for its first use ([`HostSide`]).
     fn hand_out(self, iid: *const Iid, out: *mut This) -> HRESULT {
-        let made = self.object();
+        let mut made = self.object();
         if made.is_texture() {
             enter_texture(&made);
         } else {
@@ -65,6 +66,21 @@ impl Asked<'_> {
             // buffer: binds there are the piece's buffer's.
             let start = made.data() as u64;
             if !crate::pieces::holds(start, made.desc.width) {
+                // Standard D3D12 committed `DEFAULT`-heap UAV scratch buffers (>= 1 MiB,
+                // e.g. native Xbox FidelityFX upscaler scratch) are strictly GPU-private
+                // and never CPU-mapped; mark them GPU-owned so `shadow` keeps them in VRAM
+                // without 20 MiB/frame synchronous readback mirrors.
+                const D3D12_HEAP_TYPE_DEFAULT_VAL: u32 = 1;
+                const D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS_VAL: u32 = 0x4;
+                const GPU_ONLY_COMMITTED_UAV_MIN: u64 = 1024 * 1024;
+                if matches!(made.backing, Backing::Committed(_))
+                    && made.heap.kind == D3D12_HEAP_TYPE_DEFAULT_VAL
+                    && (made.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS_VAL) != 0
+                    && made.desc.width >= GPU_ONLY_COMMITTED_UAV_MIN
+                    && crate::regions::take(start as usize, made.desc.width as usize)
+                {
+                    made.gpu_only_taken = true;
+                }
                 crate::shadow::register(made.key(), start, made.desc.width);
             }
         }
@@ -123,6 +139,9 @@ impl Drop for Resource {
         if !self.is_texture() {
             leave_buffer(key);
             crate::shadow::unregister(key, self.data() as u64);
+            if self.gpu_only_taken {
+                crate::regions::untake(self.data() as usize);
+            }
         }
         // The title let go of an object at a loaded handle for the last
         // time, so the object no longer stands for the handle. (The copy,

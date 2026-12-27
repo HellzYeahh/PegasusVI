@@ -3,7 +3,7 @@
 //! height ranges, and Bink video plane writeback hooks.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 
 use pegasus_hle::{
@@ -142,6 +142,9 @@ extern "system" fn hook_post_frame_token(token: u64) -> u64 {
     hle_dlss::on_render_frame();
     refresh_ttdb_budget_on_frame();
     sync_sr_control_flags();
+    sync_gi_probe_latch_on_frame();
+    sync_rt_distant_shadows_on_frame();
+    sync_live_samplers_on_frame();
     crate::title_hooks::mip_streaming::sync_speed_threshold_on_frame();
     orig(token)
 }
@@ -828,6 +831,77 @@ pub fn tree_lod_clamp(build_hash: &str, img: TitleImage) {
     );
 }
 
+// === Clean-Room `CLodScale::ResetSession` (`0x141DF5040`) User `lod_scale` Persistence ===
+
+static LOD_SCALE_RESET_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static LOD_SCALE_GLOBAL_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` when `saved` is a valid non-default user `lod_scale` (`0.25..=4.0`, `!= 1.0`)
+/// that `CLodScale::ResetSession` (`0x141DF5040`) must preserve across save/session loads.
+/// Strictly `false` for stock `1.0`, zero, negative, or non-finite values.
+#[inline]
+fn should_restore_lod_scale(saved: f32) -> bool {
+    saved.is_finite() && (0.25..=4.0).contains(&saved) && (saved - 1.0).abs() > 1e-6
+}
+
+extern "system" fn hook_lod_scale_reset_session() {
+    let addr = LOD_SCALE_GLOBAL_ADDR.load(Ordering::Acquire);
+    let saved = if addr != 0 {
+        // SAFETY: Verified `0x14A15E200` (`CLodScale` lane 0) global in mapped title `.bss`.
+        unsafe { TitleImage::read_volatile::<f32>(addr) }
+    } else {
+        1.0
+    };
+    // SAFETY: Matches verified 0-arg `CLodScale::ResetSession()` (`0x141DF5040`) ABI.
+    let orig: extern "system" fn() = unsafe { LOD_SCALE_RESET_ORIG.load_fn() };
+    orig();
+    if addr != 0 && should_restore_lod_scale(saved) {
+        // SAFETY: Restores user `lod_scale` written by `settings_apply` (`0x142243612`)
+        // across save/session loads without disturbing the remaining reset state.
+        unsafe { TitleImage::write_volatile::<f32>(addr, saved) };
+    }
+}
+
+/// Installs the byte-verified `CLodScale::ResetSession` (`0x141DF5040`) detour so user
+/// `lod_scale` (e.g. `2.0x`) survives save/session loads instead of being silently reset to
+/// `1.0`. Strict NO-OP on Xbox Series X stock `lod_scale = 1.0`.
+pub fn lod_scale_persist(build_hash: &str, img: TitleImage) {
+    let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.lod_scale_persist) else {
+        tracing::warn!("title_hooks: no lod_scale_persist entry for this build");
+        return;
+    };
+    // SAFETY: Verified build hash mapped in `img`; byte-check store anchor before patching.
+    let anchor_ok = unsafe {
+        img.code_slice(cfg.store_verify_rva, cfg.store_verify_bytes.len())
+            == cfg.store_verify_bytes
+    };
+    if !anchor_ok {
+        tracing::warn!("title_hooks: lod_scale_persist anchor byte mismatch; skipping detour");
+        return;
+    }
+    LOD_SCALE_GLOBAL_ADDR.store(img.rva(cfg.lod_scale_rva), Ordering::Release);
+    // SAFETY: Exact build hash and verified 13B RIP-relocated prologue; title threads idle.
+    if let Err(err) = unsafe {
+        img.install_detour(
+            &cfg.reset_session,
+            hook_lod_scale_reset_session as *const () as usize,
+            &LOD_SCALE_RESET_ORIG,
+        )
+    } {
+        LOD_SCALE_GLOBAL_ADDR.store(0, Ordering::Release);
+        tracing::warn!(
+            "title_hooks: CLodScale::ResetSession detour failed at title+{:#x}: {err}",
+            cfg.reset_session.rva
+        );
+        return;
+    }
+    tracing::info!(
+        reset_session = format_args!("{:#x}", cfg.reset_session.rva),
+        lod_scale_global = format_args!("{:#x}", cfg.lod_scale_rva),
+        "title_hooks: installed clean-room CLodScale::ResetSession user lod_scale persistence"
+    );
+}
+
 // === Clean-Room High-Res CSM (`2048 / 3072 / 4096`) & PSSM Cascade Split Lambda ===
 
 static CSM_GET_RES_ORIG: TrampolineSlot = TrampolineSlot::empty();
@@ -835,12 +909,42 @@ static PSSM_SPLIT_ORIG: TrampolineSlot = TrampolineSlot::empty();
 
 /// Resolves overridden CSM atlas dimensions `[W, 4*W]` when `override_res` is active
 /// (`2048`, `3072`, or `4096`), or `None` for pure Xbox Series X `Stock` passthrough.
+///
+/// Honors RAGE's `use_low_res` halving contract (`0x141CE8BD3..0x141CE8BEA`, floored at
+/// `1024` when `rt_dir_shadows` is active) so the fallback low-res atlas (`0x1484DCBF8`,
+/// allocated at `0x140CC39E2`) stays half-width (`2048x8192` at `4096`) instead of
+/// wasting 192 MB VRAM on a duplicate unused `4096x16384` D32 target.
 #[inline]
-fn resolve_csm_dimensions(override_res: u32) -> Option<[u32; 2]> {
+fn resolve_csm_dimensions(
+    override_res: u32,
+    use_low_res: bool,
+    rt_dir_shadows: bool,
+) -> Option<[u32; 2]> {
     match override_res {
-        2048 | 3072 | 4096 => Some([override_res, override_res * 4]),
+        2048 | 3072 | 4096 => {
+            let mut w = override_res;
+            if use_low_res {
+                w >>= 1;
+                if rt_dir_shadows && w < 1024 {
+                    w = 1024;
+                }
+            }
+            Some([w, w * 4])
+        }
         _ => None,
     }
+}
+
+/// Computes exact retail `out_levels` matching `CSM_GetRes` (`0x141CE8BF2..0x141CE8C13`) and
+/// `0x14328F680(width) = min(7, ceil(log2(width / 8) - log2(6)))`.
+#[inline]
+fn resolve_csm_mip_levels(width: u32, use_low_res: bool) -> u32 {
+    if !use_low_res && width >= 2048 {
+        return 7;
+    }
+    let ratio = (width >> 3).max(1) as f64 / 6.0;
+    let levels = ratio.log2().ceil() as i32;
+    levels.clamp(1, 7) as u32
 }
 
 /// Computes the exact retail PSSM cascade 0 split distance `lerp(d_lin, d_log, lambda)`
@@ -866,7 +970,8 @@ extern "system" fn hook_csm_get_res(
     orig(out_wh, quality, rt_dir_shadows, use_low_res, out_levels);
 
     let override_res = pegasus_hle::settings::csm_resolution_override();
-    let Some(dims) = resolve_csm_dimensions(override_res) else {
+    let low_res = use_low_res != 0;
+    let Some(dims) = resolve_csm_dimensions(override_res, low_res, rt_dir_shadows != 0) else {
         return;
     };
     if !out_wh.is_null() {
@@ -874,8 +979,8 @@ extern "system" fn hook_csm_get_res(
         unsafe { out_wh.write(dims) };
     }
     if !out_levels.is_null() {
-        // SAFETY: `out_levels` is optional caller output (`7` matches full-res cascade depth).
-        unsafe { out_levels.write(7) };
+        // SAFETY: `out_levels` is optional caller output matching `0x141CE8BF2..0x141CE8C13`.
+        unsafe { out_levels.write(resolve_csm_mip_levels(dims[0], low_res)) };
     }
 }
 
@@ -958,6 +1063,7 @@ const GI_PROBE_CLAMP_STOCK: u32 = 32;
 
 struct GiSrControlLayout {
     q3_probe_spacing_addr: usize,
+    gi_probe_base_spacing_addr: Option<usize>,
     gi_probe_clamp_addr: usize,
     get_render_width_addr: usize,
     get_render_height_addr: usize,
@@ -978,12 +1084,13 @@ static SR_DESTROY_ORIG: TrampolineSlot = TrampolineSlot::empty();
 static SR_UPSCALE_UPDATE_ORIG: TrampolineSlot = TrampolineSlot::empty();
 
 static GI_Q3_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GI_Q3_SAFE_SPACING: AtomicU32 = AtomicU32::new(GI_PROBE_SPACING_STOCK_Q3);
 static SR_UPSCALE_BASELINE: AtomicU8 = AtomicU8::new(1);
 static SR_TEMPORAL_BASELINE: AtomicU8 = AtomicU8::new(1);
 static SR_FRAME_STATS_BASELINE: AtomicU8 = AtomicU8::new(1);
 static SR_BASELINE_CAPTURED: AtomicBool = AtomicBool::new(false);
 static SR_FORCING_Q3_UPSCALE_OFF: AtomicBool = AtomicBool::new(false);
-static SR_FORCING_RAW_REFL_SUPPRESS: AtomicBool = AtomicBool::new(false);
+static SR_FORCING_BEER_RR_SUPPRESS: AtomicBool = AtomicBool::new(false);
 
 /// Chooses the safe GI Ultra Q3 probe spacing (`8 px` native up to 1440p/1600p;
 /// steps dynamically to `16 px` whenever `ceil(W/8) * ceil(H/8) > 65_536` so 4K
@@ -1017,35 +1124,34 @@ fn unalias_tile_list2_slots(list2: &mut [usize; 4], list1: &[usize; 4]) -> usize
 }
 
 /// Computes desired `(sr_upscale, sr_temporal_enable, sr_frame_stats)` byte flag values
-/// from retail baselines, Q3 GI Ultra state, and active Raw Reflections state.
+/// from retail baselines, Q3 GI Ultra state, and active Beer RR Raw Reflections state.
 #[inline]
 fn compute_sr_flag_state(
     gi_q3_active: bool,
-    raw_refl_active: bool,
+    beer_rr_active: bool,
     base_upscale: u8,
     base_temporal: u8,
     base_frame_stats: u8,
 ) -> (u8, u8, u8) {
     let upscale = if gi_q3_active { 0 } else { base_upscale };
-    let temporal = if raw_refl_active { 0 } else { base_temporal };
-    let frame_stats = if raw_refl_active { 0 } else { base_frame_stats };
+    let temporal = if beer_rr_active { 0 } else { base_temporal };
+    let frame_stats = if beer_rr_active { 0 } else { base_frame_stats };
     (upscale, temporal, frame_stats)
 }
 
 /// Synchronizes retail `.data` `SR_UPSCALE` (`0x146B4DF58`), `SR_TEMPORAL_ENABLE`
 /// (`0x146B4DF28`), and `SR_FRAME_STATS_ENABLE` (`0x146B4DF5A`) safely without
-/// touching title memory on pure Xbox Series X defaults (neither Q3 nor Raw Reflections active).
+/// touching title memory on pure Xbox Series X defaults (neither Q3 nor Beer RR active).
 fn sync_sr_control_flags() {
     let Some(layout) = GI_SR_LAYOUT.get() else {
         return;
     };
     let q3_on = GI_Q3_ACTIVE.load(Ordering::Acquire);
-    let raw_refl_on = pegasus_gpu::rr::raw_reflections_active();
+    let beer_on = pegasus_gpu::rr::raw_reflections_active();
     let need_q3_restore = !q3_on && SR_FORCING_Q3_UPSCALE_OFF.load(Ordering::Acquire);
-    let need_raw_refl_restore =
-        !raw_refl_on && SR_FORCING_RAW_REFL_SUPPRESS.load(Ordering::Acquire);
+    let need_beer_restore = !beer_on && SR_FORCING_BEER_RR_SUPPRESS.load(Ordering::Acquire);
 
-    if !q3_on && !raw_refl_on && !need_q3_restore && !need_raw_refl_restore {
+    if !q3_on && !beer_on && !need_q3_restore && !need_beer_restore {
         return;
     }
 
@@ -1067,7 +1173,7 @@ fn sync_sr_control_flags() {
         }
         let (want_up, want_temp, want_stats) = compute_sr_flag_state(
             q3_on,
-            raw_refl_on,
+            beer_on,
             SR_UPSCALE_BASELINE.load(Ordering::Acquire),
             SR_TEMPORAL_BASELINE.load(Ordering::Acquire),
             SR_FRAME_STATS_BASELINE.load(Ordering::Acquire),
@@ -1076,10 +1182,10 @@ fn sync_sr_control_flags() {
             (layout.sr_upscale_addr as *mut u8).write_volatile(want_up);
             SR_FORCING_Q3_UPSCALE_OFF.store(q3_on, Ordering::Release);
         }
-        if raw_refl_on || need_raw_refl_restore {
+        if beer_on || need_beer_restore {
             (layout.sr_temporal_enable_addr as *mut u8).write_volatile(want_temp);
             (layout.sr_frame_stats_addr as *mut u8).write_volatile(want_stats);
-            SR_FORCING_RAW_REFL_SUPPRESS.store(raw_refl_on, Ordering::Release);
+            SR_FORCING_BEER_RR_SUPPRESS.store(beer_on, Ordering::Release);
         }
     }
 }
@@ -1107,7 +1213,49 @@ fn deduplicate_sr_pointer_slots(slot_slices: &mut [&mut [usize]]) -> usize {
     cleared
 }
 
+/// Computes the steady GI Ultra probe spacing latch target (`Some(spacing)`) when
+/// `gi_probe_latch = on` and GI Ultra (`Q3`) is active, or `None` (strict NO-OP) otherwise.
+#[inline]
+fn desired_gi_probe_latch_spacing(latch_enabled: bool, gi_q3_active: bool, safe_spacing: u32) -> Option<u32> {
+    if !latch_enabled || !gi_q3_active {
+        return None;
+    }
+    match safe_spacing {
+        GI_PROBE_SPACING_STOCK_Q3 | GI_PROBE_SPACING_SAFE_4K => Some(safe_spacing),
+        _ => Some(GI_PROBE_SPACING_STOCK_Q3),
+    }
+}
+
+/// Latches retail `g_gi_probe_base_spacing` (`0x146B4DC84`) and `g_gi_probe_clamp`
+/// (`0x146B4DC88`) steady against dynamic probe-spacing drift while `gi_probe_latch = on`
+/// and `GI Ultra` (`Q3`) is active. Strict zero-write NO-OP when off or GI < Ultra.
+fn sync_gi_probe_latch_on_frame() {
+    let Some(target) = desired_gi_probe_latch_spacing(
+        pegasus_hle::settings::gi_probe_latch_enabled(),
+        GI_Q3_ACTIVE.load(Ordering::Acquire),
+        GI_Q3_SAFE_SPACING.load(Ordering::Acquire),
+    ) else {
+        return;
+    };
+    let Some(layout) = GI_SR_LAYOUT.get() else {
+        return;
+    };
+    let Some(base_addr) = layout.gi_probe_base_spacing_addr else {
+        return;
+    };
+    // SAFETY: Both `0x146B4DC84` and `0x146B4DC88` are verified `.data` `u32` globals.
+    unsafe {
+        if TitleImage::read_volatile::<u32>(base_addr) != target {
+            (base_addr as *mut u32).write_volatile(target);
+        }
+        if TitleImage::read_volatile::<u32>(layout.gi_probe_clamp_addr) != target {
+            (layout.gi_probe_clamp_addr as *mut u32).write_volatile(target);
+        }
+    }
+}
+
 extern "system" fn hook_gi_create(ctx: usize) -> u64 {
+    let mut created_q3 = false;
     if let Some(layout) = GI_SR_LAYOUT.get() {
         // Fix 6: Restore retail probe clamp `32` prior to `GI_CREATE` so live
         // `Ultra -> High/Med/Low` downgrades never stay latched at `min(8, 32) = 8`.
@@ -1121,6 +1269,7 @@ extern "system" fn hook_gi_create(ctx: usize) -> u64 {
             // via `get_render_width(ctx)` (`0x1407B4DC0`) and `get_render_height(ctx)` (`0x1407B4D80`).
             let gi_tier = unsafe { TitleImage::read::<u32>(ctx + 0x58) };
             if gi_tier >= 3 {
+                created_q3 = true;
                 // SAFETY: Both verified title getters take 1-arg `ctx` and return `u32`.
                 let (render_w, render_h) = unsafe {
                     let get_w = std::mem::transmute::<usize, extern "system" fn(usize) -> u32>(
@@ -1132,6 +1281,7 @@ extern "system" fn hook_gi_create(ctx: usize) -> u64 {
                     (get_w(ctx), get_h(ctx))
                 };
                 let spacing = select_gi_q3_probe_spacing(render_w, render_h);
+                GI_Q3_SAFE_SPACING.store(spacing, Ordering::Release);
                 // SAFETY: Verified `.data` Q3 `probe_spacing` (`0x146B4DA60`).
                 unsafe {
                     let prev = TitleImage::read_volatile::<u32>(layout.q3_probe_spacing_addr);
@@ -1151,7 +1301,11 @@ extern "system" fn hook_gi_create(ctx: usize) -> u64 {
     }
     // SAFETY: Matches verified 1-arg `GI_CREATE(ctx)` (`0x141EE7BC0`).
     let orig: extern "system" fn(usize) -> u64 = unsafe { GI_CREATE_ORIG.load_fn() };
-    orig(ctx)
+    let ret = orig(ctx);
+    if created_q3 {
+        sync_gi_probe_latch_on_frame();
+    }
+    ret
 }
 
 extern "system" fn hook_sr_create(ctx: usize) -> u64 {
@@ -1170,7 +1324,9 @@ extern "system" fn hook_sr_create(ctx: usize) -> u64 {
         // Fix 7: On live downgrade (`gi_tier < 3`), un-alias tile-list 2 slots (`E640`/`E660`)
         // that still mirror tile-list 1 (`E680`/`E6A0`) so `SR_CREATE` allocates independent
         // tile-list 2 resources and prevents blocky reflection corruption.
-        if !q3 && let Some(layout) = GI_SR_LAYOUT.get() {
+        if !q3
+            && let Some(layout) = GI_SR_LAYOUT.get()
+        {
             // SAFETY: Verified 4-qword `.bss` global slot tables accessed exclusively during `SR_CREATE`.
             let cleared = unsafe {
                 let list2_buf = &mut *(layout.sr_tile_list2_buf_addr as *mut [usize; 4]);
@@ -1232,7 +1388,7 @@ extern "system" fn hook_sr_destroy() {
 /// Installs the byte-verified 7-part clean-room `GI Ultra` (`global_illumination_quality = 3`)
 /// runtime fixes (Q3 `.data` NaN/tile patch, `SR_UPSCALE` full-res bypass, `SR_DESTROY`
 /// alias-safe pointer dedup, 4K/ultrawide 16-bit probe-index overflow step, live downgrade
-/// probe-clamp restore, live downgrade tile-list 2 un-aliasing) and Raw Reflections SR denoiser control.
+/// probe-clamp restore, live downgrade tile-list 2 un-aliasing) and Beer RR SR denoiser control.
 pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
     let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.gi_ultra_fix) else {
         tracing::warn!("title_hooks: no gi_ultra_fix entry for this build");
@@ -1341,6 +1497,37 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
         return;
     }
 
+    let gi_probe_base_spacing_addr = pegasus_game::hooks::hooks(build_hash)
+        .and_then(|h| h.gi_probe_latch)
+        .and_then(|latch| {
+            // SAFETY: Mapped retail title PE image before title threads start.
+            let ok = unsafe {
+                img.code_slice(
+                    latch.base_store_verify_rva,
+                    latch.base_store_verify_bytes.len(),
+                ) == latch.base_store_verify_bytes
+                    && img.code_slice(
+                        latch.is_hires_verify_rva,
+                        latch.is_hires_verify_bytes.len(),
+                    ) == latch.is_hires_verify_bytes
+                    && img.code_slice(latch.cb_read_verify_rva, latch.cb_read_verify_bytes.len())
+                        == latch.cb_read_verify_bytes
+            };
+            if ok {
+                tracing::info!(
+                    base_spacing = format_args!("{:#x}", latch.probe_base_spacing_rva),
+                    clamp = format_args!("{:#x}", latch.probe_clamp_rva),
+                    "title_hooks: verified GI Ultra probe spacing latch anchors"
+                );
+                Some(img.rva(latch.probe_base_spacing_rva))
+            } else {
+                tracing::warn!(
+                    "title_hooks: gi_probe_latch anchor byte mismatch; steady probe latch disabled"
+                );
+                None
+            }
+        });
+
     let destroy_slot_arrays: Vec<(usize, usize)> = cfg
         .sr_destroy_slot_arrays
         .iter()
@@ -1348,6 +1535,7 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
         .collect();
     let _ = GI_SR_LAYOUT.set(GiSrControlLayout {
         q3_probe_spacing_addr: img.rva(cfg.q3_config_rva),
+        gi_probe_base_spacing_addr,
         gi_probe_clamp_addr: img.rva(cfg.gi_probe_clamp_rva),
         get_render_width_addr: img.rva(cfg.get_render_width_rva),
         get_render_height_addr: img.rva(cfg.get_render_height_rva),
@@ -1404,7 +1592,237 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
         sr_create = format_args!("{:#x}", cfg.sr_create.rva),
         sr_destroy = format_args!("{:#x}", cfg.sr_destroy.rva),
         sr_upscale_update = format_args!("{:#x}", cfg.sr_upscale_update.rva),
-        "title_hooks: installed 7-part clean-room GI Ultra fix & Raw Reflections SR control"
+        "title_hooks: installed 7-part clean-room GI Ultra fix & Beer RR SR control"
+    );
+}
+
+// === Clean-Room Live Sampler Table Rebuild (`0x142475F80`, `aniso_16` & `texture_bias`) ===
+
+#[derive(Clone, Copy)]
+struct SamplerRebuildLayout {
+    rebuild_all_addr: usize,
+    table_base_addr: usize,
+    table_slots: usize,
+    slot_stride: usize,
+}
+
+static SAMPLER_REBUILD_LAYOUT: OnceLock<SamplerRebuildLayout> = OnceLock::new();
+static LAST_SAMPLER_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Checks whether at least one entry in RAGE's 128-slot global sampler table (`0x1475B1EE8`)
+/// has its active byte (`+0x00`) set so we never invoke `sampler_rebuild_all()` before boot init.
+fn has_active_sampler_slot(table_bytes: &[u8], slots: usize, stride: usize) -> bool {
+    if stride == 0 {
+        return false;
+    }
+    let count = slots.min(table_bytes.len() / stride);
+    (0..count).any(|i| table_bytes[i * stride] != 0)
+}
+
+/// Rebuilds live global title samplers on the render thread whenever `aniso_16`,
+/// `texture_bias`, or live Auto Nyquist upscaler dims change at runtime.
+fn sync_live_samplers_on_frame() {
+    if pegasus_gpu::sampler::texture_bias_mode() == pegasus_gpu::sampler::TextureBiasMode::AutoNyquist
+    {
+        pegasus_gpu::sampler::sync_upscaler_dims_from_dlss();
+    }
+    let sampler_gen = pegasus_gpu::sampler::generation();
+    if sampler_gen == LAST_SAMPLER_GEN.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(&layout) = SAMPLER_REBUILD_LAYOUT.get() else {
+        return;
+    };
+    let table_len = layout.table_slots.saturating_mul(layout.slot_stride);
+    // SAFETY: Verified 128-entry global sampler table (`0x1475B1EE8`, stride `0x24`).
+    let active = unsafe {
+        let slice = std::slice::from_raw_parts(layout.table_base_addr as *const u8, table_len);
+        has_active_sampler_slot(slice, layout.table_slots, layout.slot_stride)
+    };
+    if !active {
+        return;
+    }
+    LAST_SAMPLER_GEN.store(sampler_gen, Ordering::Release);
+    // SAFETY: Verified 0-arg `sampler_rebuild_all()` (`0x142475F80`) invoked on render thread.
+    unsafe {
+        let rebuild: extern "system" fn() = std::mem::transmute(layout.rebuild_all_addr);
+        rebuild();
+    }
+    tracing::info!(
+        sampler_gen,
+        aniso_16 = pegasus_gpu::sampler::aniso_16_enabled(),
+        bias = ?pegasus_gpu::sampler::texture_bias_mode(),
+        "title_hooks: rebuilt global title samplers live"
+    );
+}
+
+/// Verifies `sampler_rebuild_all()` (`0x142475F80`) and arms render-thread live rebuild
+/// whenever `aniso_16` or `texture_bias` changes. Zero overhead when untouched.
+pub fn sampler_live_rebuild(build_hash: &str, img: TitleImage) {
+    let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.sampler_rebuild) else {
+        tracing::warn!("title_hooks: no sampler_rebuild entry for this build");
+        return;
+    };
+    // SAFETY: Mapped retail PE image before title threads start.
+    let anchor_ok = unsafe {
+        img.code_slice(cfg.rebuild_all_rva, cfg.rebuild_verify_bytes.len())
+            == cfg.rebuild_verify_bytes
+    };
+    if !anchor_ok {
+        tracing::warn!("title_hooks: sampler_rebuild anchor byte mismatch; live rebuild disabled");
+        return;
+    }
+    LAST_SAMPLER_GEN.store(pegasus_gpu::sampler::generation(), Ordering::Release);
+    let _ = SAMPLER_REBUILD_LAYOUT.set(SamplerRebuildLayout {
+        rebuild_all_addr: img.rva(cfg.rebuild_all_rva),
+        table_base_addr: img.rva(cfg.table_base_rva),
+        table_slots: cfg.table_slots,
+        slot_stride: cfg.slot_stride,
+    });
+    tracing::info!(
+        rebuild_all = format_args!("{:#x}", cfg.rebuild_all_rva),
+        table = format_args!("{:#x}", cfg.table_base_rva),
+        "title_hooks: armed live global sampler rebuild (aniso_16 / texture_bias)"
+    );
+}
+
+// === Clean-Room Full-Rate Distant RT Shadows (`0x140CD0DA0` / `0x146B53208`) ===
+
+#[derive(Clone, Copy)]
+struct RtDistantFullLayout {
+    half_rate_flag_addr: usize,
+    rt_dir_field_off: usize,
+}
+
+static RT_DISTANT_LAYOUT: OnceLock<RtDistantFullLayout> = OnceLock::new();
+static RT_SHADOW_TARGETS_CREATE_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static RT_DISTANT_STOCK_RT_DIR: AtomicBool = AtomicBool::new(false);
+static RT_DISTANT_ELEVATED_SESSION: AtomicBool = AtomicBool::new(false);
+
+extern "system" fn hook_rt_shadow_targets_create(graphics_settings: usize) -> u64 {
+    let layout = RT_DISTANT_LAYOUT.get().copied();
+    let want_full = pegasus_gpu::rt_distant_shadows::is_requested();
+    let mut stock_rt_dir = false;
+    let mut temp_flipped = false;
+
+    if let Some(cfg) = layout
+        && graphics_settings >= 0x10000
+    {
+        // SAFETY: `rt_dir_field_off` (`0x13C`) verified against `0x140CD1F16` (`mov r12d,[r14+0x13c]`).
+        let orig_val = unsafe { TitleImage::read::<u32>(graphics_settings + cfg.rt_dir_field_off) };
+        stock_rt_dir = orig_val != 0;
+        if want_full && !stock_rt_dir {
+            // SAFETY: Temporarily enable full-rate distant target allocation for `0x140CD0DA0` only.
+            unsafe { TitleImage::write::<u32>(graphics_settings + cfg.rt_dir_field_off, 1) };
+            temp_flipped = true;
+        }
+    }
+
+    // SAFETY: Matches verified 1-arg `rt_shadow_targets_create(graphics_settings)` (`0x140CD0DA0`).
+    let orig: extern "system" fn(usize) -> u64 =
+        unsafe { RT_SHADOW_TARGETS_CREATE_ORIG.load_fn() };
+    let ret = orig(graphics_settings);
+
+    if temp_flipped && let Some(cfg) = layout {
+        // SAFETY: Immediately restore original `rt_directional_shadows = 0` so no other pass changes.
+        unsafe { TitleImage::write::<u32>(graphics_settings + cfg.rt_dir_field_off, 0) };
+    }
+
+    RT_DISTANT_STOCK_RT_DIR.store(stock_rt_dir, Ordering::Release);
+    RT_DISTANT_ELEVATED_SESSION.store(temp_flipped, Ordering::Release);
+    pegasus_gpu::rt_distant_shadows::note_targets_created(want_full || stock_rt_dir, temp_flipped);
+    if let Some(cfg) = layout {
+        // SAFETY: Verified `.data` byte flag `g_rt_shadow_half_rate` (`0x146B53208`).
+        let half_rate = unsafe { TitleImage::read_volatile::<u8>(cfg.half_rate_flag_addr) };
+        pegasus_gpu::rt_distant_shadows::note_live_state(half_rate == 0);
+        if temp_flipped {
+            tracing::info!(
+                half_rate_flag = half_rate,
+                "title_hooks: allocated native 1x1 full-rate distant RT shadow targets"
+            );
+        }
+    }
+    ret
+}
+
+/// Synchronizes live `g_rt_shadow_half_rate` (`0x146B53208`) when full-rate buffers were
+/// elevated for this session. Strict zero-write NO-OP on stock defaults.
+fn sync_rt_distant_shadows_on_frame() {
+    if !RT_DISTANT_ELEVATED_SESSION.load(Ordering::Acquire) {
+        return;
+    }
+    let st = pegasus_gpu::rt_distant_shadows::status();
+    let Some(want_half) = pegasus_gpu::rt_distant_shadows::desired_live_half_rate_flag(
+        st.requested,
+        st.buffers_ready,
+        RT_DISTANT_STOCK_RT_DIR.load(Ordering::Acquire),
+    ) else {
+        return;
+    };
+    let Some(&layout) = RT_DISTANT_LAYOUT.get() else {
+        return;
+    };
+    // SAFETY: Verified `.data` byte flag `g_rt_shadow_half_rate` (`0x146B53208`).
+    unsafe {
+        let cur = TitleImage::read_volatile::<u8>(layout.half_rate_flag_addr);
+        if cur != want_half {
+            (layout.half_rate_flag_addr as *mut u8).write_volatile(want_half);
+            pegasus_gpu::rt_distant_shadows::note_live_state(want_half == 0);
+        }
+    }
+}
+
+/// Installs the byte-verified clean-room Full-Rate Distant RT Shadows (`0x140CD0DA0`)
+/// detour. 100% NO-OP when `rt_distant_full = off` (pure Xbox Series X / PS5 Pro stock).
+pub fn rt_distant_full(build_hash: &str, img: TitleImage) {
+    let Some(cfg) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.rt_distant_full) else {
+        tracing::warn!("title_hooks: no rt_distant_full entry for this build");
+        return;
+    };
+    // SAFETY: Mapped retail PE image before title threads start; verify all 6 anchors + stock flag.
+    let anchors_ok = unsafe {
+        img.code_slice(
+            cfg.rt_dir_load_verify_rva,
+            cfg.rt_dir_load_verify_bytes.len(),
+        ) == cfg.rt_dir_load_verify_bytes
+            && img.code_slice(
+                cfg.half_rate_store_verify_rva,
+                cfg.half_rate_store_verify_bytes.len(),
+            ) == cfg.half_rate_store_verify_bytes
+            && img.code_slice(cfg.stride_verify_rva, cfg.stride_verify_bytes.len())
+                == cfg.stride_verify_bytes
+            && img.code_slice(cfg.dispatch_verify_rva, cfg.dispatch_verify_bytes.len())
+                == cfg.dispatch_verify_bytes
+            && img.code_slice(cfg.resolve_verify_rva, cfg.resolve_verify_bytes.len())
+                == cfg.resolve_verify_bytes
+            && img.code_slice(cfg.half_rate_flag_rva, 1) == [1u8]
+    };
+    if !anchors_ok {
+        tracing::warn!("title_hooks: rt_distant_full anchor verification failed; skipping detour");
+        return;
+    }
+    let _ = RT_DISTANT_LAYOUT.set(RtDistantFullLayout {
+        half_rate_flag_addr: img.rva(cfg.half_rate_flag_rva),
+        rt_dir_field_off: cfg.rt_dir_field_off,
+    });
+    // SAFETY: Verified exact 12B non-RIP push prologue before title threads start.
+    if let Err(err) = unsafe {
+        img.install_detour(
+            &cfg.targets_create,
+            hook_rt_shadow_targets_create as *const () as usize,
+            &RT_SHADOW_TARGETS_CREATE_ORIG,
+        )
+    } {
+        tracing::warn!(
+            "title_hooks: rt_shadow_targets_create detour failed at title+{:#x}: {err}",
+            cfg.targets_create.rva
+        );
+        return;
+    }
+    tracing::info!(
+        targets_create = format_args!("{:#x}", cfg.targets_create.rva),
+        half_rate_flag = format_args!("{:#x}", cfg.half_rate_flag_rva),
+        "title_hooks: installed clean-room Full-Rate Distant RT Shadows detour"
     );
 }
 
@@ -1412,8 +1830,9 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
 mod csm_and_gi_ultra_tests {
     use super::{
         GI_PROBE_SPACING_SAFE_4K, GI_PROBE_SPACING_STOCK_Q3, compute_pssm_split_c0,
-        compute_sr_flag_state, deduplicate_sr_pointer_slots, resolve_csm_dimensions,
-        select_gi_q3_probe_spacing, unalias_tile_list2_slots,
+        compute_sr_flag_state, deduplicate_sr_pointer_slots, desired_gi_probe_latch_spacing,
+        has_active_sampler_slot, resolve_csm_dimensions, resolve_csm_mip_levels,
+        select_gi_q3_probe_spacing, should_restore_lod_scale, unalias_tile_list2_slots,
     };
 
     #[test]
@@ -1450,10 +1869,7 @@ mod csm_and_gi_ultra_tests {
             GI_PROBE_SPACING_SAFE_4K
         );
         // Zero defensive fallback preserves stock 8px.
-        assert_eq!(
-            select_gi_q3_probe_spacing(0, 1440),
-            GI_PROBE_SPACING_STOCK_Q3
-        );
+        assert_eq!(select_gi_q3_probe_spacing(0, 1440), GI_PROBE_SPACING_STOCK_Q3);
     }
 
     #[test]
@@ -1469,11 +1885,24 @@ mod csm_and_gi_ultra_tests {
     #[test]
     fn csm_dimensions_and_pssm_lambda_match_verified_math() {
         // Stock (0) and invalid sizes return None (exact passthrough).
-        assert_eq!(resolve_csm_dimensions(0), None);
-        assert_eq!(resolve_csm_dimensions(1024), None);
-        assert_eq!(resolve_csm_dimensions(2048), Some([2048, 8192]));
-        assert_eq!(resolve_csm_dimensions(3072), Some([3072, 12288]));
-        assert_eq!(resolve_csm_dimensions(4096), Some([4096, 16384]));
+        assert_eq!(resolve_csm_dimensions(0, false, false), None);
+        assert_eq!(resolve_csm_dimensions(1024, false, false), None);
+        assert_eq!(resolve_csm_dimensions(2048, false, false), Some([2048, 8192]));
+        assert_eq!(resolve_csm_dimensions(3072, false, false), Some([3072, 12288]));
+        assert_eq!(resolve_csm_dimensions(4096, false, false), Some([4096, 16384]));
+
+        // Low-res fallback atlas (`use_low_res = true`) halves width cleanly per `0x141CE8BD8`
+        // instead of wasting 192 MB VRAM on a duplicate 4096x16384 fallback texture.
+        assert_eq!(resolve_csm_dimensions(4096, true, false), Some([2048, 8192]));
+        assert_eq!(resolve_csm_dimensions(3072, true, false), Some([1536, 6144]));
+        assert_eq!(resolve_csm_dimensions(2048, true, true), Some([1024, 4096]));
+
+        // `out_levels` matches retail `0x141CE8BF2..0x141CE8C13` + `0x14328F680`.
+        assert_eq!(resolve_csm_mip_levels(4096, false), 7);
+        assert_eq!(resolve_csm_mip_levels(2048, false), 7);
+        assert_eq!(resolve_csm_mip_levels(2048, true), 6);
+        assert_eq!(resolve_csm_mip_levels(1536, true), 5);
+        assert_eq!(resolve_csm_mip_levels(1024, true), 5);
 
         // Retail near=0.5, far=176.55 -> lambda 0.78 yields ~11.48m C0, 0.85 yields ~8.52m C0.
         let c0_78 = compute_pssm_split_c0(0.5, 176.55, 0.78);
@@ -1481,6 +1910,20 @@ mod csm_and_gi_ultra_tests {
         let c0_85 = compute_pssm_split_c0(0.5, 176.55, 0.85);
         assert!((c0_85 - 8.52).abs() < 0.15, "c0_85={c0_85}");
         assert!(c0_85 < c0_78);
+    }
+
+    #[test]
+    fn lod_scale_persist_preserves_custom_user_scale_and_noops_on_stock() {
+        assert!(!should_restore_lod_scale(1.0));
+        assert!(!should_restore_lod_scale(0.0));
+        assert!(!should_restore_lod_scale(-1.0));
+        assert!(!should_restore_lod_scale(f32::NAN));
+        assert!(!should_restore_lod_scale(f32::INFINITY));
+        assert!(!should_restore_lod_scale(10.0));
+        assert!(should_restore_lod_scale(0.5));
+        assert!(should_restore_lod_scale(1.5));
+        assert!(should_restore_lod_scale(2.0));
+        assert!(should_restore_lod_scale(4.0));
     }
 
     #[test]
@@ -1515,15 +1958,30 @@ mod csm_and_gi_ultra_tests {
     }
 
     #[test]
-    fn sr_control_flags_cooperate_cleanly_between_q3_and_raw_refl() {
-        // Pure Series X stock (neither Q3 nor Raw Reflections): exact retail baselines preserved.
+    fn sr_control_flags_cooperate_cleanly_between_q3_and_beer_rr() {
+        // Pure Series X stock (neither Q3 nor Beer RR): exact retail baselines preserved.
         assert_eq!(compute_sr_flag_state(false, false, 1, 1, 1), (1, 1, 1));
         // Q3 GI Ultra alone: clears SR_UPSCALE (0), keeps retail temporal/frame-stats (1, 1).
         assert_eq!(compute_sr_flag_state(true, false, 1, 1, 1), (0, 1, 1));
-        // Raw Reflections alone (on High GI): keeps SR_UPSCALE (1), suppresses console temporal & stats (0, 0).
+        // Beer RR alone (on High GI): keeps SR_UPSCALE (1), suppresses console temporal & stats (0, 0).
         assert_eq!(compute_sr_flag_state(false, true, 1, 1, 1), (1, 0, 0));
-        // Both Q3 GI Ultra + Raw Reflections active simultaneously: (0, 0, 0).
+        // Both Q3 GI Ultra + Beer RR active simultaneously: (0, 0, 0).
         assert_eq!(compute_sr_flag_state(true, true, 1, 1, 1), (0, 0, 0));
+    }
+
+    #[test]
+    fn gi_probe_latch_only_engages_on_q3_when_opted_in_and_sampler_table_checks_active_slots() {
+        assert_eq!(desired_gi_probe_latch_spacing(false, true, 8), None);
+        assert_eq!(desired_gi_probe_latch_spacing(true, false, 8), None);
+        assert_eq!(desired_gi_probe_latch_spacing(true, true, 8), Some(8));
+        assert_eq!(desired_gi_probe_latch_spacing(true, true, 16), Some(16));
+        assert_eq!(desired_gi_probe_latch_spacing(true, true, 99), Some(8));
+
+        let mut table = vec![0u8; 0x80 * 0x24];
+        assert!(!has_active_sampler_slot(&table, 0x80, 0x24));
+        table[5 * 0x24] = 1;
+        assert!(has_active_sampler_slot(&table, 0x80, 0x24));
+        assert!(!has_active_sampler_slot(&table, 0x80, 0));
     }
 }
 

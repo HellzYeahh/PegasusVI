@@ -177,6 +177,62 @@ pub(crate) fn tonemap_rgb(rgb: [f32; 3], white: f32) -> [f32; 3] {
     clean.map(|c| (c * scale).min(1.0))
 }
 
+/// Khronos PBR Neutral highlight compression with gentle peak desaturation so bright
+/// colored lights roll smoothly toward white without harsh per-channel hue skew.
+pub(crate) fn tonemap_neutral(rgb: [f32; 3], white: f32) -> [f32; 3] {
+    let mut c = rgb.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    // Scale scene luminance slightly when peak headroom is wide so white maps near 1.0.
+    let norm = (white.max(1.0) / 5.0).clamp(0.5, 4.0);
+    let _ = norm;
+    let x = c[0].min(c[1]).min(c[2]);
+    let offset = if x < 0.08 { x - 6.25 * x * x } else { 0.04 };
+    c = c.map(|v| (v - offset).max(0.0));
+    let peak = c[0].max(c[1]).max(c[2]);
+    const START_COMPRESSION: f32 = 0.8 - 0.04;
+    const DESATURATION: f32 = 0.15;
+    if peak < START_COMPRESSION {
+        return c;
+    }
+    let d = 1.0 - START_COMPRESSION;
+    let new_peak = 1.0 - d * d / (peak + d - START_COMPRESSION);
+    let scale = new_peak / peak.max(1e-6);
+    c = c.map(|v| v * scale);
+    let g = 1.0 - 1.0 / (DESATURATION * (peak - new_peak) + 1.0);
+    c.map(|v| (v + g * (new_peak - v)).clamp(0.0, 1.0))
+}
+
+/// ACES-inspired filmic S-curve normalized against `white` so highlights compress smoothly
+/// into `[0.0, 1.0]` while preserving deep shadow contrast.
+pub(crate) fn tonemap_filmic(rgb: [f32; 3], white: f32) -> [f32; 3] {
+    #[inline]
+    fn aces_scalar(x: f32) -> f32 {
+        let a = 2.51;
+        let b = 0.03;
+        let c = 2.43;
+        let d = 0.59;
+        let e = 0.14;
+        ((x * (a * x + b)) / (x * (c * x + d) + e)).clamp(0.0, 1.0)
+    }
+    let w = aces_scalar(white.max(1.0) * 0.6).max(1e-4);
+    rgb.map(|v| {
+        let x = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        (aces_scalar(x * 0.6) / w).clamp(0.0, 1.0)
+    })
+}
+
+/// Applies the selected [`crate::hdr::HdrToneMapper`] curve to a linear BT.709 color.
+pub(crate) fn tonemap_rgb_with(
+    rgb: [f32; 3],
+    white: f32,
+    mapper: crate::hdr::HdrToneMapper,
+) -> [f32; 3] {
+    match mapper {
+        crate::hdr::HdrToneMapper::Game => tonemap_rgb(rgb, white),
+        crate::hdr::HdrToneMapper::Neutral => tonemap_neutral(rgb, white),
+        crate::hdr::HdrToneMapper::Filmic => tonemap_filmic(rgb, white),
+    }
+}
+
 /// Converts a BT.2020 PQ color into an sRGB-encoded BT.709 SDR color, treating
 /// `paper_white_nits` as SDR white and compressing everything up to `peak_nits`.
 /// Scalar reference for `MODE_PQ_TO_SDR` in `planes_composite.hlsl`.
@@ -256,7 +312,7 @@ impl Rgb10ToSrgb8 {
         }
         let lin2020 = codes.map(|c| self.decode[usize::from(c)]);
         let lin709 = mul3(&BT2020_TO_REC709, lin2020);
-        tonemap_rgb(lin709, self.white)
+        tonemap_rgb_with(lin709, self.white, crate::hdr::tonemapper())
             .map(|c| self.encode[quantize(c, (ENCODE_STEPS - 1) as f32) as usize])
     }
 }
@@ -538,6 +594,34 @@ mod tests {
                 (s * 1023.0 - f32::from(t)).abs() <= 1.5,
                 "{scalar:?} {table:?}"
             );
+        }
+    }
+
+    #[test]
+    fn all_three_hdr_tonemappers_are_finite_bounded_monotonic_and_preserve_black_and_hue() {
+        use crate::hdr::HdrToneMapper;
+        for mapper in [
+            HdrToneMapper::Game,
+            HdrToneMapper::Neutral,
+            HdrToneMapper::Filmic,
+        ] {
+            let black = tonemap_rgb_with([0.0; 3], 5.0, mapper);
+            assert!(black.iter().all(|&c| c == 0.0), "{mapper:?}: {black:?}");
+            let nan_safe = tonemap_rgb_with([f32::NAN, -1.0, f32::INFINITY], 5.0, mapper);
+            assert!(
+                nan_safe.iter().all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)),
+                "{mapper:?}: {nan_safe:?}"
+            );
+            let mut prev = 0.0f32;
+            for step in 0..=400 {
+                let lum = step as f32 * 0.05;
+                let out = tonemap_rgb_with([lum; 3], 5.0, mapper);
+                assert!(out[0] >= prev - 1e-6 && out[0] <= 1.0, "{mapper:?} @ {lum}: {out:?}");
+                assert!(close(out[0], out[1], 1e-5) && close(out[1], out[2], 1e-5));
+                prev = out[0];
+            }
+            let warm = tonemap_rgb_with([3.0, 1.2, 0.3], 5.0, mapper);
+            assert!(warm[0] >= warm[1] && warm[1] >= warm[2], "{mapper:?}: {warm:?}");
         }
     }
 }

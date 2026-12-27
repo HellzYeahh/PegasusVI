@@ -1,4 +1,4 @@
-// Clean-room PegasusVI SM 6.6 open-addressed L2 hash-table TLAS instance patcher.
+// Clean-room PegasusVI SM 6.6 open-addressed L2 hash-table TLAS instance patcher (Pass 11, Strike 11-3).
 // Replaces 14-step binary search with O(1) L2-resident 32-byte slot lookup (title_addr -> host_addr + copy_offset).
 // Compiled offline via Windows Kits dxc.exe (-T cs_6_6 -E main -O3 -Qstrip_debug -Qstrip_reflect).
 

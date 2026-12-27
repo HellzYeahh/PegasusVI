@@ -108,9 +108,9 @@ pub(crate) struct CapturedState {
     pub(crate) framegraph_mega_indirect_gpu: bool,
     pub(crate) framegraph_rt_superbatch: bool,
     pub(crate) framegraph_stats: pegasus_framegraph::TelemetrySnapshot,
-    pub(crate) framegraph_mega_stats: crate::mega_indirect::MegaTelemetrySnapshot,
+    pub(crate) framegraph_mega_stats: crate::omnissiah_mega_indirect::MegaTelemetrySnapshot,
     pub(crate) framegraph_rt_superbatch_stats: rt::SuperBatchSnapshot,
-    pub(crate) framegraph_rt_plugins: crate::rt_plugins::RtPluginsTelemetrySnapshot,
+    pub(crate) framegraph_rt_plugins: crate::omnissiah_rt_plugins::RtPluginsTelemetrySnapshot,
     pub(crate) submit_stats: crate::pegasus_submit::SubmitWaiterSnapshot,
     pub(crate) chronos: crate::chronos::ChronosSnapshot,
     pub(crate) upscaler_backend: &'static str,
@@ -151,6 +151,7 @@ pub(crate) struct CapturedState {
     pub(crate) async_rt_counts: (u64, u64, u64),
     pub(crate) blas_vault: rt::vault::VaultTelemetry,
     pub(crate) hud_stages_ms: [f32; 6],
+    pub(crate) stall_attribution: crate::stall_prof::StallStateSnapshot,
     pub(crate) sentinel_enabled: bool,
     pub(crate) sentinel_ring_30: Vec<crate::sentinel::FrameRecord>,
     pub(crate) hle: HleStateSnapshot,
@@ -379,12 +380,12 @@ pub(crate) fn capture_state(
         framegraph_parallel_replay: pegasus_framegraph::parallel_replay_enabled(),
         framegraph_auto_async: pegasus_framegraph::auto_async_enabled(),
         framegraph_mega_indirect: pegasus_framegraph::mega_indirect_enabled(),
-        framegraph_mega_indirect_gpu: crate::mega_indirect::opt_fg_mega_indirect_gpu(),
+        framegraph_mega_indirect_gpu: crate::omnissiah_mega_indirect::opt_fg_mega_indirect_gpu(),
         framegraph_rt_superbatch: crate::perf_flags::opt_fg_rt_superbatch(),
         framegraph_stats: pegasus_framegraph::snapshot_cumulative(),
-        framegraph_mega_stats: crate::mega_indirect::cumulative_telemetry_snapshot(),
+        framegraph_mega_stats: crate::omnissiah_mega_indirect::cumulative_telemetry_snapshot(),
         framegraph_rt_superbatch_stats: rt::superbatch_telemetry_snapshot(),
-        framegraph_rt_plugins: crate::rt_plugins::telemetry_snapshot(),
+        framegraph_rt_plugins: crate::omnissiah_rt_plugins::telemetry_snapshot(),
         submit_stats: crate::pegasus_submit::snapshot(),
         chronos: crate::chronos::snapshot(),
         upscaler_backend,
@@ -425,6 +426,7 @@ pub(crate) fn capture_state(
         async_rt_counts,
         blas_vault,
         hud_stages_ms,
+        stall_attribution: crate::stall_prof::capture_state_snapshot(),
         sentinel_enabled,
         sentinel_ring_30,
         hle,
@@ -815,10 +817,7 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     w.key_object("warpforge");
     w.key_bool("enabled", st.warpforge.enabled);
     w.key_str("requested_backend", st.warpforge.requested_backend.as_str());
-    w.key_str(
-        "effective_backend",
-        st.warpforge.effective_backend.hud_tag(),
-    );
+    w.key_str("effective_backend", st.warpforge.effective_backend.hud_tag());
     w.key_f64("turn_latency_ms", f64::from(st.warpforge.turn_latency_ms));
     w.key_f64("last_delta_deg", f64::from(st.warpforge.last_delta_deg));
     w.key_str("bypass", st.warpforge.bypass.hud_tag());
@@ -866,7 +865,10 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
         "compacted_saved_mb",
         st.blas_vault.compacted_saved_bytes as f64 / 1_048_576.0,
     );
-    w.key_f64("parked_mb", st.blas_vault.parked_bytes as f64 / 1_048_576.0);
+    w.key_f64(
+        "parked_mb",
+        st.blas_vault.parked_bytes as f64 / 1_048_576.0,
+    );
     w.key_u64("parked_count", st.blas_vault.parked_count);
     w.key_f64("cap_mb", st.blas_vault.cap_bytes as f64 / 1_048_576.0);
     w.key_u64("refit_decimated", st.blas_vault.refit_decimated);
@@ -1030,6 +1032,11 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     w.key_f64("draw_sawtooth_sd", st.draw_sawtooth_sd);
     w.key_opt_f64("commit_spare_gib", st.commit_spare_gib);
     w.key_opt_f64("rr_hit_dist_pct", st.rr_hit_dist_pct);
+    w.end_object();
+
+    // Per-subsystem CPU/sync/streaming/RT stall & wait attribution
+    w.key_object("stall_attribution");
+    st.stall_attribution.write_json(&mut w);
     w.end_object();
 
     // Active settings & controls (strictly sanitized values, zero file paths)

@@ -63,6 +63,7 @@ impl Shadow {
         if !self.mirrored() {
             return 0;
         }
+        let _stall = crate::stall_prof::scope(crate::stall_prof::StallBucket::ShadowRefresh);
         let Some((from, to)) = self.clip(address, address + len) else {
             return 0;
         };
@@ -260,7 +261,7 @@ impl Shadow {
             .unwrap_or_else(|| self.take_whole(from, to))
     }
 
-    /// Exact-dirty-range refresh for a `CLWB`-covered shadow:
+    /// Pass 29C-1 exact-dirty-range refresh for a `CLWB`-covered shadow:
     /// drains only uninitialized 64 KiB pages and exact coalesced `clwb` dirty
     /// byte spans inside `[from, to)`, bypassing `GetWriteWatch` and
     /// `PAGE_READONLY` VEH guards. Supports both ReBAR `GPU_UPLOAD` (write-only

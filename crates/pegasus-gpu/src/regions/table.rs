@@ -94,11 +94,7 @@ impl Labels {
         const PAGE_WRITECOMBINE: u32 = 0x400;
         let read_write = (self.protect & 0xFF) == 0x04;
         let uncached_or_wc = (self.protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0;
-        read_write
-            && !uncached_or_wc
-            && !self.is_coherent()
-            && !self.is_wc_heap()
-            && !self.is_pool()
+        read_write && !uncached_or_wc && !self.is_coherent() && !self.is_wc_heap() && !self.is_pool()
     }
 
     pub(crate) fn is_committed_heap(self) -> bool {
@@ -240,6 +236,7 @@ pub(super) fn note(base: usize, len: usize, labels: Labels) {
         execute_read_runs(&table).as_deref(),
         graphics_runs(&table).as_deref(),
     );
+    RES_SNAP.post(&table);
 }
 
 // The views. Each is a short list of ranges, published with the table under
@@ -247,10 +244,102 @@ pub(super) fn note(base: usize, len: usize, labels: Labels) {
 // unknown, and readers then ask the table.
 
 /// Ranges per view.
-pub(super) const RUNS: usize = 8;
+pub(super) const RUNS: usize = 32;
 const WORDS: usize = 2 * (1 + 2 * RUNS);
 /// A list's count when it is unknown.
 const UNKNOWN: usize = usize::MAX;
+
+/// Capacity of the lock-free reservation metadata snapshot (`RES_SNAP`).
+const RES_SNAP_CAP: usize = 128;
+const RES_SNAP_WORDS: usize = 1 + 4 * RES_SNAP_CAP;
+
+/// Sequence-locked snapshot of `(base, len, flags, protect)` for every
+/// reservation in [`TABLE`] up to [`RES_SNAP_CAP`]. Answers `with_flags` and
+/// overlapped `execute_read` queries without touching `TABLE.read()`.
+pub(super) struct ResSnap {
+    words: Seq<RES_SNAP_WORDS>,
+}
+
+impl ResSnap {
+    pub(super) const fn new() -> Self {
+        Self { words: Seq::new() }
+    }
+
+    pub(super) fn post(&self, table: &[Reservation]) {
+        self.words.write(|w| {
+            if table.len() > RES_SNAP_CAP {
+                w[0].store(UNKNOWN, Relaxed);
+                return;
+            }
+            w[0].store(table.len(), Relaxed);
+            for (k, r) in table.iter().enumerate() {
+                let at = 1 + 4 * k;
+                w[at].store(r.base, Relaxed);
+                w[at + 1].store(r.len, Relaxed);
+                w[at + 2].store(r.labels.flags as usize, Relaxed);
+                w[at + 3].store(r.labels.protect as usize, Relaxed);
+            }
+        });
+    }
+
+    pub(super) fn with_flags(&self, xmem: u64) -> Option<Vec<(usize, usize)>> {
+        self.words
+            .read(|w| {
+                let count = w[0].load(Relaxed);
+                if count > RES_SNAP_CAP {
+                    return None;
+                }
+                let mut found = Vec::new();
+                for k in 0..count {
+                    let at = 1 + 4 * k;
+                    if w[at + 2].load(Relaxed) as u64 == xmem {
+                        found.push((w[at].load(Relaxed), w[at + 1].load(Relaxed)));
+                    }
+                }
+                Some(found)
+            })
+            .flatten()
+    }
+
+    pub(super) fn execute_read(&self, at: usize, end: usize) -> Option<bool> {
+        self.words
+            .read(|w| {
+                let count = w[0].load(Relaxed);
+                if count > RES_SNAP_CAP {
+                    return None;
+                }
+                let mut best: Option<(usize, usize, u32)> = None;
+                for k in 0..count {
+                    let off = 1 + 4 * k;
+                    let base = w[off].load(Relaxed);
+                    let len = w[off + 1].load(Relaxed);
+                    if base <= at && at - base < len && best.is_none_or(|(_, blen, _)| len < blen) {
+                        best = Some((base, len, w[off + 3].load(Relaxed) as u32));
+                    }
+                }
+                let Some((home_base, home_len, home_protect)) = best else {
+                    return Some(false);
+                };
+                if home_protect & Labels::EXECUTE_READ_BIT == 0
+                    || end > home_base.saturating_add(home_len)
+                {
+                    return Some(false);
+                }
+                for k in 0..count {
+                    let off = 1 + 4 * k;
+                    let base = w[off].load(Relaxed);
+                    let len = w[off + 1].load(Relaxed);
+                    if at < base && base < end && len < home_len {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            })
+            .flatten()
+    }
+}
+
+pub(super) static RES_SNAP: ResSnap = ResSnap::new();
 
 /// The execute-read reservations, if each is the reservation of every
 /// address in it: none of the same size or smaller overlaps it (bigger ones

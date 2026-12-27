@@ -1,4 +1,4 @@
-//! O(N) linear-time PegasusVI Frame-Graph DAG compiler (Phase 3).
+//! O(N) linear-time Omnissiah Frame-Graph DAG compiler (Phase 3).
 //!
 //! Operates strictly over reusable flat arena `Vec`s and a generation-stamped
 //! open-addressed resource slot table — **zero per-frame `HashMap` allocations**
@@ -947,6 +947,11 @@ impl FgGraph {
         opts: CompileOptions,
         scene: &FgSceneHandles,
     ) -> CompiledPlan<'_> {
+        let _inq = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::FramegraphCompile,
+            "FgGraph::compile",
+            self.nodes.len() as u64,
+        );
         let n = self.nodes.len();
         self.plan_ops.clear();
         self.plan_barriers.clear();
@@ -1033,10 +1038,7 @@ impl FgGraph {
                     }
                     let cur = self.nodes[i];
                     if cur.kind == FgNodeKind::BarrierOnly && !cur.is_hard_wall() {
-                        if cur.barrier_is_global
-                            && !cur.barrier_is_buffer_global
-                            && is_prunable_barrier(&cur)
-                        {
+                        if cur.barrier_is_global && !cur.barrier_is_buffer_global && is_prunable_barrier(&cur) {
                             record_dom_global(
                                 &mut pre_region_dom,
                                 cur.barrier_sync_before,
@@ -1106,7 +1108,9 @@ impl FgGraph {
                             cur.barrier_access_after,
                         );
                     if !(region_all_complete
-                        && (absorbable_scoped || absorbable_buf_global || absorbable_disjoint_uav))
+                        && (absorbable_scoped
+                            || absorbable_buf_global
+                            || absorbable_disjoint_uav))
                     {
                         break;
                     }
@@ -1437,9 +1441,8 @@ impl FgGraph {
                     let b_node = self.nodes[bar_idx as usize];
                     let acc_start = b_node.access_start as usize;
                     let acc_len = b_node.access_len as usize;
-                    let is_disjoint_uav = b_node.barrier_is_global
-                        && !b_node.barrier_is_buffer_global
-                        && acc_len == 0;
+                    let is_disjoint_uav =
+                        b_node.barrier_is_global && !b_node.barrier_is_buffer_global && acc_len == 0;
 
                     let barrier_wave = if opts.allow_reorder {
                         let mut bw = 0u32;
@@ -1564,7 +1567,9 @@ impl FgGraph {
                                     if pw <= latest_disjoint_uav_wave
                                         && pa.res_id == acc.res_id
                                         && (pa.is_write || acc.is_write)
-                                        && ranges_overlap(pa.offset, pa.size, acc.offset, acc.size)
+                                        && ranges_overlap(
+                                            pa.offset, pa.size, acc.offset, acc.size,
+                                        )
                                     {
                                         dep_wave = dep_wave.max(latest_disjoint_uav_wave + 1);
                                         break;

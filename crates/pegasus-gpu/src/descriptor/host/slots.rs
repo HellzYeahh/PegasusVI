@@ -150,49 +150,72 @@ impl HostHeap {
         super::write_shift(shifts.map(|(_, _, table)| &**table), slot, lead);
     }
 
-    /// The title slots that hold buffer views.
+    /// The title slots that hold buffer views, in ascending order across stripes.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let set = self.buffer_set();
-        set.iter().copied().collect()
+        let mut out = Vec::new();
+        for stripe in &self.buffers.stripes {
+            let set = relock(&stripe.set);
+            out.extend(set.iter().copied());
+        }
+        out
     }
 
     /// The buffer view slots numbered `first` or higher, ascending, at most
     /// `limit` of them.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, first: u32, limit: usize) -> Vec<u32> {
-        let set = self.buffer_set();
-        set.range(first..).take(limit).copied().collect()
+        let mut out = Vec::with_capacity(limit.min(64));
+        let start_stripe = ((first / self.buffers.stripe_width) as usize)
+            .min(self.buffers.stripes.len().saturating_sub(1));
+        for stripe in &self.buffers.stripes[start_stripe..] {
+            if out.len() >= limit {
+                break;
+            }
+            let set = relock(&stripe.set);
+            let remain = limit - out.len();
+            out.extend(set.range(first..).take(remain).copied());
+        }
+        out
     }
 
     /// The number of title slots currently holding a buffer view.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_views_held(&self) -> usize {
-        let set = self.buffer_set();
-        set.len()
-    }
-
-    /// The set of title slots holding buffer views, locked.
-    fn buffer_set(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<u32>> {
-        relock(&self.buffers.set)
-    }
-
-    /// The title slots changed since the last [`HostHeap::buffer_changes`],
-    /// locked.
-    fn changed_set(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<u32>> {
-        relock(&self.buffers.changed)
+        self.buffers
+            .stripes
+            .iter()
+            .map(|stripe| relock(&stripe.set).len())
+            .sum()
     }
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        self.changed_set().drain().collect()
+        let mut out = Vec::new();
+        for stripe in &self.buffers.stripes {
+            if stripe.changed_count.load(Acquire) == 0 {
+                continue;
+            }
+            let mut changed = relock(&stripe.changed);
+            if !changed.is_empty() {
+                out.extend(changed.drain());
+            }
+            stripe.changed_count.store(0, Release);
+        }
+        out
     }
 
     /// True when the next [`HostHeap::buffer_changes`] will report title
     /// slot `slot`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, slot: u32) -> bool {
-        self.changed_set().contains(&slot)
+        let stripe = self.buffers.stripe(slot);
+        stripe.changed_count.load(Acquire) != 0 && relock(&stripe.changed).contains(&slot)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn buffer_set_contains(&self, slot: u32) -> bool {
+        relock(&self.buffers.stripe(slot).set).contains(&slot)
     }
 
     /// The title returned title slot `slot` to its view pool
@@ -209,10 +232,13 @@ impl HostHeap {
         {
             return;
         }
-        let held_buffer = self.buffer_set().contains(&slot);
+        let stripe = self.buffers.stripe(slot);
+        let held_buffer = relock(&stripe.set).contains(&slot);
         if held_buffer {
             of_buffers.fetch_add(1, Relaxed);
-            self.changed_set().insert(slot);
+            if relock(&stripe.changed).insert(slot) {
+                stripe.changed_count.fetch_add(1, Release);
+            }
         }
     }
 
@@ -262,7 +288,8 @@ impl HostHeap {
         if fast && !is_buffer && word.is_some_and(|w| w.load(Relaxed) & bit == 0) {
             return;
         }
-        let mut set = self.buffer_set();
+        let stripe = self.buffers.stripe(slot);
+        let mut set = relock(&stripe.set);
         let touched = if is_buffer {
             if let Some(word) = word {
                 word.fetch_or(bit, Release);
@@ -276,8 +303,10 @@ impl HostHeap {
             set.remove(&slot)
         };
         if touched {
-            // Still under the set's lock here.
-            self.changed_set().insert(slot);
+            // Still under the stripe set's lock here.
+            if relock(&stripe.changed).insert(slot) {
+                stripe.changed_count.fetch_add(1, Release);
+            }
         }
     }
 

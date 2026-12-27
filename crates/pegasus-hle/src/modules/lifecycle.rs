@@ -408,9 +408,21 @@ fn flush_and_terminate() -> ! {
     crate::modules::xgamesave::flush_pending_commits();
     crate::modules::gameinput::shutdown();
     pegasus_gpu::pipeline::save_pipeline_cache();
+    pegasus_core::inquisitor::flush_reports();
+    pegasus_core::inquisitor::shutdown();
     // SAFETY: Mirrors Xbox console termination once suspend routines finish or time out.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
     std::process::exit(0);
+}
+
+/// Requests a graceful clean title exit from the F1 Settings Menu (`Exit Game` button / `F4`),
+/// running registered suspend callbacks, executing `before_terminate` (settings flush),
+/// flushing pending game saves and pipeline caches, and terminating cleanly with exit code `0`.
+pub(crate) fn request_clean_exit(
+    reason: &'static str,
+    before_terminate: Box<dyn FnOnce() + Send>,
+) {
+    end_title(reason, before_terminate);
 }
 
 /// Runs registered console suspend callbacks (with a 1-second watchdog deadline),

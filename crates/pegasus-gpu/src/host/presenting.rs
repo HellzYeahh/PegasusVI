@@ -445,6 +445,11 @@ impl Host {
             return;
         }
         let _zone = pegasus_tracy::zone!("present: pace GPU completion fence");
+        let _inq_fence = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::FenceWait,
+            "Host::wait_for_main_fence",
+            target,
+        );
         if let Some(ev) = event {
             // SAFETY: live D3D12 fence and Presenter's dedicated auto-reset event handle.
             if unsafe { fence.SetEventOnCompletion(target, ev) }.is_ok() {
@@ -541,10 +546,13 @@ impl Host {
             );
         }
 
-        let mut held = self
-            .presenter
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut held = {
+            let _lock_wait = pegasus_core::inquisitor::lock_wait_begin("HOST_PRESENTER_LOCK");
+            self.presenter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        let _presenter_lock_hold = pegasus_core::inquisitor::lock_acquired("HOST_PRESENTER_LOCK");
         self.drop_swap_chain_of_dead_window(&mut held, frame)?;
         let previous = held.as_ref().and_then(|p| p.xess.as_ref().map(|s| s.key));
         if held.is_none() && xess::retirement_blocked() {
@@ -562,7 +570,7 @@ impl Host {
             && (plan.key.is_some() || xess::latency::active())
             && xess::warm_key() != plan.key;
         if new_latency {
-            let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+            let _submission = self.lock_submitted();
             if let Err(reason) = self
                 .xess_idle()
                 .and_then(|()| xess::change_warm(self, plan.key))
@@ -674,7 +682,8 @@ impl Host {
         let saved_now = capture_now || diag_now || sentinel_evidence.is_some();
         let read_now = saved_now || crate::capture::listed(frame);
         let track_breakdown = cardzones::times();
-        let track_hud_latency = crate::overlay::perf::is_shown();
+        let track_hud_latency =
+            crate::overlay::perf::is_shown() || pegasus_core::inquisitor::is_enabled();
         let drain_t0 = (track_breakdown || track_hud_latency).then(Instant::now);
         crate::pegasus_submit::drain();
         if let Some(t0) = drain_t0 {
@@ -699,6 +708,11 @@ impl Host {
             // `Render + DLSS-G` eval fence (`sess.eval_fence`), decoupling native frame
             // cadence completely from DWM/DXGI `Present()` latency on `present_queue`.
             let pace_t0 = track_breakdown.then(Instant::now);
+            let _inq_pace = pegasus_core::inquisitor::span(
+                pegasus_core::inquisitor::SpanKind::PresentWait,
+                "dlssfg::wait_for_frame_pacing",
+                frame,
+            );
             let waited_us =
                 crate::dlssfg::wait_for_frame_pacing(max_in_flight, presenter.present_fence_event);
             if let Some(t0) = pace_t0 {
@@ -748,6 +762,7 @@ impl Host {
                 presenter.present_fences.clear();
                 presenter.meter.frame(presenter.window);
                 crate::sentinel::on_frame_presented(self, frame);
+                crate::inquisitor_bridge::on_frame_presented(frame);
                 if let Some(entered) = fg_entered {
                     fg_hitch_line(entered, fg_pace_us, fg_us, frame);
                 }
@@ -787,6 +802,11 @@ impl Host {
                     && !IsIconic(presenter.window).as_bool()
                 {
                     let _zone = pegasus_tracy::zone!("present: DXGI waitable latency");
+                    let _inq_waitable = pegasus_core::inquisitor::span(
+                        pegasus_core::inquisitor::SpanKind::PresentWait,
+                        "DXGI_WaitableLatencyObject",
+                        frame,
+                    );
                     WaitForSingleObjectEx(waitable, WAITABLE_OBJECT_TIMEOUT_MS, false);
                 }
                 if let Some(micros) = micros_since(pace_started) {
@@ -866,12 +886,11 @@ impl Host {
             };
             let world_source: Option<&ID3D12Resource> = active_world
                 .map(|(world, _, _)| nr_world.as_ref().map_or(&world.texture, |nr| &nr.world_tex));
-            let first_access =
-                if copied_whole && warp_plan.is_none() && !crate::sentinel::is_enabled() {
-                    crate::barriers::ACCESS_COPY_SOURCE
-                } else {
-                    crate::barriers::ACCESS_SHADER_RESOURCE
-                };
+            let first_access = if copied_whole && warp_plan.is_none() && !crate::sentinel::is_enabled() {
+                crate::barriers::ACCESS_COPY_SOURCE
+            } else {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            };
             let (mut into_reads, mut out_of_reads) = match active_world {
                 Some((world, _, _)) if nr_world.is_none() => {
                     crate::barriers::bracket(world, first_access)
@@ -1224,9 +1243,19 @@ impl Host {
             }
             {
                 let _zone = pegasus_tracy::zone!("present: swap chain Present");
+                let _inq_present = pegasus_core::inquisitor::span(
+                    pegasus_core::inquisitor::SpanKind::PresentWait,
+                    "DXGI::SwapChain::Present",
+                    frame,
+                );
                 let called_at = Instant::now();
                 let chain = &presenter.swap_chain;
-                let present = || chain.Present(0, present_flags());
+                let present = || {
+                    chain.Present(
+                        swap_chain_settings::present_sync_interval(),
+                        present_flags(),
+                    )
+                };
                 let hr = if let Some(proxy) = presenter.xess.as_mut() {
                     // The snapshot is private and absent from the guest texture
                     // hazard ledger. Order a compute producer explicitly after
@@ -1289,6 +1318,7 @@ impl Host {
             let meter_started = timed(hitch_lines);
             presenter.meter.frame(presenter.window);
             crate::sentinel::on_frame_presented(self, frame);
+            crate::inquisitor_bridge::on_frame_presented(frame);
             if let Some(micros) = micros_since(meter_started) {
                 times.meter = micros;
             }
@@ -1308,7 +1338,7 @@ impl Host {
     /// Probe and roll back the temporary XeLL context under the same GPU
     /// exclusion as live initialization, including a first request from F1.
     pub(crate) fn probe_xess_fg(&self) -> Result<u32, String> {
-        let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+        let _submission = self.lock_submitted();
         self.xess_idle()?;
         xess::probe_idle(self)
     }
@@ -1365,7 +1395,7 @@ impl Host {
         // Step 3: Hold `self.submitted` continuously across `settle` + pre-drop queue drain +
         // presenter drop + post-drop queue drain so no concurrent title submission can race
         // into `MAIN`/`COMPUTE` while the old flip-model swap chain is unbinding from the HWND.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+        let mut submitted = self.lock_submitted();
         self.settle(&mut submitted, WHY_SYNC);
         if let Err(reason) = self.xess_idle() {
             xess::fail(reason);
@@ -1427,7 +1457,7 @@ impl Host {
             let _ = self.retire_presenter(&mut held);
         }
         if xess::warm_key().is_some() {
-            let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+            let _submission = self.lock_submitted();
             if let Err(reason) = self
                 .xess_idle()
                 .and_then(|()| xess::change_warm(self, None))
@@ -1464,7 +1494,7 @@ impl Host {
             dlssfg::release_for_swap_chain_recreate();
             crate::dlssnr::release_before_resize();
             crate::latewarp::release_before_resize();
-            let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+            let mut submitted = self.lock_submitted();
             self.settle(&mut submitted, WHY_SYNC);
             let _ = self.xess_idle();
             if let Some(dead) = held.take() {
@@ -1501,7 +1531,7 @@ impl Host {
         crate::dlssnr::release_before_resize();
         crate::latewarp::release_before_resize();
         if let Some(proxy) = presenter.xess.as_mut() {
-            let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+            let _submission = self.lock_submitted();
             if let Err(reason) = self.xess_idle().and_then(|()| proxy.reset()) {
                 xess::fail(reason);
                 return false;
@@ -1613,7 +1643,7 @@ impl Host {
             // allocator (`HostList::for_title == false`), never sharing with title lists.
             let copy = self.counted_list(false, false)?;
             let proxy = key.and_then(|key| {
-                let _submission = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
+                let _submission = self.lock_submitted();
                 self.xess_idle()
                     .and_then(|()| {
                         xess::Session::create(
@@ -1674,15 +1704,10 @@ impl Host {
                                     crate::allocators::flush_current_thread();
                                     super::retirement::flush_reaper();
                                     {
-                                        let _sub = self
-                                            .submitted
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner());
+                                        let _sub = self.lock_submitted();
                                         let _ = self.xess_idle();
                                     }
-                                    std::thread::sleep(Duration::from_millis(
-                                        2 * u64::from(attempt),
-                                    ));
+                                    std::thread::sleep(Duration::from_millis(2 * u64::from(attempt)));
                                 }
                                 Err(err) => return Err(err),
                             }
@@ -2105,7 +2130,7 @@ mod presenting_unit_tests {
                 }
             };
 
-            // Toggle MAIN (FG OFF, 3 buffers) <-> present_queue (FG ON, 5 buffers) 6 times on
+            // Toggle MAIN (FG OFF, 3 buffers) <-> present_queue (FG ON, 3 buffers) 6 times on
             // the same HWND with waitable latency handle + back-buffer command recording.
             for iter in 0..6u32 {
                 let use_present_queue = iter % 2 == 1;
@@ -2114,7 +2139,7 @@ mod presenting_unit_tests {
                 } else {
                     &main_queue
                 };
-                let buffers = if use_present_queue { 5 } else { 3 };
+                let buffers = 3u32;
                 let desc = DXGI_SWAP_CHAIN_DESC1 {
                     Width: 320,
                     Height: 240,
@@ -2194,22 +2219,10 @@ mod presenting_unit_tests {
                 .position(|&s| s == step)
                 .expect("step present")
         };
-        assert!(
-            pos(SwapChainRetireStep::DrainPacerAndFg)
-                < pos(SwapChainRetireStep::DropOldPresenterAndSwapChain)
-        );
-        assert!(
-            pos(SwapChainRetireStep::SettleAndDrainQueuesPreDrop)
-                < pos(SwapChainRetireStep::ResetPresenterAllocators)
-        );
-        assert!(
-            pos(SwapChainRetireStep::ResetPresenterAllocators)
-                < pos(SwapChainRetireStep::DropOldPresenterAndSwapChain)
-        );
-        assert!(
-            pos(SwapChainRetireStep::DropOldPresenterAndSwapChain)
-                < pos(SwapChainRetireStep::DrainQueuesPostDrop)
-        );
+        assert!(pos(SwapChainRetireStep::DrainPacerAndFg) < pos(SwapChainRetireStep::DropOldPresenterAndSwapChain));
+        assert!(pos(SwapChainRetireStep::SettleAndDrainQueuesPreDrop) < pos(SwapChainRetireStep::ResetPresenterAllocators));
+        assert!(pos(SwapChainRetireStep::ResetPresenterAllocators) < pos(SwapChainRetireStep::DropOldPresenterAndSwapChain));
+        assert!(pos(SwapChainRetireStep::DropOldPresenterAndSwapChain) < pos(SwapChainRetireStep::DrainQueuesPostDrop));
 
         assert!(should_log_create_failure(1));
         assert!(should_log_create_failure(2));

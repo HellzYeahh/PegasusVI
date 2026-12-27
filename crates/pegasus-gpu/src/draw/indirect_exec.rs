@@ -490,16 +490,16 @@ impl State {
     /// Fast branch-predicted no-op (zero atomics) when nothing is pending.
     #[inline]
     pub(crate) fn flush_pending_indirect(&mut self, list: &HostList) {
-        self.flush_pending_with(list, crate::mega_indirect::FlushReason::Barrier);
+        self.flush_pending_with(list, crate::omnissiah_mega_indirect::FlushReason::Barrier);
     }
 
     /// Flushes pending legacy indirect and Phase 4 `MegaIndirect` batches with
-    /// an explicit [`crate::mega_indirect::FlushReason`] for telemetry.
+    /// an explicit [`crate::omnissiah_mega_indirect::FlushReason`] for telemetry.
     #[inline]
     pub(crate) fn flush_pending_with(
         &mut self,
         list: &HostList,
-        reason: crate::mega_indirect::FlushReason,
+        reason: crate::omnissiah_mega_indirect::FlushReason,
     ) {
         self.last_indirect = None;
         self.last_fast_indirect = None;
@@ -540,7 +540,10 @@ impl State {
             && self.mega_collector.list_id() == list.id()
             && !list.queries().any_open();
         if !can_keep_mega {
-            self.flush_pending_with(list, crate::mega_indirect::FlushReason::IneligibleDraw);
+            self.flush_pending_with(
+                list,
+                crate::omnissiah_mega_indirect::FlushReason::IneligibleDraw,
+            );
             return;
         }
         if let Some(p) = self.pending_indirect.take() {
@@ -555,7 +558,7 @@ impl State {
             super::fixed::stencil_ref(list, wanted);
             self.host_stencil = Some(wanted);
         }
-        crate::mega_indirect::note_noop_flush_elided();
+        crate::omnissiah_mega_indirect::note_noop_flush_elided();
     }
 
     #[cold]
@@ -684,14 +687,15 @@ impl State {
             }
         }
 
-        // Phase 4 PegasusVI Frame Graph: capture single-record graphics/mesh
+        // Phase 4 Omnissiah Frame Graph: capture single-record graphics/mesh
         // `ExecuteIndirect(1)` draws (even when `b0` constants or Root CBV/SRVs
         // change every draw!) into `MegaDrawCollector` for multi-argument collapsing.
         if !dispatch
             && max == 1
             && count.is_none()
-            && crate::mega_indirect::opt_fg_mega_indirect_gpu()
-            && let Some(mega_kind) = crate::mega_indirect::MegaDrawKind::from_indirect_kind(kind)
+            && crate::omnissiah_mega_indirect::opt_fg_mega_indirect_gpu()
+            && let Some(mega_kind) =
+                crate::omnissiah_mega_indirect::MegaDrawKind::from_indirect_kind(kind)
             && stride >= mega_kind.tail_bytes()
             && stride % 4 == 0
             && let Some(host) = crate::pipeline::host_pipeline(pipeline)
@@ -718,7 +722,7 @@ impl State {
                         u64::from(stride),
                         crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, u64::from(stride)),
                     );
-                    let tail = crate::mega_indirect::MegaDrawTail::Indirect {
+                    let tail = crate::omnissiah_mega_indirect::MegaDrawTail::Indirect {
                         buf: records.buffer.clone(),
                         offset,
                         stride,
@@ -729,7 +733,7 @@ impl State {
                             list,
                             host,
                             mega_kind,
-                            crate::mega_indirect::MegaSourceMode::GpuIndirect,
+                            crate::omnissiah_mega_indirect::MegaSourceMode::GpuIndirect,
                             tail,
                         )
                         .is_some()
@@ -755,7 +759,7 @@ impl State {
             None => u8::MAX,
         };
 
-        // Fast same-state `ExecuteIndirect` path (`PEGASUS_FAST_INDIRECT=1`):
+        // Pass 22B fast same-state `ExecuteIndirect` path (`PEGASUS_FAST_INDIRECT=1`):
         // When pipeline, roots, heaps, targets, fixed state, inputs, refresh/write epochs,
         // descriptor moves, buffer-object locks, and barrier/fence epochs are 100% unchanged
         // from the immediately preceding eligible indirect call, emit directly with zero
@@ -959,7 +963,10 @@ impl State {
                 || self.pending_indirect.is_some()
                 || !self.mega_collector.is_empty()
             {
-                self.flush_pending_with(list, crate::mega_indirect::FlushReason::ComputeDispatch);
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::ComputeDispatch,
+                );
             }
         } else if indirect_coalesce
             || self.pending_indirect.is_some()
@@ -1010,10 +1017,10 @@ impl State {
             && (!fast_indirect || host.has_rt_plugin_hook)
             && let Some(hash) = host.stages.first().map(|stage| stage.shader.hash.as_str())
         {
-            match crate::rt_plugins::before_compute_dispatch(self, host, hash) {
-                crate::rt_plugins::DispatchHookOutcome::Keep => {}
-                crate::rt_plugins::DispatchHookOutcome::Suppress => return true,
-                crate::rt_plugins::DispatchHookOutcome::SwapPipeline(alt) => {
+            match crate::omnissiah_rt_plugins::before_compute_dispatch(self, host, hash) {
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::Keep => {}
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::Suppress => return true,
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::SwapPipeline(alt) => {
                     host = alt;
                     fg_hook_swapped = true;
                 }
@@ -1198,7 +1205,8 @@ impl State {
                 program.is_some_and(|h| {
                     crate::shadow_atlas::touches_shader(h)
                         || crate::rr::touches_shader(h)
-                        || (pegasus_framegraph::has_hooks() && crate::rt_plugins::touches_shader(h))
+                        || (pegasus_framegraph::has_hooks()
+                            && crate::omnissiah_rt_plugins::touches_shader(h))
                 })
             };
         #[cfg(feature = "diagnostics")]
@@ -1378,7 +1386,7 @@ impl State {
             self.settle(list, watched, Some(read));
         }
 
-        // Record full-epoch stamp for zero-rebind fast path on the next matching call.
+        // Record full-epoch stamp for Pass 22B zero-rebind fast path on the next matching call.
         // Never stamp a compute pipeline that may require multi-part 1D splitting when `!wide_1d`.
         let may_split_single = dispatch
             && !wide_1d

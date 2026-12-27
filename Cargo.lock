@@ -299,6 +299,7 @@ dependencies = [
  "pegasus-game",
  "pegasus-gpu",
  "pegasus-hle",
+ "pegasus-hyperion",
  "pegasus-loader",
  "pegasus-native-pe",
  "pegasus-pe",
@@ -317,6 +318,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]
@@ -355,6 +357,7 @@ dependencies = [
  "pegasus-core",
  "pegasus-formats",
  "pegasus-framegraph",
+ "pegasus-hyperion",
  "pegasus-pipeline",
  "pegasus-shader",
  "pegasus-tracy",
@@ -384,12 +387,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pegasus-hyperion"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "pegasus-formats",
+ "thiserror",
+ "tracing",
+ "walkdir",
+ "zlib-rs",
+]
+
+[[package]]
 name = "pegasus-launcher"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "pegasus-core",
  "pegasus-game",
+ "pegasus-hyperion",
  "thiserror",
  "walkdir",
  "windows",

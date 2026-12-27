@@ -1,4 +1,4 @@
-//! Direct RAGE `grcContext` Flush/Emit runtime detours (`PEGASUS_DIRECT_RAGE`).
+//! Pass 29C-2 Direct RAGE `grcContext` Flush/Emit runtime detours (`PEGASUS_DIRECT_RAGE`).
 //!
 //! Transactionally verifies every retail prologue (`0x00032520`, `0x00032130`,
 //! `0x0248C2A0`, `0x0248C6B0`, `0x00056A20`, `0x0248CA90`, `0x04E34020`,
@@ -32,7 +32,7 @@ static DISPATCH_INDIRECT_ORIG: TrampolineSlot = TrampolineSlot::empty();
 static EMIT_BARRIERS_DIRECT_ORIG: TrampolineSlot = TrampolineSlot::empty();
 static EMIT_BARRIERS_ASYNC_ORIG: TrampolineSlot = TrampolineSlot::empty();
 
-/// Installs the Direct RAGE `grcContext` fast-path detours when
+/// Installs the Pass 29C-2 Direct RAGE `grcContext` fast-path detours when
 /// `PEGASUS_DIRECT_RAGE=1` and `PEGASUS_RAGE_HOOKS != 0`.
 pub fn install(build_hash: &str, img: TitleImage) {
     if !rage_hooks_on() || !direct_rage::enabled() {
@@ -167,7 +167,10 @@ pub fn install(build_hash: &str, img: TitleImage) {
         match unsafe { img.install_detour(&target, hook_fn, slot) } {
             Ok(()) => {
                 installed += 1;
-                tracing::debug!("phoenix_rage: detoured {label} at title+{:#x}", target.rva);
+                tracing::debug!(
+                    "phoenix_rage: detoured {label} at title+{:#x}",
+                    target.rva
+                );
             }
             Err(err) => {
                 tracing::warn!(
@@ -179,7 +182,7 @@ pub fn install(build_hash: &str, img: TitleImage) {
     }
     tracing::info!(
         installed,
-        "phoenix_rage: Direct RAGE grcContext fast-path active (PEGASUS_DIRECT_RAGE=1)"
+        "phoenix_rage: Pass 29C-2 Direct RAGE grcContext fast-path active (PEGASUS_DIRECT_RAGE=1)"
     );
 }
 
@@ -313,8 +316,10 @@ unsafe fn prepare_roots_readonly(
                 let slot = u32::from(TitleImage::read::<u8>(
                     layout.state_ptr + layout.const_slot_off,
                 ));
-                let words =
-                    std::slice::from_raw_parts((ctx + layout.consts_off) as *const u32, count);
+                let words = std::slice::from_raw_parts(
+                    (ctx + layout.consts_off) as *const u32,
+                    count,
+                );
                 if !batch.set_constants(slot, words) {
                     return None;
                 }
@@ -335,7 +340,11 @@ unsafe fn prepare_roots_readonly(
 ///
 /// # Safety
 /// `cmdbuf` must point to a live `grcCmdBuf` with a live managed `list`.
-unsafe fn try_flush_cmdbuf_barriers(cmdbuf: usize, list: This, layout: GrcCmdBufLayout) -> bool {
+unsafe fn try_flush_cmdbuf_barriers(
+    cmdbuf: usize,
+    list: This,
+    layout: GrcCmdBufLayout,
+) -> bool {
     // SAFETY: Caller guarantees live `cmdbuf`.
     let group_count = unsafe { TitleImage::read::<u32>(cmdbuf + layout.group_count_off) };
     if group_count == 0 {
@@ -383,7 +392,11 @@ unsafe fn mirror_pipeline_packet(list: This, pso: This) {
 ///
 /// # Safety
 /// `ctx` must be a live `grcContext*`.
-unsafe fn try_flush_compute_direct(ctx: usize, c: GrcContextLayout, cb: GrcCmdBufLayout) -> bool {
+unsafe fn try_flush_compute_direct(
+    ctx: usize,
+    c: GrcContextLayout,
+    cb: GrcCmdBufLayout,
+) -> bool {
     // SAFETY: Caller guarantees live `ctx`.
     unsafe {
         let list = TitleImage::read::<usize>(ctx + c.direct_cmdlist) as This;
@@ -477,7 +490,11 @@ unsafe fn try_flush_compute_direct(ctx: usize, c: GrcContextLayout, cb: GrcCmdBu
 ///
 /// # Safety
 /// `ctx` must be a live `grcContext*`.
-unsafe fn try_flush_compute_async(ctx: usize, c: GrcContextLayout, cb: GrcCmdBufLayout) -> bool {
+unsafe fn try_flush_compute_async(
+    ctx: usize,
+    c: GrcContextLayout,
+    cb: GrcCmdBufLayout,
+) -> bool {
     // SAFETY: Caller guarantees live `ctx`.
     unsafe {
         let list = TitleImage::read::<usize>(ctx + c.async_cmdlist) as This;
@@ -567,6 +584,11 @@ unsafe fn try_flush_compute_async(ctx: usize, c: GrcContextLayout, cb: GrcCmdBuf
 
 /// Detour for `0x0003_2520`: `grcContext::FlushGraphicsState(ctx, dirty_mask)`.
 extern "system" fn hook_flush_graphics_state(ctx: usize, dirty_in: u64) {
+    let _inq_dr = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::DirectRage,
+        "phoenix_rage::flush_graphics_state",
+        dirty_in,
+    );
     // SAFETY: Matches 2-arg `FlushGraphicsState`.
     let orig: extern "system" fn(usize, u64) = unsafe { FLUSH_GFX_STATE_ORIG.load_fn() };
     let Some(spec) = SPEC.get() else {
@@ -845,8 +867,7 @@ extern "system" fn hook_flush_graphics_root_args(ctx: usize, dirty_mask: u64) {
                 skip_tables_when_slot0_neg1: false,
             };
             if let Some(prepared) = prepare_roots_readonly(ctx, decoded, root_layout) {
-                for &(addr, handle) in
-                    &prepared.table_cache_writes[..prepared.table_cache_write_count]
+                for &(addr, handle) in &prepared.table_cache_writes[..prepared.table_cache_write_count]
                 {
                     TitleImage::write::<u64>(addr, handle);
                 }
@@ -897,6 +918,11 @@ extern "system" fn hook_flush_compute_async(ctx: usize) {
 
 /// Detour for `0x0005_6A20`: `grcContext::Dispatch(ctx, x, y, z)` (`352` callers).
 extern "system" fn hook_dispatch_direct(ctx: usize, x: u32, y: u32, z: u32) {
+    let _inq_dr = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::DirectRage,
+        "phoenix_rage::dispatch_direct",
+        u64::from(x),
+    );
     // SAFETY: Matches 4-arg `grcContext::Dispatch`.
     let orig: extern "system" fn(usize, u32, u32, u32) = unsafe { DISPATCH_DIRECT_ORIG.load_fn() };
     let Some(spec) = SPEC.get() else {
@@ -959,6 +985,11 @@ extern "system" fn hook_dispatch_direct(ctx: usize, x: u32, y: u32, z: u32) {
 
 /// Detour for `0x0248_CA90`: `grcContext::DispatchIndirect(ctx, buf, offset)` (`111` callers).
 extern "system" fn hook_dispatch_indirect_direct(ctx: usize, buf_obj: usize, offset: u32) {
+    let _inq_dr = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::DirectRage,
+        "phoenix_rage::dispatch_indirect_direct",
+        u64::from(offset),
+    );
     // SAFETY: Matches 3-arg `grcContext::DispatchIndirect`.
     let orig: extern "system" fn(usize, usize, u32) = unsafe { DISPATCH_INDIRECT_ORIG.load_fn() };
     let Some(spec) = SPEC.get() else {
@@ -1028,6 +1059,11 @@ extern "system" fn hook_dispatch_indirect_direct(ctx: usize, buf_obj: usize, off
 
 /// Detour for `0x0003_20E0`: `grcCmdBuf::EmitEnhancedBarriers` (direct queue).
 extern "system" fn hook_emit_barriers_direct(cmdbuf: usize) {
+    let _inq_dr = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::DirectRage,
+        "phoenix_rage::emit_barriers_direct",
+        cmdbuf as u64,
+    );
     // SAFETY: Matches 1-arg `EmitEnhancedBarriers`.
     let orig: extern "system" fn(usize) = unsafe { EMIT_BARRIERS_DIRECT_ORIG.load_fn() };
     let Some(spec) = SPEC.get() else {
@@ -1136,10 +1172,7 @@ mod tests {
             assert_eq!(prepared.batch.tables[0], (3, 0xABCD_0000));
             assert_eq!(prepared.batch.tables[1], (5, 0xDEAD_0000));
             assert_eq!(prepared.table_cache_write_count, 1);
-            assert_eq!(
-                prepared.table_cache_writes[0],
-                (ctx + c.gfx_table_cached, 0xABCD_0000)
-            );
+            assert_eq!(prepared.table_cache_writes[0], (ctx + c.gfx_table_cached, 0xABCD_0000));
             assert_eq!(prepared.batch.srv_count, 2);
             assert_eq!(prepared.batch.srvs[0], (6, 0x1111_0000));
             assert_eq!(prepared.batch.srvs[1], (7, 0x2222_0000));

@@ -10,6 +10,7 @@ use font::RasterRun;
 fn slots(segments: &[PillSegment]) -> impl Iterator<Item = i32> {
     segments.iter().map(|segment| match segment.label.as_str() {
         "" => 152,
+        "FT" => 104,
         "FG" => 106,
         "FRAME" => 134,
         "CPU" | "GPU" => 82,
@@ -441,6 +442,7 @@ mod transparency_tests {
 
     #[test]
     fn hud_modes_lower_background_alpha_and_keep_foreground_crisp() {
+        let mini = perf::sample_card(perf::OverlayStyle::Mini);
         let simple = perf::sample_card(perf::OverlayStyle::Simple);
         let medium = perf::sample_card(perf::OverlayStyle::Medium);
         let extended = perf::sample_card(perf::OverlayStyle::Extended);
@@ -450,6 +452,7 @@ mod transparency_tests {
         };
 
         let surfaces = [
+            ("Mini", raster_panel(&mini, 1.0)),
             ("Simple", raster_panel(&simple, 1.0)),
             ("Simple-wrapped", wrapped),
             ("Medium", raster_panel(&medium, 1.0)),

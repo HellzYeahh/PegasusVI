@@ -7,6 +7,7 @@
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
 use std::ptr::null_mut;
 
 use anyhow::{Context, Result, bail};
@@ -185,6 +186,37 @@ impl NvDrsSettingV1 {
 /// Converts a shader heap budget from MiB to bytes.
 pub fn bytes_of(mb: u32) -> u32 {
     mb.wrapping_shl(20)
+}
+
+/// Discovers cached Native PE64 runner executables (`game_scarlett_native_*.exe`)
+/// under `<cache_dir>\native\` across candidate cache roots so `pegasus nv-profile`
+/// automatically registers/checks the active Native PE process alongside `pegasus.exe`.
+pub fn discover_native_pe_exes(cache_dirs: &[PathBuf]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for cache_dir in cache_dirs {
+        let native_dir = cache_dir.join("native");
+        let Ok(entries) = std::fs::read_dir(&native_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("game_scarlett_native_")
+                && lower.ends_with(".exe")
+                && !found.iter().any(|seen| seen.eq_ignore_ascii_case(&name))
+            {
+                found.push(name);
+            }
+        }
+    }
+    found.sort_by_key(|name| name.to_ascii_lowercase());
+    found
 }
 
 /// Builds the deduplicated list of `.exe` basenames to associate with the DRS profile.
@@ -511,7 +543,9 @@ pub fn remove() -> Result<()> {
 // Unit coverage for executable normalization and NVAPI wide-string encoding.
 #[cfg(test)]
 mod nvprofile_tests {
-    use super::{NvWideStr, bytes_of, exe_names, format_heap_budget};
+    use super::{
+        NvWideStr, bytes_of, discover_native_pe_exes, exe_names, format_heap_budget,
+    };
 
     #[test]
     fn exe_names_normalizes_paths_appends_extension_and_deduplicates() {
@@ -526,6 +560,38 @@ mod nvprofile_tests {
                 "CustomTool.exe",
             ]
         );
+    }
+
+    #[test]
+    fn discover_native_pe_exes_finds_and_deduplicates_cached_runners() {
+        let root = std::env::temp_dir().join(format!(
+            "pegasus_nvprofile_native_test_{}",
+            std::process::id()
+        ));
+        let native_dir = root.join("native");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&native_dir).expect("create temp native dir");
+        std::fs::write(native_dir.join("game_scarlett_native_e95020b2fa4a721d.exe"), b"MZ")
+            .unwrap();
+        std::fs::write(
+            native_dir.join("game_scarlett_native_e95020b2fa4a721d.exe.meta"),
+            b"meta",
+        )
+        .unwrap();
+        std::fs::write(native_dir.join("game_scarlett_native_1111222233334444.exe"), b"MZ")
+            .unwrap();
+        std::fs::write(native_dir.join("unrelated.exe"), b"MZ").unwrap();
+
+        let found = discover_native_pe_exes(&[root.clone(), root.clone()]);
+        assert_eq!(
+            found,
+            vec![
+                "game_scarlett_native_1111222233334444.exe",
+                "game_scarlett_native_e95020b2fa4a721d.exe",
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // Checks NVAPI UTF-16 string conversion and MiB-to-bytes formatting.

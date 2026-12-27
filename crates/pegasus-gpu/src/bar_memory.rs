@@ -109,6 +109,11 @@ pub(crate) fn alloc_uav_bar_heap(
     mem_pool: crate::hostmem::HostPool,
     size: u64,
 ) -> Option<BarUavHeap> {
+    let _inq_bar = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::ResidentBarUpload,
+        "bar_memory::alloc_uav_bar_heap",
+        size,
+    );
     let flag_on = crate::perf_flags::opt_bar_heapfeed();
     if !flag_on {
         return None;

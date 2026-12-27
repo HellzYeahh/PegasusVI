@@ -98,7 +98,7 @@ pub(crate) fn early_replay_min_cmds() -> usize {
     }
 }
 
-/// Runtime toggle for early `DeferredClose` replay overlap (`PEGASUS_EARLY_REPLAY=1`
+/// Runtime toggle for Pass 23C early `DeferredClose` replay overlap (`PEGASUS_EARLY_REPLAY=1`
 /// default ON; `=0` or `off` disables both title-`Close()` pre-replay and chunk pipelining).
 #[inline]
 pub(crate) fn early_replay_enabled() -> bool {
@@ -2709,7 +2709,7 @@ pub(crate) struct ListCoalesce {
     /// background early replay or spill materialization) so `Host::gather` initializes
     /// `pending_open.merged_cmds` accurately instead of `0`.
     early_materialized_cmds: AtomicUsize,
-    /// Background early-replay lifecycle (`EARLY_IDLE..=EARLY_DONE`).
+    /// Pass 23C background early-replay lifecycle (`EARLY_IDLE..=EARLY_DONE`).
     early_state: AtomicU8,
     /// Shadow-captured enhanced barriers from `barriers::title_groups`.
     pending: Mutex<PendingBarriers>,
@@ -2923,7 +2923,7 @@ impl ListCoalesce {
             let hl = unsafe { &*(addr as *const crate::host::HostList) };
             hl.coalesce.early_state.store(EARLY_DONE, Ordering::Release);
         }
-        crate::parallel_replay::enqueue_early_replay(
+        crate::omnissiah_parallel::enqueue_early_replay(
             std::ptr::from_ref(target) as usize,
             on_enqueue,
             claim,
@@ -2961,7 +2961,7 @@ impl ListCoalesce {
             let hl = unsafe { &*(addr as *const crate::host::HostList) };
             hl.coalesce.early_state.store(EARLY_IDLE, Ordering::Release);
         }
-        let cancelled = crate::parallel_replay::cancel_or_wait_early_replay(
+        let cancelled = crate::omnissiah_parallel::cancel_or_wait_early_replay(
             std::ptr::from_ref(target) as usize,
             is_running,
             reset_idle,
@@ -3961,10 +3961,10 @@ impl DeferredClose {
         }
         if batch.len() >= 2 && pegasus_framegraph::parallel_replay_enabled() {
             let total_cmds: usize = batch.iter().map(Self::estimated_cmd_count).sum();
-            if crate::parallel_replay::should_fan_out(batch.len(), total_cmds)
+            if crate::omnissiah_parallel::should_fan_out(batch.len(), total_cmds)
                 && Self::all_disjoint_targets(batch)
             {
-                crate::parallel_replay::run_deferred_batch(batch, |item| {
+                crate::omnissiah_parallel::run_deferred_batch(batch, |item| {
                     item.finish_in_place();
                 });
                 return;
@@ -4068,7 +4068,7 @@ impl DeferredClose {
     pub(crate) fn try_start_prefetch<'a>(
         batch: &'a mut [Self],
         active_allocators: &[usize],
-    ) -> Option<crate::parallel_replay::AsyncBatchGuard<'static, 'a, Self>> {
+    ) -> Option<crate::omnissiah_parallel::AsyncBatchGuard<'static, 'a, Self>> {
         fn trampoline(base: *const (), idx: usize) {
             // SAFETY: `AsyncBatchGuard` keeps `batch` exclusively borrowed for the generation
             // and the atomic cursor assigns each `idx` to at most one worker.
@@ -4087,7 +4087,7 @@ impl DeferredClose {
             STATS[PREFETCH_ALLOC_SKIPS].fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let guard = crate::parallel_replay::start_deferred_batch(batch, trampoline)?;
+        let guard = crate::omnissiah_parallel::start_deferred_batch(batch, trampoline)?;
         STATS[PIPELINED_CHUNKS].fetch_add(1, Ordering::Relaxed);
         Some(guard)
     }
@@ -4161,15 +4161,12 @@ impl BarrierBatch {
         }
         if prune_22c && self.buffers.is_empty() && self.textures.is_empty() {
             let cmd_v7 = target_list.raw_d3d_list_v7();
-            let (pg, pr) = tracker.barrier_coalescer.push_all(
-                &self.globals,
-                &[],
-                &[],
-                compute,
-                |gs, bs, ts| {
-                    barriers::record_all_raw(cmd_v7, gs, bs, ts);
-                },
-            );
+            let (pg, pr) =
+                tracker
+                    .barrier_coalescer
+                    .push_all(&self.globals, &[], &[], compute, |gs, bs, ts| {
+                        barriers::record_all_raw(cmd_v7, gs, bs, ts);
+                    });
             barriers::record_pruned_globals(pg);
             barriers::record_pruned_noop_resource_barriers(pr);
             STATS[BARRIER_CALLS_EMITTED].fetch_add(1, Ordering::Relaxed);
@@ -5401,7 +5398,7 @@ mod tests {
 
     #[test]
     fn ready_prefix_split_fires_ready_cl_a_before_heavy_cl_b_without_splitting_all_light_or_head_heavy()
-     {
+    {
         // Classic even-frame POST pattern: chunk = [CL_a (idx 5, already closed), CL_b (idx 6, 420 cmds)].
         // Must split at 6 so CL_a hits DIRECT immediately while CL_b prefetches on pegasus-replay!
         assert_eq!(

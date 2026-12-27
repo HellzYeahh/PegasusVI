@@ -21,7 +21,10 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{
+    Arc, Condvar, LazyLock, Mutex, MutexGuard,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
@@ -588,7 +591,9 @@ struct PendingUpdate {
     name: String,
     slot_dir: PathBuf,
     display_override: Option<String>,
-    ops: Vec<(String, Option<Vec<u8>>)>,
+    /// Shared immutable blob slices (`Arc<[u8]>`) so `submit_update_async` snapshots
+    /// up to 16 MiB payloads onto the async I/O worker in O(1) without deep copies.
+    ops: Vec<(String, Option<Arc<[u8]>>)>,
 }
 
 fn borrow_handle<'a, T>(ptr_raw: *const T) -> Option<&'a T> {
@@ -805,6 +810,7 @@ impl CommitTicket {
         self.ready.notify_all();
     }
 
+    #[cfg(test)]
     fn wait(&self) -> HRESULT {
         let mut slot = self.status.lock().unwrap_or_else(|e| e.into_inner());
         while slot.is_none() {
@@ -817,11 +823,28 @@ impl CommitTicket {
 struct QueuedCommit {
     update: PendingUpdate,
     ticket: Arc<CommitTicket>,
+    async_completion: Option<xasync::ExternalAsyncCompletion>,
 }
 
 struct ExecutorQueue {
     fifo: VecDeque<QueuedCommit>,
     active_workers: usize,
+}
+
+static SAVE_IO_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+static SAVE_IO_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static SAVE_IO_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static SAVE_IO_PEAK_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `(submitted, completed, flushes, peak_queue_depth)` telemetry for `async_gamesave`.
+#[allow(dead_code)]
+pub fn async_save_stats() -> (u64, u64, u64, usize) {
+    (
+        SAVE_IO_SUBMITTED.load(Ordering::Relaxed),
+        SAVE_IO_COMPLETED.load(Ordering::Relaxed),
+        SAVE_IO_FLUSHES.load(Ordering::Relaxed),
+        SAVE_IO_PEAK_DEPTH.load(Ordering::Relaxed),
+    )
 }
 
 struct SaveCommitExecutor {
@@ -872,6 +895,11 @@ impl SaveCommitExecutor {
             };
             let hr = job.update.apply_commit();
             job.ticket.complete(hr);
+            if let Some(completion) = job.async_completion {
+                let outcome = if hr >= 0 { Ok(Vec::new()) } else { Err(hr) };
+                completion.complete(outcome);
+            }
+            SAVE_IO_COMPLETED.fetch_add(1, Ordering::Relaxed);
 
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.active_workers = q.active_workers.saturating_sub(1);
@@ -881,7 +909,11 @@ impl SaveCommitExecutor {
         }
     }
 
-    fn submit(&self, update: PendingUpdate) -> Arc<CommitTicket> {
+    fn submit_with_completion(
+        &self,
+        update: PendingUpdate,
+        async_completion: Option<xasync::ExternalAsyncCompletion>,
+    ) -> Arc<CommitTicket> {
         let ticket = CommitTicket::new();
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         while q.fifo.len() >= MAX_QUEUED_COMMITS {
@@ -890,12 +922,21 @@ impl SaveCommitExecutor {
         q.fifo.push_back(QueuedCommit {
             update,
             ticket: Arc::clone(&ticket),
+            async_completion,
         });
+        SAVE_IO_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+        SAVE_IO_PEAK_DEPTH.fetch_max(q.fifo.len(), Ordering::Relaxed);
         self.has_work.notify_one();
         ticket
     }
 
+    #[cfg(test)]
+    fn submit(&self, update: PendingUpdate) -> Arc<CommitTicket> {
+        self.submit_with_completion(update, None)
+    }
+
     fn wait_until_empty(&self) {
+        SAVE_IO_FLUSHES.fetch_add(1, Ordering::Relaxed);
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         while !q.fifo.is_empty() || q.active_workers > 0 {
             q = self.drained.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -1355,12 +1396,14 @@ fn append_update_op(
 
     let staged_value = match write_payload {
         None => None,
-        Some((_, 0)) => Some(Vec::new()),
+        Some((_, 0)) => Some(Arc::<[u8]>::from([])),
         Some((data, _)) if data.is_null() => return E_INVALIDARG,
         Some((_, len)) if len > MAX_SINGLE_UPDATE_BYTES => return UPDATE_TOO_BIG,
         Some((data, len)) => {
             // SAFETY: Non-null `data` provides `len` readable bytes for this call.
-            Some(unsafe { slice::from_raw_parts(data, len) }.to_vec())
+            Some(Arc::<[u8]>::from(unsafe {
+                slice::from_raw_parts(data, len)
+            }))
         }
     };
     update.ops.push((key, staged_value));
@@ -1393,15 +1436,12 @@ extern "system" fn submit_update_async(
     let Some(cloned) = borrow_handle(update).cloned() else {
         return xasync::finished(block, TAG_SUBMIT.ptr(), E_INVALIDARG);
     };
-    let ticket = SaveCommitExecutor::global().submit(cloned);
-    xasync::pending_with(block, TAG_SUBMIT.ptr(), move || {
-        let status = ticket.wait();
-        if status >= 0 {
-            Ok(Vec::new())
-        } else {
-            Err(status)
-        }
-    })
+    let completion = match xasync::begin_external(block, TAG_SUBMIT.ptr()) {
+        Ok(handle) => handle,
+        Err(hr) => return hr,
+    };
+    let _ticket = SaveCommitExecutor::global().submit_with_completion(cloned, Some(completion));
+    S_OK
 }
 
 extern "system" fn submit_update_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -1560,7 +1600,7 @@ mod tests {
             name: String::from("slot_alpha"),
             slot_dir: slot_dir.clone(),
             display_override: None,
-            ops: vec![(String::from("state"), Some(b"intact_v5".to_vec()))],
+            ops: vec![(String::from("state"), Some(Arc::from(&b"intact_v5"[..])))],
         };
         assert_eq!(update.apply_commit(), S_OK);
         assert!(slot_dir.join("v5/manifest").is_file());
@@ -1654,7 +1694,7 @@ mod tests {
                 display_override: Some(format!("Rev {rev}")),
                 ops: vec![(
                     String::from("state"),
-                    Some(format!("save-rev-{rev}").into_bytes()),
+                    Some(Arc::<[u8]>::from(format!("save-rev-{rev}").into_bytes())),
                 )],
             };
             tickets.push(exec.submit(update));
@@ -1674,6 +1714,69 @@ mod tests {
         assert_eq!(blobs[0].1, b"save-rev-10");
         assert!(slot_dir.join("v10/manifest").is_file());
 
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn submit_update_async_completes_on_save_worker_in_order_and_flushes_cleanly() {
+        let scratch = unique_temp_dir("pegasus-save-async-xasync");
+        fs::create_dir_all(&scratch).unwrap();
+        let prov = SaveProvider::open(&scratch, Some("async_cfg")).unwrap();
+        let mut container = null_mut();
+        assert_eq!(
+            create_container(null(), &prov, c"hero_slot".as_ptr(), &mut container),
+            S_OK
+        );
+
+        let mut q = null();
+        assert_eq!(xasync::XTaskQueueCreate(0, 0, &mut q), S_OK);
+
+        let mut blocks: Vec<Box<AsyncBlock>> = Vec::new();
+        for rev in 1u8..=6 {
+            let mut update = null_mut();
+            assert_eq!(
+                create_update(null(), container, c"Hero".as_ptr(), &mut update),
+                S_OK
+            );
+            let payload = [rev; 256];
+            assert_eq!(
+                submit_blob_write(
+                    null(),
+                    update,
+                    c"progress".as_ptr(),
+                    payload.as_ptr(),
+                    payload.len()
+                ),
+                S_OK
+            );
+            let mut blk = Box::new(AsyncBlock {
+                queue: q,
+                context: null_mut(),
+                callback: None,
+                internal: [0; 4],
+            });
+            assert_eq!(submit_update_async(null(), update, &mut *blk), S_OK);
+            // Closing update immediately after submit must remain 100% safe (Arc<[u8]> snapshot).
+            close_update(null(), update);
+            blocks.push(blk);
+        }
+
+        for blk in &mut blocks {
+            assert_eq!(xasync::XAsyncGetStatus(&mut **blk, true), S_OK);
+            assert_eq!(submit_update_result(null(), &mut **blk), S_OK);
+        }
+        flush_pending_commits();
+
+        let slot = borrow_handle(container).unwrap();
+        let blobs = load_container_blobs(slot, None).unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0].0, "progress");
+        assert_eq!(blobs[0].1, vec![6u8; 256]);
+        let (submitted, completed, flushes, _) = async_save_stats();
+        assert!(submitted >= 6 && completed >= 6 && flushes >= 1);
+
+        close_container(null(), container);
+        xasync::XTaskQueueCloseHandle(q);
         let _ = fs::remove_dir_all(&scratch);
     }
 
@@ -1759,9 +1862,9 @@ mod tests {
         assert_eq!(
             borrow_handle(update).unwrap().ops,
             vec![
-                (String::from("slot"), Some(vec![7])),
+                (String::from("slot"), Some(Arc::<[u8]>::from([7]))),
                 (String::from("slot"), None),
-                (String::from("slot"), Some(vec![])),
+                (String::from("slot"), Some(Arc::<[u8]>::from([]))),
             ]
         );
         close_update(null(), update);
@@ -1893,10 +1996,10 @@ mod tests {
             slot_dir: slot.slot_dir.clone(),
             display_override: None,
             ops: vec![
-                (String::from("b"), Some(vec![8])),
-                (String::from("0"), Some(vec![1])),
+                (String::from("b"), Some(Arc::<[u8]>::from([8]))),
+                (String::from("0"), Some(Arc::<[u8]>::from([1]))),
                 (String::from("b"), None),
-                (String::from("0"), Some(vec![9])),
+                (String::from("0"), Some(Arc::<[u8]>::from([9]))),
             ],
         };
         assert_eq!(edit.apply_commit(), S_OK);

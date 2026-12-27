@@ -1,6 +1,6 @@
 //! Shared PegasusVI title runtime library (`pegasus_app`) linked by both
 //! `pegasus.exe` (CLI + classic loader fallback) and `pegasus_runtime.dll`
-//! (Native PE64 runtime mode).
+//! (Native PE64 runtime — Pass 29 *Project Phoenix*).
 //!
 //! Keeping all HLE wiring, RAGE engine hooks, mod loading, and runtime lifecycle
 //! orchestration inside this single library guarantees zero code duplication and

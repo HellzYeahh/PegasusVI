@@ -145,8 +145,10 @@ pub(super) extern "system" fn present(
             // queue before Reflex marks the end of the frame's submissions.
             crate::pegasus_submit::drain();
             let latency_mark = reflex::present_begin();
-            let shown =
-                device.present(world_pic.as_ref().map(|(_, p)| p.as_ref()), &layered, frame);
+            let shown = {
+                let _stall = crate::stall_prof::scope(crate::stall_prof::StallBucket::PresentWait);
+                device.present(world_pic.as_ref().map(|(_, p)| p.as_ref()), &layered, frame)
+            };
             reflex::present_end(latency_mark);
             #[cfg(feature = "diagnostics")]
             {
@@ -167,6 +169,7 @@ pub(super) extern "system" fn present(
         then();
     }
     crate::diag_snapshot::on_present_completed(frame);
+    crate::inquisitor_bridge::on_frame_boundary_after_present(frame);
     // The profiler's frame runs from one present to the next.
     tracy::frame_mark();
     S_OK

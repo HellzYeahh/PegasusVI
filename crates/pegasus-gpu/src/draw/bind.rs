@@ -6,7 +6,7 @@
 //! A `false` from here drops the draw or dispatch: something it reads could
 //! not be given to it.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::Ordering::Relaxed;
 
 use pegasus_shader::{
@@ -14,7 +14,11 @@ use pegasus_shader::{
     emit::{self, PromotedBinding, PromotedKind, sites},
 };
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ID3D12DescriptorHeap,
+    D3D12_DEFAULT_BORDER_COLOR_COMPONENT, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_SAMPLER_DESC,
+    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, ID3D12DescriptorHeap,
 };
 use windows::core::Interface;
 
@@ -25,12 +29,12 @@ use super::{
 use crate::askwhy::{self, Ask};
 use crate::descriptor::View;
 use crate::host::HostList;
-use crate::mega_indirect::{
+use crate::object::This;
+use crate::omnissiah_mega_indirect::{
     BucketBindSpec, FlushReason, InvariantRootArg, MAX_INVARIANT_ARGS, MAX_MEGA_RECORD_STRIDE,
     MegaBucketKey, MegaDrawKind, MegaDrawTail, MegaEmitSink, MegaLayoutPlan, MegaRootArg,
     MegaSourceMode, SmallVbViews,
 };
-use crate::object::This;
 #[cfg(test)]
 use crate::pipeline::host::classify_stage_fg_hazards;
 use crate::pipeline::host::{HostPipeline, PromotedTablePlan, Stage};
@@ -46,6 +50,62 @@ use crate::{
 /// `card_constants` copy/barrier and must flush pending `MegaIndirect` draws first instead
 /// of mutating the command list mid-batch or downgrading to a baseline pipeline.
 const MEGA_CARD_COPY_DEFERRED: &str = "mega_card_copy_deferred";
+
+/// Minimal 1-slot shader-visible `CBV_SRV_UAV` heap bound as a fallback when a
+/// command list binds a translated root signature (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`)
+/// before the title has bound a view heap.
+fn fallback_view_heap() -> Option<&'static ID3D12DescriptorHeap> {
+    static HEAP: OnceLock<Option<ID3D12DescriptorHeap>> = OnceLock::new();
+    HEAP.get_or_init(|| {
+        let device = &crate::host::host()?.device;
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: live host device and valid 1-slot heap description.
+        unsafe { device.CreateDescriptorHeap(&desc) }.ok()
+    })
+    .as_ref()
+}
+
+/// Minimal 1-slot shader-visible `SAMPLER` heap bound as a fallback when
+/// standard D3D12 middleware using static samplers (e.g. native Xbox FidelityFX)
+/// binds only a view heap via `SetDescriptorHeaps(1, &view_heap)`.
+fn fallback_sampler_heap() -> Option<&'static ID3D12DescriptorHeap> {
+    static HEAP: OnceLock<Option<ID3D12DescriptorHeap>> = OnceLock::new();
+    HEAP.get_or_init(|| {
+        let device = &crate::host::host()?.device;
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: live host device and valid 1-slot sampler heap description.
+        let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.ok()?;
+        let sampler = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC_NONE,
+            BorderColor: [D3D12_DEFAULT_BORDER_COLOR_COMPONENT; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        // SAFETY: live sampler heap with 1 descriptor slot.
+        unsafe {
+            let slot = heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateSampler(&sampler, slot);
+        }
+        Some(heap)
+    })
+    .as_ref()
+}
 
 /// A root view slot a translated program reads, by who fills it.
 enum ReadSlot {
@@ -1893,13 +1953,45 @@ impl State {
         if self.host_heaps != self.heaps {
             let mut given: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut given_n = 0;
-            let bound = self.heaps.iter().filter(|&&h| h != 0);
-            for host in bound.filter_map(|&h| crate::descriptor::heap(h as This).host()) {
-                list.keep(&host.heap);
-                if let Some(place) = given.get_mut(given_n) {
-                    *place = Some(host.heap.clone());
-                    given_n += 1;
+            let mut has_view = false;
+            let mut has_sampler = false;
+            for (slot_idx, &h) in self.heaps.iter().enumerate() {
+                if h == 0 {
+                    continue;
                 }
+                if let Some(host) = crate::descriptor::heap(h as This).host() {
+                    list.keep(&host.heap);
+                    if let Some(place) = given.get_mut(given_n) {
+                        *place = Some(host.heap.clone());
+                        given_n += 1;
+                    }
+                    if slot_idx == 0 {
+                        has_view = true;
+                    } else {
+                        has_sampler = true;
+                    }
+                }
+            }
+            // Translated root signatures set both `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`
+            // and `SAMPLER_HEAP_DIRECTLY_INDEXED`. Standard D3D12 middleware using
+            // static samplers (such as native Xbox FidelityFX upscalers) often binds
+            // only a view heap via `SetDescriptorHeaps(1, &view_heap)`. Supply a tiny
+            // fallback shader-visible heap for whichever slot is absent so
+            // `SetComputeRootSignature` / `SetGraphicsRootSignature` never fails with
+            // D3D12 error #1419.
+            if !has_view
+                && let Some(fallback) = fallback_view_heap()
+                && let Some(place) = given.get_mut(given_n)
+            {
+                *place = Some(fallback.clone());
+                given_n += 1;
+            }
+            if !has_sampler
+                && let Some(fallback) = fallback_sampler_heap()
+                && let Some(place) = given.get_mut(given_n)
+            {
+                *place = Some(fallback.clone());
+                given_n += 1;
             }
             if !list.coalesce.push_descriptor_heaps(list, &given[..given_n]) {
                 // SAFETY: an open list and shader-visible heaps.

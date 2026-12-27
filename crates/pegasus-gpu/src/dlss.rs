@@ -11,7 +11,7 @@
 use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows::Win32::Graphics::Direct3D12 as d3d;
 use windows::core::Interface;
@@ -101,6 +101,99 @@ static BACKEND_MISSING_WHY: [OnceLock<String>; 3] = [const { OnceLock::new() }; 
 static TITLE_RESET_BYTE: AtomicUsize = AtomicUsize::new(0);
 static RENDER_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static HOOK_DISABLED_REASON: OnceLock<String> = OnceLock::new();
+
+// Original `amd_fidelityfx_loader_xbox.dll` export pointers saved when IAT-hooking
+// so `upscaler = off` (`OWN`) forwards transparently to Xbox's own FidelityFX runtime.
+type NativeFfxCreateFn = unsafe extern "system" fn(*mut *mut c_void, *const u8, *const c_void) -> u32;
+type NativeFfxDestroyFn = unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> u32;
+type NativeFfxDispatchFn = unsafe extern "system" fn(*mut *mut c_void, *const u8) -> u32;
+type NativeFfxQueryFn = unsafe extern "system" fn(*mut *mut c_void, *mut u8) -> u32;
+
+static NATIVE_FFX_CREATE: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_FFX_DESTROY: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_FFX_DISPATCH: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_FFX_QUERY: AtomicUsize = AtomicUsize::new(0);
+static NATIVE_FFX_CONTEXTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Records the original Xbox `amd_fidelityfx_loader_xbox.dll` export address displaced by
+/// our IAT hook so `upscaler = off` (`OWN`) runs the title's own FidelityFX upscaler cleanly.
+pub fn register_native_ffx_import(symbol: &str, original_va: usize) {
+    match symbol {
+        "ffxCreateContext" => NATIVE_FFX_CREATE.store(original_va, Ordering::Release),
+        "ffxDestroyContext" => NATIVE_FFX_DESTROY.store(original_va, Ordering::Release),
+        "ffxDispatch" => NATIVE_FFX_DISPATCH.store(original_va, Ordering::Release),
+        "ffxQuery" => NATIVE_FFX_QUERY.store(original_va, Ordering::Release),
+        _ => {}
+    }
+}
+
+#[inline]
+fn native_ffx_create_fn() -> Option<NativeFfxCreateFn> {
+    let va = NATIVE_FFX_CREATE.load(Ordering::Acquire);
+    // SAFETY: Valid `extern "system"` function pointer captured from the title's bound IAT.
+    (va != 0).then(|| unsafe { std::mem::transmute::<usize, NativeFfxCreateFn>(va) })
+}
+
+#[inline]
+fn native_ffx_destroy_fn() -> Option<NativeFfxDestroyFn> {
+    let va = NATIVE_FFX_DESTROY.load(Ordering::Acquire);
+    // SAFETY: Valid `extern "system"` function pointer captured from the title's bound IAT.
+    (va != 0).then(|| unsafe { std::mem::transmute::<usize, NativeFfxDestroyFn>(va) })
+}
+
+#[inline]
+fn native_ffx_dispatch_fn() -> Option<NativeFfxDispatchFn> {
+    let va = NATIVE_FFX_DISPATCH.load(Ordering::Acquire);
+    // SAFETY: Valid `extern "system"` function pointer captured from the title's bound IAT.
+    (va != 0).then(|| unsafe { std::mem::transmute::<usize, NativeFfxDispatchFn>(va) })
+}
+
+#[inline]
+fn native_ffx_query_fn() -> Option<NativeFfxQueryFn> {
+    let va = NATIVE_FFX_QUERY.load(Ordering::Acquire);
+    // SAFETY: Valid `extern "system"` function pointer captured from the title's bound IAT.
+    (va != 0).then(|| unsafe { std::mem::transmute::<usize, NativeFfxQueryFn>(va) })
+}
+
+fn note_native_ffx_context(raw: *mut c_void) {
+    if raw.is_null() {
+        return;
+    }
+    let addr = raw as usize;
+    let mut guard = NATIVE_FFX_CONTEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !guard.contains(&addr) {
+        guard.push(addr);
+    }
+}
+
+fn is_native_ffx_context(raw: *mut c_void) -> bool {
+    if raw.is_null() {
+        return false;
+    }
+    let addr = raw as usize;
+    NATIVE_FFX_CONTEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&addr)
+}
+
+fn take_native_ffx_context(raw: *mut c_void) -> bool {
+    if raw.is_null() {
+        return false;
+    }
+    let addr = raw as usize;
+    let mut guard = NATIVE_FFX_CONTEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|&v| v == addr) {
+        guard.swap_remove(pos);
+        true
+    } else {
+        false
+    }
+}
 
 fn is_backend_ready(id: u32) -> bool {
     match id {
@@ -540,6 +633,7 @@ pub fn on_frame_reset() {
             None => String::from("auto"),
         };
         crate::sentinel::note_reset_marker();
+        crate::inquisitor_bridge::note_reset_marker();
         tracing::info!(
             backend = backend_label(after.backend),
             scale = f32::from_bits(after.scale_bits),
@@ -1107,21 +1201,33 @@ pub(crate) struct NgxRuntime {
     negate_jitter: bool,
 }
 
-// SAFETY: Immutable function pointers; NGX calls are serialized by `NGX_CALL_LOCK`.
+// SAFETY: Immutable function pointers; NGX lifecycle calls take an exclusive write guard and
+// concurrent per-frame evaluations on independent feature handles & command lists take a shared
+// read guard on `NGX_CALL_LOCK`.
 unsafe impl Send for NgxRuntime {}
 unsafe impl Sync for NgxRuntime {}
 
 static NGX_CORE: OnceLock<NgxRuntime> = OnceLock::new();
-static NGX_CALL_LOCK: Mutex<()> = Mutex::new(());
+static NGX_CALL_LOCK: RwLock<()> = RwLock::new(());
 
 /// Returns the loaded NGX runtime after [`load_ngx`] succeeds.
 pub(crate) fn runtime() -> Option<&'static NgxRuntime> {
     NGX_CORE.get()
 }
 
-/// Acquires the global serialization guard required around all NGX calls.
-pub(crate) fn ngx_guard() -> MutexGuard<'static, ()> {
-    NGX_CALL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+/// Acquires the exclusive NGX serialization guard required around feature creation,
+/// capability probing, and destruction.
+pub(crate) fn ngx_guard() -> RwLockWriteGuard<'static, ()> {
+    NGX_CALL_LOCK.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquires the shared NGX evaluation guard so independent per-frame `EvaluateFeature` calls
+/// (e.g. DLSS-SR/RR on subrender worker `0xF` and DLSS-G on `MainRender` present, each using
+/// its own `NVSDK_NGX_Handle`, `NgxParameter`, and `ID3D12GraphicsCommandList`) execute
+/// concurrently without stalling each other, while remaining mutually exclusive with
+/// feature creation and release.
+pub(crate) fn ngx_eval_guard() -> RwLockReadGuard<'static, ()> {
+    NGX_CALL_LOCK.read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn wide_nul(s: &str) -> Vec<u16> {
@@ -1682,11 +1788,28 @@ fn read_field<T: Copy>(base: *const u8, offset: usize) -> T {
 pub extern "system" fn create_context(
     out_ctx: *mut *mut c_void,
     desc: *const u8,
-    _alloc: *const c_void,
+    alloc: *const c_void,
 ) -> u32 {
     let _zone = pegasus_tracy::zone!("pegasus upscaler create_context");
     if out_ctx.is_null() || desc.is_null() {
         return FFX_ERR_INVALID_PARAM;
+    }
+    let requested = latched_settings().backend;
+    if requested == OWN
+        && let Some(orig_create) = native_ffx_create_fn()
+    {
+        // SAFETY: Forwarding guest call straight to the original Xbox FidelityFX loader.
+        let rc = unsafe { orig_create(out_ctx, desc, alloc) };
+        if rc == FFX_OK_RC {
+            // SAFETY: Caller passed a non-null context output pointer just populated by Xbox FFX.
+            let raw = unsafe { out_ctx.read() };
+            note_native_ffx_context(raw);
+        }
+        tracing::info!(
+            rc,
+            "pegasus upscaler: created native Xbox FidelityFX context (upscaler = off)"
+        );
+        return rc;
     }
     let tag = ffx_desc_tag(desc);
     if tag != FFX_TAG_CREATE {
@@ -1694,7 +1817,7 @@ pub extern "system" fn create_context(
         return FFX_ERR_UNKNOWN_DESC;
     }
 
-    let backend = match latched_settings().backend {
+    let backend = match requested {
         OWN => {
             if is_backend_ready(DLSS) {
                 DLSS
@@ -1746,7 +1869,7 @@ pub extern "system" fn create_context(
 }
 
 /// Guest import shim for `ffxDestroyContext`.
-pub extern "system" fn destroy_context(ctx_slot: *mut *mut c_void, _alloc: *const c_void) -> u32 {
+pub extern "system" fn destroy_context(ctx_slot: *mut *mut c_void, alloc: *const c_void) -> u32 {
     if ctx_slot.is_null() {
         return FFX_ERR_INVALID_PARAM;
     }
@@ -1754,6 +1877,13 @@ pub extern "system" fn destroy_context(ctx_slot: *mut *mut c_void, _alloc: *cons
     let raw = unsafe { ctx_slot.read() };
     if raw.is_null() {
         return FFX_ERR_INVALID_PARAM;
+    }
+    if take_native_ffx_context(raw) {
+        let Some(orig_destroy) = native_ffx_destroy_fn() else {
+            return FFX_ERR_GENERIC;
+        };
+        // SAFETY: Forwarding native Xbox FidelityFX context teardown to the original loader.
+        return unsafe { orig_destroy(ctx_slot, alloc) };
     }
     // SAFETY: Reclaims the Box created in `create_context` exactly once.
     drop(unsafe { Box::from_raw(raw.cast::<UpscalerContext>()) });
@@ -1796,6 +1926,14 @@ pub extern "system" fn query(ctx_slot: *mut *mut c_void, desc: *mut u8) -> u32 {
     } else {
         unsafe { ctx_slot.read() }
     };
+    let forward_native = (!raw_ctx.is_null() && is_native_ffx_context(raw_ctx))
+        || (raw_ctx.is_null() && !intercepts_ffx());
+    if forward_native
+        && let Some(orig_query) = native_ffx_query_fn()
+    {
+        // SAFETY: Forwarding native Xbox FidelityFX query to the original loader.
+        return unsafe { orig_query(ctx_slot, desc) };
+    }
     // SAFETY: Null for context-free query, otherwise live `UpscalerContext` from `create_context`.
     let ctx_ref = unsafe { raw_ctx.cast::<UpscalerContext>().as_ref() };
 
@@ -2148,6 +2286,19 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
     if raw_ctx.is_null() {
         return FFX_ERR_INVALID_PARAM;
     }
+    if is_native_ffx_context(raw_ctx) {
+        let Some(orig_dispatch) = native_ffx_dispatch_fn() else {
+            return FFX_ERR_GENERIC;
+        };
+        if tag == FFX_TAG_DISPATCH {
+            LAST_DISPATCH_DIMS[0].store(read_field::<u32>(desc, 0x178), Ordering::Relaxed);
+            LAST_DISPATCH_DIMS[1].store(read_field::<u32>(desc, 0x17C), Ordering::Relaxed);
+            LAST_DISPATCH_DIMS[2].store(read_field::<u32>(desc, 0x180), Ordering::Relaxed);
+            LAST_DISPATCH_DIMS[3].store(read_field::<u32>(desc, 0x184), Ordering::Relaxed);
+        }
+        // SAFETY: Forwarding native Xbox FidelityFX dispatch to the original loader.
+        return unsafe { orig_dispatch(ctx_slot, desc) };
+    }
     // SAFETY: Live context created by `create_context`.
     let ctx = unsafe { &*raw_ctx.cast::<UpscalerContext>() };
 
@@ -2471,7 +2622,7 @@ pub extern "system" fn dispatch(ctx_slot: *mut *mut c_void, desc: *const u8) -> 
         let clean_delta_ms = sanitize_delta_ms(delta_ms);
 
         let eval_rc = {
-            let _lock = ngx_guard();
+            let _lock = ngx_eval_guard();
             let tbl = ParamTable {
                 params: feat.params_va as *mut NgxParameter,
                 layout: ngx.layout,
@@ -2919,13 +3070,8 @@ mod dlss_unit_tests {
         );
     }
 
-    static CAMERA_PARAMS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn camera_params_seqlock_publishes_and_reads_exact_snapshot_lock_free() {
-        let _guard = CAMERA_PARAMS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         use super::{
             CameraFrameParams, latest_camera_params, publish_camera_frame_from_dispatch,
             publish_camera_params, sanitize_delta_ms, sanitize_jitter, sanitize_mv_scale,
@@ -3023,9 +3169,6 @@ mod dlss_unit_tests {
 
     #[test]
     fn publish_camera_params_feeds_latewarp_fov_and_aspect() {
-        let _guard = CAMERA_PARAMS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let (orig_fov, orig_aspect) = crate::latewarp::cached_camera_projection();
         let target_fov = 72.5_f32.to_radians();
         let target_aspect = 3440.0_f32 / 1440.0;
@@ -3056,5 +3199,128 @@ mod dlss_unit_tests {
             "expected latewarp aspect {target_aspect}, got {lw_aspect}"
         );
         crate::latewarp::update_camera_fov(orig_fov, orig_aspect);
+    }
+
+    #[test]
+    fn native_ffx_passthrough_routes_own_backend_to_original_xbox_exports() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static CALLS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+        static SENTINEL_CTX: AtomicU32 = AtomicU32::new(0x5150_FF01);
+
+        unsafe extern "system" fn mock_create(
+            out_ctx: *mut *mut c_void,
+            _desc: *const u8,
+            _alloc: *const c_void,
+        ) -> u32 {
+            CALLS[0].fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Test passes a valid non-null output slot.
+            unsafe { out_ctx.write((&raw const SENTINEL_CTX).cast_mut().cast()) };
+            super::FFX_OK_RC
+        }
+        unsafe extern "system" fn mock_destroy(
+            ctx_slot: *mut *mut c_void,
+            _alloc: *const c_void,
+        ) -> u32 {
+            CALLS[1].fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Test passes a valid non-null slot.
+            unsafe { ctx_slot.write(std::ptr::null_mut()) };
+            super::FFX_OK_RC
+        }
+        unsafe extern "system" fn mock_dispatch(
+            _ctx_slot: *mut *mut c_void,
+            _desc: *const u8,
+        ) -> u32 {
+            CALLS[2].fetch_add(1, Ordering::Relaxed);
+            super::FFX_OK_RC
+        }
+        unsafe extern "system" fn mock_query(_ctx_slot: *mut *mut c_void, _desc: *mut u8) -> u32 {
+            CALLS[3].fetch_add(1, Ordering::Relaxed);
+            super::FFX_OK_RC
+        }
+
+        let prev_create = super::NATIVE_FFX_CREATE.load(Ordering::Acquire);
+        let prev_destroy = super::NATIVE_FFX_DESTROY.load(Ordering::Acquire);
+        let prev_dispatch = super::NATIVE_FFX_DISPATCH.load(Ordering::Acquire);
+        let prev_query = super::NATIVE_FFX_QUERY.load(Ordering::Acquire);
+        let prev_wanted = super::WANTED_BACKEND.load(Ordering::Relaxed);
+        let prev_active_ready = super::ACTIVE_READY.load(Ordering::Acquire);
+        let prev_active_backend = super::ACTIVE_BACKEND.load(Ordering::Relaxed);
+
+        super::register_native_ffx_import("ffxCreateContext", mock_create as *const () as usize);
+        super::register_native_ffx_import("ffxDestroyContext", mock_destroy as *const () as usize);
+        super::register_native_ffx_import("ffxDispatch", mock_dispatch as *const () as usize);
+        super::register_native_ffx_import("ffxQuery", mock_query as *const () as usize);
+        super::WANTED_BACKEND.store(super::OWN, Ordering::Relaxed);
+        super::ACTIVE_BACKEND.store(super::OWN, Ordering::Relaxed);
+        super::ACTIVE_READY.store(true, Ordering::Release);
+
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        let mut create_desc = [0u8; 64];
+        create_desc[0..8].copy_from_slice(&super::FFX_TAG_CREATE.to_le_bytes());
+        assert_eq!(
+            super::create_context(&mut ctx, create_desc.as_ptr(), std::ptr::null()),
+            super::FFX_OK_RC
+        );
+        assert_eq!(ctx, (&raw const SENTINEL_CTX).cast_mut().cast());
+        assert!(super::is_native_ffx_context(ctx));
+
+        let mut query_desc = [0u8; 64];
+        query_desc[0..8].copy_from_slice(&super::FFX_TAG_QUERY_PHASES.to_le_bytes());
+        assert_eq!(
+            super::query(&mut ctx, query_desc.as_mut_ptr()),
+            super::FFX_OK_RC
+        );
+        assert_eq!(
+            super::query(std::ptr::null_mut(), query_desc.as_mut_ptr()),
+            super::FFX_OK_RC
+        );
+
+        let mut dispatch_desc = [0u8; 0x1B8];
+        dispatch_desc[0..8].copy_from_slice(&super::FFX_TAG_DISPATCH.to_le_bytes());
+        dispatch_desc[0x178..0x17C].copy_from_slice(&1280u32.to_le_bytes());
+        dispatch_desc[0x17C..0x180].copy_from_slice(&720u32.to_le_bytes());
+        dispatch_desc[0x180..0x184].copy_from_slice(&1920u32.to_le_bytes());
+        dispatch_desc[0x184..0x188].copy_from_slice(&1080u32.to_le_bytes());
+        assert_eq!(
+            super::dispatch(&mut ctx, dispatch_desc.as_ptr()),
+            super::FFX_OK_RC
+        );
+        assert_eq!(super::last_sizes(), [1280, 720, 1920, 1080]);
+
+        assert_eq!(
+            super::destroy_context(&mut ctx, std::ptr::null()),
+            super::FFX_OK_RC
+        );
+        assert!(ctx.is_null());
+        assert_eq!(CALLS[0].load(Ordering::Relaxed), 1);
+        assert_eq!(CALLS[1].load(Ordering::Relaxed), 1);
+        assert_eq!(CALLS[2].load(Ordering::Relaxed), 1);
+        assert_eq!(CALLS[3].load(Ordering::Relaxed), 2);
+
+        super::NATIVE_FFX_CREATE.store(prev_create, Ordering::Release);
+        super::NATIVE_FFX_DESTROY.store(prev_destroy, Ordering::Release);
+        super::NATIVE_FFX_DISPATCH.store(prev_dispatch, Ordering::Release);
+        super::NATIVE_FFX_QUERY.store(prev_query, Ordering::Release);
+        super::WANTED_BACKEND.store(prev_wanted, Ordering::Relaxed);
+        super::ACTIVE_BACKEND.store(prev_active_backend, Ordering::Relaxed);
+        super::ACTIVE_READY.store(prev_active_ready, Ordering::Release);
+    }
+
+    #[test]
+    fn ngx_eval_guard_allows_concurrent_sr_and_fg_evaluations() {
+        // Two independent per-frame EvaluateFeature callers (DLSS-SR/RR on subrender 0xF and
+        // DLSS-G on MainRender present) must acquire shared read guards concurrently without
+        // deadlocking or serializing against each other, while lifecycle `ngx_guard()` remains
+        // mutually exclusive.
+        let g1 = super::ngx_eval_guard();
+        let g2 = super::ngx_eval_guard();
+        assert!(super::NGX_CALL_LOCK.try_write().is_err());
+        drop(g1);
+        drop(g2);
+        let w = super::ngx_guard();
+        assert!(super::NGX_CALL_LOCK.try_read().is_err());
+        drop(w);
     }
 }

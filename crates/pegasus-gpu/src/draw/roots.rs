@@ -223,7 +223,10 @@ impl State {
                             || place.stride != view.stride
                     });
             if changed {
-                self.flush_pending_with(list, crate::mega_indirect::FlushReason::InputBuffer);
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::InputBuffer,
+                );
             }
         }
         self.set_vertex_buffers(start, views);
@@ -244,7 +247,10 @@ impl State {
                 .iter()
                 .any(|slot| slot.address != 0 || slot.size != 0 || slot.stride != 0);
             if changed {
-                self.flush_pending_with(list, crate::mega_indirect::FlushReason::InputBuffer);
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::InputBuffer,
+                );
             }
         }
         self.clear_vertex_buffers(start, count);
@@ -267,7 +273,10 @@ impl State {
                 || self.index.size != next.size
                 || self.index.format != next.format
             {
-                self.flush_pending_with(list, crate::mega_indirect::FlushReason::InputBuffer);
+                self.flush_pending_with(
+                    list,
+                    crate::omnissiah_mega_indirect::FlushReason::InputBuffer,
+                );
             }
         }
         self.set_index_buffer(view);

@@ -273,19 +273,19 @@ perf_toggle!(
 perf_toggle!(
     opt_clwb_ledger,
     "PEGASUS_CLWB_LEDGER",
-    "Unified CLWB exact-dirty-range ledger for non-fed Shadow buffers",
+    "Pass 29C-1 unified CLWB exact-dirty-range ledger for non-fed Shadow buffers",
     on
 );
 perf_toggle!(
     opt_clwb_verify,
     "PEGASUS_CLWB_VERIFY",
-    "Self-healing CLWB dirty-range verification oracle against title RAM",
+    "Pass 29C-1 self-healing CLWB dirty-range verification oracle against title RAM",
     off
 );
 perf_toggle!(
     opt_direct_tex_handles,
     "PEGASUS_DIRECT_TEX_HANDLES",
-    "O(1) sharded direct HostTextureHandle cache bypassing global texture mutexes",
+    "Pass 29C-1 O(1) sharded direct HostTextureHandle cache bypassing global texture mutexes",
     on
 );
 
@@ -381,7 +381,7 @@ fn parse_rt_refit_stride(raw: Option<&ffi::OsStr>) -> u32 {
     }
 }
 
-/// Evaluates a Section 4.5 Frame Graph RT plug-in toggle against the master
+/// Evaluates a Section 4.5 Omnissiah RT plug-in toggle against the master
 /// `PEGASUS_FRAMEGRAPH` switch (strictly default OFF for pure Series X parity).
 #[inline]
 pub(crate) fn evaluate_fg_rt_plugin(master_on: bool, raw: Option<&ffi::OsStr>) -> bool {
@@ -436,7 +436,7 @@ pub(crate) fn evaluate_fg_rt_superbatch(master_on: bool, raw: Option<&ffi::OsStr
     master_on && evaluate_env(raw, FlagDefault::OnByDefault)
 }
 
-/// Phase 3D: Frame Graph RT BLAS Super-Batcher (`PEGASUS_FG_RT_SUPERBATCH`, default ON when
+/// Phase 3D: Omnissiah RT BLAS Super-Batcher (`PEGASUS_FG_RT_SUPERBATCH`, default ON when
 /// `PEGASUS_FRAMEGRAPH` is enabled; `0`/`off` disables cleanly).
 #[inline]
 pub(crate) fn opt_fg_rt_superbatch() -> bool {
@@ -449,7 +449,7 @@ pub(crate) fn opt_fg_rt_superbatch() -> bool {
             flag = "PEGASUS_FG_RT_SUPERBATCH",
             enabled,
             master,
-            description = "Phase 3D Frame Graph RT BLAS super-batcher (fuses consecutive BLAS builds on the same command list)",
+            description = "Phase 3D Omnissiah RT BLAS super-batcher (fuses consecutive BLAS builds on the same command list)",
             "pegasus-framegraph toggle"
         );
         enabled

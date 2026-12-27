@@ -38,6 +38,7 @@ const REQ_ON: u8 = 2;
 /// Hot-path toggle checked via a single relaxed atomic load (`0.00 ms` when OFF).
 static ENABLED_FAST: AtomicBool = AtomicBool::new(false);
 static REQUEST_MODE: AtomicU8 = AtomicU8::new(REQ_UNSET);
+static INQUISITOR_AUTO_ARM: AtomicBool = AtomicBool::new(false);
 static ENV_DEFAULT: OnceLock<bool> = OnceLock::new();
 
 /// Rate-limiting for auto-visual evidence PNG captures: max 1 every 4s, cap 25/session.
@@ -69,9 +70,217 @@ type EnvContextProvider = fn() -> (Vec<(String, f32)>, Vec<(String, String)>);
 static ENV_PROVIDER: OnceLock<EnvContextProvider> = OnceLock::new();
 
 static ENGINE: OnceLock<Mutex<DetectorEngine>> = OnceLock::new();
+static CAMERA_MOTION: OnceLock<Mutex<CameraMotionTracker>> = OnceLock::new();
 
 fn engine() -> &'static Mutex<DetectorEngine> {
     ENGINE.get_or_init(|| Mutex::new(DetectorEngine::new()))
+}
+
+fn camera_motion_tracker() -> &'static Mutex<CameraMotionTracker> {
+    CAMERA_MOTION.get_or_init(|| Mutex::new(CameraMotionTracker::new()))
+}
+
+const IDENTITY_MAT4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+/// Orthonormal world-space camera basis (`right`, `up`, `-forward`, `origin`) extracted
+/// directly from a row-major `world_to_view` matrix (`crate::dlss::latest_camera_params()`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CameraBasis {
+    right: [f64; 3],
+    up: [f64; 3],
+    neg_fwd: [f64; 3],
+    origin: [f64; 3],
+}
+
+impl CameraBasis {
+    /// Extracts camera basis vectors and world-space origin from a flattened row-major
+    /// `world_to_view` matrix (`cols 0..3 = right, up, -forward`, `row 3 = -dot(origin, col)`).
+    pub(crate) fn from_world_to_view(m: &[f32; 16]) -> Option<Self> {
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let col = |c: usize| -> Option<[f64; 3]> {
+            let v = [f64::from(m[c]), f64::from(m[4 + c]), f64::from(m[8 + c])];
+            if !v.iter().all(|x| x.is_finite()) {
+                return None;
+            }
+            let len_sq = dot(v, v);
+            if !len_sq.is_finite() || !(0.90..=1.10).contains(&len_sq) {
+                return None;
+            }
+            let inv = len_sq.sqrt().recip();
+            Some([v[0] * inv, v[1] * inv, v[2] * inv])
+        };
+        let right = col(0)?;
+        let up = col(1)?;
+        let neg_fwd = col(2)?;
+        if dot(right, up).abs() > 0.05
+            || dot(up, neg_fwd).abs() > 0.05
+            || dot(neg_fwd, right).abs() > 0.05
+        {
+            return None;
+        }
+        let (tx, ty, tz) = (f64::from(m[12]), f64::from(m[13]), f64::from(m[14]));
+        if !tx.is_finite() || !ty.is_finite() || !tz.is_finite() {
+            return None;
+        }
+        // `row3 = [-dot(origin, right), -dot(origin, up), -dot(origin, neg_fwd)]`
+        // => `origin = -(tx * right + ty * up + tz * neg_fwd)` for orthonormal basis.
+        let origin = [
+            -(tx * right[0] + ty * up[0] + tz * neg_fwd[0]),
+            -(tx * right[1] + ty * up[1] + tz * neg_fwd[1]),
+            -(tx * right[2] + ty * up[2] + tz * neg_fwd[2]),
+        ];
+        if !origin.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            right,
+            up,
+            neg_fwd,
+            origin,
+        })
+    }
+
+    /// Computes `(delta_yaw_deg, delta_pitch_deg, total_rot_deg, pos_delta_m)` relative to `prev`.
+    pub(crate) fn delta_from(&self, prev: &Self) -> (f32, f32, f32, f32) {
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let d02 = dot(self.right, prev.neg_fwd);
+        let d12 = dot(self.up, prev.neg_fwd);
+        let d22 = dot(self.neg_fwd, prev.neg_fwd);
+        let trace = dot(self.right, prev.right) + dot(self.up, prev.up) + d22;
+
+        let so3_deg = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees();
+        let fwd_deg = d22.clamp(-1.0, 1.0).acos().to_degrees();
+        let total_rot_deg = so3_deg.max(fwd_deg);
+
+        let (dyaw_deg, dpitch_deg) = if d22 > 0.5 {
+            (d02.atan2(d22).to_degrees(), d12.atan2(d22).to_degrees())
+        } else {
+            (total_rot_deg, 0.0)
+        };
+
+        let dx = self.origin[0] - prev.origin[0];
+        let dy = self.origin[1] - prev.origin[1];
+        let dz = self.origin[2] - prev.origin[2];
+        let pos_delta_m = (dx * dx + dy * dy + dz * dz).sqrt();
+
+        let clean = |v: f64| if v.is_finite() { v as f32 } else { 0.0 };
+        (
+            clean(dyaw_deg),
+            clean(dpitch_deg),
+            clean(total_rot_deg),
+            clean(pos_delta_m),
+        )
+    }
+}
+
+/// Per-frame camera rotation and world-space translation velocity derived directly from
+/// `world_to_view` matrices (active even when WarpForge is OFF).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct CameraMotionSample {
+    pub(crate) yaw_deg: f32,
+    pub(crate) pitch_deg: f32,
+    pub(crate) delta_deg: f32,
+    pub(crate) speed_m_per_f: f32,
+}
+
+/// Stateful per-frame tracker computing real camera yaw/pitch/rotation-delta and
+/// world-space translation speed (`m/frame`) directly from `latest_camera_params()`.
+pub(crate) struct CameraMotionTracker {
+    last_present_frame: Option<u64>,
+    last_cam_seq: u64,
+    last_basis: Option<CameraBasis>,
+    accum_yaw_deg: f64,
+    accum_pitch_deg: f64,
+    last_sample: CameraMotionSample,
+}
+
+impl CameraMotionTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_present_frame: None,
+            last_cam_seq: 0,
+            last_basis: None,
+            accum_yaw_deg: 0.0,
+            accum_pitch_deg: 0.0,
+            last_sample: CameraMotionSample {
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                delta_deg: 0.0,
+                speed_m_per_f: 0.0,
+            },
+        }
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        present_frame: u64,
+        cam_params: Option<crate::dlss::CameraFrameParams>,
+        pose_opt: Option<pegasus_core::warp_input::FramePose>,
+    ) -> CameraMotionSample {
+        if self.last_present_frame == Some(present_frame) {
+            return self.last_sample;
+        }
+        self.last_present_frame = Some(present_frame);
+
+        let mut sample = CameraMotionSample {
+            yaw_deg: self.accum_yaw_deg as f32,
+            pitch_deg: self.accum_pitch_deg as f32,
+            delta_deg: 0.0,
+            speed_m_per_f: 0.0,
+        };
+
+        if let Some(c) = cam_params {
+            let is_fallback_identity = c.world_to_view == IDENTITY_MAT4 && pose_opt.is_some();
+            if !is_fallback_identity
+                && let Some(basis) = CameraBasis::from_world_to_view(&c.world_to_view)
+            {
+                if c.frame_seq != self.last_cam_seq || self.last_cam_seq == 0 {
+                    if let Some(prev) = self.last_basis {
+                        let (dyaw, dpitch, total_rot, pos_delta) = basis.delta_from(&prev);
+                        self.accum_yaw_deg += f64::from(dyaw);
+                        self.accum_pitch_deg += f64::from(dpitch);
+                        sample = CameraMotionSample {
+                            yaw_deg: self.accum_yaw_deg as f32,
+                            pitch_deg: self.accum_pitch_deg as f32,
+                            delta_deg: total_rot,
+                            speed_m_per_f: pos_delta,
+                        };
+                    }
+                    self.last_basis = Some(basis);
+                    self.last_cam_seq = c.frame_seq;
+                }
+            } else if let Some(p) = pose_opt {
+                let ny = f64::from(p.cam_yaw.to_degrees());
+                let np = f64::from(p.cam_pitch.to_degrees());
+                let delta = (ny - self.accum_yaw_deg).hypot(np - self.accum_pitch_deg) as f32;
+                self.accum_yaw_deg = ny;
+                self.accum_pitch_deg = np;
+                sample = CameraMotionSample {
+                    yaw_deg: ny as f32,
+                    pitch_deg: np as f32,
+                    delta_deg: if delta.is_finite() { delta } else { 0.0 },
+                    speed_m_per_f: 0.0,
+                };
+            }
+        }
+
+        self.last_sample = sample;
+        sample
+    }
+}
+
+/// Samples real camera rotation (`delta_deg`, unwrapped `yaw_deg`/`pitch_deg`) and
+/// world-space translation speed (`speed_m_per_f`) for `present_frame` directly from
+/// `dlss::latest_camera_params()`, even when WarpForge is OFF.
+pub(crate) fn sample_camera_motion_for_frame(present_frame: u64) -> CameraMotionSample {
+    let cam_params = crate::dlss::latest_camera_params();
+    let pose_opt = cam_params.and_then(|c| pegasus_core::warp_input::lookup_frame_pose(c.frame_seq));
+    let mut tracker = camera_motion_tracker()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    tracker.update(present_frame, cam_params, pose_opt)
 }
 
 fn parse_env_toggle() -> bool {
@@ -104,24 +313,49 @@ pub fn is_enabled() -> bool {
     false
 }
 
-/// Applies a live `ApplyTiming::Now` toggle from F1 -> Overlay or `settings.ini`.
-/// `None` returns to default (`Off`, or `PEGASUS_SENTINEL` env override if set).
-pub fn ask_enabled(enabled: Option<bool>) {
+fn user_wants_sentinel() -> bool {
     let env_on = parse_env_toggle();
-    let (req, active) = match enabled {
-        Some(true) => (REQ_ON, true),
-        Some(false) => (REQ_OFF, false),
-        None => (REQ_UNSET, env_on),
-    };
-    REQUEST_MODE.store(req, Ordering::Release);
+    match REQUEST_MODE.load(Ordering::Acquire) {
+        REQ_ON => true,
+        REQ_OFF => false,
+        _ => env_on,
+    }
+}
+
+fn recompute_enabled_state(reason: &'static str) {
+    let active = user_wants_sentinel() || INQUISITOR_AUTO_ARM.load(Ordering::Acquire);
     let was = ENABLED_FAST.swap(active, Ordering::AcqRel);
     if was && !active {
         flush_session_summary();
         gpu::release_resources();
-        tracing::info!("sentinel: Augur Sentinel disabled (GPU ring released, summary flushed)");
+        tracing::info!(reason, "sentinel: Augur Sentinel disabled (GPU ring released, summary flushed)");
     } else if !was && active {
-        tracing::info!("sentinel: Augur Sentinel armed (3-slot lagged ring + 120f black-box)");
+        tracing::info!(reason, "sentinel: Augur Sentinel armed (3-slot lagged ring + 120f black-box)");
     }
+}
+
+/// Applies a live `ApplyTiming::Now` toggle from F1 -> Overlay or `settings.ini`.
+/// `None` returns to default (`Off`, or `PEGASUS_SENTINEL` env override if set).
+pub fn ask_enabled(enabled: Option<bool>) {
+    let req = match enabled {
+        Some(true) => REQ_ON,
+        Some(false) => REQ_OFF,
+        None => REQ_UNSET,
+    };
+    REQUEST_MODE.store(req, Ordering::Release);
+    recompute_enabled_state("user_setting");
+}
+
+/// Arms or disarms Augur Sentinel automatically on behalf of Inquisitor Mode while
+/// preserving the user's explicit `visual_sentinel` preference so turning Inquisitor
+/// OFF restores the user's exact setting cleanly.
+pub fn set_inquisitor_auto_arm(armed: bool) {
+    INQUISITOR_AUTO_ARM.store(armed, Ordering::Release);
+    recompute_enabled_state(if armed {
+        "inquisitor_auto_arm"
+    } else {
+        "inquisitor_release"
+    });
 }
 
 /// Human-readable status text for F1 -> Overlay footer.
@@ -129,12 +363,17 @@ pub fn status_text() -> String {
     if !is_enabled() {
         return String::from("Off (0 ms / 0 B VRAM)");
     }
+    let prefix = if INQUISITOR_AUTO_ARM.load(Ordering::Relaxed) && !user_wants_sentinel() {
+        "Armed (Inquisitor)"
+    } else {
+        "Armed"
+    };
     let hits = TOTAL_HITS.load(Ordering::Relaxed);
     if hits == 0 {
-        String::from("Armed · 0 hits")
+        format!("{prefix} · 0 hits")
     } else {
         let tag = kind_tag_from_u8(LAST_HIT_KIND.load(Ordering::Relaxed));
-        format!("Armed · {hits} hits [{tag}]")
+        format!("{prefix} · {hits} hits [{tag}]")
     }
 }
 
@@ -301,6 +540,11 @@ pub(crate) fn on_frame_presented(host: &Host, frame_seq: u64) {
     if !is_enabled() {
         return;
     }
+    let _inq_span = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::SentinelReduce,
+        "sentinel::on_frame_presented",
+        frame_seq,
+    );
     let now_ns = pegasus_core::warp_input::qpc_ns();
     let prev_ns = LAST_PRESENT_QPC_NS.swap(now_ns, Ordering::Relaxed);
     let frame_ms = if prev_ns != 0 && now_ns > prev_ns {
@@ -325,7 +569,7 @@ pub(crate) fn on_frame_presented(host: &Host, frame_seq: u64) {
     let null_clamped_views = FRAME_NULL_CLAMPED_VIEWS.swap(0, Ordering::Relaxed);
     let reset_marker = FRAME_RESET_MARKER.swap(false, Ordering::AcqRel);
 
-    let mega_snap = crate::mega_indirect::cumulative_telemetry_snapshot();
+    let mega_snap = crate::omnissiah_mega_indirect::cumulative_telemetry_snapshot();
     let prev_mega = PREV_MEGA_COLLAPSED.swap(mega_snap.mega_draws_collapsed, Ordering::Relaxed);
     let mega_delta = mega_snap.mega_draws_collapsed.saturating_sub(prev_mega) as u32;
 
@@ -341,15 +585,15 @@ pub(crate) fn on_frame_presented(host: &Host, frame_seq: u64) {
 
     let cam_params = crate::dlss::latest_camera_params();
     let (cam_fov_y_deg, cam_aspect, cam_jitter) = match cam_params {
-        Some(c) => (c.fov_y_rad.to_degrees(), c.aspect, [c.jitter_x, c.jitter_y]),
+        Some(c) => (
+            c.fov_y_rad.to_degrees(),
+            c.aspect,
+            [c.jitter_x, c.jitter_y],
+        ),
         None => (55.0, 16.0 / 9.0, [0.0, 0.0]),
     };
-    let pose_opt =
-        cam_params.and_then(|c| pegasus_core::warp_input::lookup_frame_pose(c.frame_seq));
-    let (cam_yaw_deg, cam_pitch_deg) = match pose_opt {
-        Some(p) => (p.cam_yaw.to_degrees(), p.cam_pitch.to_degrees()),
-        None => (0.0, 0.0),
-    };
+    let cam_motion = sample_camera_motion_for_frame(frame_seq);
+    let (cam_yaw_deg, cam_pitch_deg) = (cam_motion.yaw_deg, cam_motion.pitch_deg);
 
     let warp_snap = crate::latewarp::status_snapshot();
     let (sa_backups, sa_unpacks, sa_restores) = crate::shadow_atlas::counters_snapshot();
@@ -401,6 +645,8 @@ pub(crate) fn on_frame_presented(host: &Host, frame_seq: u64) {
         cam_jitter,
         cam_yaw_deg,
         cam_pitch_deg,
+        cam_delta_deg: cam_motion.delta_deg,
+        cam_speed_m_per_f: cam_motion.speed_m_per_f,
         warp_turn_latency_ms: warp_snap.turn_latency_ms,
         warp_delta_deg: warp_snap.last_delta_deg,
         warp_bypass: warp_snap.bypass.hud_tag(),
@@ -423,6 +669,8 @@ pub(crate) fn on_frame_presented(host: &Host, frame_seq: u64) {
         reset_marker,
         non_default_settings,
         gpu: detectors::GpuSummary::default(),
+        stall_breakdown: (frame_ms > crate::stall_prof::SENTINEL_SPIKE_THRESHOLD_MS)
+            .then(crate::stall_prof::last_frame_snapshot),
     };
 
     let lagged_gpu = gpu::rotate_and_poll_lagged(
@@ -456,11 +704,91 @@ pub(crate) fn on_frame_presented(host: &Host, frame_seq: u64) {
         if ev.kind.is_high_severity_visual() {
             arm_rate_limited_evidence(ev.kind, ev.frame_seq, now_ns);
         }
+        forward_anomaly_to_inquisitor(&ev);
         writer::send_nonblocking(writer::WriterMsg::Event(ev));
     }
     if let Some(sum) = periodic_summary {
         writer::send_nonblocking(writer::WriterMsg::Summary(sum));
     }
+}
+
+/// Forwards a verified (post-Sentinel-v2 FP-filter) anomaly into `pegasus_core::inquisitor`
+/// so visual, CPU, GPU, and shader/PSO incidents unify inside `captures\inquisitor_<ts>\`.
+pub(crate) fn forward_anomaly_to_inquisitor(ev: &AnomalyEvent) {
+    use pegasus_core::inquisitor::{self, VisualAnomalyInput, VisualAnomalyKind};
+
+    if !inquisitor::is_enabled() {
+        return;
+    }
+
+    let kind = match ev.kind {
+        AnomalyKind::LightFlicker => VisualAnomalyKind::LightFlicker,
+        AnomalyKind::ExposureFlash => VisualAnomalyKind::ExposureFlash,
+        AnomalyKind::ShadowMaskDrop => VisualAnomalyKind::ShadowDrop,
+        AnomalyKind::NanInfPoison => VisualAnomalyKind::NanPoison,
+        AnomalyKind::ObjectPopOut => VisualAnomalyKind::ObjectPopout,
+        AnomalyKind::DrawError => VisualAnomalyKind::DrawError,
+    };
+
+    let region = if let Some((tx, ty)) = ev.tile_xy {
+        let horiz = if tx < 10 {
+            "left"
+        } else if tx >= 22 {
+            "right"
+        } else {
+            "center"
+        };
+        let vert = if ty < 6 {
+            "top"
+        } else if ty >= 12 {
+            "bottom"
+        } else {
+            "mid"
+        };
+        format!("{vert}_{horiz}_tile({tx},{ty})")
+    } else if let Some(bb) = ev.tile_bbox {
+        format!("bbox({},{}-{},{})", bb[0], bb[1], bb[2], bb[3])
+    } else {
+        ev.stage.to_owned()
+    };
+
+    let mut suspect_shader_hashes: Vec<u64> = ev
+        .culprit_shaders
+        .iter()
+        .filter_map(|(prefix, _, _, _)| u64::from_str_radix(prefix, 16).ok())
+        .collect();
+    if suspect_shader_hashes.is_empty()
+        && let Some(last) = ev.recent_5_frames.last()
+    {
+        for (idx, &cnt) in last.watched_shaders.iter().enumerate() {
+            if cnt > 0
+                && let Ok(h) = u64::from_str_radix(detectors::WATCHED_SHADER_PREFIXES[idx], 16)
+            {
+                suspect_shader_hashes.push(h);
+            }
+        }
+    }
+
+    let suspect_pass_name = Some(match (ev.kind, ev.stage) {
+        (AnomalyKind::ShadowMaskDrop, _) => String::from("ShadowAtlas_LocalMask"),
+        (AnomalyKind::ObjectPopOut, "cpu_draw_split") => String::from("DrawSplit_Sawtooth"),
+        (AnomalyKind::LightFlicker, "post_upscale") => String::from("PostUpscale_Composite"),
+        (AnomalyKind::LightFlicker, "both") => String::from("PreAndPostUpscale_Lighting"),
+        (_, s) => s.to_owned(),
+    });
+
+    inquisitor::record_visual_anomaly(VisualAnomalyInput {
+        kind,
+        frame_seq: ev.frame_seq,
+        region,
+        cluster_tiles: ev.cluster_tiles.max(1),
+        pre_delta: ev.pre_delta,
+        post_delta: ev.post_delta,
+        suspect_shader_hashes,
+        suspect_pass_name,
+        camera_delta_deg: ev.camera_delta_deg,
+        sustained_frames: ev.sustained_frames.max(1),
+    });
 }
 
 fn arm_rate_limited_evidence(kind: AnomalyKind, frame_seq: u64, now_ns: u64) {
@@ -642,7 +970,11 @@ mod tests {
 
     #[test]
     fn default_off_incurs_zero_cost_and_hud_is_none() {
+        let _inq_guard = crate::inquisitor_bridge::INQUISITOR_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Default request state is OFF unless PEGASUS_SENTINEL env var is set.
+        set_inquisitor_auto_arm(false);
         ask_enabled(Some(false));
         assert!(!is_enabled());
         assert!(hud_line().is_none());
@@ -685,45 +1017,48 @@ mod tests {
         };
 
         // 1. Pre-upscale AND post-upscale Lambda strobe on steady camera -> stage="both".
-        assert!(
-            eng.evaluate_gpu_frame(make_rb(1, 10.0, 0.20, 0.20))
-                .is_empty()
-        );
-        assert!(
-            eng.evaluate_gpu_frame(make_rb(2, 10.2, 0.65, 0.62))
-                .is_empty()
-        );
+        assert!(eng.evaluate_gpu_frame(make_rb(1, 10.0, 0.20, 0.20)).is_empty());
+        assert!(eng.evaluate_gpu_frame(make_rb(2, 10.2, 0.65, 0.62)).is_empty());
         let evs = eng.evaluate_gpu_frame(make_rb(3, 10.3, 0.21, 0.20));
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].kind, AnomalyKind::LightFlicker);
         assert_eq!(evs[0].stage, "both");
         assert_eq!(evs[0].tile_xy, Some((7, 4)));
 
-        // 2. Post-upscale-only V-shape drop -> stage="post_upscale".
+        // 2. Coherent multi-tile post-upscale-only V-shape drop (cluster >= 3) -> stage="post_upscale".
+        let make_rb_cluster = |seq: u64, yaw: f32, pre_val: f32, post_val: f32, tiles: usize| {
+            let mut pre = uniform_color_tiles(0.20, 0.0);
+            let mut post = uniform_color_tiles(0.20, 0.0);
+            for dx in 0..tiles {
+                pre[4 * COLOR_TILES_X + 7 + dx].mean_luma = pre_val;
+                post[4 * COLOR_TILES_X + 7 + dx].mean_luma = post_val;
+            }
+            GpuFrameReadback {
+                frame_seq: seq,
+                qpc_ns: seq * 16_000_000,
+                cam_yaw_deg: yaw,
+                cam_pitch_deg: 0.0,
+                reset_marker: false,
+                shadow_unpacks: 10,
+                shadow_restores: 10,
+                pre_tiles: Some(pre),
+                post_tiles: Some(post),
+                mask_tiles: Some(uniform_mask_tiles(0.7, 0.8)),
+            }
+        };
         let mut eng2 = DetectorEngine::new();
-        assert!(
-            eng2.evaluate_gpu_frame(make_rb(10, 0.0, 0.50, 0.50))
-                .is_empty()
-        );
-        assert!(
-            eng2.evaluate_gpu_frame(make_rb(11, 0.1, 0.50, 0.05))
-                .is_empty()
-        );
-        let evs2 = eng2.evaluate_gpu_frame(make_rb(12, 0.2, 0.50, 0.49));
+        assert!(eng2.evaluate_gpu_frame(make_rb_cluster(10, 0.0, 0.50, 0.50, 3)).is_empty());
+        assert!(eng2.evaluate_gpu_frame(make_rb_cluster(11, 0.1, 0.50, 0.05, 3)).is_empty());
+        let evs2 = eng2.evaluate_gpu_frame(make_rb_cluster(12, 0.2, 0.50, 0.49, 3));
         assert_eq!(evs2.len(), 1);
         assert_eq!(evs2[0].kind, AnomalyKind::LightFlicker);
         assert_eq!(evs2[0].stage, "post_upscale");
+        assert_eq!(evs2[0].cluster_tiles, 3);
 
         // 3. Fast camera pan (>1.5 deg/frame) MUST suppress LIGHT_FLICKER false positives!
         let mut eng3 = DetectorEngine::new();
-        assert!(
-            eng3.evaluate_gpu_frame(make_rb(20, 0.0, 0.20, 0.20))
-                .is_empty()
-        );
-        assert!(
-            eng3.evaluate_gpu_frame(make_rb(21, 4.0, 0.85, 0.85))
-                .is_empty()
-        );
+        assert!(eng3.evaluate_gpu_frame(make_rb(20, 0.0, 0.20, 0.20)).is_empty());
+        assert!(eng3.evaluate_gpu_frame(make_rb(21, 4.0, 0.85, 0.85)).is_empty());
         let evs3 = eng3.evaluate_gpu_frame(make_rb(22, 8.0, 0.20, 0.20));
         assert!(
             evs3.iter().all(|e| e.kind != AnomalyKind::LightFlicker),
@@ -814,10 +1149,7 @@ mod tests {
                 );
                 // JSONL lines MUST be strictly single-line valid compact JSON.
                 let jsonl = pop.to_jsonl();
-                assert!(
-                    !jsonl.contains('\n'),
-                    "events.jsonl entry must be single-line: {jsonl}"
-                );
+                assert!(!jsonl.contains('\n'), "events.jsonl entry must be single-line: {jsonl}");
                 assert!(jsonl.contains("\"kind\":\"OBJECT_POP_OUT\""));
             }
             if seq == 125 {
@@ -832,8 +1164,7 @@ mod tests {
         assert_eq!(chron.last().unwrap().frame_seq, 135);
 
         // Verify CRASH_BLACKBOX.json and session_summary.json serialization are clean & complete.
-        let blackbox =
-            writer::format_crash_blackbox_json("0x887A0006 GPU hang", &eng.summary, &chron);
+        let blackbox = writer::format_crash_blackbox_json("0x887A0006 GPU hang", &eng.summary, &chron);
         assert!(blackbox.contains("\"schema\": \"pegasus_sentinel_crash_blackbox_v1\""));
         assert!(blackbox.contains("\"reason\": \"0x887A0006 GPU hang\""));
         assert!(blackbox.contains("\"OBJECT_POP_OUT\": 1"));
@@ -864,10 +1195,7 @@ mod tests {
                 eng.ingest_cpu_frame(rec).is_empty(),
                 "loading/menu frame {seq} must not fire OBJECT_POP_OUT"
             );
-            let mut post = uniform_color_tiles(
-                if seq == 5 { 0.70 } else { 0.12 },
-                if seq == 5 { 0.50 } else { 0.0 },
-            );
+            let mut post = uniform_color_tiles(if seq == 5 { 0.70 } else { 0.12 }, if seq == 5 { 0.50 } else { 0.0 });
             if seq == 2 {
                 post[17 * COLOR_TILES_X + 30].mean_luma = 0.0; // loading spinner
             }
@@ -955,5 +1283,401 @@ mod tests {
             real_pop.iter().any(|e| e.kind == AnomalyKind::ObjectPopOut),
             "genuine 3D draw pop-out must still fire OBJECT_POP_OUT"
         );
+    }
+
+    #[test]
+    fn sentinel_v2_rejects_single_tile_dlss_rr_glint_and_catches_severe_hitch_draw_split_into_inquisitor()
+    {
+        use pegasus_core::inquisitor::{self, IncidentCategory, SceneState};
+        let _inq_guard = crate::inquisitor_bridge::INQUISITOR_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // 1. Single-tile (cluster=1) post-upscale DLSS-RR specular glint under driving
+        //    camera motion MUST produce 0 alerts (eliminating the 1,333-hit spam).
+        let mut eng = DetectorEngine::new();
+        let make_glint = |seq: u64, yaw: f32, post_val: f32| {
+            let pre = uniform_color_tiles(0.30, 0.0);
+            let mut post = uniform_color_tiles(0.30, 0.0);
+            post[5 * COLOR_TILES_X + 12].mean_luma = post_val;
+            GpuFrameReadback {
+                frame_seq: seq,
+                qpc_ns: seq * 16_000_000,
+                cam_yaw_deg: yaw,
+                cam_pitch_deg: 0.0,
+                reset_marker: false,
+                shadow_unpacks: 4,
+                shadow_restores: 4,
+                pre_tiles: Some(pre),
+                post_tiles: Some(post),
+                mask_tiles: Some(uniform_mask_tiles(0.7, 0.8)),
+            }
+        };
+        assert!(eng.evaluate_gpu_frame(make_glint(1, 1.0, 0.30)).is_empty());
+        assert!(eng.evaluate_gpu_frame(make_glint(2, 1.6, 0.92)).is_empty());
+        let glint_evs = eng.evaluate_gpu_frame(make_glint(3, 2.2, 0.31));
+        assert!(
+            glint_evs.is_empty(),
+            "single-tile post_upscale DLSS-RR specular glint MUST produce 0 alerts: {glint_evs:?}"
+        );
+
+        // 2. Real multi-tile (cluster=4) post-upscale flicker + pre_upscale flicker MUST fire.
+        let make_multi = |seq: u64, yaw: f32, pre_val: f32, post_val: f32| {
+            let mut pre = uniform_color_tiles(0.25, 0.0);
+            let mut post = uniform_color_tiles(0.25, 0.0);
+            for dx in 0..4 {
+                pre[6 * COLOR_TILES_X + 10 + dx].mean_luma = pre_val;
+                post[6 * COLOR_TILES_X + 10 + dx].mean_luma = post_val;
+            }
+            GpuFrameReadback {
+                frame_seq: seq,
+                qpc_ns: seq * 16_000_000,
+                cam_yaw_deg: yaw,
+                cam_pitch_deg: 0.0,
+                reset_marker: false,
+                shadow_unpacks: 4,
+                shadow_restores: 4,
+                pre_tiles: Some(pre),
+                post_tiles: Some(post),
+                mask_tiles: Some(uniform_mask_tiles(0.7, 0.8)),
+            }
+        };
+        let mut eng_multi = DetectorEngine::new();
+        assert!(eng_multi.evaluate_gpu_frame(make_multi(10, 0.0, 0.25, 0.25)).is_empty());
+        assert!(eng_multi.evaluate_gpu_frame(make_multi(11, 0.4, 0.78, 0.75)).is_empty());
+        let multi_evs = eng_multi.evaluate_gpu_frame(make_multi(12, 0.8, 0.26, 0.25));
+        assert_eq!(multi_evs.len(), 1);
+        assert_eq!(multi_evs[0].kind, AnomalyKind::LightFlicker);
+        assert_eq!(multi_evs[0].cluster_tiles, 4);
+
+        // 3. Severe gameplay hitch (>250 ms blind spot removed!) AND `316 -> 17,104`
+        //    draw-split collapse -> double-draw recovery MUST be caught and forwarded to Inquisitor!
+        let mut eng_split = DetectorEngine::new();
+        assert!(
+            eng_split
+                .ingest_cpu_frame(FrameRecord {
+                    frame_seq: 100,
+                    qpc_ns: 1_600_000_000,
+                    frame_ms: 16.5,
+                    fps_est: 60.6,
+                    draws_total: 8500,
+                    ..FrameRecord::default()
+                })
+                .is_empty()
+        );
+        assert!(
+            eng_split
+                .ingest_cpu_frame(FrameRecord {
+                    frame_seq: 101,
+                    qpc_ns: 1_940_000_000,
+                    frame_ms: 340.0, // > 250 ms severe hitch!
+                    fps_est: 2.9,
+                    draws_total: 316,
+                    ..FrameRecord::default()
+                })
+                .is_empty()
+        );
+        let split_evs = eng_split.ingest_cpu_frame(FrameRecord {
+            frame_seq: 102,
+            qpc_ns: 1_965_000_000,
+            frame_ms: 25.0,
+            fps_est: 40.0,
+            draws_total: 17104,
+            ..FrameRecord::default()
+        });
+        let split_ev = split_evs
+            .iter()
+            .find(|e| e.kind == AnomalyKind::ObjectPopOut)
+            .expect("316 -> 17,104 draw split across >250ms hitch MUST be caught!");
+        assert_eq!(split_ev.stage, "cpu_draw_split");
+
+        // Also confirm GPU anomaly on a >250 ms gameplay frame is NOT dropped by MAX_STEADY_FRAME_MS.
+        let mut eng_hitch_gpu = DetectorEngine::new();
+        for (seq, dt) in [(200, 16.6), (201, 320.0)] {
+            let _ = eng_hitch_gpu.ingest_cpu_frame(FrameRecord {
+                frame_seq: seq,
+                qpc_ns: seq * 20_000_000,
+                frame_ms: dt,
+                fps_est: 1000.0 / dt,
+                draws_total: 4200,
+                ..FrameRecord::default()
+            });
+        }
+        assert!(
+            eng_hitch_gpu
+                .evaluate_gpu_frame(GpuFrameReadback {
+                    frame_seq: 200,
+                    qpc_ns: 4_000_000_000,
+                    cam_yaw_deg: 0.0,
+                    cam_pitch_deg: 0.0,
+                    reset_marker: false,
+                    shadow_unpacks: 5,
+                    shadow_restores: 5,
+                    pre_tiles: Some(uniform_color_tiles(0.25, 0.02)),
+                    post_tiles: Some(uniform_color_tiles(0.25, 0.02)),
+                    mask_tiles: Some(uniform_mask_tiles(0.80, 0.90)),
+                })
+                .is_empty()
+        );
+        let hitch_gpu_evs = eng_hitch_gpu.evaluate_gpu_frame(GpuFrameReadback {
+            frame_seq: 201,
+            qpc_ns: 4_320_000_000,
+            cam_yaw_deg: 0.2,
+            cam_pitch_deg: 0.0,
+            reset_marker: false,
+            shadow_unpacks: 5,
+            shadow_restores: 5,
+            pre_tiles: Some(uniform_color_tiles(0.25, 0.02)),
+            post_tiles: Some(uniform_color_tiles(0.25, 0.02)),
+            mask_tiles: Some(uniform_mask_tiles(0.20, 0.30)),
+        });
+        assert!(
+            hitch_gpu_evs.iter().any(|e| e.kind == AnomalyKind::ShadowMaskDrop),
+            "GPU anomaly on >250ms gameplay hitch frame MUST NOT be silently dropped"
+        );
+
+        // 4. Verify forwarding into Inquisitor creates unified VisualAnomaly incidents.
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus-sentinel-v2-inquisitor-fwd-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        inquisitor::set_scene_state(SceneState::Gameplay);
+        inquisitor::set_window_focused(true);
+        inquisitor::set_enabled(true, Some(dir.clone()));
+
+        forward_anomaly_to_inquisitor(&multi_evs[0]);
+        forward_anomaly_to_inquisitor(split_ev);
+        inquisitor::flush_reports();
+
+        let rows = inquisitor::current_summary_rows();
+        assert!(
+            rows.iter()
+                .any(|r| r.category == IncidentCategory::VisualAnomaly
+                    && r.primary_culprit.contains("LIGHT_FLICKER")),
+            "verified multi-tile flicker must forward to Inquisitor: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.category == IncidentCategory::VisualAnomaly
+                    && r.primary_culprit.contains("OBJECT_POPOUT")),
+            "verified 316 -> 17,104 draw split must forward to Inquisitor: {rows:?}"
+        );
+
+        // 5. Verify auto-arm restores user Sentinel preference cleanly.
+        ask_enabled(Some(false));
+        assert!(!is_enabled());
+        set_inquisitor_auto_arm(true);
+        assert!(is_enabled());
+        assert!(status_text().contains("Inquisitor"));
+        set_inquisitor_auto_arm(false);
+        assert!(!is_enabled());
+        ask_enabled(Some(true));
+        set_inquisitor_auto_arm(true);
+        set_inquisitor_auto_arm(false);
+        assert!(is_enabled(), "explicit user Sentinel ON must survive Inquisitor OFF");
+        ask_enabled(Some(false));
+
+        inquisitor::shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn view_basis_camera_motion_works_without_warpforge_and_filters_fast_drive_glints() {
+        let build_w2v = |yaw_deg: f64, origin: [f64; 3]| -> [f32; 16] {
+            let rad = yaw_deg.to_radians();
+            let (s, c) = rad.sin_cos();
+            // Orthonormal basis rotating around world-up Z (RAGE convention):
+            // right = (c, -s, 0), up = (0, 0, 1), neg_fwd = (s, c, 0)
+            let rx = [c, -s, 0.0];
+            let uy = [0.0, 0.0, 1.0];
+            let bz = [s, c, 0.0];
+            let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            [
+                rx[0] as f32,
+                uy[0] as f32,
+                bz[0] as f32,
+                0.0,
+                rx[1] as f32,
+                uy[1] as f32,
+                bz[1] as f32,
+                0.0,
+                rx[2] as f32,
+                uy[2] as f32,
+                bz[2] as f32,
+                0.0,
+                (-dot(origin, rx)) as f32,
+                (-dot(origin, uy)) as f32,
+                (-dot(origin, bz)) as f32,
+                1.0,
+            ]
+        };
+
+        let make_cam = |cam_seq: u64, yaw_deg: f64, origin: [f64; 3]| crate::dlss::CameraFrameParams {
+            fov_y_rad: 1.0,
+            aspect: 16.0 / 9.0,
+            near_plane: 0.1,
+            far_plane: 1000.0,
+            jitter_x: 0.0,
+            jitter_y: 0.0,
+            render_w: 2560,
+            render_h: 1440,
+            output_w: 3840,
+            output_h: 2160,
+            depth_inverted: true,
+            frame_seq: cam_seq,
+            world_to_view: build_w2v(yaw_deg, origin),
+            view_to_clip: IDENTITY_MAT4,
+        };
+
+        // 1. Verify CameraMotionTracker extracts exact rotation + world translation speed
+        //    with `pose_opt = None` (WarpForge OFF!).
+        let mut tracker = CameraMotionTracker::new();
+        let m0 = tracker.update(10, Some(make_cam(1, 0.0, [100.0, 200.0, 10.0])), None);
+        assert_eq!(m0.delta_deg, 0.0);
+        assert_eq!(m0.speed_m_per_f, 0.0);
+
+        // Straight highway drive: 0.65 m/frame translation (~117 km/h @ 50 FPS), 0.1 deg yaw drift.
+        let m1 = tracker.update(11, Some(make_cam(2, 0.1, [100.0, 200.65, 10.0])), None);
+        assert!(
+            (m1.delta_deg - 0.1).abs() < 0.02,
+            "expected ~0.1 deg rotation, got {}",
+            m1.delta_deg
+        );
+        assert!(
+            (m1.speed_m_per_f - 0.65).abs() < 0.02,
+            "expected ~0.65 m/frame translation speed, got {}",
+            m1.speed_m_per_f
+        );
+
+        // Fast turn while driving: +3.5 deg rotation in 1 frame.
+        let m2 = tracker.update(12, Some(make_cam(3, 3.6, [100.2, 201.25, 10.0])), None);
+        assert!(
+            (m2.delta_deg - 3.5).abs() < 0.05,
+            "expected ~3.5 deg rotation with WarpForge OFF, got {}",
+            m2.delta_deg
+        );
+        assert!(m2.yaw_deg.abs() > 3.0, "accumulated yaw_deg must track rotation");
+
+        // Deduplication on identical present_frame returns exact same sample.
+        assert_eq!(tracker.update(12, Some(make_cam(3, 3.6, [100.2, 201.25, 10.0])), None), m2);
+
+        // 2. Fast highway driving (`speed = 0.65 m/frame`, straight road `yaw_delta = 0.05 deg`):
+        //    single-frame 1-2 tile pre+post highway streetlight pass-by glint MUST be suppressed!
+        let mut eng = DetectorEngine::new();
+        for (seq, luma) in [(100u64, 0.20f32), (101, 0.75), (102, 0.21)] {
+            let _ = eng.ingest_cpu_frame(FrameRecord {
+                frame_seq: seq,
+                qpc_ns: seq * 20_000_000,
+                frame_ms: 20.0,
+                fps_est: 50.0,
+                draws_total: 11_000,
+                cam_delta_deg: 0.05,
+                cam_speed_m_per_f: 0.65,
+                ..FrameRecord::default()
+            });
+            let mut pre = uniform_color_tiles(0.20, 0.0);
+            let mut post = uniform_color_tiles(0.20, 0.0);
+            // 2-tile highway specular pass-by glint on frame 101.
+            pre[13 * COLOR_TILES_X + 13].mean_luma = luma;
+            pre[13 * COLOR_TILES_X + 14].mean_luma = luma;
+            post[13 * COLOR_TILES_X + 13].mean_luma = luma;
+            post[13 * COLOR_TILES_X + 14].mean_luma = luma;
+            let evs = eng.evaluate_gpu_frame(GpuFrameReadback {
+                frame_seq: seq,
+                qpc_ns: seq * 20_000_000,
+                cam_yaw_deg: (seq - 100) as f32 * 0.05,
+                cam_pitch_deg: 0.0,
+                reset_marker: false,
+                shadow_unpacks: 5,
+                shadow_restores: 5,
+                pre_tiles: Some(pre),
+                post_tiles: Some(post),
+                mask_tiles: Some(uniform_mask_tiles(0.7, 0.8)),
+            });
+            assert!(
+                evs.is_empty(),
+                "1-2 tile highway pass-by glint during fast drive MUST be suppressed: {evs:?}"
+            );
+        }
+
+        // 3. Real multi-tile (4-tile) strobe during fast driving MUST STILL be caught!
+        let mut eng_real = DetectorEngine::new();
+        for (seq, luma) in [(200u64, 0.20f32), (201, 0.80), (202, 0.21)] {
+            let _ = eng_real.ingest_cpu_frame(FrameRecord {
+                frame_seq: seq,
+                qpc_ns: seq * 20_000_000,
+                frame_ms: 20.0,
+                fps_est: 50.0,
+                draws_total: 11_000,
+                cam_delta_deg: 0.1,
+                cam_speed_m_per_f: 0.65,
+                ..FrameRecord::default()
+            });
+            let mut pre = uniform_color_tiles(0.20, 0.0);
+            let mut post = uniform_color_tiles(0.20, 0.0);
+            for dx in 0..4 {
+                pre[8 * COLOR_TILES_X + 10 + dx].mean_luma = luma;
+                post[8 * COLOR_TILES_X + 10 + dx].mean_luma = luma;
+            }
+            let evs = eng_real.evaluate_gpu_frame(GpuFrameReadback {
+                frame_seq: seq,
+                qpc_ns: seq * 20_000_000,
+                cam_yaw_deg: (seq - 200) as f32 * 0.1,
+                cam_pitch_deg: 0.0,
+                reset_marker: false,
+                shadow_unpacks: 5,
+                shadow_restores: 5,
+                pre_tiles: Some(pre),
+                post_tiles: Some(post),
+                mask_tiles: Some(uniform_mask_tiles(0.7, 0.8)),
+            });
+            if seq == 202 {
+                assert_eq!(evs.len(), 1, "real 4-tile strobe during driving must fire");
+                assert_eq!(evs[0].kind, AnomalyKind::LightFlicker);
+                assert_eq!(evs[0].cluster_tiles, 4);
+                assert!((evs[0].cam_speed_m_per_f - 0.65).abs() < 0.01);
+            } else {
+                assert!(evs.is_empty());
+            }
+        }
+
+        // 4. Static-camera 1-tile pre+post flicker (`speed = 0.0`) MUST STILL be caught!
+        let mut eng_static = DetectorEngine::new();
+        for (seq, luma) in [(300u64, 0.20f32), (301, 0.78), (302, 0.21)] {
+            let _ = eng_static.ingest_cpu_frame(FrameRecord {
+                frame_seq: seq,
+                qpc_ns: seq * 16_000_000,
+                frame_ms: 16.0,
+                fps_est: 62.5,
+                draws_total: 11_000,
+                cam_delta_deg: 0.0,
+                cam_speed_m_per_f: 0.0,
+                ..FrameRecord::default()
+            });
+            let mut pre = uniform_color_tiles(0.20, 0.0);
+            let mut post = uniform_color_tiles(0.20, 0.0);
+            pre[6 * COLOR_TILES_X + 6].mean_luma = luma;
+            post[6 * COLOR_TILES_X + 6].mean_luma = luma;
+            let evs = eng_static.evaluate_gpu_frame(GpuFrameReadback {
+                frame_seq: seq,
+                qpc_ns: seq * 16_000_000,
+                cam_yaw_deg: 0.0,
+                cam_pitch_deg: 0.0,
+                reset_marker: false,
+                shadow_unpacks: 5,
+                shadow_restores: 5,
+                pre_tiles: Some(pre),
+                post_tiles: Some(post),
+                mask_tiles: Some(uniform_mask_tiles(0.7, 0.8)),
+            });
+            if seq == 302 {
+                assert_eq!(evs.len(), 1, "static-camera 1-tile flicker must fire");
+                assert_eq!(evs[0].kind, AnomalyKind::LightFlicker);
+            } else {
+                assert!(evs.is_empty());
+            }
+        }
     }
 }

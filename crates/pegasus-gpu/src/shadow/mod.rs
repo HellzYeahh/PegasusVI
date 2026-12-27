@@ -176,7 +176,7 @@ pub(crate) struct Shadow {
     copyback: Option<Arc<crate::copyback::readbacks::TrackedReadback>>,
     finals: crate::finals::HostHolding,
     slab_place: Option<crate::ownedslab::Placed>,
-    /// Exact-dirty-range `CLWB` ledger (present on mirrored title buffers).
+    /// Pass 29C-1 exact-dirty-range `CLWB` ledger (present on mirrored title buffers).
     clwb: Option<Arc<clwb::ClwbShadowState>>,
 }
 
@@ -201,11 +201,12 @@ impl Shadow {
     }
 
     /// Returns `true` when this mirrored shadow is actively covered by the
-    /// `ClwbDirtyLedger` and may skip `crate::watch` (`GetWriteWatch`
+    /// Pass 29C-1 `ClwbDirtyLedger` and may skip `crate::watch` (`GetWriteWatch`
     /// / `PAGE_READONLY` VEH guards).
     #[inline]
     pub(crate) fn clwb_covered(&self) -> bool {
-        crate::perf_flags::opt_clwb_ledger() && self.clwb.as_ref().is_some_and(|c| c.is_active())
+        crate::perf_flags::opt_clwb_ledger()
+            && self.clwb.as_ref().is_some_and(|c| c.is_active())
     }
 }
 

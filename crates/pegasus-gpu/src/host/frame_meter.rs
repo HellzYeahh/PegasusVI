@@ -267,7 +267,7 @@ pub(super) struct Meter {
     ring_last_draws: u64,
     ring_last_dropped: u64,
     ring_last_gpu_ms: f32,
-    /// Previous 1 Hz cumulative PegasusVI Frame Graph counters for live F2 HUD rates.
+    /// Previous 1 Hz cumulative Omnissiah Frame Graph counters for live F2 HUD rates.
     prev_fg_counters: [u64; 4],
     /// Monotonic `CardClock` idle microseconds observed at the previous present, for Chronos.
     prev_card_idle_us: u64,
@@ -312,7 +312,7 @@ impl Meter {
             return [0; 4];
         }
         let fg = pegasus_framegraph::snapshot_cumulative();
-        let mega = crate::mega_indirect::cumulative_telemetry_snapshot();
+        let mega = crate::omnissiah_mega_indirect::cumulative_telemetry_snapshot();
         let rt = crate::rt::superbatch_telemetry_snapshot();
         [
             fg.dag_waves_packed,
@@ -367,13 +367,15 @@ impl Meter {
             .min(u64::from(u32::MAX)) as u32;
         self.ring_last_draws = draws_now;
         self.ring_last_dropped = dropped_now;
+        let frame_seq = crate::queue::presented();
         crate::diag_snapshot::record_frame_sample(
-            crate::queue::presented(),
+            frame_seq,
             dt_ms,
             frame_draws,
             frame_dropped,
             self.ring_last_gpu_ms,
         );
+        let _ = crate::stall_prof::on_present_frame(frame_seq, dt_ms, frame_draws);
         #[cfg(feature = "diagnostics")]
         {
             let token = crate::frame::frame_index();
@@ -496,13 +498,18 @@ impl Meter {
             crate::skinstat::line(frame_count);
             crate::nullviews::line(frame_count);
         }
-        let active_gpu_ms = say_card_clock(frame_count, second.ms_per_frame);
+        let gpu_busy_pct = say_card_clock(frame_count, second.ms_per_frame);
+        let active_gpu_ms = if gpu_busy_pct.is_finite() && second.ms_per_frame.is_finite() {
+            (second.ms_per_frame * (gpu_busy_pct / 100.0)).max(0.0)
+        } else {
+            f64::NAN
+        };
         self.ring_last_gpu_ms = if active_gpu_ms.is_finite() && active_gpu_ms >= 0.0 {
             active_gpu_ms as f32
         } else {
             f32::NAN
         };
-        crate::overlay::perf::second(active_gpu_ms, back_mb, second.draws_per_frame, dropped);
+        crate::overlay::perf::second(gpu_busy_pct, back_mb, second.draws_per_frame, dropped);
         if pegasus_framegraph::framegraph_enabled() {
             let now = Self::read_fg_cumulative();
             let d = frame_count.max(1.0);
@@ -642,7 +649,7 @@ impl Meter {
         crate::pegasus_coalesce::report_line(report_frames);
         crate::barriers::report_framegraph_line(report_frames);
         crate::draw::indirect_coalesce_report(report_frames);
-        crate::mega_indirect::report_framegraph_phase4_line(report_frames);
+        crate::omnissiah_mega_indirect::report_framegraph_phase4_line(report_frames);
         crate::rt::report_superbatch_line(report_frames);
         crate::pegasus_submit::report_line(report_frames);
         crate::pegasus_async::report_line(report_frames);

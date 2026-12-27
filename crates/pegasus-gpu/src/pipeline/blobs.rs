@@ -357,7 +357,7 @@ pub(crate) fn label(text: String) {
     THREAD_PIPELINE_LABEL.with(|cell| *cell.borrow_mut() = text);
 }
 
-fn current_thread_label() -> String {
+pub(crate) fn current_thread_label() -> String {
     THREAD_PIPELINE_LABEL.with(|cell| cell.borrow().clone())
 }
 
@@ -638,11 +638,29 @@ pub(crate) fn pipeline(
 
     let compile_start = Instant::now();
     let pso = {
+        let _inq_span = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::PsoCompile,
+            "blobs::pipeline_compile",
+            u64::from(category as u8),
+        );
         let _guard = CompileTracker::enter("make", blob_key);
         create_fn(None)?
     };
-    METRICS.miss_latency[category.slot()].observe(compile_start.elapsed());
+    let compile_elapsed = compile_start.elapsed();
+    METRICS.miss_latency[category.slot()].observe(compile_elapsed);
     MADE.fetch_add(1, Ordering::Relaxed);
+    if pegasus_core::inquisitor::is_enabled() {
+        let lbl = current_thread_label();
+        let compile_ms = compile_elapsed.as_secs_f32() * 1000.0;
+        crate::inquisitor_bridge::record_pso_miss_runtime(
+            blob_key,
+            &lbl,
+            kind_tag,
+            &miss_reason,
+            compile_ms,
+            false,
+        );
+    }
 
     trail_pipeline(total_start, Some(&miss_reason));
 

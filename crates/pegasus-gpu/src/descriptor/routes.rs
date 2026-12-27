@@ -40,6 +40,49 @@ pub(super) fn mirror(at: u64, by: MirrorCause) {
     }
 }
 
+/// Batch-mirrors `count` contiguous destination slots starting at `dst`
+/// (`step` bytes apart) after `CopyDescriptorsSimple`, resolving `shader_slot`
+/// once instead of `count` times and delegating to `HostHeap::mirror_copy_batch`.
+pub(super) fn mirror_copy_range(dst: u64, count: u32, step: u64) {
+    if count == 0 {
+        return;
+    }
+    if count == 1 || step == 0 {
+        for k in 0..count {
+            mirror(dst + u64::from(k) * step, MirrorCause::Write);
+        }
+        return;
+    }
+    let Some((heap, first_slot)) = shader_slot(dst) else {
+        // Non-shader-visible CPU heap destination: verify last slot isn't in another heap.
+        if shader_slot(dst + u64::from(count - 1) * step).is_none() {
+            return;
+        }
+        for k in 0..count {
+            mirror(dst + u64::from(k) * step, MirrorCause::Write);
+        }
+        return;
+    };
+    if let Some(made) = heap.host.get() {
+        if let Some(mirror_heap) = made {
+            mirror_heap.mirror_copy_batch(first_slot, dst, count, step);
+        }
+        return;
+    }
+    let mut waiting = heap
+        .pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(made) = heap.host.get() else {
+        waiting.extend(first_slot..first_slot + count);
+        return;
+    };
+    drop(waiting);
+    if let Some(mirror_heap) = made {
+        mirror_heap.mirror_copy_batch(first_slot, dst, count, step);
+    }
+}
+
 /// Builds the host slot for the record at `at` right away. Two callers:
 /// a submission's drain (`crate::texevents`), once the copy behind what the
 /// slot shows has been submitted, or a hold on the slot has ended; and the

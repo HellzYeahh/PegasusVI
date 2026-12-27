@@ -15,11 +15,11 @@
 //! Lock order: the records' lock is taken before the pool's and the slabs' (a record dropped
 //! under it gives its ranges back), and before the diagnostics maps; never the other way round.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Once, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use super::device::made;
@@ -138,6 +138,100 @@ unsafe impl Send for HostStructure {}
 pub(super) type Records = BTreeMap<u64, HostStructure>;
 
 static RECORDS: RwLock<Option<Records>> = RwLock::new(None);
+
+/// Live title TLAS GPU addresses that have already had a host build (real or 0-instance
+/// initialization) submitted to the GPU in strict submission order (`Host::gather`).
+static GPU_BUILT_TLASES: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// Records that top-level AS address `gpu` has been built on the GPU in submission order.
+pub(crate) fn note_gpu_built_tlas(gpu: u64) {
+    if gpu != 0 {
+        GPU_BUILT_TLASES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(gpu);
+    }
+}
+
+/// Returns `true` when top-level AS address `gpu` has already had a GPU build submitted.
+pub(crate) fn is_gpu_built_tlas(gpu: u64) -> bool {
+    gpu != 0
+        && GPU_BUILT_TLASES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&gpu)
+}
+
+/// Forgets GPU-built status for freed top-level AS `name`.
+pub(super) fn clear_gpu_built_tlas(name: u64) {
+    GPU_BUILT_TLASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&name);
+}
+
+/// Forgets GPU-built status for all TLAS addresses inside a freed structure block `[start, end)`.
+pub(super) fn clear_gpu_built_range(start: u64, end: u64) {
+    GPU_BUILT_TLASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&addr| addr < start || addr >= end);
+}
+
+/// Records minimal 0-instance top-level AS builds (+ UAV barriers) onto `list` for any
+/// pending live title TLAS reads that have NOT yet had a build submitted in GPU order.
+/// Returns the number of TLAS addresses initialized.
+pub(crate) fn record_unbuilt_tlas_inits(
+    list: &ID3D12GraphicsCommandList,
+    pending: &[(u64, ID3D12Resource, Option<Arc<ChunkHold>>)],
+) -> usize {
+    let Some(setup) = made() else {
+        return 0;
+    };
+    let to_init: Vec<u64> = {
+        let built = GPU_BUILT_TLASES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut addrs = Vec::new();
+        for &(addr, _, _) in pending {
+            if addr != 0 && !built.contains(&addr) && !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+        addrs
+    };
+    if to_init.is_empty() {
+        return 0;
+    }
+    let Ok(builder) = list.cast::<ID3D12GraphicsCommandList4>() else {
+        return 0;
+    };
+    let no_instances = super::inputs::host_inputs(true, 0, 0, &[], 0);
+    let scratch_gpu = setup.empty_scratch.gpu;
+    let uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    for &addr in &to_init {
+        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: addr,
+            ScratchAccelerationStructureData: scratch_gpu,
+            Inputs: no_instances,
+            ..Default::default()
+        };
+        // SAFETY: `list` is open; `addr` is a 256B-aligned live host AS block pinned by the
+        // consumer list and `scratch_gpu` lives for process duration on `Setup`.
+        unsafe {
+            builder.BuildRaytracingAccelerationStructure(&desc, None);
+            builder.ResourceBarrier(std::slice::from_ref(&uav));
+        }
+        note_gpu_built_tlas(addr);
+    }
+    to_init.len()
+}
 
 /// The records, for changing them.
 pub(super) fn map() -> RwLockWriteGuard<'static, Option<Records>> {
@@ -519,6 +613,7 @@ pub(super) fn end_at(name: u64) {
 /// as built, the diagnostics forget it, and immutable static slab-backed BLASes with a vault
 /// key are parked in `BlasVault` (with no `RECORDS` lock held) instead of being destroyed.
 pub(super) fn ended(name: u64, taken: Option<HostStructure>) {
+    clear_gpu_built_tlas(name);
     super::slots::top_ended(name);
     super::omm::forget_blas(name);
     super::build::forget_static_seed(name);
@@ -629,6 +724,9 @@ pub(crate) fn structure(
     };
     bind_list.keep(&top.buffer);
     keep_span(bind_list, &top.mapping);
+    if !is_gpu_built_tlas(top.address) && !bind_list.has_tlas_build(top.address) {
+        bind_list.note_pending_tlas_read(top.address, top.buffer.clone(), top.mapping.clone());
+    }
     if let Some(keep) = &top.keep {
         keep_holds(bind_list, keep);
     }
@@ -802,5 +900,31 @@ mod tests {
         assert_eq!(Arc::strong_count(&copies1), 2);
         assert_eq!(Arc::strong_count(&pos1), 2);
         assert_eq!(Arc::strong_count(&pos2), 2);
+    }
+
+    #[test]
+    fn pending_tlas_reads_deduplicate_and_clear_on_submit_order_build() {
+        let live_addr = 0x10_0000_0100u64;
+        let (list, _log) = mock_host_list();
+        let buf = stand_in(0x44_0000);
+        clear_gpu_built_tlas(live_addr);
+        assert!(!is_gpu_built_tlas(live_addr));
+
+        // Recording a pending read deduplicates by GPU address.
+        list.note_pending_tlas_read(live_addr, buf.clone(), None);
+        list.note_pending_tlas_read(live_addr, buf.clone(), None);
+        assert_eq!(list.pending_tlas_reads().len(), 1);
+        assert_eq!(list.pending_tlas_reads()[0].0, live_addr);
+
+        // Once a build list submits `live_addr`, GPU-built tracking marks it built so later
+        // dispatch lists skip 0-instance init and trace the real populated TLAS directly.
+        list.note_tlas_build(live_addr);
+        assert!(list.has_tlas_build(live_addr));
+        note_gpu_built_tlas(live_addr);
+        assert!(is_gpu_built_tlas(live_addr));
+
+        // Block release / structure end clears GPU-built state cleanly.
+        clear_gpu_built_range(0x10_0000_0000, 0x10_0001_0000);
+        assert!(!is_gpu_built_tlas(live_addr));
     }
 }

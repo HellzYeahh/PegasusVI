@@ -414,6 +414,7 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     pub(crate) masked: bool,
     pub(crate) baseline: bool,
+    pub(crate) mesh_paired: bool,
     pub(crate) walks_by_sites: bool,
     pub(crate) heap_holds_structures: bool,
     pub(crate) user_data: Option<(u32, u32)>,
@@ -628,14 +629,9 @@ impl BindPlan {
 impl Stage {
     #[inline(always)]
     pub(crate) fn translated(&self) -> &Translated {
-        let res = if self.masked {
-            self.shader.masked_translated()
-        } else if self.baseline {
-            self.shader.translated_baseline()
-        } else {
-            self.shader.translated()
-        };
-        res.expect("host pipelines are built exclusively from translated shaders")
+        self.shader
+            .translated_for(self.masked, self.baseline, self.mesh_paired)
+            .expect("host pipelines are built exclusively from translated shaders")
     }
 }
 
@@ -866,14 +862,21 @@ fn reject_once(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipe
     None
 }
 
-fn translation(shader: &Shader, quad: bool, force_baseline: bool) -> Option<&Translated> {
-    if quad {
-        shader.masked_translated()
-    } else if force_baseline {
-        shader.translated_baseline()
-    } else {
-        shader.translated()
-    }
+#[inline]
+fn is_mesh_paired_stage(lineup: &[Lined<'_>], vis: D3D12_SHADER_VISIBILITY) -> bool {
+    vis == D3D12_SHADER_VISIBILITY_PIXEL
+        && lineup
+            .iter()
+            .any(|&(_, v, _)| v == D3D12_SHADER_VISIBILITY_MESH)
+}
+
+fn translation(
+    shader: &Shader,
+    quad: bool,
+    force_baseline: bool,
+    mesh_paired: bool,
+) -> Option<&Translated> {
+    shader.translated_for(quad, force_baseline, mesh_paired)
 }
 
 type Lined<'a> = (&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool);
@@ -903,19 +906,18 @@ struct PipelineBuilder<'a> {
 
 impl PipelineBuilder<'_> {
     fn stage_dxil(&self, idx: usize) -> &[u8] {
-        let tr = self
-            .lineup
-            .get(idx)
-            .and_then(|&(sh, _, quad)| translation(sh, quad, self.force_baseline));
+        let tr = self.lineup.get(idx).and_then(|&(sh, vis, quad)| {
+            let mesh_paired = is_mesh_paired_stage(&self.lineup, vis);
+            translation(sh, quad, self.force_baseline, mesh_paired)
+        });
         dxil_slice(tr)
     }
 
     fn stage_bytecode(&self, idx: usize) -> D3D12_SHADER_BYTECODE {
-        match self
-            .lineup
-            .get(idx)
-            .and_then(|&(sh, _, quad)| translation(sh, quad, self.force_baseline))
-        {
+        match self.lineup.get(idx).and_then(|&(sh, vis, quad)| {
+            let mesh_paired = is_mesh_paired_stage(&self.lineup, vis);
+            translation(sh, quad, self.force_baseline, mesh_paired)
+        }) {
             Some(tr) => make_bytecode(&tr.host.dxil),
             None => D3D12_SHADER_BYTECODE::default(),
         }
@@ -991,7 +993,8 @@ impl PipelineBuilder<'_> {
         let indirect_count_bound = compute_hash.and_then(crate::indirect::bounded);
         let has_rr_hook = compute_hash.is_some_and(crate::rr::any_compute_hook);
         let has_shadow_atlas_hook = compute_hash.is_some_and(crate::shadow_atlas::any_compute_hook);
-        let has_rt_plugin_hook = compute_hash.is_some_and(crate::rt_plugins::touches_shader);
+        let has_rt_plugin_hook =
+            compute_hash.is_some_and(crate::omnissiah_rt_plugins::touches_shader);
 
         HostPipeline {
             pso,
@@ -1113,13 +1116,16 @@ impl PipelineBuilder<'_> {
         let shaders = self.shaders;
         let mut rect_gs: Option<Vec<u8>> = None;
         if g.topology.0 == CONSOLE_TOPO_RECTS {
-            let vs_dxil = &translation(self.lineup[0].0, false, self.force_baseline)?
+            let vs_dxil = &translation(self.lineup[0].0, false, self.force_baseline, false)?
                 .host
                 .dxil;
             let ps_dxil = self
                 .lineup
                 .get(1)
-                .and_then(|&(sh, _, quad)| translation(sh, quad, self.force_baseline))
+                .and_then(|&(sh, vis, quad)| {
+                    let mesh_paired = is_mesh_paired_stage(&self.lineup, vis);
+                    translation(sh, quad, self.force_baseline, mesh_paired)
+                })
                 .map(|tr| tr.host.dxil.as_slice());
             match pegasus_shader::emit::rect_list_gs(vs_dxil, ps_dxil) {
                 Ok(gs) => rect_gs = Some(gs),
@@ -1275,7 +1281,25 @@ impl HostPipeline {
                 .name(String::from("pegasus-space2-fallback"))
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
+                    let _inq = pegasus_core::inquisitor::span(
+                        pegasus_core::inquisitor::SpanKind::PsoCompile,
+                        "space2_baseline_fallback",
+                        shaders.len() as u64,
+                    );
+                    let t0 = pegasus_core::inquisitor::is_enabled().then(std::time::Instant::now);
                     let built = Self::build_with_mode(&shaders, graphics.as_ref(), quad, true);
+                    if let Some(start) = t0 {
+                        let lbl = format!("{shaders:?}");
+                        let kind_tag = if graphics.is_none() { "compute" } else { "graphics" };
+                        crate::inquisitor_bridge::record_pso_miss_runtime(
+                            &lbl,
+                            &lbl,
+                            kind_tag,
+                            "space2_to_baseline_fallback",
+                            start.elapsed().as_secs_f32() * 1000.0,
+                            true,
+                        );
+                    }
                     let _ = slot.set(built);
                 });
         }
@@ -1292,17 +1316,23 @@ impl HostPipeline {
         let device = &host_ref.device;
         let shaders = [shader];
         let lineup: Vec<Lined> = vec![(&shaders[0], D3D12_SHADER_VISIBILITY_ALL, false)];
-        let tr = translation(&shaders[0], false, false)?;
+        let tr = translation(&shaders[0], false, false, false)?;
         let (layout, stages) = root::Layout::of_mode(&lineup, false)?;
         let (root_sig, root_key) = match layout.make(device, true) {
             Ok(pair) => pair,
             Err(err) => {
-                tracing::warn!(error = %err, label, "framegraph ephemeral compute root signature refused");
+                tracing::warn!(error = %err, label, "omnissiah ephemeral compute root signature refused");
                 return None;
             }
         };
         let desc = compute_desc(&root_sig, make_bytecode(&tr.host.dxil));
         let seh_on = super::seh_guard::is_guard_enabled_for(host_ref.is_nvidia());
+        let pso_t0 = pegasus_core::inquisitor::is_enabled().then(std::time::Instant::now);
+        let _inq_pso = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::PsoCompile,
+            "build_ephemeral_compute",
+            0,
+        );
         let pso =
             match super::seh_guard::create_pso_guarded(label, "compute-plugin", seh_on, || {
                 // SAFETY: Borrowed root signature and DXIL slice stay valid during PSO creation.
@@ -1310,11 +1340,21 @@ impl HostPipeline {
             }) {
                 Ok(p) => p,
                 Err(err) => {
-                    tracing::warn!(error = %err, label, "framegraph ephemeral compute PSO refused");
+                    tracing::warn!(error = %err, label, "omnissiah ephemeral compute PSO refused");
                     host_ref.log_messages();
                     return None;
                 }
             };
+        if let Some(start) = pso_t0 {
+            crate::inquisitor_bridge::record_pso_miss_runtime(
+                &shaders[0].hash,
+                label,
+                "compute-plugin",
+                "dynamic_rt_variant",
+                start.elapsed().as_secs_f32() * 1000.0,
+                false,
+            );
+        }
 
         let builder = PipelineBuilder {
             shaders: &shaders,
@@ -1349,8 +1389,9 @@ impl HostPipeline {
         if blobs::warm_skipped() {
             return None;
         }
+        let has_mesh = shaders.iter().any(|sh| sh.stage == "mesh");
         let had_promoted = shaders.iter().any(|sh| {
-            sh.translated()
+            sh.translated_for(false, false, has_mesh && sh.stage == "pixel")
                 .is_some_and(|tr| !tr.host.promoted.is_empty())
         });
         if had_promoted {
@@ -1426,16 +1467,18 @@ impl HostPipeline {
             );
         }
 
-        for &(sh, _, use_quad) in &lineup {
-            translation(sh, use_quad, force_baseline)?;
+        for &(sh, vis, use_quad) in &lineup {
+            let mesh_paired = is_mesh_paired_stage(&lineup, vis);
+            translation(sh, use_quad, force_baseline, mesh_paired)?;
         }
 
         let device = &host_ref.device;
         let (layout, stages) = root::Layout::of_mode(&lineup, force_baseline)?;
 
         let mut sampler_meta = Vec::new();
-        for &(sh, _, use_quad) in &lineup {
-            let prog = &translation(sh, use_quad, force_baseline)?.host;
+        for &(sh, vis, use_quad) in &lineup {
+            let mesh_paired = is_mesh_paired_stage(&lineup, vis);
+            let prog = &translation(sh, use_quad, force_baseline, mesh_paired)?.host;
             sampler_meta.extend(super::samplers::places(device, &prog.static_samplers));
         }
 

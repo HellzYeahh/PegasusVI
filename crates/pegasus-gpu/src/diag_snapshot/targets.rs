@@ -581,7 +581,8 @@ pub(crate) fn collect_completed_readbacks() -> (Vec<CapturedTargetBytes>, Vec<Ta
     let mut skipped = Vec::new();
     for (name, reason) in expected {
         if !captured_names.contains(&name) {
-            if let Some((_, fail_why, fmt, w, h)) = failed_reasons.iter().find(|(n, ..)| *n == name)
+            if let Some((_, fail_why, fmt, w, h)) =
+                failed_reasons.iter().find(|(n, ..)| *n == name)
             {
                 skipped.push(TargetManifestEntry {
                     name: name.to_owned(),
@@ -777,8 +778,8 @@ pub(crate) fn encode_pre_upscale_preview_png(target: &CapturedTargetBytes) -> Op
                     && g.is_finite()
                     && b.is_finite()
                 {
-                    let luma =
-                        (0.2126 * r.max(0.0) + 0.7152 * g.max(0.0) + 0.0722 * b.max(0.0)) as f64;
+                    let luma = (0.2126 * r.max(0.0) + 0.7152 * g.max(0.0) + 0.0722 * b.max(0.0))
+                        as f64;
                     log_sum += (luma + 1e-4).ln();
                     log_count += 1;
                 }

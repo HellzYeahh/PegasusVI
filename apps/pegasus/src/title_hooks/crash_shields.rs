@@ -283,8 +283,7 @@ extern "system" fn hook_draw_record_cfg_init(cfg: usize, arg2: usize, arg3: u32)
         }
     }
     // SAFETY: Matches verified 3-arg `0x140CC8170(cfg, rdx, r8d)`.
-    let orig: extern "system" fn(usize, usize, u32) -> u64 =
-        unsafe { DRAW_CFG_INIT_ORIG.load_fn() };
+    let orig: extern "system" fn(usize, usize, u32) -> u64 = unsafe { DRAW_CFG_INIT_ORIG.load_fn() };
     orig(cfg, arg2, arg3)
 }
 
@@ -316,7 +315,8 @@ extern "system" fn hook_draw_record_alloc(out_idx: *mut u32) -> *mut u8 {
                     // SAFETY: Writes 48-byte retail template into an isolated cache-line-aligned
                     // fallback slot so caller writes succeed without null-dereferencing.
                     unsafe {
-                        let slot_ptr = (&raw mut SCRATCH_DRAW_RECORDS[slot_idx].0).cast::<u8>();
+                        let slot_ptr =
+                            (&raw mut SCRATCH_DRAW_RECORDS[slot_idx].0).cast::<u8>();
                         if !SCRATCH_TEMPLATE_READY.load(Ordering::Acquire) {
                             SCRATCH_TEMPLATE_READY.store(true, Ordering::Release);
                         }
@@ -341,7 +341,13 @@ extern "system" fn hook_draw_record_alloc(out_idx: *mut u32) -> *mut u8 {
 
 // === Shield 3: Frame-Context & Startup Frame-Pool `int3` Yield Guards ===
 
-extern "system" fn hook_frame_ctx_alloc(a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> usize {
+extern "system" fn hook_frame_ctx_alloc(
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> usize {
     if let Some(layout) = FRAME_YIELD_LAYOUT.get() {
         let mut deadline: Option<Instant> = None;
         let mut spins = 0u32;
@@ -793,10 +799,7 @@ mod tests {
     #[test]
     fn frame_yield_predicates_match_retail_sentinels_and_alignment_headroom() {
         assert!(!frame_ctx_slot_available(0, 0));
-        assert!(!frame_ctx_slot_available(
-            0x1_0000,
-            FRAME_CTX_EMPTY_SENTINEL
-        ));
+        assert!(!frame_ctx_slot_available(0x1_0000, FRAME_CTX_EMPTY_SENTINEL));
         assert!(frame_ctx_slot_available(0x1_0000, 42));
 
         // Uninitialized cap == 0 -> must wait.

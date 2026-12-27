@@ -109,8 +109,7 @@ static LAST_SNAP_STAGES_BITS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
 /// (used by Augur Sentinel and F10 `state.json`).
 pub(crate) fn latest_latency_snapshot() -> PipelineLatencySnapshot {
     let valid = LAST_SNAP_VALID.load(Ordering::Acquire);
-    let stages_ms =
-        std::array::from_fn(|i| f32::from_bits(LAST_SNAP_STAGES_BITS[i].load(Ordering::Relaxed)));
+    let stages_ms = std::array::from_fn(|i| f32::from_bits(LAST_SNAP_STAGES_BITS[i].load(Ordering::Relaxed)));
     let total_ms = if valid {
         stages_ms.iter().copied().sum()
     } else {
@@ -124,10 +123,20 @@ pub(crate) fn latest_latency_snapshot() -> PipelineLatencySnapshot {
     }
 }
 
+/// Returns the 1-line F2 HUD readout `(value, is_alert)` for PegasusVI Inquisitor
+/// (`None` immediately via 1 relaxed atomic load and 0 allocations when OFF).
+#[inline]
+pub(crate) fn inquisitor_hud_line() -> Option<(String, bool)> {
+    pegasus_core::inquisitor::hud_line()
+}
+
 /// Records the start of a RAGE simulation tick (called after any Reflex sleep).
 #[inline]
 pub(crate) fn note_sim_begin() {
-    if !crate::overlay::perf::is_shown() && !crate::sentinel::is_enabled() {
+    if !crate::overlay::perf::is_shown()
+        && !crate::sentinel::is_enabled()
+        && !pegasus_core::inquisitor::is_enabled()
+    {
         return;
     }
     SIM_START_US.store(mono_us().saturating_add(1), Ordering::Relaxed);
@@ -153,7 +162,10 @@ pub(crate) fn note_sim_end() {
 /// Records the monotonic timestamp of a guest origin frame tick (`frame.rs`).
 #[inline]
 pub(crate) fn note_origin_frame() {
-    if !crate::overlay::perf::is_shown() && !crate::sentinel::is_enabled() {
+    if !crate::overlay::perf::is_shown()
+        && !crate::sentinel::is_enabled()
+        && !pegasus_core::inquisitor::is_enabled()
+    {
         return;
     }
     ORIGIN_FRAME_US.store(mono_us().saturating_add(1), Ordering::Relaxed);
@@ -186,7 +198,10 @@ pub(crate) fn note_driver_ecl_us(us: u64) {
 /// Counts one presented frame into the current HUD telemetry sampling window.
 #[inline]
 pub(crate) fn note_present_frame() {
-    if !crate::overlay::perf::is_shown() && !crate::sentinel::is_enabled() {
+    if !crate::overlay::perf::is_shown()
+        && !crate::sentinel::is_enabled()
+        && !pegasus_core::inquisitor::is_enabled()
+    {
         return;
     }
     HUD_FRAMES_IN_WINDOW.fetch_add(1, Ordering::Relaxed);
@@ -900,18 +915,13 @@ mod nv_drs {
             let own_leaf = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()));
-            let mut candidates: Vec<&str> = Vec::with_capacity(3);
-            if let Some(ref own) = own_leaf {
-                candidates.push(own.as_str());
-            }
-            for fallback in ["pegasus.exe", "game_scarlett_master.exe"] {
-                if !candidates
-                    .iter()
-                    .any(|seen| seen.eq_ignore_ascii_case(fallback))
-                {
-                    candidates.push(fallback);
-                }
-            }
+            // NVIDIA DRS applies strictly to the running process executable name; never fall
+            // back to `pegasus.exe` when running under Native PE (`game_scarlett_native_*.exe`)
+            // so the HUD truthfully reflects the live process's actual driver heap ceiling.
+            let candidates: Vec<&str> = match own_leaf.as_deref() {
+                Some(own) => vec![own],
+                None => vec!["pegasus.exe", "game_scarlett_master.exe"],
+            };
 
             for exe in candidates {
                 let wide = NvWideStr::boxed_from(exe);

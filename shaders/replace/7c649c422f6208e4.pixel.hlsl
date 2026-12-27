@@ -9,7 +9,7 @@
 // - Output: SV_Target0 (RGB composite + A luma)
 // - Dual 1M (NVIDIA) and 2M (AMD/RADV) descriptor heap parity via view_heap_layout.hlsli.
 //
-// Clean-room optimizations (100% bit-faithful to HDR / ACES / 3D LUT / Local Exposure):
+// Pass 26B optimizations (100% bit-faithful to VesperHDR / ACES / 3D LUT / Local Exposure):
 // - Sinks `adapt_exp` strictly into the `!use_lut` branch (eliminates 8.29M dead 4K `avg_rgb`
 //   samples, 16.6M 1D LUT samples, 33M FDIVs, and 25M log2/exp2 ops on every gameplay frame).
 // - Sinks `depth_raw` + `linear_depth` strictly into `if (asint(buf_b60) >= 1)` inside `use_lut`

@@ -6,24 +6,24 @@ All notable changes to **PegasusVI** are documented in this file.
 
 ## [v3.5.0] — 2026-12-26
 
-### Native PE Mode, Engine Pipeline & Instant Shader Pack
-- **Non-Destructive Native PE Mode (`bin\pegasus_runtime.dll`):** Runs the title natively on Windows with zero modification to retail game files, delivering faster startup and lower per-frame overhead automatically whenever `pegasus_runtime.dll` is present beside `pegasus.exe`, with instant `--classic-loader` fallback available anytime.
-- **Direct Engine Pipeline & Lock-Free Draw State:** Cuts per-frame CPU overhead across draw recording, resource tracking, and GPU upload paths by eliminating hot lock contention.
-- **Instant Memory-Mapped Shader Pack:** Upgrades **Prepare Game** with a dual-heap memory-mapped shader pack covering the entire game's shaders for near-instant launches and zero in-world shader compile stutters.
+### Native PE Mode, Smart Prewarm & Ultra-Low-Latency Pacing
+- **Non-Destructive Native PE Mode (`bin\pegasus_runtime.dll`):** Runs the title natively on Windows with zero modification to retail game files, delivering faster startup and lower per-frame overhead automatically whenever `pegasus_runtime.dll` is present beside `pegasus.exe`, with instant `--classic-loader` fallback anytime.
+- **Smart Prewarm, Instant Full-Shader Pack & `1 ms` Cold PSO Budget:** Upgrades **Prepare Game** with an instant memory-mapped dual-heap shader pack, **Smart Prewarm** prioritizing active shaders for rapid startup, resilient single-recipe skip handling, and a hard `1 ms` per-frame cold graphics pipeline wait budget that prevents mid-drive shader compile stutters.
+- **Reflex Boost Pacing & 3-Buffer VRR Delivery:** Pairs native NVIDIA Reflex On + Boost minimum-queue pacing and 3-buffer tearing VRR presentation with automatic Frame Generation pause in menus, unfocused `30 FPS` power saving, and smooth vendor-neutral pacing on AMD and Intel GPUs.
 
-### Compiler 4.1, Ray Reconstruction 2.0 Guides & Frame Pacing
-- **`Compiler 4.1` Native Shader Optimizer:** Adds Wave32 mesh shader optimization and cross-vendor hardening across NVIDIA RTX, AMD Radeon RX 6000 / 7000 / 9000, Intel Arc, and Linux/Proton RADV.
-- **DLSS Ray Reconstruction 2.0 Guides:** Upgraded denoiser guides deliver sharper moving-object reflections, cleaner glass and water translucency, firefly suppression, and vendor-agnostic Ray Regeneration readiness.
-- **Frame Generation Latency Lead Pacer:** Smooths generated frame pacing and lowers frame-delivery jitter across multi-frame generation modes.
-- **DirectStorage Request Coalescing & Smart VRAM Compaction:** Batches streaming storage reads and compacts texture memory automatically to cut traversal hitching and VRAM fragmentation.
+### Memory Efficiency, Lock-Free CPU Core & Project Hyperion
+- **Dramatic RAM & VRAM Footprint Reduction:** Adds safe lazy memory commitment, GPU-fenced host RAM reclamation, static Ray Tracing BLAS compaction, proactive age-tiered VRAM trimming, sparse texture-heap compaction, asynchronous game saves and audio DSP, and a unified async timer wheel.
+- **Lock-Free CPU & Modernized Texture Streaming:** Eliminates hot CPU lock contention via lock-free region lookups, thread-local shadow caches, 4-way striped descriptor heaps, batched descriptor copies, pooled mip streaming buffers, unlock-before-wake scheduling, phase-aware synchronization, and cooperative multi-CCD/hybrid CPU placement.
+- **Optional Project Hyperion GPU Texture Streaming (`pegasus bake-packs`):** Adds an optional clean-room PC texture pack baker and dynamic Windows DirectStorage GPU streaming path while preserving zero-bake instant play as the default.
 
-### Visual Hardening, Stability Shields & Player Controls
-- **4K / Ultrawide `GI Ultra` Hardening & `4` Runtime Stability Shields:** Eliminates high-resolution `GI Ultra` probe-limit artifacts and live quality-downgrade glitches while adding four automatic runtime stability shields preventing rare memory and streaming crashes.
-- **Windows 10 ReBAR Support & Zero-Spin CPU Sync:** Extends ReBAR acceleration to Windows 10 systems and replaces idle CPU spin loops during GPU fence waits with low-overhead OS synchronization.
-- **Sharper High-Speed Mip Streaming & `5` Zero-Cost Post-Processing Toggles:** Adds opt-in **Upscaler Mip Scale** and **Fast-Drive Mip Pop-In Fix** for sharper roads and surfaces at high speed, plus five zero-cost post-processing toggles (**CPU Vignette**, **Screen Dark Edges**, **Optical Lens Flare**, **Atmospheric Heat Haze**, and **Cutscene Letterbox Bars**) across all `7` languages (`en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW`), keeping pure Xbox Series X stock defaults unchanged.
+### Visual Breakthroughs, `Compiler 4.1` & Cross-Vendor Hardening
+- **`LOD 4x` Clarity, `PC Ultra` Streaming & Native Mip Fidelity:** Restores full native upscaled texture sharpness, persists custom `LOD` scales up to `4x` across save loads, adds an opt-in **PC Ultra** streaming bundle, live **`16x` Anisotropic Filtering**, live **Texture Mip Bias**, **Full-Rate Distant RT Shadows**, opt-in **Standalone RT Ambient Occlusion**, High-Res `4096` CSM shadow stability & VRAM savings, 4K/Ultrawide `GI Ultra` hardening, `203`-nit HDR10 with selectable tone mapping, and `5` zero-cost post-processing toggles — while keeping pure Xbox Series X, Series S (including native Series S upscaling), and PS5 Pro defaults untouched.
+- **`Compiler 4.1`, DLSS-RR 2.0 Guides & Intel Arc B580 Hardening:** Adds Wave32 mesh shader optimization, upgraded Ray Reconstruction 2.0 denoiser guides, Windows 10 + 11 ReBAR support, `4` automatic runtime stability shields, and dedicated **Intel Arc Alchemist & Battlemage (B580)** hang and diagnostics fixes (credit **`@parMaster`**).
 
-### Packaging & Verification
-- **Updated Core Portable Bundle & SLSA Provenance:** Bundles `bin\pegasus_runtime.dll` alongside `bin\pegasus.exe` in the plug-and-play Core archive, updates CI and Release workflows with leak checks and SLSA provenance attestations for all four compiled binaries, and supports seamless in-place Launcher updates and atomic rollbacks.
+### `F1` Menu Overhaul, `PegasusVI Inquisitor` & Packaging
+- **First-Class `F1` Menu & `Mini` `F2` HUD:** Adds **`Exit Game [F4]`**, **`Hold Space to peek`**, **`Simple / Advanced`** view mode, per-row live/restart badges, pending-restart banner, **`Export Preset`**, and a compact **`Mini` `F2` HUD** localized across all `7` languages (`en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW`).
+- **`PegasusVI Inquisitor` & Launcher `Diagnostics` Command Deck:** Adds an opt-in (`default OFF`) live anomaly watchdog, stack-walking profiler, and dedicated Direct2D Launcher **Diagnostics** tab alongside `Augur Sentinel` and 1-click privacy-scrubbed verdict copying.
+- **Updated Core Portable Bundle & SLSA Provenance:** Bundles `bin\pegasus_runtime.dll` alongside `bin\pegasus.exe` in the plug-and-play Core archive with full SLSA Build Provenance attestations and seamless atomic Launcher rollbacks.
 
 ---
 

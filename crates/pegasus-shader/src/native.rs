@@ -406,6 +406,184 @@ pub struct UsedResource {
     pub slot: u8,
 }
 
+/// Extracts native GFX10 programs from a parsed DXBC container, supporting both
+/// `DXIL` (`XDAT`/`FSSM`) parts and Xbox `ACCC` (`FSPX`) compute shader parts.
+pub fn native_programs_from_container(
+    dxbc: &crate::dxbc::Container,
+) -> Result<Vec<NativeProgram>, ShaderError> {
+    if let Some(dxil) = dxbc.part(crate::dxbc::FourCC::DXIL) {
+        return native_programs(dxil.data);
+    }
+    if let Some(accc) = dxbc.part(crate::dxbc::FourCC::ACCC) {
+        return fspx_programs(accc.data);
+    }
+    Err(Malformed("no DXIL or ACCC part"))
+}
+
+const FSPX_VERSION: u32 = 1;
+const FSPX_HEADER: usize = 0x10;
+const FSPX_DIR_ENTRY: usize = 0x10;
+const FSPX_MAX_SECTIONS: usize = 64;
+const FSPX_SEC_META: u32 = 0;
+const FSPX_SEC_CODE: u32 = 6;
+const FSPX_SEC_BINDINGS: u32 = 7;
+const FSPX_META_MIN_BYTES: usize = 0x1c;
+const FSPX_BIND_HEADER: usize = 0x18;
+const FSPX_BIND_RECORD: usize = 0x20;
+const FSPX_TAG_RESOURCE: u32 = 0x41;
+
+/// Parses a precompiled Xbox `ACCC` (`FSPX`) compute shader payload into a
+/// [`NativeProgram`].
+///
+/// Layout observed in shipped Xbox Series FidelityFX binaries:
+/// - Header (`0x10` B): `"FSPX"`, `version` (`1`), `section_count`, `total_size`
+/// - Section directory (`section_count * 0x10` B): `(kind, offset, size, flags)`
+/// - Section `0` (`>= 0x1C` B): `[3]` `(threads_y << 16) | threads_x`,
+///   `[4]` `(wave32 << 20) | threads_z`, `[5]` `COMPUTE_PGM_RSRC1`, `[6]` `COMPUTE_PGM_RSRC2`
+/// - Section `6`: uncompressed GFX10/RDNA2 machine code
+/// - Section `7`: `0x18`-byte header followed by `0x20`-byte tagged records;
+///   tag `0x41` carries `(root_type << 8) | resource_type`, `table_offset_dwords`,
+///   `base_register`, `stride`, and `(slot << 16) | (user_data << 8) | dwords`.
+pub fn fspx_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+    let _span = pegasus_tracy::zone!("pegasus::shader::fspx_decode");
+    if part.len() < FSPX_HEADER || &part[..4] != b"FSPX" {
+        return Err(Malformed("ACCC part lacks FSPX magic"));
+    }
+    if u32_at(part, 4)? != FSPX_VERSION {
+        return Err(Malformed("unknown FSPX version"));
+    }
+    let section_count = match u32_at(part, 8)? as usize {
+        n @ 1..=FSPX_MAX_SECTIONS => n,
+        _ => return Err(Malformed("implausible FSPX section count")),
+    };
+    let declared_size = u32_at(part, 12)? as usize;
+    if declared_size < FSPX_HEADER || declared_size > part.len() {
+        return Err(Malformed("FSPX declared size disagrees with part"));
+    }
+    let dir_end = FSPX_HEADER
+        .checked_add(section_count * FSPX_DIR_ENTRY)
+        .filter(|&end| end <= declared_size)
+        .ok_or(Malformed("FSPX section directory out of bounds"))?;
+    let _ = dir_end;
+
+    let mut meta: Option<&[u8]> = None;
+    let mut code: Option<&[u8]> = None;
+    let mut bindings: Option<&[u8]> = None;
+    for idx in 0..section_count {
+        let base = FSPX_HEADER + idx * FSPX_DIR_ENTRY;
+        let kind = u32_at(part, base)?;
+        let offset = u32_at(part, base + 4)?;
+        let size = u32_at(part, base + 8)?;
+        let slice = region(&part[..declared_size], u64::from(offset), u64::from(size))
+            .ok_or(Malformed("FSPX section out of bounds"))?;
+        match kind {
+            FSPX_SEC_META => meta = Some(slice),
+            FSPX_SEC_CODE => code = Some(slice),
+            FSPX_SEC_BINDINGS => bindings = Some(slice),
+            _ => {}
+        }
+    }
+
+    let meta = meta.ok_or(Malformed("FSPX missing compute metadata section"))?;
+    if meta.len() < FSPX_META_MIN_BYTES {
+        return Err(Malformed("FSPX metadata section truncated"));
+    }
+    let code = code.ok_or(Malformed("FSPX missing machine code section"))?;
+    if code.is_empty() || code.len() % 4 != 0 {
+        return Err(Malformed("FSPX code section misaligned or empty"));
+    }
+
+    let dim_xy = u32_at(meta, 12)?;
+    let dim_z_flags = u32_at(meta, 16)?;
+    let rsrc1 = u32_at(meta, 20)?;
+    let rsrc2 = u32_at(meta, 24)?;
+    let threads = [
+        (dim_xy & 0xFFFF).max(1),
+        ((dim_xy >> 16) & 0xFFFF).max(1),
+        (dim_z_flags & 0xFFFF).max(1),
+    ];
+    let wave32 = (dim_z_flags & (1 << 20)) != 0;
+    let wave64 = !wave32;
+    let vgpr_granule = if wave64 { 4u32 } else { 8u32 };
+    let vgprs = (((rsrc1 & 0x3F) + 1) * vgpr_granule).min(256) as u16;
+
+    let mut layout: Vec<RootParam> = Vec::new();
+    let mut used: Vec<UsedResource> = Vec::new();
+    if let Some(bind) = bindings {
+        if bind.len() < FSPX_BIND_HEADER {
+            return Err(Malformed("FSPX binding table truncated"));
+        }
+        let records = &bind[FSPX_BIND_HEADER..];
+        if records.len() % FSPX_BIND_RECORD != 0 {
+            return Err(Malformed("FSPX binding table misaligned"));
+        }
+        for row in records.chunks_exact(FSPX_BIND_RECORD) {
+            let tag = u32_at(row, 0)?;
+            if tag != FSPX_TAG_RESOURCE {
+                continue;
+            }
+            let type_word = u32_at(row, 4)?;
+            let table_offset_dwords = u32_at(row, 8)?;
+            let base_register = u32_at(row, 12)?;
+            let stride = u32_at(row, 16)?;
+            let packed = u32_at(row, 20)?;
+
+            let kind = match (type_word & 0xFF) as u8 {
+                0 => ResourceType::Srv,
+                1 => ResourceType::Sampler,
+                2 => ResourceType::Cbv,
+                3 => ResourceType::Uav,
+                other => ResourceType::Other(other),
+            };
+            let root = RootType::from_raw((type_word >> 8) & 0xFF);
+            let dwords = (packed & 0xFF) as u8;
+            let user_data = ((packed >> 8) & 0xFF) as u8;
+            let slot = ((packed >> 16) & 0xFF) as u8;
+
+            used.push(UsedResource {
+                kind,
+                root,
+                table_offset_dwords,
+                lower_bound: base_register,
+                stride,
+                dwords,
+                user_data,
+                slot,
+            });
+
+            let already = layout
+                .iter()
+                .any(|p| p.root == root && p.slot == slot && p.user_data == user_data);
+            if !already {
+                let sgprs = match root {
+                    RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => 1,
+                    RootType::Descriptor => 2,
+                    RootType::ImmediateSampler => 4,
+                    _ => u32::from(dwords).max(1),
+                };
+                layout.push(RootParam {
+                    root,
+                    table_offset_dwords: 0,
+                    sgprs,
+                    base_register,
+                    user_data,
+                    slot,
+                });
+            }
+        }
+    }
+
+    Ok(vec![NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs,
+        layout,
+        used,
+        io: StageIo::Cs(ComputeIo { rsrc2, threads }),
+        code: code.to_vec(),
+    }])
+}
+
 /// The native programs in a `DXIL` part's data; empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     let _span = pegasus_tracy::zone!("pegasus::shader::native_decode");
@@ -804,5 +982,81 @@ mod tests {
         part[XDAT_OFFSET + 12] = KIND_NATIVE as u8;
         assert_eq!(native_programs(&part), Err(Malformed("truncated")));
         assert!(region(&part, 1, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn fspx_parser_decodes_compute_metadata_bindings_and_rejects_malformed() {
+        assert_eq!(fspx_programs(b"NOPE"), Err(Malformed("ACCC part lacks FSPX magic")));
+
+        let mut meta = [0u32; 7];
+        meta[3] = (8 << 16) | 8; // 8x8x1 threads
+        meta[4] = (1 << 20) | 1; // wave32, z=1
+        meta[5] = 5; // (5 + 1) * 8 = 48 VGPRs
+        meta[6] = 0x1819c; // user_sgprs = 14
+
+        let code_words: [u32; 2] = [0xbf81_0000, 0xbf9f_0000]; // s_endpgm; s_code_end
+
+        let mut bind = vec![0u8; FSPX_BIND_HEADER];
+        // Tag 0x41 ImmediateSampler (root=4, res=1), dwords=4, ud=0, slot=0, reg=0
+        let rec_samp: [u32; 8] = [0x41, 0x401, 0, 0, 0, 4, u32::MAX, 0];
+        // Two Table SRV entries on the same slot=1, ud=5 -> deduplicated in layout
+        let rec_srv0: [u32; 8] = [0x41, 0x300, 0, 0, 4, (1 << 16) | (5 << 8) | 8, u32::MAX, 0];
+        let rec_srv1: [u32; 8] = [0x41, 0x300, 8, 1, 4, (1 << 16) | (5 << 8) | 8, u32::MAX, 0];
+        // Root CBV (root=1, res=2), dwords=2, ud=6, slot=2
+        let rec_cbv: [u32; 8] = [0x41, 0x102, 0, 0, 0, (2 << 16) | (6 << 8) | 2, u32::MAX, 0];
+        for rec in [rec_samp, rec_srv0, rec_srv1, rec_cbv] {
+            for w in rec {
+                bind.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+
+        let meta_bytes: Vec<u8> = meta.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code_bytes: Vec<u8> = code_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let dir_size = 3 * FSPX_DIR_ENTRY;
+        let off_meta = FSPX_HEADER + dir_size;
+        let off_code = off_meta + meta_bytes.len();
+        let off_bind = off_code + code_bytes.len();
+        let total = off_bind + bind.len();
+
+        let mut blob = Vec::with_capacity(total);
+        blob.extend_from_slice(b"FSPX");
+        blob.extend_from_slice(&FSPX_VERSION.to_le_bytes());
+        blob.extend_from_slice(&3u32.to_le_bytes());
+        blob.extend_from_slice(&(total as u32).to_le_bytes());
+        for (kind, off, len) in [
+            (FSPX_SEC_META, off_meta, meta_bytes.len()),
+            (FSPX_SEC_CODE, off_code, code_bytes.len()),
+            (FSPX_SEC_BINDINGS, off_bind, bind.len()),
+        ] {
+            blob.extend_from_slice(&kind.to_le_bytes());
+            blob.extend_from_slice(&(off as u32).to_le_bytes());
+            blob.extend_from_slice(&(len as u32).to_le_bytes());
+            blob.extend_from_slice(&0u32.to_le_bytes());
+        }
+        blob.extend_from_slice(&meta_bytes);
+        blob.extend_from_slice(&code_bytes);
+        blob.extend_from_slice(&bind);
+
+        let progs = fspx_programs(&blob).expect("valid FSPX");
+        assert_eq!(progs.len(), 1);
+        let prog = &progs[0];
+        assert_eq!(prog.stage, HwStage::Cs);
+        assert!(!prog.wave64);
+        assert_eq!(prog.vgprs, 48);
+        assert_eq!(
+            prog.io,
+            StageIo::Cs(ComputeIo {
+                rsrc2: 0x1819c,
+                threads: [8, 8, 1]
+            })
+        );
+        assert_eq!(prog.used.len(), 4);
+        assert_eq!(prog.layout.len(), 3);
+        assert_eq!(prog.layout[0].root, RootType::ImmediateSampler);
+        assert_eq!(prog.layout[0].sgprs, 4);
+        assert_eq!(prog.layout[1].root, RootType::Table);
+        assert_eq!(prog.layout[1].sgprs, 1);
+        assert_eq!(prog.layout[2].root, RootType::Descriptor);
+        assert_eq!(prog.layout[2].sgprs, 2);
     }
 }

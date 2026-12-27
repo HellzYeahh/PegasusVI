@@ -3,7 +3,7 @@
 //! views of placed memory whose end is announced.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -64,7 +64,21 @@ pub(super) struct Entry {
     pub(super) kept: Mutex<Option<Arc<Kept>>>,
 }
 
-pub(super) struct EntryPages(pub(super) [OnceLock<Box<[Entry; PAGE_LEN]>>; PAGE_COUNT]);
+pub(super) struct EntryPage {
+    /// Count of entries on this page currently holding `Some(Arc<Kept>)`,
+    /// allowing idle sweeps to skip completely empty 4096-entry pages in O(1).
+    pub(super) live: AtomicU32,
+    entries: [Entry; PAGE_LEN],
+}
+
+impl EntryPage {
+    #[inline(always)]
+    pub(super) fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+}
+
+pub(super) struct EntryPages(pub(super) [OnceLock<Box<EntryPage>>; PAGE_COUNT]);
 
 impl EntryPages {
     const fn new() -> Self {
@@ -80,12 +94,16 @@ impl EntryPages {
             let boxed: Box<[Entry]> = std::iter::repeat_with(Entry::default)
                 .take(PAGE_LEN)
                 .collect();
-            boxed
+            let entries: Box<[Entry; PAGE_LEN]> = boxed
                 .try_into()
                 .ok()
-                .expect("EntryPages page length matches PAGE_LEN")
+                .expect("EntryPages page length matches PAGE_LEN");
+            Box::new(EntryPage {
+                live: AtomicU32::new(0),
+                entries: *entries,
+            })
         });
-        Some(&page[i & (PAGE_LEN - 1)])
+        Some(&page.entries[i & (PAGE_LEN - 1)])
     }
 
     /// Entry `i` if its page exists.
@@ -93,15 +111,46 @@ impl EntryPages {
     pub(super) fn made(&self, i: u32) -> Option<&Entry> {
         let i = i as usize;
         let page = self.0.get(i / PAGE_LEN)?.get()?;
-        Some(&page[i & (PAGE_LEN - 1)])
+        Some(&page.entries[i & (PAGE_LEN - 1)])
+    }
+
+    /// The page containing entry `i`, if allocated.
+    #[inline(always)]
+    pub(super) fn page_of(&self, i: u32) -> Option<&EntryPage> {
+        self.0.get(i as usize / PAGE_LEN)?.get().map(|p| &**p)
+    }
+
+    /// Marks one entry on `i`'s page as holding a live kept view.
+    #[inline(always)]
+    pub(super) fn inc_live(&self, i: u32) {
+        if let Some(page) = self.page_of(i) {
+            page.live.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Marks one entry on `i`'s page as no longer holding a kept view.
+    #[inline(always)]
+    pub(super) fn dec_live(&self, i: u32) {
+        if let Some(page) = self.page_of(i) {
+            page.live.fetch_sub(1, Relaxed);
+        }
     }
 
     /// Every made page with its first entry number.
+    #[cfg(feature = "diagnostics")]
     pub(super) fn pages(&self) -> impl Iterator<Item = (usize, &[Entry])> {
         self.0
             .iter()
             .enumerate()
-            .filter_map(|(n, page)| page.get().map(|p| (n * PAGE_LEN, &p[..])))
+            .filter_map(|(n, page)| page.get().map(|p| (n * PAGE_LEN, &p.entries[..])))
+    }
+
+    /// Every made page struct with its first entry number.
+    pub(super) fn live_pages(&self) -> impl Iterator<Item = (usize, &EntryPage)> {
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(|(n, page)| page.get().map(|p| (n * PAGE_LEN, &**p)))
     }
 }
 
@@ -197,6 +246,7 @@ pub(crate) fn entries_left(start: u64, end: u64) {
                 entry.generation.store(next, Release);
                 if entry.key.swap(0, AcqRel) != 0 {
                     slot_moved();
+                    super::sweep::note_ended_placed(number);
                 }
             }
             naming.spare.push(number);

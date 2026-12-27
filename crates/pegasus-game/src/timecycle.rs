@@ -857,8 +857,10 @@ pub const TC_DIR_SHADOW_USE_LOW_RES_ID: usize = 198;
 ///   - Forces `dir_shadow_use_low_resolution = 0.0` so hidden city
 ///     `OPTI_cascades_low_resolution` modifier boxes cannot silently halve CSM resolution.
 ///   - Forces `dir_shadow_quality_override = 0.0` so modifier boxes cannot downgrade CSM tier.
-///   - Scales `dir_shadow_cascade0_scale` slightly tighter on `3072` (`0.90x`) and `4096`
-///     (`0.85x`) to maximize crisp near-camera texel density without breaking negative sentinels.
+///   - Preserves stock `dir_shadow_cascade0_scale` (`1.0x`) instead of shrinking near cascades:
+///     3072/4096 already provide 2.25x–4x texel density, and artificially shrinking C0 pulls
+///     C0/C1 frustum bounds inward so elevated overhead casters (tollbooth canopies, overpasses)
+///     drop out of Cascade 1 while the asphalt beneath them still samples Cascade 1.
 pub fn apply_csm_timecycle_overrides(frame: &mut [f32], csm_res: u32) -> usize {
     if csm_res < 2048 {
         return 0;
@@ -873,22 +875,6 @@ pub fn apply_csm_timecycle_overrides(frame: &mut [f32], csm_res: u32) -> usize {
             && slot.to_bits() != 0.0f32.to_bits()
         {
             *slot = 0.0;
-            written += 1;
-        }
-    }
-    let c0_scale = match csm_res {
-        3072 => 0.90_f32,
-        4096.. => 0.85_f32,
-        _ => 1.0_f32,
-    };
-    if (c0_scale - 1.0).abs() > f32::EPSILON
-        && let Some(slot) = frame.get_mut(TC_DIR_SHADOW_CASCADE0_SCALE_ID)
-        && slot.is_finite()
-        && *slot > 0.0
-    {
-        let next = (*slot * c0_scale).clamp(0.50, 2.0);
-        if next.to_bits() != slot.to_bits() {
-            *slot = next;
             written += 1;
         }
     }
@@ -1142,24 +1128,21 @@ mod tests {
         assert_eq!(frame[TC_DIR_SHADOW_QUALITY_OVERRIDE_ID], 2.0);
         assert_eq!(frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID], 1.0);
 
-        // 2048: blocks OPTI_cascades_low_resolution & quality override, leaves C0 scale at 1.0.
-        assert_eq!(apply_csm_timecycle_overrides(&mut frame, 2048), 2);
-        assert_eq!(frame[TC_DIR_SHADOW_USE_LOW_RES_ID], 0.0);
-        assert_eq!(frame[TC_DIR_SHADOW_QUALITY_OVERRIDE_ID], 0.0);
-        assert_eq!(frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID], 1.0);
+        // 2048/3072/4096: block OPTI_cascades_low_resolution & quality override while keeping
+        // C0 cascade radius strictly untouched so elevated casters never fall out of Cascade 1.
+        for res in [2048u32, 3072, 4096] {
+            frame[TC_DIR_SHADOW_USE_LOW_RES_ID] = 1.0;
+            frame[TC_DIR_SHADOW_QUALITY_OVERRIDE_ID] = 2.0;
+            frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID] = 1.0;
+            assert_eq!(apply_csm_timecycle_overrides(&mut frame, res), 2);
+            assert_eq!(frame[TC_DIR_SHADOW_USE_LOW_RES_ID], 0.0);
+            assert_eq!(frame[TC_DIR_SHADOW_QUALITY_OVERRIDE_ID], 0.0);
+            assert_eq!(frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID], 1.0);
+        }
 
-        // 3072: also tightens C0 scale to 0.90x.
-        frame[TC_DIR_SHADOW_USE_LOW_RES_ID] = 1.0;
-        assert_eq!(apply_csm_timecycle_overrides(&mut frame, 3072), 2);
-        assert_eq!(frame[TC_DIR_SHADOW_USE_LOW_RES_ID], 0.0);
-        assert!((frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID] - 0.90).abs() < 1e-6);
-
-        // 4096: tightens C0 scale to 0.85x; negative sentinels stay untouched.
+        // Negative sentinels stay untouched.
         frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID] = -1.0;
         assert_eq!(apply_csm_timecycle_overrides(&mut frame, 4096), 0);
         assert_eq!(frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID], -1.0);
-        frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID] = 1.0;
-        assert_eq!(apply_csm_timecycle_overrides(&mut frame, 4096), 1);
-        assert!((frame[TC_DIR_SHADOW_CASCADE0_SCALE_ID] - 0.85).abs() < 1e-6);
     }
 }

@@ -948,6 +948,33 @@ pub fn open_in_explorer(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens an existing file in its default Windows viewer without creating directories.
+pub fn open_existing_file(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        bail!("file does not exist: {}", path.display());
+    }
+    let target = to_wide_null(path.as_os_str());
+    // SAFETY: `target` is valid NUL-terminated UTF-16 for the duration of `ShellExecuteW`.
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc.0 as isize) <= 32 {
+        bail!(
+            "ShellExecuteW failed opening {} (code {})",
+            path.display(),
+            rc.0 as isize
+        );
+    }
+    Ok(())
+}
+
 /// Runs `pegasus.exe nv-profile --mb 2048` elevated via UAC (`runas`) to apply NVIDIA's 2 GiB
 /// driver shader heap setting (`0x001ABC0F`).
 pub fn apply_nvidia_shader_heap_elevated(runtime_root: &Path) -> Result<()> {

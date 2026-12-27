@@ -199,6 +199,20 @@ static LAST_OUTPUT_SIZE: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static LIVE_MOD_RECT: Mutex<Option<(i32, i32, u32, u32, u32, u32)>> = Mutex::new(None);
 static TOAST_ACTIVE: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static TOAST_EXPIRES_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Temporarily hides the F1 menu panel while the user holds Space to peek at live visuals.
+static MENU_PEEKING: atomic::AtomicBool = atomic::AtomicBool::new(false);
+
+/// Enables or disables `Hold Space to peek`, temporarily hiding the F1 Settings Menu
+/// without closing it or discarding its state.
+pub fn set_menu_peek(peeking: bool) {
+    MENU_PEEKING.store(peeking, Ordering::Release);
+}
+
+/// Returns `true` while the user is holding Space to peek through the F1 Settings Menu.
+#[inline]
+pub fn is_menu_peeking() -> bool {
+    MENU_PEEKING.load(Ordering::Acquire)
+}
 /// Default panel and performance HUD translucency (`50%`; `0%` = opaque, `70%` = max).
 pub const DEFAULT_TRANSPARENCY: u8 = 50;
 
@@ -245,6 +259,7 @@ fn clear_layer(anchor: AnchorSlot) {
     layer.visible.store(false, Ordering::Release);
     layer.epoch.fetch_add(1, Ordering::AcqRel);
     if anchor == AnchorSlot::Center {
+        MENU_PEEKING.store(false, Ordering::Release);
         menu_ui::set_live_menu_rect(None);
         menu_ui::reset_animation();
     } else if anchor == AnchorSlot::CustomMod {
@@ -1823,6 +1838,11 @@ mod uploader {
         width: u32,
         height: u32,
     ) -> Option<Vec<OverlayHold>> {
+        let _inq_hud = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::HudOverlay,
+            "overlay::record_overlays",
+            (u64::from(width) << 16) | u64::from(height),
+        );
         let output = [width, height];
         let Some(fmt) = surface_format_for(dxgi_fmt) else {
             update_hitboxes(output, None, None);
@@ -1830,6 +1850,9 @@ mod uploader {
         };
         let prepare = |anchor: AnchorSlot, budget| {
             if !LAYERS[anchor as usize].visible.load(Ordering::Acquire) {
+                return None;
+            }
+            if anchor == AnchorSlot::Center && super::is_menu_peeking() {
                 return None;
             }
             prepare_anchor(host, dxgi_fmt, fmt, output, budget, anchor)
@@ -2393,11 +2416,15 @@ mod overlay_unit_tests {
             ],
             active_tab: 2,
             hovered_tab: None,
+            view_mode_label: "Advanced".into(),
+            view_mode_simple: false,
+            view_mode_hovered: false,
             close_hovered: false,
             rows,
             scroll_offset: 0,
             total_rows: 14,
             dropdown: None,
+            restart_banner: None,
             footer_description: "Renders ray-traced shadows at full internal resolution instead of half-rate checkerboard for crisp contact edges.".into(),
             footer_effect: "Applies immediately in live gameplay".into(),
             footer_effect_is_live: true,
@@ -2405,10 +2432,14 @@ mod overlay_unit_tests {
             footer_status_amber: false,
             footer_hint: "Arrows / Wheel Navigate   Enter Toggle   Esc Close".into(),
             reset_label: "Reset Tab".into(),
+            export_label: "Export Preset".into(),
             restart_label: "Save & Restart".into(),
+            exit_label: "Exit Game [F4]".into(),
             close_label: "Close [F1]".into(),
             reset_hovered: false,
+            export_hovered: false,
             restart_hovered: false,
+            exit_hovered: false,
             footer_close_hovered: false,
             restart_needed: false,
         }

@@ -9,23 +9,37 @@
   <sub>
     <strong>Native PE Mode</strong> &bull;
     <strong>Compiler 4.1</strong> &bull;
-    <strong>DLSS-RR 2.0 Guides</strong> &bull;
-    <strong>Instant Full-Shader Pack</strong> &bull;
-    <strong>2x–6x Frame Gen + Sub-2ms Mouse Feel</strong> &bull;
+    <strong>Reflex Boost + 1 ms PSO Cap</strong> &bull;
+    <strong>LOD 4x &amp; PC Ultra</strong> &bull;
+    <strong>8 GB RAM Footprint</strong> &bull;
+    <strong>PegasusVI Inquisitor</strong> &bull;
     <strong>1-Click PS5 Pro Mode</strong> &bull;
-    <strong>Built-In F1/F5 Trainer</strong> &bull;
-    <strong>NVIDIA / AMD / Intel (8 GB+ Ready)</strong>
+    <strong>NVIDIA / AMD / Intel Arc B580</strong>
   </sub>
 </p>
 
 Not another tweaked fork — built clean-room from the ground up with original self-made Rust, native PC shaders, and zero copy-pasted fork code (independently audited at `0.8%` Rust / `1.1%` shader overlap). PegasusVI runs your legal Xbox Series title natively on Windows Direct3D 12 with pure Xbox Series X stock defaults out of the box and optional PC upgrades that push far past console hardware.
 
-- **Non-Destructive Native PE Mode (`pegasus_runtime.dll`):** Boots your title natively on Windows with zero modification to game files, faster startup, lower per-frame overhead, and instant `--classic-loader` fallback whenever needed.
-- **Direct Engine Pipeline, Lock-Free Draw State & Instant Full-Shader Pack:** Eliminates lock contention on hot draw paths and expands **Prepare Game** into an instant memory-mapped shader pack covering the entire title's shaders for near-instant boots and zero in-world compile stutters.
-- **`Compiler 4.1` Native Engine + `21` Self-Made Native PC Shaders (`46` Dual-Heap `.dxil` Variants):** Pairs Wave32 mesh shader optimization and cross-vendor NVIDIA / AMD RX 6000–9000 / Intel / Linux Proton RADV hardening with `AegisDAG 2.0` live GPU framegraph wave-packing, a hardware-accelerated descriptor allocator, DirectStorage request coalescing, smart VRAM compaction, and Multi-CCD AMD X3D / Intel hybrid P+E core placement.
-- **DLSS Ray Reconstruction 2.0 Guides, Latency Lead Pacer & Exclusive `WarpForge v2`:** Upgraded denoiser guides deliver sharper moving-object reflections, cleaner glass and water translucency, firefly suppression, and vendor-agnostic Ray Regeneration readiness — paired with a smarter Frame Generation Latency Lead Pacer and opt-in `WarpForge v2` HUD-less Frame Warp (`~0.45–1.95 ms` camera turn latency *with* `2x–6x` Multi-FG active + HDR10).
-- **Visual Breakthroughs & Stability Beyond Console (Strict Series X Stock Defaults):** 4K/Ultrawide-hardened full-resolution **`GI Ultra`**, `4` automatic runtime stability shields, High-Res Cascaded Shadow Maps (`2048` / `3072` / `4096`) + cascade split tuning, Clean-Room Raw Reflections, opt-in sharper high-speed mip streaming (`Upscaler Mip Scale` + `Fast-Drive Mip Pop-In Fix`), `5` zero-cost post-processing toggles, **1:1 Console Presets (`Series S` / `Series X` / `Purified PS5 Pro`)**, two-plane native HDR10, and Ultrawide (`16:10`, `21:9`, `32:9`).
-- **All-In-One Command Deck & Cryptographically Provable Releases:** Zero-WebView2 native Rust Direct2D Launcher with 1-click Easy Setup, 1-click NVIDIA / AMD / Intel upscaler installers, PC Health Auto-Fix, Windows 10 + 11 ReBAR support, zero-spin CPU sync, 7-language frosted `F1` Settings Menu, live `F2` 6-stage Latency & `FT/50ms` HUD, built-in toggleable `F5` Cheat & Director Menu, `Augur Sentinel` blackbox diagnostics, native KBM + DualSense adaptive triggers, and GitHub Immutable Releases with SLSA Build Provenance.
+- **Non-Destructive Native PE Mode (`pegasus_runtime.dll`) & Smart Prewarm:** Boots your title natively on Windows with zero modification to game files, fast startup via **Smart Prewarm** and a memory-mapped full-shader pack, a hard **`1 ms` cold pipeline wait budget** that eliminates mid-drive shader compile hitches, and instant `--classic-loader` fallback whenever needed.
+- **Ultra-Low Latency, Lean Memory & Lock-Free CPU Core:** Pairs native **NVIDIA Reflex On + Boost** low-latency pacing, 3-buffer tearing VRR presentation, and automatic Frame Generation menu pause with safe lazy memory commitment, GPU-fenced host RAM reclamation, static Ray Tracing BLAS compaction, lock-free resource/shadow caches, striped descriptor heaps, and off-thread saves & audio DSP for smooth driving at dramatically lower RAM and VRAM usage.
+- **`Compiler 4.1` Native Engine + `21` Self-Made Native PC Shaders (`46` Dual-Heap `.dxil` Variants):** Pairs Wave32 mesh shader optimization and cross-vendor NVIDIA / AMD RX 6000–9000 / **Intel Arc Alchemist & Battlemage (B580)** / Linux Proton RADV hardening with `AegisDAG 2.0` live GPU framegraph wave-packing, hardware-accelerated descriptors, DirectStorage coalescing, optional **Project Hyperion** GPU texture packs, and Multi-CCD AMD X3D / Intel hybrid P+E core placement.
+- **Visual Breakthroughs Beyond Console (Strict Series X Stock Defaults):** True **`LOD 4x`** persistence, opt-in **`PC Ultra`** high-speed texture streaming, live **`16x` Anisotropic Filtering** and **Texture Mip Bias**, native Xbox secondary sampler mip-bias fidelity, **Full-Rate Distant RT Shadows**, opt-in **Standalone RT Ambient Occlusion**, 4K/Ultrawide-hardened **`GI Ultra`**, High-Res Cascaded Shadow Maps (`2048` / `3072` / `4096`), **DLSS Ray Reconstruction 2.0 Guides**, exclusive **`WarpForge v2`** HUD-less Frame Warp (`~0.45–1.95 ms` turn latency with `2x–6x` Multi-FG), **1:1 Console Presets (`Series S` / `Series X` / `Purified PS5 Pro`)**, two-plane `203`-nit native HDR10 with selectable tone mapping, and Ultrawide (`16:10`, `21:9`, `32:9`).
+- **All-In-One Command Deck, `F1` UX Overhaul & `PegasusVI Inquisitor`:** Zero-WebView2 native Rust Direct2D Launcher with a dedicated **`Diagnostics`** tab, 1-click Easy Setup, 1-click NVIDIA / AMD / Intel upscaler installers, PC Health Auto-Fix, upgraded 7-language frosted `F1` menu (**`Exit Game [F4]`**, **`Hold Space to peek`**, `Simple / Advanced` mode, live status badges, `Export Preset`), compact **`Mini` `F2` HUD** alongside 6-stage Extended telemetry, built-in `F5` Cheat & Director Menu, opt-in **`PegasusVI Inquisitor`** root-cause watchdog + `Augur Sentinel`, native KBM + DualSense adaptive triggers, and GitHub Immutable Releases with SLSA Build Provenance.
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    A["Direct2D Launcher & Native PE Runner<br/>(Easy Setup · PC Health · Diagnostics · Zero EXE Mutation)"]
+    B["Lock-Free CPU & Memory Core<br/>(Seqlock Regions · Striped Descriptors · Lazy Commit · Async Saves/DSP)"]
+    C["Compiler 4.1 & Smart PSO Engine<br/>(Dual-Heap 1M/2M · 21 Native Shaders · 1 ms Cold PSO Cap)"]
+    D["AegisDAG 2.0, DXR 1.2 & Visual Suite<br/>(Wave Packing · Compacted BLAS · LOD 4x · Distant RT · RTAO)"]
+    E["Low-Latency Display & Inquisitor<br/>(Reflex Boost · 3-Buf VRR · Multi-FG · WarpForge v2 · HDR10 · Watchdog)"]
+
+    A --> B --> C --> D --> E
+```
 
 > **Disclaimer:** **This repository contains no game files, code, or copyrighted assets** — you must supply your own legal copy of the game.
 > PegasusVI is an independent open-source project and is not affiliated with or endorsed by any game developer, publisher, or console manufacturer.
@@ -52,13 +66,13 @@ Not another tweaked fork — built clean-room from the ground up with original s
 
 ## What's New in `v3.5.0`
 
-- **Non-Destructive Native PE Mode (`pegasus_runtime.dll`):** Runs your title natively on Windows without touching retail game files — cutting startup time and per-frame runtime overhead automatically whenever `bin\pegasus_runtime.dll` is present, with instant `--classic-loader` fallback available anytime.
-- **Direct Engine Pipeline, Lock-Free Draw State & Instant Memory-Mapped Shader Pack:** Cuts per-frame CPU overhead across draw recording, resource tracking, and streaming uploads, while upgrading **Prepare Game** with an instant memory-mapped dual-heap shader pack covering all game shaders for zero in-world shader compile stutters.
-- **`Compiler 4.1` Native Shader Optimizer:** Adds Wave32 mesh shader optimization and cross-vendor safety hardening across NVIDIA RTX, AMD Radeon RX 6000 / 7000 / 9000, Intel Arc, and Linux/Proton RADV.
-- **DLSS Ray Reconstruction 2.0 Guides & Frame Generation Latency Lead Pacer:** Upgraded denoiser guides sharpen moving-object reflections, clean up glass and water translucency, suppress bright fireflies, and lay vendor-agnostic Ray Regeneration foundations — paired with a smarter Frame Generation Latency Lead Pacer for steadier frame pacing.
-- **DirectStorage Request Coalescing & Smart VRAM Compaction:** Batches storage reads and compacts GPU texture memory automatically to smooth world traversal and reduce VRAM fragmentation.
-- **4K / Ultrawide `GI Ultra` Hardening & `4` Runtime Stability Shields:** Eliminates high-resolution `GI Ultra` artifacts and live quality-downgrade glitches while adding four automatic runtime stability shields guarding against rare streaming and memory crashes.
-- **Windows 10 ReBAR, Zero-Spin CPU Sync, Sharper High-Speed Mip Streaming & `5` Zero-Cost Post-Processing Toggles:** Extends ReBAR acceleration to Windows 10, removes idle CPU spin overhead during GPU waits, adds opt-in sharper upscaled/high-speed texture streaming (`Upscaler Mip Scale` and `Fast-Drive Mip Pop-In Fix`), and adds five zero-cost post-processing toggles (`CPU Vignette`, `Screen Dark Edges`, `Optical Lens Flare`, `Atmospheric Heat Haze`, and `Cutscene Letterbox Bars`) localized across all `7` languages (`en`, `de`, `fr`, `pl`, `tr`, `zh-CN`, `zh-TW`) with pure Xbox Series X stock defaults preserved.
+- **Non-Destructive Native PE Mode (`pegasus_runtime.dll`) & Smart Prewarm:** Runs your title natively on Windows with zero modification to retail game files, fast startup via **Smart Prewarm** and an instant memory-mapped full-shader pack, resilient **Prepare Game** handling, and instant `--classic-loader` fallback anytime.
+- **Ultra-Low-Latency Frame Pacing & Zero-Stutter Pipeline Budget:** Adds native **NVIDIA Reflex On + Boost** minimum-queue pacing, 3-buffer tearing VRR swap chains, automatic Frame Generation pause in menus, unfocused `30 FPS` power saving, and a hard **`1 ms` per-frame cold pipeline wait cap** so background compilation never hitches gameplay.
+- **Dramatic RAM & VRAM Efficiency Diet:** Introduces safe lazy memory commitment, GPU-fenced host RAM reclamation, static Ray Tracing BLAS compaction, proactive age-tiered VRAM trimming, sparse texture-heap compaction, asynchronous saves & audio DSP, and a unified async timer engine — slashing memory footprint and driving stalls across 8–32 GB GPUs.
+- **Lock-Free CPU & Modernized Texture Streaming Core:** Replaces hot CPU lock bottlenecks with lock-free region lookups, thread-local shadow caches, 4-way striped descriptor heaps, batched descriptor copies, pooled mip streaming buffers, unlock-before-wake scheduling, phase-aware synchronization, and cooperative multi-CCD/hybrid CPU placement — plus optional **Project Hyperion** GPU-accelerated texture pack streaming (`pegasus bake-packs`).
+- **`LOD 4x` Clarity, `PC Ultra` Streaming & Visual/RT Breakthroughs:** Restores full native upscaled texture sharpness, persists custom `LOD` scales up to **`4x`** across save loads, adds an opt-in **`PC Ultra`** high-speed texture streaming bundle, live **`16x` Anisotropic Filtering**, live **Texture Mip Bias**, **Full-Rate Distant RT Shadows**, opt-in **Standalone RT Ambient Occlusion**, `4096` Cascaded Shadow Map stability & VRAM savings, 4K/Ultrawide `GI Ultra` hardening, `203`-nit HDR10 with selectable tone mapping, and **`5` zero-cost post-processing toggles** — while keeping pure Xbox Series X, Series S (including native Series S upscaling), and PS5 Pro defaults untouched.
+- **`Compiler 4.1`, DLSS-RR 2.0 Guides & Intel Arc B580 Hardening:** Adds Wave32 mesh shader optimization, upgraded Ray Reconstruction 2.0 denoiser guides, and dedicated **Intel Arc Alchemist & Battlemage (B580)** wave-size, shared-memory, RT scheduling, and Crash Doctor fixes (thanks to **`@parMaster`**).
+- **`F1` Menu UX Overhaul, `PegasusVI Inquisitor` & Launcher `Diagnostics` Tab:** Adds a working **`Exit Game [F4]`** button inside the `F1` menu, **`Hold Space to peek`** live preview, **`Simple / Advanced`** density toggle, per-row live/restart badges, pending-restart banner, **`Export Preset`**, compact **`Mini` `F2` HUD**, and the opt-in **`PegasusVI Inquisitor`** root-cause watchdog & Launcher **`Diagnostics`** Command Deck (default OFF, zero overhead when off).
 
 ### Previous Releases (`v3.4.x`, `v3.2.0`, `v3.1.x` & `v3.0.x`)
 
@@ -104,8 +118,10 @@ Get-Content SHA256SUMS.txt
 |---|---|
 | **`F1`** | Open / close the **PegasusVI Settings Menu** (async frosted left panel, `50%` default translucency, unlocks cursor automatically) |
 | **`F2`** | Show / hide the **Performance HUD** (`50%` default translucency) |
-| **`Shift + F2`** | Cycle Performance HUD mode (`Simple` &rarr; `Medium` with `FT/50ms` graph &rarr; `Extended` with 6-stage pipeline latency & shader-heap telemetry) |
+| **`Shift + F2`** | Cycle Performance HUD mode (`Mini` &rarr; `Simple` &rarr; `Medium` with `FT/50ms` graph &rarr; `Extended` with 6-stage pipeline latency & shader-heap telemetry) |
 | **`F3`** / **`Y`** *(in `F1` Menu)* | **Save & Restart** — flush `settings.ini` and cleanly relaunch with updated startup settings |
+| **`F4`** *(in `F1` Menu)* | **Exit Game** — cleanly flush settings & saves and exit gracefully |
+| **`Hold Space`** *(in `F1` Menu)* | **Peek Live Scene** — temporarily hide the menu to inspect visual adjustments in real time |
 | **`F5`** | Open / close the built-in **Cheat & Director Menu** (toggle ON/OFF anytime in Launcher &rarr; **Mods & Saves**) |
 | **`F6`** / **`F8`** *(in-game)* | Toggle Mouse Y-invert / cycle Vehicle Camera Auto-Center (`Auto 1.5s` &rarr; `Off` &rarr; `On`) |
 | **`F10`** / **`Shift + F10`** | Capture a 1-key **Diagnostic Snapshot** (`4K PNG` + GPU pass breakdown + CSM/intermediate targets + sanitized state/log) / **Mark Visual Anomaly** in `Augur Sentinel` |
@@ -160,7 +176,7 @@ To reproduce the official release archives locally with fail-closed SHA-256 and 
 
 ## License & Open-Source Attribution
 
-Special thanks to **`LongjumpingRelease32`**, **`Master-Variety3841`**, **`Marcoc2`**, **`@Art3mis-Ghub`**, and **`@sl4y3r3343`** for community testing, cross-hardware diagnostics, and feedback driving verifiable CI releases, multi-vendor stability, and visual/correctness breakthroughs.
+Special thanks to **`@parMaster`**, **`LongjumpingRelease32`**, **`Master-Variety3841`**, **`Marcoc2`**, **`@Art3mis-Ghub`**, and **`@sl4y3r3343`** for community testing, cross-hardware diagnostics, and feedback driving verifiable CI releases, Intel Arc / AMD / NVIDIA multi-vendor stability, and visual/correctness breakthroughs.
 
 PegasusVI is free software released under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for full terms and [NOTICE](NOTICE) for complete upstream and third-party component attributions.
 

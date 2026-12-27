@@ -5,10 +5,10 @@
 // Performs anisotropic 8-tap rotated Poisson-disc / small-kernel Gaussian
 // bilateral shadow denoising into the 2:6 packed R8_UINT shadow atlas, followed
 // by a normalized 3x3 stride-2 box filter on wide low-sample penumbras
-// (Divides the 9-tap box sum by 9.0 and clamps the 6-bit shadow
+// (Detour 7 fix: divides the 9-tap box sum by 9.0 and clamps the 6-bit shadow
 // payload to 0..63 on both stores to eliminate radiating shadow rings).
 //
-// Clean-room optimizations (mirroring b1eb5db361c10621 for paired 4x8 tiles):
+// Pass 26B optimizations (mirroring b1eb5db361c10621 for paired 4x8 tiles):
 // - Wave-uniform paired tile metadata hoisting + threadgroup-uniform early exit
 //   when both paired tiles are fast_pass (zero LDS, zero barriers, zero depth/
 //   normal loads).
@@ -738,7 +738,7 @@ void main(uint3 group_id : SV_GroupID, uint lane : SV_GroupIndex)
                 int ny = clamp(int(ly) + BOX_OFFSETS[k].y, 0, 7);
                 box_sum += g_tile_shadow[(uint(ny) << 3u) + uint(nx)];
             }
-            // Normalize 9-tap box sum by 1/9 before 2:6 sqrt packing.
+            // Detour 7 fix: normalize 9-tap box sum by 1/9 before 2:6 sqrt packing.
             final_shadow = saturate(box_sum * (1.0f / 9.0f));
         }
     }

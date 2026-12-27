@@ -1,4 +1,4 @@
-//! Clean-room Raw Reflections path for DLSS Ray Reconstruction.
+//! Clean-room Raw Reflections ("Beer RR") path for DLSS Ray Reconstruction.
 //!
 //! Captures RAGE's raw pre-denoiser RT reflection radiance (`table1 + 0x100`),
 //! linear world-space `SpecularHitDistance` (`table1 + 0x40`), and packed ray
@@ -75,7 +75,7 @@ cbuffer RawPassthroughUniforms : register(b0) {
 Texture2D<float4> src_raw_radiance : register(t0);
 RWTexture2D<float4> dst_radiance_uav : register(u0);
 
-uint pack_rgb9e5(float3 rgb) {
+uint beer_pack_rgb9e5(float3 rgb) {
     float3 c = clamp(rgb, 0.0, 65408.0);
     float max_c = max(max(c.x, c.y), max(c.z, asfloat(0x37800000u)));
     uint exp_bits = (asuint(max_c) + 0x07804000u) & 0x7f800000u;
@@ -97,7 +97,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     float3 rad = src_raw_radiance.Load(int3(int2(sc), 0)).rgb;
     rad = all(isfinite(rad)) ? clamp(rad, 0.0, 65504.0) : float3(0.0, 0.0, 0.0);
     if ((flags & 1u) != 0u) {
-        float pk = asfloat(pack_rgb9e5(rad));
+        float pk = asfloat(beer_pack_rgb9e5(rad));
         dst_radiance_uav[tid.xy] = float4(pk, pk, pk, pk);
     } else {
         dst_radiance_uav[tid.xy] = float4(rad, 0.0);
@@ -145,7 +145,7 @@ pub(crate) const fn resolve_raw_refl_active(
     }
 }
 
-/// Sets whether Raw Reflections is requested when DLSS-RR is active.
+/// Sets whether Raw Reflections ("Beer RR") is requested when DLSS-RR is active.
 pub fn set_raw_reflections(enabled: bool) {
     RAW_REFL_REQUESTED.store(enabled, Ordering::Release);
     if !enabled {
@@ -204,10 +204,10 @@ pub fn raw_reflections_status() -> String {
     if super::guides::rr2_guides_active() {
         let rr2_passes = super::guides::rr2_guide_passes();
         format!(
-            "Active (raw pre-denoiser bypass: {snaps} snaps, {bypasses} passes; RR 2.0 guides: {rr2_passes})"
+            "Active (Beer RR raw bypass: {snaps} snaps, {bypasses} passes; RR 2.0 guides: {rr2_passes})"
         )
     } else {
-        format!("Active (raw pre-denoiser bypass: {snaps} snaps, {bypasses} passes)")
+        format!("Active (Beer RR raw bypass: {snaps} snaps, {bypasses} passes)")
     }
 }
 
@@ -255,9 +255,7 @@ struct RawPassthroughUniforms {
     pad: u32,
 }
 
-const _: () = assert!(
-    std::mem::size_of::<RawPassthroughUniforms>() / 4 == PASSTHROUGH_UNIFORM_DWORDS as usize
-);
+const _: () = assert!(std::mem::size_of::<RawPassthroughUniforms>() / 4 == PASSTHROUGH_UNIFORM_DWORDS as usize);
 
 struct RawReflPool {
     heap: d3d12::ID3D12DescriptorHeap,
@@ -337,7 +335,7 @@ fn create_committed_snap(
                 width = dims[0],
                 height = dims[1],
                 format = srv_format.0,
-                "pegasus Raw Reflections allocated owned raw reflection snapshot texture"
+                "pegasus Beer RR allocated owned raw reflection snapshot texture"
             );
             let fresh = Arc::new(OwnedSnapTex {
                 dims,
@@ -354,7 +352,7 @@ fn create_committed_snap(
                 height = dims[1],
                 format = srv_format.0,
                 error = ?err,
-                "pegasus Raw Reflections: failed to allocate raw snapshot texture"
+                "pegasus Beer RR: failed to allocate raw snapshot texture"
             );
             None
         }
@@ -445,7 +443,7 @@ impl RawReflPool {
                     return Some(pso);
                 }
                 tracing::warn!(
-                    "pegasus Raw Reflections: SM 6.6 passthrough PSO declined by driver; falling back to cs_5_1"
+                    "pegasus Beer RR: SM 6.6 passthrough PSO declined by driver; falling back to cs_5_1"
                 );
                 let cs51 = crate::host::compile(RAW_PASSTHROUGH_CS51_HLSL, s!("cs_main"), s!("cs_5_1"))
                     .ok()?;
@@ -483,27 +481,18 @@ impl RawReflPool {
     }
 }
 
-/// Clears cached Raw Reflections snapshots (e.g. on RR toggle or frame reset).
+/// Clears cached Beer RR raw reflection snapshots (e.g. on RR toggle or frame reset).
 pub(crate) fn forget_snaps() {
     let mut track = RAW_REFL_TRACK.lock().unwrap_or_else(|p| p.into_inner());
     *track = RawReflTrack::default();
     if let Some(Some(pool)) = RAW_POOL.get() {
-        pool.rad_tex
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        pool.hit_tex
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        pool.dir_tex
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        pool.rad_tex.lock().unwrap_or_else(|p| p.into_inner()).take();
+        pool.hit_tex.lock().unwrap_or_else(|p| p.into_inner()).take();
+        pool.dir_tex.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 }
 
-/// Returns the latest fresh Raw Reflections snapshot frame when `raw_reflections_active()`.
+/// Returns the latest fresh Beer RR raw snapshot frame when `raw_reflections_active()`.
 pub(crate) fn latest_fresh_frame() -> Option<RawReflFrame> {
     if !raw_reflections_active() {
         return None;
@@ -545,12 +534,7 @@ fn bound_table1_tex2d(
     state: &crate::draw::State,
     table_byte_offset: u64,
     expect_uav: bool,
-) -> Option<(
-    usize,
-    Arc<resource::HostTexture>,
-    [u32; 2],
-    dxgi::DXGI_FORMAT,
-)> {
+) -> Option<(usize, Arc<resource::HostTexture>, [u32; 2], dxgi::DXGI_FORMAT)> {
     let table = state.compute_table(1)?;
     let title_res = match (
         expect_uav,
@@ -571,12 +555,7 @@ fn bound_table1_tex2d(
     {
         return None;
     }
-    Some((
-        title_res,
-        copy,
-        [desc.Width as u32, desc.Height],
-        desc.Format,
-    ))
+    Some((title_res, copy, [desc.Width as u32, desc.Height], desc.Format))
 }
 
 fn copy_subrect_to_owned_snap(
@@ -626,7 +605,10 @@ fn copy_subrect_to_owned_snap(
 /// Captures raw pre-denoiser RT reflection radiance (`table1 + 0x100`), raw linear
 /// hit distance (`table1 + 0x40`), and raw ray direction (`table1 + 0x60`) right
 /// before `CS_SpatialFilter_Std` / `CS_SpatialFilter` runs.
-pub(crate) fn capture_before_spatial(cmd_list: &HostList, draw_state: &crate::draw::State) {
+pub(crate) fn capture_before_spatial(
+    cmd_list: &HostList,
+    draw_state: &crate::draw::State,
+) {
     if !raw_reflections_active() {
         return;
     }
@@ -668,36 +650,38 @@ pub(crate) fn capture_before_spatial(cmd_list: &HostList, draw_state: &crate::dr
         return;
     };
 
-    crate::cardzones::own(cmd_list, "layer: Raw Reflections raw pre-denoiser snapshot");
+    crate::cardzones::own(cmd_list, "layer: Beer RR raw pre-denoiser reflection snapshot");
     copy_subrect_to_owned_snap(cmd_list, &rad_copy, &rad_snap, active_dims);
 
-    let hit_snap = bound_table1_tex2d(draw_state, SPATIAL_RAW_HIT_DIST_SRV_OFFSET, false).and_then(
-        |(_, hit_copy, hit_dims, hit_fmt_raw)| {
+    let hit_snap = bound_table1_tex2d(draw_state, SPATIAL_RAW_HIT_DIST_SRV_OFFSET, false)
+        .and_then(|(_, hit_copy, hit_dims, hit_fmt_raw)| {
             let fmt = super::hit_dist_srv_format(hit_fmt_raw)?;
-            let copy_dims = [
-                active_dims[0].min(hit_dims[0]),
-                active_dims[1].min(hit_dims[1]),
-            ];
-            let snap =
-                create_committed_snap(&host.device, &pool.hit_tex, copy_dims, fmt, "raw_hit_dist")?;
+            let copy_dims = [active_dims[0].min(hit_dims[0]), active_dims[1].min(hit_dims[1])];
+            let snap = create_committed_snap(
+                &host.device,
+                &pool.hit_tex,
+                copy_dims,
+                fmt,
+                "raw_hit_dist",
+            )?;
             copy_subrect_to_owned_snap(cmd_list, &hit_copy, &snap, copy_dims);
             Some(snap)
-        },
-    );
+        });
 
-    let dir_snap = bound_table1_tex2d(draw_state, SPATIAL_RAW_RAY_DIR_SRV_OFFSET, false).and_then(
-        |(_, dir_copy, dir_dims, dir_fmt_raw)| {
+    let dir_snap = bound_table1_tex2d(draw_state, SPATIAL_RAW_RAY_DIR_SRV_OFFSET, false)
+        .and_then(|(_, dir_copy, dir_dims, dir_fmt_raw)| {
             let fmt = srv_format_for_u32(dir_fmt_raw)?;
-            let copy_dims = [
-                active_dims[0].min(dir_dims[0]),
-                active_dims[1].min(dir_dims[1]),
-            ];
-            let snap =
-                create_committed_snap(&host.device, &pool.dir_tex, copy_dims, fmt, "raw_ray_dir")?;
+            let copy_dims = [active_dims[0].min(dir_dims[0]), active_dims[1].min(dir_dims[1])];
+            let snap = create_committed_snap(
+                &host.device,
+                &pool.dir_tex,
+                copy_dims,
+                fmt,
+                "raw_ray_dir",
+            )?;
             copy_subrect_to_owned_snap(cmd_list, &dir_copy, &snap, copy_dims);
             Some(snap)
-        },
-    );
+        });
 
     let mut track = RAW_REFL_TRACK.lock().unwrap_or_else(|p| p.into_inner());
     track.snapped_frame = Some(cur_frame);
@@ -717,13 +701,13 @@ pub(crate) fn capture_before_spatial(cmd_list: &HostList, draw_state: &crate::dr
             format = rad_fmt.0,
             has_hit_dist = track.latest.as_ref().is_some_and(|f| f.hit_dist.is_some()),
             has_ray_dir = track.latest.as_ref().is_some_and(|f| f.ray_dir.is_some()),
-            "pegasus Raw Reflections captured first raw pre-denoiser reflection snapshot"
+            "pegasus Beer RR captured first raw pre-denoiser reflection snapshot"
         );
     }
 }
 
 /// Returns the candidate output radiance UAV byte offsets `(offset, is_rgb9e5_u32)`
-/// in compute table 1 for each console reflection denoiser pass suppressed by Raw Reflections.
+/// in compute table 1 for each console reflection denoiser pass suppressed by Beer RR.
 pub(crate) fn denoiser_output_uav_offsets(shader_hash: &str) -> &'static [(u64, bool)] {
     match shader_hash {
         "63381c3250b287fa" | "ff6fdf23ce0b9048" => &[(SPATIAL_OUT_RADIANCE_UAV_OFFSET, false)],
@@ -745,9 +729,7 @@ fn uav_store_format(fmt: dxgi::DXGI_FORMAT, pack_9e5: bool) -> Option<(dxgi::DXG
             Some((dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT, false))
         }
         dxgi::DXGI_FORMAT_R11G11B10_FLOAT => Some((dxgi::DXGI_FORMAT_R11G11B10_FLOAT, false)),
-        dxgi::DXGI_FORMAT_R32_UINT
-        | dxgi::DXGI_FORMAT_R32_TYPELESS
-        | dxgi::DXGI_FORMAT_R32_FLOAT
+        dxgi::DXGI_FORMAT_R32_UINT | dxgi::DXGI_FORMAT_R32_TYPELESS | dxgi::DXGI_FORMAT_R32_FLOAT
             if pack_9e5 =>
         {
             Some((dxgi::DXGI_FORMAT_R32_FLOAT, true))
@@ -825,7 +807,7 @@ pub(crate) fn overwrite_denoiser_output_after_compute(
         );
         let uav_bar =
             crate::barriers::uav_texture_barrier(&dst_copy.texture, SUBRESOURCE_ZERO, compute);
-        crate::cardzones::own(cmd_list, "layer: Raw Reflections raw specular passthrough");
+        crate::cardzones::own(cmd_list, "layer: Beer RR raw specular passthrough");
         // SAFETY: open command list, live `dst_copy` in `LAYOUT_UNORDERED_ACCESS` and
         // `raw_frame.radiance` transitioned `COMMON -> SRV -> COMMON`, both kept alive below.
         unsafe {
@@ -838,7 +820,7 @@ pub(crate) fn overwrite_denoiser_output_after_compute(
             crate::shows::wrote(
                 srv_dst,
                 Some(&raw_frame.radiance.resource),
-                "pegasus Raw Reflections raw radiance SRV",
+                "pegasus Beer RR raw radiance SRV",
             );
             let uav_dst = pool.cpu_handle(slot + 1);
             host.device.CreateUnorderedAccessView(
@@ -850,7 +832,7 @@ pub(crate) fn overwrite_denoiser_output_after_compute(
             crate::shows::wrote(
                 uav_dst,
                 Some(&dst_copy.texture),
-                "pegasus Raw Reflections denoiser bypass UAV",
+                "pegasus Beer RR denoiser bypass UAV",
             );
             crate::barriers::record_textures_v7(v7, &[src_in, uav_bar]);
             raw_list.SetDescriptorHeaps(&[Some(pool.heap.clone())]);
@@ -868,8 +850,11 @@ pub(crate) fn overwrite_denoiser_output_after_compute(
                 dst_dims[1].div_ceil(GROUP_EDGE),
                 1,
             );
-            let uav_post =
-                crate::barriers::uav_texture_barrier(&dst_copy.texture, SUBRESOURCE_ZERO, compute);
+            let uav_post = crate::barriers::uav_texture_barrier(
+                &dst_copy.texture,
+                SUBRESOURCE_ZERO,
+                compute,
+            );
             crate::barriers::record_textures_v7(v7, &[src_out, uav_post]);
         }
         cmd_list.keep(&dst_copy.texture);
@@ -885,7 +870,7 @@ pub(crate) fn overwrite_denoiser_output_after_compute(
         if !LOGGED_FIRST_PASSTHROUGH.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 shader = shader_hash,
-                "pegasus Raw Reflections suppressed console reflection denoiser output with raw pre-denoiser radiance"
+                "pegasus Beer RR suppressed console reflection denoiser output with raw pre-denoiser radiance"
             );
         }
     }
@@ -906,7 +891,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn raw_refl_state_transitions_and_kill_switch_preserve_series_x_defaults() {
+    fn beer_rr_state_transitions_and_kill_switch_preserve_series_x_defaults() {
         // Pure Xbox Series X default: RR OFF -> Raw Reflections strictly inactive regardless of user/env.
         assert!(!resolve_raw_refl_active(false, true, None));
         assert!(!resolve_raw_refl_active(false, true, Some(true)));
@@ -967,11 +952,7 @@ mod tests {
             RAW_REFL_GUIDE_CS66_1M
         ));
         assert!(std::ptr::eq(
-            select_cs66_pair(
-                RAW_REFL_GUIDE_CS66_1M,
-                RAW_REFL_GUIDE_CS66_2M,
-                VIEW_HEAP_2M_LIMIT
-            ),
+            select_cs66_pair(RAW_REFL_GUIDE_CS66_1M, RAW_REFL_GUIDE_CS66_2M, VIEW_HEAP_2M_LIMIT),
             RAW_REFL_GUIDE_CS66_2M
         ));
 

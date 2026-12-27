@@ -266,15 +266,12 @@ pub(crate) fn omm_policy_for(
     }
 }
 
-/// Disables mid-RT OMM / Tier-0 `FORCE_OPAQUE` compute baking strictly under AMD RDNA 2 RT safe
-/// mode so RDNA 2 never dispatches L0-`shared_scratch` UAV atomics or switches descriptor heaps
-/// mid-RT-build. Leaves NVIDIA, Intel, RDNA 3, and RDNA 4 policies untouched.
+/// Disables mid-RT OMM / Tier-0 `FORCE_OPAQUE` compute baking strictly under conservative RT-safe
+/// mode (AMD RDNA 2 or Intel Arc) so neither driver dispatches L0-`shared_scratch` UAV atomics
+/// or switches descriptor heaps mid-RT-build. Leaves NVIDIA, RDNA 3, and RDNA 4 untouched.
 #[inline]
-pub(crate) const fn apply_rdna2_rt_safe_omm_policy(
-    policy: OmmPolicy,
-    rdna2_rt_safe: bool,
-) -> OmmPolicy {
-    if rdna2_rt_safe {
+pub(crate) const fn apply_rt_safe_omm_policy(policy: OmmPolicy, rt_safe: bool) -> OmmPolicy {
+    if rt_safe {
         OmmPolicy {
             omm_enabled: false,
             allow_new_omm_bakes: false,
@@ -285,6 +282,16 @@ pub(crate) const fn apply_rdna2_rt_safe_omm_policy(
     } else {
         policy
     }
+}
+
+/// Compatibility alias for RDNA 2 RT-safe OMM policy tests.
+#[cfg(test)]
+#[inline]
+pub(crate) const fn apply_rdna2_rt_safe_omm_policy(
+    policy: OmmPolicy,
+    rdna2_rt_safe: bool,
+) -> OmmPolicy {
+    apply_rt_safe_omm_policy(policy, rdna2_rt_safe)
 }
 
 /// Live hardware policy respecting DXR tier, SM 6.6 support, VRAM tier, pressure, and env toggles.
@@ -306,7 +313,7 @@ pub(crate) fn active_policy() -> OmmPolicy {
         crate::perf_flags::rt_omm_subdiv_override(),
         crate::perf_flags::rt_omm_budget_mb_override(),
     );
-    apply_rdna2_rt_safe_omm_policy(policy, crate::host::Host::rdna2_rt_safe_enabled())
+    apply_rt_safe_omm_policy(policy, crate::host::Host::rt_safe_enabled())
 }
 
 // =================================================================================================
@@ -1900,6 +1907,12 @@ pub(super) fn execute_bake_batch(
     if requests.is_empty() {
         return (Vec::new(), false);
     }
+    let _inq_omm_timer = crate::inquisitor_bridge::OmmBakeTimer::start();
+    let _inq_omm_span = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::OmmBake,
+        "rt::omm::execute_bake_batch",
+        requests.len() as u64,
+    );
 
     // Step 1: Query DXR 1.2 OMM array prebuild sizes for every non-classify-only request.
     struct PlannedBake {

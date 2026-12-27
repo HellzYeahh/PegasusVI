@@ -37,7 +37,9 @@ use super::detile::{
     ALIGN, Read, Target, Wants, detile_read, host_sub, layers, layout_layers, span_of,
 };
 use super::report::{Doubt, Tally, doubt, tally};
-use super::{DRAIN, DrainStep, HANDLE, PlainLevel, RangeAsk, RangeKind, with_layer};
+use super::{
+    DrainStep, HANDLE, PlainLevel, RangeAsk, RangeKind, lock_drain_and_append, with_layer,
+};
 use crate::texevents::{FirstNeed, LevelShape, RegistryTexture};
 
 /// A loaded texture at its place: what [`hand_out_loaded`] takes.
@@ -171,6 +173,14 @@ pub fn hand_out_loaded(tex: &LoadedPlacement) -> u64 {
     );
     let expected = (levels * layout_layers(laid)) as usize;
     let missing = expected - made.pieces.len().min(expected);
+    let mut filled_mask = 0u32;
+    let slice_count = layout_layers(laid);
+    for level in 0..levels.min(32) {
+        if (0..slice_count).all(|slice| made.pieces.contains(&(level, slice))) {
+            filled_mask |= 1u32 << level;
+        }
+    }
+    made_for.record_filled_levels(filled_mask);
     if made.misplaced || missing > 0 {
         let (size, laid) = (tex.size, laid.size);
         doubt(Doubt::Misplaced, || {
@@ -235,15 +245,18 @@ fn admit_loaded(
             (form, host_tex, for_drain.last_mut())
         {
             *slot = number;
-            let mut drain = DRAIN.lock().unwrap_or_else(|e| e.into_inner());
-            crate::texevents::handle_shows(
-                number,
-                desc_key,
-                0,
-                Arc::clone(planned),
-                Arc::clone(made_for),
+            lock_drain_and_append(
+                || {
+                    crate::texevents::handle_shows(
+                        number,
+                        desc_key,
+                        0,
+                        Arc::clone(planned),
+                        Arc::clone(made_for),
+                    );
+                },
+                &mut for_drain,
             );
-            drain.append(&mut for_drain);
         }
         number
     });

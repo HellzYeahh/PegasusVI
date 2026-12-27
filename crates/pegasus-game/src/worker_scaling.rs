@@ -917,6 +917,19 @@ pub struct SubrenderSchedSpec {
     pub slot_type_id_offset: usize,
     /// Byte offset of the worker index byte inside the title's static TLS block (`0` = Worker 0).
     pub tls_worker_index_offset: usize,
+    /// Image RVA of RAGE's `wake_worker(u32 *budget_word)` (`0x140019CE0`), whose stock
+    /// non-atomic `and dword ptr [rcx], 0x0fffffff` races with concurrent `lock xadd`
+    /// (`DL_END_DRAW` bit 25 at `0x1455ACF16`) and `lock cmpxchg` (`budget_redistribute`
+    /// at `0x144DEB6BF`).
+    pub wake_worker_rva: ImgRva,
+    /// Exact 8-byte entry prefix at `wake_worker_rva`:
+    /// `mov eax, [rcx]; and dword ptr [rcx], 0x0fffffff`.
+    pub wake_worker_head: [u8; 8],
+    /// Exact 19-byte tail at `wake_worker_rva + 15` (immediately after the 7-byte
+    /// `lea rcx, [rip + disp32]` semaphore-table load which `worker_scaling` may relocate).
+    pub wake_worker_tail: [u8; 19],
+    /// Image RVA of RAGE's `ReleaseSemaphore(sem, count)` tail-call target (`0x144DAA220`).
+    pub release_sem_rva: ImgRva,
 }
 
 /// Verified LPT subrender scheduling addresses and exact 5-byte call sites for
@@ -934,6 +947,13 @@ pub const RETAIL_SUBRENDER_SCHED: SubrenderSchedSpec = SubrenderSchedSpec {
     slot_stride: 0x30,
     slot_type_id_offset: 0x08,
     tls_worker_index_offset: 0x1294,
+    wake_worker_rva: 0x0001_9CE0,
+    wake_worker_head: [0x8B, 0x01, 0x81, 0x21, 0xFF, 0xFF, 0xFF, 0x0F],
+    wake_worker_tail: [
+        0xBA, 0x01, 0x00, 0x00, 0x00, 0xC1, 0xE8, 0x1C, 0xFF, 0xC8, 0x48, 0x8B, 0x0C, 0xC1, 0xE9,
+        0x1E, 0x05, 0xD9, 0x04,
+    ],
+    release_sem_rva: 0x04DA_A220,
 };
 
 /// Returns the verified LPT subrender scheduling spec for a known executable build hash.
@@ -987,6 +1007,11 @@ mod tests {
         assert_eq!(sched.slot_stride, 0x30);
         assert_eq!(sched.slot_type_id_offset, 0x08);
         assert_eq!(sched.tls_worker_index_offset, 0x1294);
+        assert_eq!(sched.wake_worker_rva, 0x0001_9CE0);
+        assert_eq!(sched.wake_worker_tail[14], 0xE9);
+        let wake_jmp_disp = i32::from_le_bytes(sched.wake_worker_tail[15..19].try_into().unwrap());
+        let wake_jmp_target = (sched.wake_worker_rva + 34).wrapping_add_signed(wake_jmp_disp as isize);
+        assert_eq!(wake_jmp_target, sched.release_sem_rva);
 
         // Verify none of the scheduler ring/slot globals overlap relocated worker-scaling tables.
         let ring_lo = sched.ring_entries_rva;

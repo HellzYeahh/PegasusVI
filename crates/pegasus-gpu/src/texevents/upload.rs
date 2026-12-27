@@ -14,6 +14,7 @@
 //! was decided before ([`upload_then`]).
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12Resource};
@@ -211,6 +212,21 @@ fn create(lacking: Lacking, write_only_bar: bool) -> Option<Created> {
     })
 }
 
+/// Lock-free item counts mirroring [`Outbox`] so idle submissions skip
+/// locking [`OUTBOX`] completely when no uploads, mirrors, unbinds, or object
+/// uploads are queued.
+static PENDING_DRAIN_ITEMS: AtomicUsize = AtomicUsize::new(0);
+static PENDING_OBJECT_UPLOADS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn sync_outbox_counts(book: &Outbox) {
+    PENDING_DRAIN_ITEMS.store(
+        book.uploads.len() + book.mirrors.len() + book.unbind.len(),
+        Ordering::Release,
+    );
+    PENDING_OBJECT_UPLOADS.store(book.objects.len(), Ordering::Release);
+}
+
 impl Outbox {
     /// Queues `job` for the next drain, from an event in `frame`.
     pub(super) fn enqueue(&mut self, job: Arc<Deferred>, frame: u64) {
@@ -218,6 +234,24 @@ impl Outbox {
             job,
             event_frame: frame,
         });
+    }
+
+    /// Queues a title view slot to be remade after this submission's texture uploads.
+    pub(super) fn push_mirror(&mut self, slot: u64) {
+        self.mirrors.push(slot);
+    }
+
+    /// Queues slots whose released textures should enter linger on the next drain.
+    pub(super) fn extend_unbind(&mut self, slots: Vec<(u64, Arc<RegistryTexture>)>) {
+        if slots.is_empty() {
+            return;
+        }
+        self.unbind.extend(slots);
+    }
+
+    /// Queues an upload into a title texture object's host copy.
+    pub(super) fn push_object(&mut self, upload: TitleObjectUpload) {
+        self.objects.push(upload);
     }
 
     /// Releases `bytes` previously counted in `waiting_bytes`, e.g. when a
@@ -305,7 +339,11 @@ fn outbox() -> MutexGuard<'static, Option<Outbox>> {
 
 /// Runs `work` on the queue under its lock, for the closure only.
 pub(super) fn with_queue<R>(work: impl FnOnce(&mut Outbox) -> R) -> R {
-    work(outbox().get_or_insert_default())
+    let mut guard = outbox();
+    let book = guard.get_or_insert_default();
+    let result = work(book);
+    sync_outbox_counts(book);
+    result
 }
 
 /// `len` bytes of upload memory cut under the queue's lock, and `then` run
@@ -342,7 +380,11 @@ where
             return None;
         }
         match book.cut(len, write_only_bar, None) {
-            Ok(((piece, is_bar), _)) => return Some(then(book, piece, is_bar)),
+            Ok(((piece, is_bar), _)) => {
+                let result = then(book, piece, is_bar);
+                sync_outbox_counts(book);
+                return Some(result);
+            }
             Err(lacking) => lacking,
         }
     };
@@ -356,6 +398,7 @@ where
     }
     let ((piece, is_bar), unused) = book.cut(len, write_only_bar, Some(created)).ok()?;
     let result = then(book, piece, is_bar);
+    sync_outbox_counts(book);
     drop(relocked);
     drop(unused);
     Some(result)
@@ -512,6 +555,8 @@ fn read_into_upload(job: &Deferred, side: ReadBy) {
         *progress = Progress::InHand;
     }
     let _zone = pegasus_tracy::zone!("texture events: detile");
+    let _drain_stall = (side == ReadBy::Submission)
+        .then(|| crate::stall_prof::scope(crate::stall_prof::StallBucket::TexReaderDrain));
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // The host texture, if nobody needed it yet: on the reader thread for
@@ -592,6 +637,10 @@ fn read_into_upload(job: &Deferred, side: ReadBy) {
         add(DETILE_FAILED, 1);
         return;
     }
+    let first_read = job.levels.first_read();
+    let total_mips = job.levels.layout().desc.mips;
+    job.target
+        .record_filled_range(first_read, total_mips.saturating_sub(first_read));
     add(bytes_count, plan.total);
     if side == ReadBy::Submission {
         add(DRAIN_READS, 1);
@@ -746,7 +795,11 @@ pub(super) fn hand_to_reader(job: &Arc<Deferred>) {
 /// The uploads into title texture objects' host copies that wait
 /// (`Host::object_send`, ahead of the submission's lists: their copy moves
 /// each texture from the layouts the lists left it in and back).
+/// Takes zero locks when no object uploads are queued.
 pub(crate) fn object_uploads_waiting() -> Vec<TitleObjectUpload> {
+    if PENDING_OBJECT_UPLOADS.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     with_queue(|book| std::mem::take(&mut book.objects))
 }
 
@@ -797,6 +850,7 @@ enum Sweep {
 }
 
 /// Takes everything waiting if every upload has its bytes.
+/// Deduplicates and sorts `mirrors` for batched cache-friendly slot remakes.
 fn sweep(book: &mut Outbox) -> Sweep {
     if book.uploads.iter().any(|pending| pending.job.unread()) {
         return Sweep::Unread;
@@ -806,7 +860,11 @@ fn sweep(book: &mut Outbox) -> Sweep {
     }
     book.waiting_bytes = 0;
     let uploads = std::mem::take(&mut book.uploads);
-    let mirrors = std::mem::take(&mut book.mirrors);
+    let mut mirrors = std::mem::take(&mut book.mirrors);
+    if mirrors.len() > 1 {
+        mirrors.sort_unstable();
+        mirrors.dedup();
+    }
     let unbind = std::mem::take(&mut book.unbind);
     Sweep::Taken(uploads, mirrors, unbind)
 }
@@ -852,6 +910,9 @@ pub(crate) fn take_for_submission() -> Option<DrainTake> {
             super::doubts::check(frame);
             super::mips::sample_frame();
         }
+    }
+    if PENDING_DRAIN_ITEMS.load(Ordering::Acquire) == 0 {
+        return None;
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -1034,5 +1095,22 @@ mod tests {
             |bytes| outbox.release_waiting_bytes(bytes),
         ));
         assert_eq!(outbox.waiting_bytes, 0);
+    }
+
+    #[test]
+    fn sweep_batches_and_deduplicates_mirror_slot_remakes_in_sorted_order() {
+        let mut outbox = Outbox::default();
+        for &slot in &[0x3000u64, 0x1000, 0x3000, 0x2000, 0x1000, 0x2000] {
+            outbox.push_mirror(slot);
+        }
+        match sweep(&mut outbox) {
+            Sweep::Taken(uploads, mirrors, unbind) => {
+                assert!(uploads.is_empty());
+                assert!(unbind.is_empty());
+                assert_eq!(mirrors, vec![0x1000, 0x2000, 0x3000]);
+            }
+            _ => panic!("expected Taken"),
+        }
+        assert!(matches!(sweep(&mut outbox), Sweep::Empty));
     }
 }

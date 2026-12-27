@@ -1,4 +1,4 @@
-// Clean-room PegasusVI Raw Reflections SM 6.6 compute shaders.
+// Clean-room PegasusVI Raw Reflections ("Beer RR") SM 6.6 compute shaders.
 //
 // Dual-heap portable (`-DPEGASUS_VIEW_HEAP_SIZE=1000000u` for 1M NVIDIA/Intel
 // heaps and `-DPEGASUS_VIEW_HEAP_SIZE=2097152u` for 2M AMD/RADV heaps) with
@@ -29,7 +29,7 @@ cbuffer RawPassthroughUniforms : register(b0)
 Texture2D<float4> src_raw_radiance : register(t0);
 RWTexture2D<float4> dst_radiance_uav : register(u0);
 
-uint pack_rgb9e5(float3 rgb)
+uint beer_pack_rgb9e5(float3 rgb)
 {
     float3 c = clamp(rgb, 0.0f, 65408.0f);
     float max_c = max(max(c.x, c.y), max(c.z, asfloat(0x37800000u)));
@@ -54,7 +54,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID)
     rad = all(isfinite(rad)) ? clamp(rad, 0.0f, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
 
     if ((flags & 1u) != 0u) {
-        float pk = asfloat(pack_rgb9e5(rad));
+        float pk = asfloat(beer_pack_rgb9e5(rad));
         dst_radiance_uav[tid.xy] = float4(pk, pk, pk, pk);
     } else {
         dst_radiance_uav[tid.xy] = float4(rad, 0.0f);
@@ -187,7 +187,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID)
         }
     }
 
-    // Sanitized raw pre-denoiser specular radiance when Raw Reflections snapshot is bound (bit 16).
+    // Sanitized raw pre-denoiser specular radiance when Beer RR snapshot is bound (bit 16).
     float3 raw_rad = float3(0.0f, 0.0f, 0.0f);
     if ((unpack_flags & 16u) != 0u) {
         uint2 rc = min(uint2((float2(tid.xy) + 0.5f) * raw_scale), raw_max);

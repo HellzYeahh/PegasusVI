@@ -8,7 +8,7 @@
 //! on a creation: making textures inside the call once took 3.5 ms of a
 //! 20 ms stretch of the title's serial thread (a kernel trace).
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, OnceLock};
 
@@ -74,6 +74,11 @@ pub(crate) struct RegistryTexture {
     /// The state every drain leaves it in, where every slot showing it
     /// reads it: shader read, plus copy source for a loaded handle's.
     resting: D3D12_RESOURCE_STATES,
+    /// Bitmask of populated title mip levels (`bit m == 1` means level `m` has
+    /// valid texel data queued/copied). Views clamp `MostDetailedMip` to the
+    /// first populated level so streamed textures never sample uninitialized
+    /// black top mips while lower mips are already resident.
+    filled_levels: AtomicU32,
     /// Diagnostics (`crate::texlevels`): the first title level from which
     /// every level's bytes were there at the last read that went into a
     /// copy (`NEVER_READ`, `NONE_THERE`).
@@ -166,6 +171,7 @@ impl RegistryTexture {
             unheld: AtomicBool::new(false),
             holders: AtomicU32::new(0),
             resting: SHADER_READ,
+            filled_levels: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             present: AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -201,6 +207,49 @@ impl RegistryTexture {
     /// The host description.
     pub(crate) fn host_description(&self) -> &D3D12_RESOURCE_DESC {
         &self.host_desc
+    }
+
+    /// Records a bitmask of title mip levels whose data has been populated.
+    #[inline]
+    pub(crate) fn record_filled_levels(&self, mask: u32) {
+        if mask != 0 {
+            self.filled_levels.fetch_or(mask, Release);
+        }
+    }
+
+    /// Records a contiguous range of populated title mip levels `[first .. first + count)`.
+    #[inline]
+    pub(crate) fn record_filled_range(&self, first: u32, count: u32) {
+        let start = first.min(32);
+        let end = first.saturating_add(count).min(32);
+        if start >= end {
+            return;
+        }
+        let width = end - start;
+        let mask = if width >= 32 {
+            u32::MAX
+        } else {
+            ((1u32 << width) - 1) << start
+        };
+        self.record_filled_levels(mask);
+    }
+
+    /// Bitmask of populated title mip levels recorded on this texture so far (`0` = untracked).
+    #[inline]
+    pub(crate) fn filled_levels(&self) -> u32 {
+        self.filled_levels.load(Acquire)
+    }
+
+    /// First title mip level known to be populated, clamped to at least `fallback`.
+    /// Returns `fallback` unchanged if no per-level fill bitmask has been recorded yet.
+    #[inline]
+    pub(crate) fn first_populated_level(&self, fallback: u32) -> u32 {
+        let mask = self.filled_levels.load(Acquire);
+        if mask == 0 {
+            fallback
+        } else {
+            mask.trailing_zeros().max(fallback)
+        }
     }
 
     /// A drain moved it to its resting state ahead of a submission readers

@@ -19,7 +19,9 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, Result};
 
-use super::{BindPlan, Lined, PromotedTablePlan, Shader, Stage, translation};
+use super::{
+    BindPlan, Lined, PromotedTablePlan, Shader, Stage, is_mesh_paired_stage, translation,
+};
 
 /// Maximum D3D12 root signature size in 32-bit DWORDs.
 pub(super) const MAX_ROOT_DWORDS: u32 = 64;
@@ -293,8 +295,9 @@ impl Layout {
         let mut any_promoted = false;
         let mut baseline_dwords = 0u32;
 
-        for &(shader, _, quad) in lineup {
-            let runs = translation(shader, quad, force_baseline)?;
+        for &(shader, vis, quad) in lineup {
+            let mesh_paired = is_mesh_paired_stage(lineup, vis);
+            let runs = translation(shader, quad, force_baseline, mesh_paired)?;
             let program = &runs.host;
             let user_dw = program.user_data_dwords();
             baseline_dwords = baseline_dwords.saturating_add(user_dw);
@@ -322,7 +325,14 @@ impl Layout {
 
         if !any_promoted {
             for &(shader, seen_by, quad) in lineup {
-                stages.push(layout.bind_baseline(shader, seen_by, quad, force_baseline)?);
+                let mesh_paired = is_mesh_paired_stage(lineup, seen_by);
+                stages.push(layout.bind_baseline(
+                    shader,
+                    seen_by,
+                    quad,
+                    force_baseline,
+                    mesh_paired,
+                )?);
             }
             return Some((layout, stages));
         }
@@ -341,7 +351,8 @@ impl Layout {
         let mut expected_promoted_count = 0usize;
 
         for (&(shader, seen_by, quad), sp) in lineup.iter().zip(per_stage_promoted.iter()) {
-            let mut stage = layout.bind_baseline(shader, seen_by, quad, false)?;
+            let mesh_paired = is_mesh_paired_stage(lineup, seen_by);
+            let mut stage = layout.bind_baseline(shader, seen_by, quad, false, mesh_paired)?;
             expected_promoted_count +=
                 sp.cbvs.len() + sp.raw_cbv_srvs.len() + sp.srvs.len() + sp.uavs.len();
 
@@ -554,8 +565,9 @@ impl Layout {
         seen_by: D3D12_SHADER_VISIBILITY,
         quad_variant: bool,
         force_baseline: bool,
+        mesh_paired: bool,
     ) -> Option<Stage> {
-        let runs = translation(shader, quad_variant, force_baseline)?;
+        let runs = translation(shader, quad_variant, force_baseline, mesh_paired)?;
         let program = &runs.host;
         let hash = shader.hash.as_str();
         let binds_structure = program
@@ -567,6 +579,7 @@ impl Layout {
             shader: Arc::clone(shader),
             masked: quad_variant,
             baseline: force_baseline,
+            mesh_paired,
             walks_by_sites: in_sites_table && !binds_structure,
             heap_holds_structures: crate::shader_replace::heap_structures(hash),
             bind_plan: BindPlan::of(runs),

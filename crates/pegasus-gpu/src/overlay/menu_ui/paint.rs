@@ -177,28 +177,69 @@ impl Canvas {
         );
         let title = &v.title;
         self.text(
-            Rect::new(78, 10, 265, 38),
+            Rect::new(74, 8, 210, 36),
             UiBold,
-            30,
+            28,
             title,
             TEXT_PRIMARY,
             false,
         );
         let sub = v.subtitle.replace(title, "");
         self.text(
-            Rect::new(79, 47, 272, 24),
+            Rect::new(75, 44, 210, 22),
             UiSemibold,
-            17,
+            16,
             sub.trim_matches([' ', '-']),
             ACCENT_GOLD,
             false,
         );
         self.text(
-            Rect::new(352, 23, 102, 38),
+            Rect::new(286, 20, 70, 38),
             MonoRegular,
-            15,
+            14,
             &v.version_badge,
             SECONDARY,
+            true,
+        );
+        let mode_btn = layout.view_mode_btn;
+        let mode_bg = if v.view_mode_simple {
+            if v.view_mode_hovered {
+                mix(GOLD_WASH, ACCENT_GOLD_DARK, 0.35)
+            } else {
+                GOLD_WASH
+            }
+        } else if v.view_mode_hovered {
+            SURFACE_HOVER
+        } else {
+            CARD_BG
+        };
+        self.fill(mode_btn, 5., mode_bg);
+        self.edge(
+            mode_btn,
+            if v.view_mode_simple || v.view_mode_hovered {
+                ACCENT_GOLD
+            } else {
+                BORDER_SUBTLE
+            },
+        );
+        self.text(
+            Rect::new(mode_btn.x + 6, mode_btn.y + 1, mode_btn.w - 12, mode_btn.h - 2),
+            UiSemibold,
+            14,
+            if v.view_mode_label.is_empty() {
+                if v.view_mode_simple {
+                    "Simple"
+                } else {
+                    "Advanced"
+                }
+            } else {
+                &v.view_mode_label
+            },
+            if v.view_mode_simple || v.view_mode_hovered {
+                ACCENT_GOLD_LIGHT
+            } else {
+                TEXT_PRIMARY
+            },
             true,
         );
         let close = layout.header_close;
@@ -291,7 +332,7 @@ impl Canvas {
             DIVIDER,
         );
         let x = r.x + 16 + frame.slide;
-        let label = Rect::new(x, r.y + 4, c.x - x - 10, 39);
+        let label = Rect::new(x, r.y + 3, c.x - x - 10, 34);
         let ink = if active {
             ACCENT_GOLD_LIGHT
         } else {
@@ -300,23 +341,28 @@ impl Canvas {
         self.label(
             label,
             UiSemibold,
-            18,
+            17,
             &row.label,
             mix(TEXT_MUTED, ink, 0.42 + frame.page * 0.58),
             false,
         );
-        let badge = match row.badge {
-            BadgeKind::Live => BADGE_LIVE_FG,
-            BadgeKind::Restart => BADGE_RESTART_FG,
-            BadgeKind::Bind => BADGE_BIND_FG,
+        let (badge_fg, badge_bg) = match row.badge {
+            BadgeKind::Live => (BADGE_LIVE_FG, BADGE_LIVE_BG),
+            BadgeKind::ResetsFrame => (BADGE_RESET_FG, BADGE_RESET_BG),
+            BadgeKind::Restart => (BADGE_RESTART_FG, BADGE_RESTART_BG),
+            BadgeKind::Bind => (BADGE_BIND_FG, BADGE_BIND_BG),
         };
-        self.fill(Rect::new(x + 1, r.y + 48, 6, 6), 3., badge);
+        let pill_text_w = font::measure_text(UiSemibold, 12, &row.badge_text).0 as i32;
+        let pill_w = (pill_text_w + 22).clamp(48, (label.w).max(48));
+        let pill_rect = Rect::new(x, r.y + 39, pill_w, 18);
+        self.fill(pill_rect, 9., badge_bg);
+        self.fill(Rect::new(x + 6, r.y + 45, 6, 6), 3., badge_fg);
         self.text(
-            Rect::new(x + 15, r.y + 41, label.w - 15, 20),
+            Rect::new(x + 16, r.y + 39, (pill_w - 20).max(16), 18),
             UiSemibold,
-            13,
+            12,
             &row.badge_text,
-            mix(SECONDARY, badge, 0.55),
+            mix(TEXT_PRIMARY, badge_fg, 0.72),
             false,
         );
         let edge = if active {
@@ -597,9 +643,12 @@ struct Footer {
 }
 
 fn footer(v: &MenuView, layout: &MenuLayout, s: f32) -> Footer {
-    let top = layout.footer.y + 14;
+    let top = match layout.restart_banner_rect {
+        Some(banner) => banner.bottom() + 8,
+        None => layout.footer.y + 12,
+    };
     let area = physical(
-        Rect::new(24, top, LOGICAL_W - 48, layout.reset_btn.y - top - 14),
+        Rect::new(24, top, LOGICAL_W - 48, layout.reset_btn.y - top - 10),
         s,
     );
     let room = area.w as u32;
@@ -681,6 +730,30 @@ impl Canvas {
     fn footer(&mut self, v: &MenuView, l: &MenuLayout) {
         self.fill(l.footer, 0., SURFACE_ELEVATED);
         self.fill(Rect::new(0, l.footer.y, LOGICAL_W, 1), 0., BORDER_SUBTLE);
+        if let (Some(banner_r), Some(banner_text)) =
+            (l.restart_banner_rect, v.restart_banner.as_deref())
+        {
+            self.fill(banner_r, 5., BANNER_BG);
+            self.edge(banner_r, BANNER_BORDER);
+            self.fill(
+                Rect::new(banner_r.x + 1, banner_r.y + 3, 4, banner_r.h - 6),
+                2.,
+                BADGE_RESTART_FG,
+            );
+            self.text(
+                Rect::new(
+                    banner_r.x + 12,
+                    banner_r.y + 1,
+                    banner_r.w - 18,
+                    banner_r.h - 2,
+                ),
+                UiSemibold,
+                14,
+                banner_text,
+                BADGE_RESTART_FG,
+                false,
+            );
+        }
         let f = footer(v, l, self.s);
         let mut a = f.area;
         let hint_y = a.bottom() - f.hint.height();
@@ -690,53 +763,73 @@ impl Canvas {
         let y = a.y + f.description.height() + f.gap;
         f.effect.paint(&mut self.pic, a, y);
         f.status.paint(&mut self.pic, a, y + f.effect.height());
-        for (r, label, hover, queued) in [
-            (l.reset_btn, &v.reset_label, v.reset_hovered, false),
+
+        #[derive(Clone, Copy)]
+        enum BtnTone {
+            Normal,
+            QueuedGold,
+            Danger,
+        }
+
+        for (r, label, hover, tone) in [
+            (l.reset_btn, &v.reset_label, v.reset_hovered, BtnTone::Normal),
             (
-                l.restart_btn,
-                &v.restart_label,
-                v.restart_hovered,
-                v.restart_needed,
+                l.export_btn,
+                &v.export_label,
+                v.export_hovered,
+                BtnTone::Normal,
             ),
             (
                 l.footer_close_btn,
                 &v.close_label,
                 v.footer_close_hovered,
-                false,
+                BtnTone::Normal,
             ),
-        ] {
-            let bg = if queued {
-                if hover {
-                    ACCENT_GOLD_LIGHT
+            (
+                l.restart_btn,
+                &v.restart_label,
+                v.restart_hovered,
+                if v.restart_needed {
+                    BtnTone::QueuedGold
                 } else {
-                    ACCENT_GOLD
-                }
-            } else if hover {
-                SURFACE_HOVER
-            } else {
-                CARD_BG
+                    BtnTone::Normal
+                },
+            ),
+            (l.exit_btn, &v.exit_label, v.exit_hovered, BtnTone::Danger),
+        ] {
+            let (bg, border, fg) = match tone {
+                BtnTone::QueuedGold => (
+                    if hover {
+                        ACCENT_GOLD_LIGHT
+                    } else {
+                        ACCENT_GOLD
+                    },
+                    ACCENT_GOLD,
+                    CARD_BG,
+                ),
+                BtnTone::Danger => (
+                    if hover { DANGER_HOVER_BG } else { DANGER_BG },
+                    if hover { DANGER_FG } else { DANGER_BORDER },
+                    if hover { TEXT_PRIMARY } else { DANGER_FG },
+                ),
+                BtnTone::Normal => (
+                    if hover { SURFACE_HOVER } else { CARD_BG },
+                    if hover { ACCENT_GOLD } else { BORDER_SUBTLE },
+                    if hover {
+                        ACCENT_GOLD_LIGHT
+                    } else {
+                        TEXT_PRIMARY
+                    },
+                ),
             };
             self.fill(r, 5., bg);
-            self.edge(
-                r,
-                if queued || hover {
-                    ACCENT_GOLD
-                } else {
-                    BORDER_SUBTLE
-                },
-            );
+            self.edge(r, border);
             self.label(
                 Rect::new(r.x + 6, r.y + 1, r.w - 12, r.h - 2),
                 UiSemibold,
-                16,
+                15,
                 label,
-                if queued {
-                    CARD_BG
-                } else if hover {
-                    ACCENT_GOLD_LIGHT
-                } else {
-                    TEXT_PRIMARY
-                },
+                fg,
                 true,
             );
         }

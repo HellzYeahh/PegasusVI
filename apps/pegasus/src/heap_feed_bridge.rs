@@ -5,7 +5,7 @@
 //! diagnostics hit-record hook) and translates console writeback, frame-heap
 //! flip, transient-page kick/release, material CB/table updates, record-pool
 //! rebuilds, drawpacket builds, and view-finish instance lists into structured
-//! host upload ranges. Also preserves `clwb` cache-writeback elision and
+//! host upload ranges. Also preserves Pass 4 `clwb` cache-writeback elision and
 //! the Swiss-table unheld-entry hang guard on `frameheap_view_finish_fill_items`.
 
 use std::cell::Cell;
@@ -429,7 +429,7 @@ extern "system" fn hook_cache_writeback(addr: usize, byte_len: usize) -> u64 {
 
     if let Some(env) = BRIDGE_ENV.get() {
         hf::written(addr, byte_len, hf::FeedEvent::HeapWriteBack);
-        // CLWB Tier 2: route any bytes outside `FED_COPY` into `ClwbDirtyLedger`.
+        // Pass 29C-1 Tier 2: route any bytes outside `FED_COPY` into `ClwbDirtyLedger`.
         crate::title_hooks::phoenix_clwb::on_clwb_range(addr, byte_len);
         let fh = &env.spec.frame_heaps;
         for (slot, &heap_idx) in fh.written_back.iter().enumerate() {
@@ -444,7 +444,7 @@ extern "system" fn hook_cache_writeback(addr: usize, byte_len: usize) -> u64 {
         }
     }
 
-    // Coherent PC D3D12 optimization: elide console `clwb` flush loops.
+    // Pass 4 RAGE de-consolization: elide console `clwb` flush loops on coherent PC D3D12.
     if crate::title_hooks::rage_hooks_on() {
         return addr.wrapping_add(byte_len).wrapping_sub(1) as u64;
     }
@@ -1197,7 +1197,7 @@ extern "system" fn hook_drawpacket_build(
             if hf::on() {
                 hf::written(draw_rec, env.spec.draw_record, hf::FeedEvent::HeapWriteBack);
             }
-            // CLWB Tier 2: always flush the unflushed 0x5C-byte `draw_record` tail.
+            // Pass 29C-1 Tier 2: always flush the unflushed 0x5C-byte `draw_record` tail.
             crate::title_hooks::phoenix_clwb::on_drawpacket_record(draw_rec, env.spec.draw_record);
         }
     }

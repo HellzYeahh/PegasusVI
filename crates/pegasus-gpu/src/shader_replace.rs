@@ -1115,7 +1115,7 @@ pub(crate) fn apply_full_rt_variant(
                 file_path = %pair.heap_1m.source_path.display(),
                 probed_limit = limit,
                 reason = %reason,
-                "rt_plugins: refused full-rt variant for host heap layout; keeping stock"
+                "omnissiah rt plugin: refused full-rt variant for host heap layout; keeping stock"
             );
             return None;
         }
@@ -1127,7 +1127,7 @@ pub(crate) fn apply_full_rt_variant(
             stage = stage_tag,
             file_path = %binary.source_path.display(),
             reason = %reason,
-            "rt_plugins: refused full-rt variant; keeping stock"
+            "omnissiah rt plugin: refused full-rt variant; keeping stock"
         );
         return None;
     }
@@ -1138,7 +1138,7 @@ pub(crate) fn apply_full_rt_variant(
         file_path = %binary.source_path.display(),
         heap_variant = heap_tag,
         bytes = binary.container_bytes.len(),
-        "rt_plugins: bound live full-rt dual-heap variant"
+        "omnissiah rt plugin: bound live full-rt dual-heap variant"
     );
     Some(binary.source_path.as_path())
 }
@@ -2064,7 +2064,7 @@ mod shader_replace_unit_tests {
             );
         }
 
-        // Guard against dropped RDNA2 mul:2 / div:2 output modifiers in tiled misc variants.
+        // Guard against dropped RDNA2 mul:2 / div:2 output modifiers in Pass 24A tiled misc variants.
         let alpha_src = std::fs::read_to_string(replace_root.join("31d703207b51549a.compute.hlsl"))
             .expect("read 31d703207b51549a.compute.hlsl");
         for (pc, expected_scale) in [
@@ -2117,7 +2117,7 @@ mod shader_replace_unit_tests {
     }
 
     #[test]
-    fn poisson_denoise_atlas_divmod_is_exact_without_udiv() {
+    fn pass26b_poisson_denoise_atlas_divmod_is_exact_without_udiv() {
         // Mirrors `mulhi_u32` + `make_atlas_divisor` + `divmod_atlas` in
         // `b1eb5db361c10621.compute.hlsl` and `c07823591d4c66c0.compute.hlsl`.
         fn mulhi_u32(a: u32, b: u32) -> u32 {
@@ -2242,7 +2242,7 @@ mod shader_replace_unit_tests {
     }
 
     #[test]
-    fn poisson_denoise_algebraic_depth_compare_matches_linear_z() {
+    fn pass26b_poisson_denoise_algebraic_depth_compare_matches_linear_z() {
         // Verifies exact algebraic equivalence of:
         //   old: |1.0 - center_z / tap_z|,  z = |c0| / |c1 + 1 - raw|
         //   new: |1.0 - |c1 + 1 - tap_raw| * (1.0 / |c1 + 1 - center_raw|)|
@@ -2278,7 +2278,7 @@ mod shader_replace_unit_tests {
     }
 
     #[test]
-    fn replacement_shader_invariants() {
+    fn pass26b_replacement_shader_invariants() {
         let replace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
         let files = [
             "b1eb5db361c10621.compute.hlsl",
@@ -2304,25 +2304,16 @@ mod shader_replace_unit_tests {
             }
         }
 
-        // Correctness and optimization invariants on Poisson shadow denoisers.
+        // Detour 7 + Pass 26B invariants on Poisson shadow denoisers.
         for file in [
             "b1eb5db361c10621.compute.hlsl",
             "c07823591d4c66c0.compute.hlsl",
         ] {
             let src = std::fs::read_to_string(replace_root.join(file)).unwrap();
-            assert!(
-                src.contains("box_sum * (1.0f / 9.0f)"),
-                "{file}: missing 1/9 box normalization"
-            );
-            assert!(
-                src.contains("min(63u,"),
-                "{file}: missing 6-bit shadow clamp"
-            );
+            assert!(src.contains("box_sum * (1.0f / 9.0f)"), "{file}: missing Detour 7 1/9 norm");
+            assert!(src.contains("min(63u,"), "{file}: missing 6-bit shadow clamp");
             assert!(src.contains("min(3u,"), "{file}: missing 2-bit class clamp");
-            assert!(
-                src.contains("divmod_atlas("),
-                "{file}: missing UDIV-free divmod_atlas"
-            );
+            assert!(src.contains("divmod_atlas("), "{file}: missing UDIV-free divmod_atlas");
             assert!(
                 src.contains("inv_center_denom"),
                 "{file}: missing algebraic depth compare"
@@ -2331,24 +2322,15 @@ mod shader_replace_unit_tests {
 
         // PS_Composite invariants: local exposure stays unconditionally enabled (no disable-local-exposure
         // compile-out footgun), adapt_exp sunk into !use_lut, depth sunk into b60 >= 1.
-        let comp =
-            std::fs::read_to_string(replace_root.join("7c649c422f6208e4.pixel.hlsl")).unwrap();
+        let comp = std::fs::read_to_string(replace_root.join("7c649c422f6208e4.pixel.hlsl")).unwrap();
         assert!(!comp.contains("PEGASUS_DISABLE_LOCAL_EXPOSURE"));
         assert!(comp.contains("local_gain = exp2("));
         let pos_use_lut = comp.find("if (use_lut)").expect("if (use_lut)");
-        let pos_b60 = comp
-            .find("if (asint(buf_b60.Load(s_b60)) >= 1)")
-            .expect("buf_b60 guard");
+        let pos_b60 = comp.find("if (asint(buf_b60.Load(s_b60)) >= 1)").expect("buf_b60 guard");
         let pos_depth = comp.find("const float depth_raw").expect("depth_raw");
         let pos_else = comp[pos_use_lut..].find("} else {").expect("use_lut else") + pos_use_lut;
         let pos_adapt = comp.find("float adapt_exp = exp_in;").expect("adapt_exp");
-        assert!(
-            pos_depth > pos_b60 && pos_depth < pos_else,
-            "depth_raw must stay sunk inside buf_b60 >= 1"
-        );
-        assert!(
-            pos_adapt > pos_else,
-            "adapt_exp must stay sunk inside !use_lut else branch"
-        );
+        assert!(pos_depth > pos_b60 && pos_depth < pos_else, "depth_raw must stay sunk inside buf_b60 >= 1");
+        assert!(pos_adapt > pos_else, "adapt_exp must stay sunk inside !use_lut else branch");
     }
 }

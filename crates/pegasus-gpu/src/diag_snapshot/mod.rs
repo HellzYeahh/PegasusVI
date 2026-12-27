@@ -46,7 +46,18 @@ static STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
 static TARGET_PRESENT_FRAME: AtomicU64 = AtomicU64::new(0);
 static CSM_SKIPPED_BEFORE_FRAME: AtomicU64 = AtomicU64::new(0);
 static LAST_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_INQUISITOR_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
 static PENDING_MARK_ANOMALY: AtomicBool = AtomicBool::new(false);
+
+/// Minimum cooldown between automated Inquisitor Pause-on-Anomaly GPU captures (5 s).
+const INQUISITOR_AUTOPSY_COOLDOWN_MS: u64 = 5_000;
+
+struct InquisitorAutopsyRequest {
+    target_dir: Option<PathBuf>,
+    tag: String,
+}
+
+static PENDING_INQUISITOR_AUTOPSY: Mutex<Option<InquisitorAutopsyRequest>> = Mutex::new(None);
 
 /// Double-tap cooldown for `F10` in milliseconds (1.5 s).
 const COOLDOWN_MS: u64 = 1_500;
@@ -351,6 +362,56 @@ pub(crate) fn poll_scheduled_trigger() {
     }
 }
 
+/// Arms a 1-frame deep GPU pass-timestamp + shader + barrier + target PNG (+ optional
+/// in-process PIX `.wpix`) autopsy capture for PegasusVI Inquisitor Pause-on-Anomaly.
+///
+/// Reuses the exact `F10` capture state machine without duplicating code, enforces a
+/// 5-second cooldown against stutter loops, and writes the bundle into `target_dir`
+/// when provided (otherwise under `captures/`).
+pub fn trigger_inquisitor_autopsy(target_dir: Option<PathBuf>, tag: &str) -> bool {
+    let now_ms = monotonic_ms().max(1);
+    let prev_ms = LAST_INQUISITOR_TRIGGER_MS.load(Ordering::Relaxed);
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < INQUISITOR_AUTOPSY_COOLDOWN_MS {
+        return false;
+    }
+    if STATE
+        .compare_exchange(STATE_IDLE, STATE_ARMED, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    LAST_INQUISITOR_TRIGGER_MS.store(now_ms, Ordering::Relaxed);
+    PENDING_MARK_ANOMALY.store(false, Ordering::Release);
+    *PENDING_INQUISITOR_AUTOPSY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(InquisitorAutopsyRequest {
+        target_dir,
+        tag: tag.to_owned(),
+    });
+    tracing::info!(
+        tag,
+        presented = crate::queue::presented(),
+        "diag_snapshot: armed 1-frame Inquisitor deep autopsy capture"
+    );
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn reset_inquisitor_autopsy_for_tests() {
+    STATE.store(STATE_IDLE, Ordering::SeqCst);
+    LAST_INQUISITOR_TRIGGER_MS.store(0, Ordering::SeqCst);
+    *PENDING_INQUISITOR_AUTOPSY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = None;
+    *ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+/// Resolves the root directory where `diag_<YYYYMMDD_HHMMSS>_f<frame>/` bundles are saved:
+/// uses `PEGASUS_DIAG_SNAPSHOT_DIR` if set, else `PEGASUS_CAPTURE`, else `<exe_dir>/../captures/`.
+pub fn captures_root() -> PathBuf {
+    resolve_captures_root()
+}
+
 /// Resolves the root directory where `diag_<YYYYMMDD_HHMMSS>_f<frame>/` bundles are saved:
 /// uses `PEGASUS_DIAG_SNAPSHOT_DIR` if set, else `PEGASUS_CAPTURE`, else `<exe_dir>/../captures/`.
 pub(crate) fn resolve_captures_root() -> PathBuf {
@@ -379,6 +440,7 @@ struct ActiveCapture {
     bundle_dir: PathBuf,
     pix_wpix: Option<String>,
     anomaly_tag: Option<String>,
+    is_inquisitor_autopsy: bool,
 }
 
 static ACTIVE_CAPTURE: Mutex<Option<ActiveCapture>> = Mutex::new(None);
@@ -410,6 +472,14 @@ pub(crate) fn on_present_completed(present_frame: u64) {
             );
         }
         STATE_WARMING => {
+            let next_present = present_frame.saturating_add(1);
+            // Suppress Watchdog, Inquisitor frame/GPU classifiers, and `stall_prof` across
+            // the intentional capture frame (`next_present`) and `+1` recovery grace window
+            // so `diag_snapshot` readback/drain NEVER self-reports as a game hitch.
+            pegasus_core::inquisitor::suppress_autopsy_frames_until(
+                next_present.saturating_add(1),
+            );
+
             // Retire all Frame N+1 flights so every pass/readback from Frame N+1 has landed.
             crate::pegasus_submit::drain();
             crate::host::settle_for_diag_snapshot();
@@ -419,10 +489,26 @@ pub(crate) fn on_present_completed(present_frame: u64) {
             passes::clear();
             targets::discard_landed();
 
-            let next_present = present_frame.saturating_add(1);
             let stamp = state::format_utc_folder_stamp();
-            let bundle_name = format!("diag_{stamp}_f{next_present}");
-            let bundle_dir = resolve_captures_root().join(&bundle_name);
+            let inq_req = PENDING_INQUISITOR_AUTOPSY
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            let (bundle_name, bundle_dir, anomaly_tag, is_inquisitor_autopsy) =
+                if let Some(req) = inq_req {
+                    let bname = format!("inquisitor_autopsy_{stamp}_f{next_present}");
+                    let bdir = req
+                        .target_dir
+                        .unwrap_or_else(|| resolve_captures_root().join(&bname));
+                    (bname, bdir, Some(req.tag), true)
+                } else {
+                    let bname = format!("diag_{stamp}_f{next_present}");
+                    let bdir = resolve_captures_root().join(&bname);
+                    let atag = PENDING_MARK_ANOMALY
+                        .swap(false, Ordering::AcqRel)
+                        .then(|| String::from("USER_MARKED_ANOMALY"));
+                    (bname, bdir, atag, false)
+                };
             let pix_wpix = pix_capture::try_capture_next_frame(&bundle_dir.join("frame.wpix"));
 
             let csm_now = crate::csm_stagger::snapshot();
@@ -430,14 +516,12 @@ pub(crate) fn on_present_completed(present_frame: u64) {
                 csm_now.skipped_c2.saturating_add(csm_now.skipped_c3),
                 Ordering::Relaxed,
             );
-            let anomaly_tag = PENDING_MARK_ANOMALY
-                .swap(false, Ordering::AcqRel)
-                .then(|| String::from("USER_MARKED_ANOMALY"));
             *ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveCapture {
                 bundle_name,
                 bundle_dir,
                 pix_wpix,
                 anomaly_tag,
+                is_inquisitor_autopsy,
             });
             TARGET_PRESENT_FRAME.store(next_present, Ordering::Release);
             STATE.store(STATE_RECORDING, Ordering::Release);
@@ -457,10 +541,7 @@ pub(crate) fn on_present_completed(present_frame: u64) {
                     target,
                     "diag_snapshot: recording watchdog reset stale capture state back to IDLE"
                 );
-                let _ = ACTIVE_CAPTURE
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take();
+                let _ = ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()).take();
                 passes::clear();
                 targets::clear();
                 STATE.store(STATE_IDLE, Ordering::Release);
@@ -507,6 +588,7 @@ struct WriteJob {
     state: state::CapturedState,
     frametimes: Vec<FrameSample>,
     tail_log: Vec<String>,
+    is_inquisitor_autopsy: bool,
 }
 
 /// Called in `Host::present` right AFTER synchronous `self.execute(...)` retires the
@@ -523,6 +605,7 @@ pub(crate) fn finalize_present(
     }
     // Auto-disarm immediately so Frame N+1 incurs zero timestamp/pass/target overhead.
     STATE.store(STATE_FINALIZING, Ordering::Release);
+    pegasus_core::inquisitor::suppress_autopsy_frames_until(frame_idx.saturating_add(1));
 
     let active = ACTIVE_CAPTURE
         .lock()
@@ -531,6 +614,21 @@ pub(crate) fn finalize_present(
     let Some(active) = active else {
         STATE.store(STATE_IDLE, Ordering::Release);
         return;
+    };
+
+    let is_inquisitor_autopsy = active.is_inquisitor_autopsy;
+    let pause_reason = active
+        .anomaly_tag
+        .as_deref()
+        .unwrap_or("inquisitor_autopsy")
+        .to_owned();
+    let inquisitor_pause_token = if is_inquisitor_autopsy {
+        pegasus_core::inquisitor::request_autopsy_pause(
+            &pause_reason,
+            pegasus_core::inquisitor::MAX_AUTOPSY_PAUSE_MS,
+        )
+    } else {
+        None
     };
 
     // Extract native-resolution backbuffer bytes while GPU readback is retired.
@@ -591,8 +689,11 @@ pub(crate) fn finalize_present(
     let frametimes = snapshot_frametimes();
     let tail_log = pegasus_core::logging::tail_lines();
 
-    // Return state machine to IDLE immediately; background writer owns all remaining work.
+    // Return state machine to IDLE and release `AutopsyPauseToken` IMMEDIATELY once
+    // GPU readback + CPU buffer extraction finish on the render thread — NEVER hold
+    // gameplay paused across off-thread PNG compression on `pegasus-diag-writer`!
     STATE.store(STATE_IDLE, Ordering::Release);
+    drop(inquisitor_pause_token);
 
     enqueue_write_job(WriteJob {
         bundle_name: active.bundle_name,
@@ -606,6 +707,7 @@ pub(crate) fn finalize_present(
         state,
         frametimes,
         tail_log,
+        is_inquisitor_autopsy,
     });
 }
 
@@ -934,7 +1036,15 @@ fn write_bundle(job: WriteJob) {
     } else {
         "PNG".to_owned()
     };
-    let toast_title = if job.state.anomaly_tag.is_some() {
+    let toast_title = if job.is_inquisitor_autopsy
+        || job
+            .state
+            .anomaly_tag
+            .as_deref()
+            .is_some_and(|t| t.starts_with("INQUISITOR_"))
+    {
+        "INQUISITOR AUTOPSY CAPTURED"
+    } else if job.state.anomaly_tag.is_some() {
         "ANOMALY MARKED + SNAPSHOT SAVED"
     } else {
         "DIAGNOSTIC SNAPSHOT SAVED"
@@ -946,6 +1056,10 @@ fn write_bundle(job: WriteJob) {
         targets_written
     );
     crate::overlay::show_toast(toast_title, &toast_detail, Duration::from_secs(3));
+
+    if job.is_inquisitor_autopsy {
+        pegasus_core::inquisitor::flush_reports();
+    }
 
     tracing::info!(
         bundle = %job.bundle_name,
@@ -1146,5 +1260,116 @@ mod tests {
         STATE.store(STATE_IDLE, Ordering::Release);
         LAST_TRIGGER_MS.store(0, Ordering::Release);
         PENDING_MARK_ANOMALY.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn passes_snapshot_excludes_diag_readback_and_ignores_late_pushes_when_idle() {
+        let _guard = crate::inquisitor_bridge::INQUISITOR_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        passes::clear();
+
+        // While IDLE, late-landing Frame N+3 passes MUST be dropped instead of lingering.
+        STATE.store(STATE_IDLE, Ordering::Release);
+        passes::push_landed(vec![passes::LandedPass {
+            queue: "graphics",
+            outer_scope: None,
+            label: targets::ZONE_DIAG_READBACK.to_owned(),
+            gpu_ms: 4.9,
+            begin_tick: 0,
+            end_tick: 100,
+            meta: passes::ForensicPassMeta::default(),
+        }]);
+        assert!(
+            passes::snapshot_top_gpu_passes(8).is_empty(),
+            "late push while IDLE must not linger in LANDED_PASSES"
+        );
+
+        // Even while recording, `snapshot_top_gpu_passes` MUST filter out `diag_snapshot readback`.
+        STATE.store(STATE_RECORDING, Ordering::Release);
+        passes::push_landed(vec![
+            passes::LandedPass {
+                queue: "graphics",
+                outer_scope: None,
+                label: targets::ZONE_DIAG_READBACK.to_owned(),
+                gpu_ms: 5.4,
+                begin_tick: 0,
+                end_tick: 100,
+                meta: passes::ForensicPassMeta::default(),
+            },
+            passes::LandedPass {
+                queue: "graphics",
+                outer_scope: None,
+                label: String::from("compute 34fb51b8a0312e82"),
+                gpu_ms: 2.1,
+                begin_tick: 100,
+                end_tick: 200,
+                meta: passes::ForensicPassMeta::default(),
+            },
+        ]);
+        let top = passes::snapshot_top_gpu_passes(8);
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].pass_name, "compute 34fb51b8a0312e82");
+
+        passes::clear();
+        STATE.store(STATE_IDLE, Ordering::Release);
+    }
+
+    #[test]
+    fn finalize_present_releases_autopsy_pause_before_writer_and_suppresses_grace_window() {
+        let _guard = crate::inquisitor_bridge::INQUISITOR_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus-diag-autopsy-pause-drop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        pegasus_core::inquisitor::set_scene_state(pegasus_core::inquisitor::SceneState::Gameplay);
+        pegasus_core::inquisitor::set_window_focused(true);
+        pegasus_core::inquisitor::set_pause_on_anomaly(true);
+        pegasus_core::inquisitor::set_enabled(true, Some(dir.clone()));
+
+        let capture_frame = 9001u64;
+        *ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveCapture {
+            bundle_name: String::from("test_autopsy_bundle"),
+            bundle_dir: dir.join("test_autopsy_bundle"),
+            pix_wpix: None,
+            anomaly_tag: Some(String::from("INQUISITOR_TEST_f9001")),
+            is_inquisitor_autopsy: true,
+        });
+        TARGET_PRESENT_FRAME.store(capture_frame, Ordering::Release);
+        STATE.store(STATE_RECORDING, Ordering::Release);
+
+        // Finalize on the render thread with no GPU backbuffer readback.
+        finalize_present(capture_frame, None);
+
+        // Pause token MUST already be released BEFORE background PNG/disk writing finishes!
+        assert!(
+            !pegasus_core::inquisitor::is_pause_active(),
+            "AutopsyPauseToken MUST be dropped before handing off to pegasus-diag-writer"
+        );
+        assert_eq!(
+            pegasus_core::inquisitor::wait_if_paused_at_frame_boundary(50),
+            pegasus_core::inquisitor::PauseWaitResult::NotPaused
+        );
+        // Capture frame AND +1 grace frame MUST be suppressed; +2 MUST NOT be suppressed!
+        assert!(pegasus_core::inquisitor::is_autopsy_suppressed(capture_frame));
+        assert!(pegasus_core::inquisitor::is_autopsy_suppressed(
+            capture_frame + 1
+        ));
+        assert!(!pegasus_core::inquisitor::is_autopsy_suppressed(
+            capture_frame + 2
+        ));
+
+        // Give background writer a moment to finish writing before cleaning temp dir.
+        std::thread::sleep(Duration::from_millis(50));
+        pegasus_core::inquisitor::clear_autopsy_suppression();
+        pegasus_core::inquisitor::set_pause_on_anomaly(false);
+        pegasus_core::inquisitor::shutdown();
+        STATE.store(STATE_IDLE, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

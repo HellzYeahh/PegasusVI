@@ -241,7 +241,7 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         });
         // No further section has a known entry mask after an unmatched save.
         let Some(end) = restore else { return sections };
-        let shapes = simulate(&code[cursor..end], width, saved);
+        let shapes = simulate(p, block, cursor, end, width, saved);
         sections.insert(start, Section { end, shapes });
         cursor = end + 1;
     }
@@ -550,7 +550,15 @@ impl State {
     }
 }
 
-fn simulate(insts: &[Inst], width: usize, saved: Value) -> HashMap<Value, Shape> {
+fn simulate(
+    p: &Program,
+    block: usize,
+    start: usize,
+    end: usize,
+    width: usize,
+    saved: Value,
+) -> HashMap<Value, Shape> {
+    let insts = &p.blocks[block].insts[start..end];
     let all = u64::MAX >> (64 - width);
     let mut exec = all;
     let mut state = State::default();
@@ -637,9 +645,62 @@ fn simulate(insts: &[Inst], width: usize, saved: Value) -> HashMap<Value, Shape>
     for (value, lanes) in state.vectors {
         if let Some(shape) = per_lane(&lanes, all) {
             shapes.insert(value, shape);
+        } else if let Some(shape) = reduced_for_readlanes(p, block, start, end, value, &lanes, all)
+        {
+            shapes.insert(value, shape);
         }
     }
     shapes
+}
+
+/// If a vector written inside a whole-wave section only holds the complete wave
+/// reduction on a subset of lanes (e.g. upper half-wave lanes `32..64` after
+/// `v_readlane lane 0` + `v_or_b32`) and every external consumer across the
+/// program is a `v_readlane_b32` reading one of those exact complete lanes,
+/// expose that reduction shape so the readlane gets the exact wave result.
+fn reduced_for_readlanes(
+    p: &Program,
+    sec_block: usize,
+    start: usize,
+    end: usize,
+    value: Value,
+    lanes: &[Sym],
+    all: u64,
+) -> Option<Shape> {
+    let &last = lanes.last()?;
+    let shape = single(last, all)?;
+    let mut saw_read = false;
+    for (b_idx, blk) in p.blocks.iter().enumerate() {
+        if blk.phis.iter().any(|phi| phi.args.contains(&value)) {
+            return None;
+        }
+        for (i_idx, inst) in blk.insts.iter().enumerate() {
+            if b_idx == sec_block && (start..end).contains(&i_idx) {
+                continue;
+            }
+            if !inst.reads.iter().any(|&(_, v)| v == value) {
+                continue;
+            }
+            let Fields::Valu(v) = &inst.fields else {
+                return None;
+            };
+            if inst.name() != "v_readlane_b32" || v.dpp.is_some() {
+                return None;
+            }
+            let [Operand::Vector { reg, .. }, idx_op] = v.src.as_slice() else {
+                return None;
+            };
+            if inst.read(Reg::V(*reg)) != Some(value) {
+                return None;
+            }
+            let lane = immediate(*idx_op)? as usize;
+            if lanes.get(lane).copied() != Some(last) {
+                return None;
+            }
+            saw_read = true;
+        }
+    }
+    saw_read.then_some(shape)
 }
 
 fn constant(inst: &Inst) -> Option<u64> {

@@ -816,6 +816,7 @@ const CONSECUTIVE_BYPASS_WARN_THRESHOLD: u32 = 120;
 enum BypassReason {
     ForcePlain,
     MovieGate,
+    MenuPause,
     NoCam,
     EvalFail,
 }
@@ -825,10 +826,53 @@ impl BypassReason {
         match self {
             Self::ForcePlain => "force_plain",
             Self::MovieGate => "movie_gate",
+            Self::MenuPause => "menu_pause",
             Self::NoCam => "no_cam",
             Self::EvalFail => "eval_fail",
         }
     }
+}
+
+/// Parses `PEGASUS_FG_MENU_PAUSE` (default `true`: auto-pause FG cleanly in menus,
+/// pause screens, and unfocused alt-tab windows).
+fn parse_menu_pause_env(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[inline]
+fn menu_pause_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_FG_MENU_PAUSE").ok();
+        parse_menu_pause_env(raw.as_deref())
+    })
+}
+
+/// Pure auto-pause predicate for Frame Generation in menus, pause screens, and
+/// unfocused background windows.
+///
+/// - Interactive overlay menus (`F1` Settings / `F5` Trainer) pause FG unless the
+///   player is holding `Space` to peek at live visuals.
+/// - Title menu/pause state (`SceneState::Menu`) pauses FG cleanly.
+/// - Unfocused windows pause FG cleanly alongside the 30 FPS background cap.
+/// - The F2 performance HUD alone and normal 3D gameplay never trigger auto-pause.
+pub(crate) fn should_auto_pause_fg(
+    enabled: bool,
+    interactive_menu_open: bool,
+    menu_peeking: bool,
+    scene_state: pegasus_core::inquisitor::SceneState,
+    window_focused: bool,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    let overlay_menu_active = interactive_menu_open && !menu_peeking;
+    overlay_menu_active
+        || scene_state == pegasus_core::inquisitor::SceneState::Menu
+        || !window_focused
 }
 
 /// Tracks consecutive 3D gameplay frames where Frame Generation bypassed while
@@ -2487,7 +2531,9 @@ fn eval_dlss_g(
     let nz = |v: f32| if v.is_finite() && v != 0.0 { v } else { 1.0 };
     let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
 
-    let _ngx_guard = dlss::ngx_guard();
+    // Shared read guard: `eval_dlss_g` uses its own dedicated `NgxFgHandle`, parameter map,
+    // and graphics command list, so it must not serialize against `dlss::dispatch` on `0xF`.
+    let _ngx_guard = dlss::ngx_eval_guard();
     let null_res = std::ptr::null_mut();
     for (k, res) in [
         (c"DLSSG.Backbuffer", ep.surfs.native_copy.as_raw()),
@@ -2823,6 +2869,25 @@ pub(crate) fn present(
 
     let inputs_opt = lock_unpoison(&READY_INPUTS).take().filter(|i| !i.xess);
     let has_inputs = inputs_opt.is_some();
+
+    let interactive_menu_open =
+        crate::overlay::live_menu_rect().is_some() || crate::overlay::mod_overlay_rect().is_some();
+    let auto_paused_menu = should_auto_pause_fg(
+        menu_pause_enabled(),
+        interactive_menu_open,
+        crate::overlay::is_menu_peeking(),
+        pegasus_core::inquisitor::scene_state(),
+        pegasus_core::inquisitor::is_window_focused(),
+    );
+
+    if auto_paused_menu {
+        if let Some(sess) = guard.as_mut() {
+            // Intentional menu/pause/unfocused pause is never a broken-bypass streak.
+            sess.bypass_streak.note_non_3d();
+        }
+        let _ = BypassReason::MenuPause.label();
+        return finish_bypass(guard, &STAT_BYPASSED);
+    }
 
     if force_plain || movie_gate_active_for_frame(has_inputs) {
         let reason = if force_plain {
@@ -3500,7 +3565,12 @@ fn pacer_thread_main() {
                     }
                 }
 
-                crate::reflex::out_of_band_render_submit_begin(pkt.reflex_frame_id);
+                // PresentQueue stays IN-BAND for Reflex LowLatency2 by default; OOB markers
+                // are emitted only when explicitly opted in via `PEGASUS_REFLEX_OOB=1`.
+                let emit_oob = crate::reflex::oob_markers_enabled();
+                if emit_oob {
+                    crate::reflex::out_of_band_render_submit_begin(pkt.reflex_frame_id);
+                }
                 let pfv = {
                     let _zone = pegasus_tracy::zone!("pegasus FG blit present_queue");
                     let mut guard = lock_unpoison(&SESSION_LOCK);
@@ -3512,14 +3582,20 @@ fn pacer_thread_main() {
                         Some(fv)
                     })
                 };
-                crate::reflex::out_of_band_render_submit_end(pkt.reflex_frame_id);
+                if emit_oob {
+                    crate::reflex::out_of_band_render_submit_end(pkt.reflex_frame_id);
+                }
                 if let Some(fv) = pfv {
                     last_pfv = fv;
                     // Call `swap.Present()` OUTSIDE `SESSION_LOCK` so DWM/DXGI scanout latency
                     // can NEVER block `rage-render-main` from submitting Frame `N+1`!
-                    crate::reflex::out_of_band_present_begin(pkt.reflex_frame_id);
+                    if emit_oob {
+                        crate::reflex::out_of_band_present_begin(pkt.reflex_frame_id);
+                    }
                     present_swap_chain(&pkt.swap);
-                    crate::reflex::out_of_band_present_end(pkt.reflex_frame_id);
+                    if emit_oob {
+                        crate::reflex::out_of_band_present_end(pkt.reflex_frame_id);
+                    }
                 }
             }
         }
@@ -4315,7 +4391,7 @@ mod frame_pacer_tests {
 
     #[test]
     fn async_eval_pacing_never_bifurcates_into_period2_sawtooth() {
-        // Discrete-time simulation of the FG pacing stall regime:
+        // Discrete-time simulation of the Pass 23 failure regime:
         // Fast CPU (C = 7.0 ms) feeding a saturated GPU (G = 20.0 ms, DLSS-G 2x).
         // With async present_queue decoupling, `T_dlssfg_present = 0.15 ms << G - C`,
         // so `eval_fence` pacing locks native intervals smoothly at G = 20.0 ms with 0 sawtooth.
@@ -4373,5 +4449,73 @@ mod frame_pacer_tests {
                 "swing too wide: fast={after_fast:?} slow={after_slow:?}"
             );
         }
+    }
+
+    #[test]
+    fn fg_auto_pauses_in_menus_pause_screens_and_unfocused_windows_but_resumes_on_peek() {
+        use super::{parse_menu_pause_env, should_auto_pause_fg};
+        use pegasus_core::inquisitor::SceneState;
+
+        assert!(parse_menu_pause_env(None));
+        assert!(parse_menu_pause_env(Some("1")));
+        assert!(!parse_menu_pause_env(Some("0")));
+        assert!(!parse_menu_pause_env(Some("off")));
+
+        // Normal focused gameplay runs FG uninterrupted.
+        assert!(!should_auto_pause_fg(
+            true,
+            false,
+            false,
+            SceneState::Gameplay,
+            true
+        ));
+        // Cutscenes and boot/loading keep existing input/movie-gate rules without false menu pause.
+        assert!(!should_auto_pause_fg(
+            true,
+            false,
+            false,
+            SceneState::Cutscene,
+            true
+        ));
+        // Interactive F1/F5 menu pauses FG cleanly.
+        assert!(should_auto_pause_fg(
+            true,
+            true,
+            false,
+            SceneState::Gameplay,
+            true
+        ));
+        // Holding Space to peek resumes FG live so visual preview is authentic.
+        assert!(!should_auto_pause_fg(
+            true,
+            true,
+            true,
+            SceneState::Gameplay,
+            true
+        ));
+        // In-game pause/menu screen pauses FG cleanly.
+        assert!(should_auto_pause_fg(
+            true,
+            false,
+            false,
+            SceneState::Menu,
+            true
+        ));
+        // Unfocused / alt-tabbed window pauses FG cleanly.
+        assert!(should_auto_pause_fg(
+            true,
+            false,
+            false,
+            SceneState::Gameplay,
+            false
+        ));
+        // Explicit opt-out (`PEGASUS_FG_MENU_PAUSE=0`) never auto-pauses.
+        assert!(!should_auto_pause_fg(
+            false,
+            true,
+            false,
+            SceneState::Menu,
+            false
+        ));
     }
 }

@@ -1,7 +1,7 @@
 //! Lossless comment-preserving `settings.ini` editor for `data\7952987A\settings.ini`.
 //!
 //! Reads and updates launcher quick-control keys in place while preserving every
-//! user comment, blank line, section ordering, and all graphics/advanced dials.
+//! user comment, blank line, section ordering, and all Pass 8 graphics/advanced dials.
 
 use std::fs;
 use std::path::Path;
@@ -144,7 +144,14 @@ pub fn is_console_fidelity_setting(spec: &OptionSpec) -> bool {
         | SettingTarget::PostFxDarkEdges
         | SettingTarget::PostFxLensFlare
         | SettingTarget::PostFxHeatHaze
-        | SettingTarget::CutsceneBlackBars => true,
+        | SettingTarget::CutsceneBlackBars
+        | SettingTarget::HighEndPcPreset
+        | SettingTarget::Aniso16
+        | SettingTarget::TextureBias
+        | SettingTarget::RtDistantFull
+        | SettingTarget::GiProbeLatch
+        | SettingTarget::RtaoEnabled
+        | SettingTarget::RtaoQuality => true,
         // Preserved PC UX, upscaler/FG provider, display/HDR, overlay, and profile preferences.
         SettingTarget::ConsoleProfile
         | SettingTarget::Upscaler
@@ -162,9 +169,13 @@ pub fn is_console_fidelity_setting(spec: &OptionSpec) -> bool {
         | SettingTarget::Hdr10
         | SettingTarget::HdrPaperWhite
         | SettingTarget::HdrPeakNits
+        | SettingTarget::HdrToneMapper
         | SettingTarget::PerfOverlay
         | SettingTarget::OverlayStyle
         | SettingTarget::VisualSentinel
+        | SettingTarget::InquisitorMode
+        | SettingTarget::InquisitorPause
+        | SettingTarget::InquisitorSensitivity
         | SettingTarget::MenuTransparency
         | SettingTarget::HudTransparency
         | SettingTarget::Language
@@ -214,7 +225,14 @@ fn is_fidelity_value_untouched(spec: &OptionSpec, raw: &str, dlss_nr_active: boo
         | SettingTarget::FgRtWater
         | SettingTarget::FgRtLights
         | SettingTarget::UpscalerMipScale
-        | SettingTarget::FastDriveMipPopIn => is_bool_off(&lower),
+        | SettingTarget::FastDriveMipPopIn
+        | SettingTarget::HighEndPcPreset
+        | SettingTarget::Aniso16
+        | SettingTarget::RtDistantFull
+        | SettingTarget::GiProbeLatch
+        | SettingTarget::RtaoEnabled => is_bool_off(&lower),
+        SettingTarget::TextureBias => lower == "stock",
+        SettingTarget::RtaoQuality => matches!(lower.as_str(), "balanced" | "1"),
         SettingTarget::RawReflections => is_bool_on(&lower),
         SettingTarget::CsmResolution | SettingTarget::CsmCascadeLambda => {
             lower == "stock" || is_zero_number(trimmed)
@@ -403,6 +421,58 @@ impl HudMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InquisitorSensitivity {
+    Strict,
+    #[default]
+    Standard,
+    Relaxed,
+}
+
+impl InquisitorSensitivity {
+    pub const ALL: [Self; 3] = [Self::Strict, Self::Standard, Self::Relaxed];
+
+    pub fn as_ini(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Standard => "standard",
+            Self::Relaxed => "relaxed",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Strict => "Strict (25ms/2.0x)",
+            Self::Standard => "Standard (35ms/2.5x)",
+            Self::Relaxed => "Relaxed (60ms/3.0x)",
+        }
+    }
+
+    pub fn compact_label(self) -> &'static str {
+        match self {
+            Self::Strict => "Strict · 25ms",
+            Self::Standard => "Standard · 35ms",
+            Self::Relaxed => "Relaxed · 60ms",
+        }
+    }
+
+    pub fn threshold_hint(self) -> &'static str {
+        match self {
+            Self::Strict => ">25 ms / 2.0x baseline",
+            Self::Standard => ">35 ms / 2.5x baseline",
+            Self::Relaxed => ">60 ms / 3.0x baseline",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" => Self::Strict,
+            "relaxed" => Self::Relaxed,
+            _ => Self::Standard,
+        }
+    }
+}
+
 /// Launcher pre-launch settings synchronized bidirectionally with `data\7952987A\settings.ini`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickSettings {
@@ -415,6 +485,9 @@ pub struct QuickSettings {
     pub frame_gen: FrameGenPreset,
     pub hud_mode: HudMode,
     pub visual_sentinel: bool,
+    pub inquisitor_mode: bool,
+    pub inquisitor_pause: bool,
+    pub inquisitor_sensitivity: InquisitorSensitivity,
     pub menu_transparency: u8,
     pub hud_transparency: u8,
 }
@@ -442,6 +515,9 @@ impl Default for QuickSettings {
             frame_gen: FrameGenPreset::Off,
             hud_mode: HudMode::Off,
             visual_sentinel: false,
+            inquisitor_mode: false,
+            inquisitor_pause: false,
+            inquisitor_sensitivity: InquisitorSensitivity::Standard,
             menu_transparency: DEFAULT_TRANSPARENCY,
             hud_transparency: DEFAULT_TRANSPARENCY,
         }
@@ -462,6 +538,10 @@ pub enum QuickEdit {
     FrameGen(FrameGenPreset),
     Resident(bool),
     VisualSentinel(bool),
+    InquisitorMode(bool),
+    InquisitorPause(bool),
+    InquisitorSensitivity(InquisitorSensitivity),
+    ResetAllDiagnostics,
     Hud(HudMode),
     MenuTransparency(u8),
     HudTransparency(u8),
@@ -622,6 +702,16 @@ impl LosslessIni {
         let visual_sentinel = self
             .get("visual_sentinel")
             .is_some_and(|v| is_bool_on(&v.trim().to_ascii_lowercase()));
+        let inquisitor_mode = self
+            .get("inquisitor_mode")
+            .is_some_and(|v| is_bool_on(&v.trim().to_ascii_lowercase()));
+        let inquisitor_pause = self
+            .get("inquisitor_pause")
+            .is_some_and(|v| is_bool_on(&v.trim().to_ascii_lowercase()));
+        let inquisitor_sensitivity = self
+            .get("inquisitor_sensitivity")
+            .map(InquisitorSensitivity::parse)
+            .unwrap_or(InquisitorSensitivity::Standard);
 
         QuickSettings {
             high_vram_resident,
@@ -633,6 +723,9 @@ impl LosslessIni {
             frame_gen,
             hud_mode,
             visual_sentinel,
+            inquisitor_mode,
+            inquisitor_pause,
+            inquisitor_sensitivity,
             menu_transparency: self
                 .get("menu_transparency")
                 .and_then(|value| value.parse().ok())
@@ -688,6 +781,25 @@ impl LosslessIni {
             }
             QuickEdit::VisualSentinel(on) => {
                 self.set("overlay", "visual_sentinel", if on { "on" } else { "off" });
+                0
+            }
+            QuickEdit::InquisitorMode(on) => {
+                self.set("overlay", "inquisitor_mode", if on { "on" } else { "off" });
+                0
+            }
+            QuickEdit::InquisitorPause(on) => {
+                self.set("overlay", "inquisitor_pause", if on { "on" } else { "off" });
+                0
+            }
+            QuickEdit::InquisitorSensitivity(sens) => {
+                self.set("overlay", "inquisitor_sensitivity", sens.as_ini());
+                0
+            }
+            QuickEdit::ResetAllDiagnostics => {
+                self.set("overlay", "inquisitor_mode", "off");
+                self.set("overlay", "inquisitor_pause", "off");
+                self.set("overlay", "visual_sentinel", "off");
+                self.set("overlay", "perf_overlay", "off");
                 0
             }
             QuickEdit::MenuTransparency(value) => {
@@ -793,11 +905,7 @@ mod tests {
         doc.apply_edit(QuickEdit::VisualSentinel(false));
         let serialized_off = doc.serialize();
         assert!(serialized_off.contains("visual_sentinel = off"));
-        assert!(
-            !LosslessIni::parse(&serialized_off)
-                .to_quick_settings()
-                .visual_sentinel
-        );
+        assert!(!LosslessIni::parse(&serialized_off).to_quick_settings().visual_sentinel);
 
         // Full disk round-trip via `save_quick_setting` / `load_quick_settings`.
         let dir = std::env::temp_dir().join(format!(
@@ -813,6 +921,121 @@ mod tests {
         let res = save_quick_setting(&ini, QuickEdit::VisualSentinel(false)).unwrap();
         assert!(!res.settings.visual_sentinel);
         assert!(!load_quick_settings(&ini).visual_sentinel);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inquisitor_settings_default_off_and_round_trip_losslessly() {
+        let def = QuickSettings::default();
+        assert!(!def.inquisitor_mode);
+        assert!(!def.inquisitor_pause);
+        assert_eq!(def.inquisitor_sensitivity, InquisitorSensitivity::Standard);
+        for (key, target) in [
+            ("inquisitor_mode", SettingTarget::InquisitorMode),
+            ("inquisitor_pause", SettingTarget::InquisitorPause),
+            ("inquisitor_sensitivity", SettingTarget::InquisitorSensitivity),
+        ] {
+            let spec = pegasus_game::settings::SETTINGS
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("missing {key} in pegasus-game SETTINGS"));
+            assert_eq!(spec.target, target);
+            assert!(
+                !is_console_fidelity_setting(spec),
+                "{key} ({target:?}) must never be classified as a console-fidelity divergence"
+            );
+        }
+
+        let src = "\
+; User settings header
+[graphics]
+console_profile = ps5-pro ; keep profile comment
+[overlay]
+perf_overlay = off ; keep hud comment
+menu_transparency = 30
+";
+        let mut doc = LosslessIni::parse(src);
+        let initial = doc.to_quick_settings();
+        assert!(!initial.inquisitor_mode);
+        assert!(!initial.inquisitor_pause);
+        assert_eq!(
+            initial.inquisitor_sensitivity,
+            InquisitorSensitivity::Standard
+        );
+        assert!(initial.is_console_parity());
+
+        doc.apply_edit(QuickEdit::InquisitorMode(true));
+        doc.apply_edit(QuickEdit::InquisitorPause(true));
+        for sens in InquisitorSensitivity::ALL {
+            doc.apply_edit(QuickEdit::InquisitorSensitivity(sens));
+            let serialized = doc.serialize();
+            assert!(serialized.contains("; User settings header"));
+            assert!(serialized.contains("console_profile = ps5-pro ; keep profile comment"));
+            assert!(serialized.contains("perf_overlay = off ; keep hud comment"));
+            assert!(serialized.contains("menu_transparency = 30"));
+            assert!(serialized.contains("inquisitor_mode = on"));
+            assert!(serialized.contains("inquisitor_pause = on"));
+            assert!(serialized.contains(&format!("inquisitor_sensitivity = {}", sens.as_ini())));
+
+            let parsed = LosslessIni::parse(&serialized).to_quick_settings();
+            assert!(parsed.inquisitor_mode);
+            assert!(parsed.inquisitor_pause);
+            assert_eq!(parsed.inquisitor_sensitivity, sens);
+            assert!(
+                parsed.is_console_parity(),
+                "Inquisitor diagnostic keys must never break 1:1 console parity"
+            );
+        }
+
+        // ResetAllDiagnostics turns off all overlay diagnostics while keeping comments and sensitivity.
+        doc.apply_edit(QuickEdit::VisualSentinel(true));
+        doc.apply_edit(QuickEdit::Hud(HudMode::Extended));
+        doc.apply_edit(QuickEdit::ResetAllDiagnostics);
+        let reset_text = doc.serialize();
+        let reset_qs = LosslessIni::parse(&reset_text).to_quick_settings();
+        assert!(!reset_qs.inquisitor_mode);
+        assert!(!reset_qs.inquisitor_pause);
+        assert!(!reset_qs.visual_sentinel);
+        assert_eq!(reset_qs.hud_mode, HudMode::Off);
+        assert!(reset_text.contains("; keep hud comment"));
+        assert!(reset_text.contains("menu_transparency = 30"));
+
+        // Full disk round-trip via `save_quick_setting` / `load_quick_settings`.
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus-launcher-inquisitor-ini-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ini = dir.join("settings.ini");
+        let r1 = save_quick_setting(&ini, QuickEdit::InquisitorMode(true)).unwrap();
+        assert!(r1.settings.inquisitor_mode);
+        assert!(r1.settings.is_console_parity());
+        let r2 = save_quick_setting(&ini, QuickEdit::InquisitorPause(true)).unwrap();
+        assert!(r2.settings.inquisitor_pause);
+        let r3 = save_quick_setting(
+            &ini,
+            QuickEdit::InquisitorSensitivity(InquisitorSensitivity::Strict),
+        )
+        .unwrap();
+        assert_eq!(
+            r3.settings.inquisitor_sensitivity,
+            InquisitorSensitivity::Strict
+        );
+        let reloaded = load_quick_settings(&ini);
+        assert!(reloaded.inquisitor_mode);
+        assert!(reloaded.inquisitor_pause);
+        assert_eq!(
+            reloaded.inquisitor_sensitivity,
+            InquisitorSensitivity::Strict
+        );
+        assert!(reloaded.is_console_parity());
+
+        let r4 = save_quick_setting(&ini, QuickEdit::ResetAllDiagnostics).unwrap();
+        assert!(!r4.settings.inquisitor_mode);
+        assert!(!r4.settings.inquisitor_pause);
+        assert!(!r4.settings.visual_sentinel);
+        assert_eq!(r4.settings.hud_mode, HudMode::Off);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1184,6 +1407,13 @@ tc_rt_bvh_distance = high
                 | SettingTarget::PostFxLensFlare
                 | SettingTarget::PostFxHeatHaze
                 | SettingTarget::CutsceneBlackBars
+                | SettingTarget::HighEndPcPreset
+                | SettingTarget::Aniso16
+                | SettingTarget::TextureBias
+                | SettingTarget::RtDistantFull
+                | SettingTarget::GiProbeLatch
+                | SettingTarget::RtaoEnabled
+                | SettingTarget::RtaoQuality
                 | SettingTarget::Timecycle(_) => true,
                 _ => false,
             };
@@ -1405,7 +1635,7 @@ global_illumination_quality = high
 full_rt = on
 
 [advanced]
-; Keep hidden dials intact
+; Keep Pass 8 hidden dials intact
 bvh_quality = high
 rt_directional_shadows = high
 tree_tessellation_enabled = on
@@ -1427,7 +1657,7 @@ sharpen_intensity = 0.5
         let serialized = doc.serialize();
 
         assert!(serialized.contains("; Header comment stays verbatim"));
-        assert!(serialized.contains("; Keep hidden dials intact"));
+        assert!(serialized.contains("; Keep Pass 8 hidden dials intact"));
         assert!(serialized.contains("upscaler_model = transformer"));
         assert!(serialized.contains("reflex = boost"));
         assert!(serialized.contains("bvh_quality = high"));
@@ -1442,5 +1672,54 @@ sharpen_intensity = 0.5
         // Parse back and verify exact round-trip.
         let parsed = LosslessIni::parse(&serialized).to_quick_settings();
         assert_eq!(parsed, qs);
+    }
+
+    #[test]
+    fn crown_p3_settings_preserve_one_to_one_console_parity_when_stock_and_flag_when_active() {
+        let stock_ini = "\
+[display]
+hdr_tonemapper = filmic
+[graphics]
+high_end_pc = off
+aniso_16 = off
+rt_distant_full = off
+rtao_enabled = off
+rtao_quality = balanced
+[advanced]
+texture_bias = stock
+gi_probe_latch = off
+";
+        let stock = LosslessIni::parse(stock_ini).to_quick_settings();
+        assert!(
+            stock.is_console_parity(),
+            "stock Phase 3 values + display hdr_tonemapper must keep 1:1 console parity: {:?}",
+            stock.parity.override_keys
+        );
+
+        let modified_ini = "\
+[graphics]
+high_end_pc = on
+aniso_16 = on
+rt_distant_full = on
+rtao_enabled = on
+[advanced]
+texture_bias = auto
+gi_probe_latch = on
+";
+        let modified = LosslessIni::parse(modified_ini).to_quick_settings();
+        assert!(!modified.is_console_parity());
+        for key in [
+            "high_end_pc",
+            "aniso_16",
+            "rt_distant_full",
+            "rtao_enabled",
+            "texture_bias",
+            "gi_probe_latch",
+        ] {
+            assert!(
+                modified.parity.override_keys.iter().any(|k| k == key),
+                "expected {key} to flag console fidelity override"
+            );
+        }
     }
 }

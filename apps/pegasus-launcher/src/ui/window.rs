@@ -32,7 +32,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_END,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_END,
     VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -48,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{Interface, PCWSTR, w};
 
 use crate::crash_doctor::{self, DoctorAction};
+use crate::diagnostics;
 use crate::hardware::{GpuVendor, HardwareProfile};
 use crate::health::{self, HealthAction};
 use crate::runtime::{self, format_bytes, settings_ini_path};
@@ -627,11 +628,115 @@ impl WindowApp {
                 self.persist_quick_setting(
                     QuickEdit::VisualSentinel(on),
                     if on {
-                        "Visual Sentinel ON"
+                        "Augur Sentinel ON"
                     } else {
-                        "Visual Sentinel OFF"
+                        "Augur Sentinel OFF"
                     },
                 );
+                self.invalidate();
+            }
+            ActionId::ToggleInquisitorMode => {
+                let on = !self.state.quick_settings.inquisitor_mode;
+                self.persist_quick_setting(
+                    QuickEdit::InquisitorMode(on),
+                    if on {
+                        "Inquisitor Root-Cause Watchdog ON"
+                    } else {
+                        "Inquisitor Root-Cause Watchdog OFF"
+                    },
+                );
+                self.invalidate();
+            }
+            ActionId::ToggleInquisitorPause => {
+                let on = !self.state.quick_settings.inquisitor_pause;
+                self.persist_quick_setting(
+                    QuickEdit::InquisitorPause(on),
+                    if on {
+                        "Pause-on-Anomaly Deep Autopsy ON"
+                    } else {
+                        "Pause-on-Anomaly Deep Autopsy OFF"
+                    },
+                );
+                self.invalidate();
+            }
+            ActionId::SetInquisitorSensitivity(sens) => {
+                self.persist_quick_setting(
+                    QuickEdit::InquisitorSensitivity(sens),
+                    &format!("Inquisitor sensitivity {}", sens.as_ini()),
+                );
+                self.invalidate();
+            }
+            ActionId::ResetAllDiagnostics => {
+                match self.state.reset_all_diagnostics() {
+                    Ok(()) => {
+                        self.generator_request = generator_request(&self.state);
+                        self.state.set_toast(
+                            ToastTone::Success,
+                            "All diagnostics reset to OFF (0.00 ms / 0 B VRAM overhead).",
+                        );
+                    }
+                    Err(e) => {
+                        self.state.set_toast(
+                            ToastTone::Error,
+                            format!("Failed resetting diagnostics: {e}"),
+                        );
+                    }
+                }
+                self.invalidate();
+            }
+            ActionId::RefreshDiagnostics => {
+                self.state.refresh_diagnostics();
+                let d = &self.state.diagnostics;
+                let msg = if let Some(sess) = &d.session_name {
+                    format!(
+                        "Diagnostics refreshed: {sess} ({} incident(s), {} F10 snapshot(s)).",
+                        d.incident_count, d.diag_snapshot_count
+                    )
+                } else {
+                    format!(
+                        "Diagnostics refreshed: 0 dossiers, {} F10 snapshot(s) in captures\\.",
+                        d.diag_snapshot_count
+                    )
+                };
+                self.state.set_toast(ToastTone::Info, msg);
+                self.invalidate();
+            }
+            ActionId::OpenCapturesFolder => {
+                let _ = runtime::open_in_explorer(&self.state.runtime_root.join("captures"));
+            }
+            ActionId::OpenLatestVerdict => {
+                if let Some(path) = self.state.diagnostics.verdict_file.clone() {
+                    match runtime::open_existing_file(&path) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            self.state.refresh_diagnostics();
+                            self.state.set_toast(
+                                ToastTone::Warning,
+                                format!("Could not open verdict file: {e}"),
+                            );
+                            self.invalidate();
+                        }
+                    }
+                }
+            }
+            ActionId::CopyLatestVerdict => {
+                let text = diagnostics::build_clipboard_verdict(
+                    &self.state.diagnostics,
+                    &self.state.runtime_root,
+                    self.state.config.game_dir.as_deref(),
+                    &self.state.hardware,
+                    &self.state.quick_settings,
+                    self.state.config.d3d12_debug,
+                );
+                match runtime::copy_text_to_clipboard(&text) {
+                    Ok(()) => self.state.set_toast(
+                        ToastTone::Success,
+                        "Copied privacy-scrubbed latest autopsy verdict to clipboard!",
+                    ),
+                    Err(e) => self
+                        .state
+                        .set_toast(ToastTone::Error, format!("Clipboard copy failed: {e}")),
+                }
                 self.invalidate();
             }
             ActionId::SetHudMode(mode) => {
@@ -1347,8 +1452,9 @@ impl WindowApp {
                     self.state.game_running = false;
                     self.state.invalidate_preparation();
                     self.refresh_settings();
+                    self.state.refresh_diagnostics();
                     self.state
-                        .set_toast(ToastTone::Info, "Game closed. Settings refreshed.");
+                        .set_toast(ToastTone::Info, "Game closed. Settings & dossiers refreshed.");
                 }
                 WorkerEvent::WorkerFailed => self.worker_failed(),
                 WorkerEvent::PrewarmProgress(mut p) => {
@@ -1896,9 +2002,12 @@ unsafe extern "system" fn wnd_proc(
                         x if x == VK_3.0 => app.handle_action(ActionId::SelectTab(Tab::Shaders)),
                         x if x == VK_4.0 => app.handle_action(ActionId::SelectTab(Tab::ModsSaves)),
                         x if x == VK_5.0 => {
+                            app.handle_action(ActionId::SelectTab(Tab::Diagnostics))
+                        }
+                        x if x == VK_6.0 => {
                             app.handle_action(ActionId::SelectTab(Tab::CrashDoctor))
                         }
-                        x if x == VK_6.0 => app.handle_action(ActionId::SelectTab(Tab::Updates)),
+                        x if x == VK_7.0 => app.handle_action(ActionId::SelectTab(Tab::Updates)),
                         x if x == VK_TAB.0 => {
                             let next =
                                 Tab::ALL[(app.state.active_tab.index() + 1) % Tab::ALL.len()];

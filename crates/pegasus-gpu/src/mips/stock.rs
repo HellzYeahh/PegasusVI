@@ -33,8 +33,8 @@
 
 use std::collections::HashMap;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, OnceLock};
 
 use super::RangeKind;
@@ -58,6 +58,18 @@ pub(super) struct Name {
 /// read and `shifted` of the handle that brought it.
 pub(super) type Hashes = BTreeMap<Piece, (u64, RangeKind, bool)>;
 
+/// Lock-free mirrors of `Stock::idle.len()`, `Stock::idle_bytes`, and the
+/// last frame checked so idle submissions and telemetry skip `LAYER.lock()`.
+static STOCK_IDLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static STOCK_IDLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static STOCK_LAST_CHECK_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+pub(super) fn sync_idle_mirrors(stock: &Stock) {
+    STOCK_IDLE_BYTES.store(stock.idle_bytes, Relaxed);
+    STOCK_LAST_CHECK_FRAME.store(stock.looked_at.unwrap_or(u64::MAX), Relaxed);
+    STOCK_IDLE_COUNT.store(stock.idle.len(), Release);
+}
 /// Always-on kept-mip store telemetry counters (populated even in release builds).
 static STOCK_HITS: AtomicU64 = AtomicU64::new(0);
 static STOCK_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -499,11 +511,20 @@ pub(super) fn parse_cap(text: Option<&str>) -> Option<u64> {
 
 /// Bytes of kept textures (for `crate::hostmem`'s line).
 pub(crate) fn store_idle_bytes() -> u64 {
-    with_layer(|layer| layer.store.idle_bytes)
+    STOCK_IDLE_BYTES.load(Relaxed)
 }
 
 /// The store looks at the card once per submission (`Host::mips_send`).
+/// Skips acquiring `LAYER` completely when no idle kept textures exist or
+/// the store was already evaluated this frame.
 pub(crate) fn store_check() {
+    if STOCK_IDLE_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let frame = crate::frame::frame_index();
+    if STOCK_LAST_CHECK_FRAME.load(Acquire) == frame {
+        return;
+    }
     with_layer(|layer| layer.store.look());
 }
 
@@ -649,9 +670,26 @@ mod tests {
         );
         assert!(cap_5090 >= 4 * GIB, "got {} MiB", cap_5090 >> 20);
 
-        // 2. 24 GB VRAM + 16 GB RAM, Resident ON, VRAM Normal, host tight (2.2 GiB RAM, 700 MiB commit):
-        //    holds >= 2 GiB VRAM-backed floor.
-        let cap_24_16 = ceiling_for_split(
+        // 2. 24 GB VRAM + 16 GB RAM, Resident ON, VRAM Normal:
+        //    - Above commit_downgrade_floor (1.2 GiB commit, 2.2 GiB RAM): holds >= 2 GiB floor.
+        //    - Below commit_downgrade_floor (700 MiB commit < 1.0 GiB on 16 GB): trims smoothly
+        //      to 512 MiB (non-zero, protecting Windows commit well before 512 MiB emergency).
+        let cap_24_16_healthy_commit = ceiling_for_split(
+            soft24,
+            16 * GIB,
+            None,
+            true,
+            Pressure::Normal,
+            Pressure::PriorityDowngrade,
+            Some(2252 * MIB),
+            Some(1200 * MIB),
+        );
+        assert!(
+            cap_24_16_healthy_commit >= 2 * GIB,
+            "got {} MiB",
+            cap_24_16_healthy_commit >> 20
+        );
+        let cap_24_16_low_commit = ceiling_for_split(
             soft24,
             16 * GIB,
             None,
@@ -661,7 +699,7 @@ mod tests {
             Some(2252 * MIB),
             Some(700 * MIB),
         );
-        assert!(cap_24_16 >= 2 * GIB, "got {} MiB", cap_24_16 >> 20);
+        assert_eq!(cap_24_16_low_commit, 512 * MIB);
 
         // 3. 12 GB VRAM + 16 GB RAM (Standard Mode), VRAM Normal, host tight (2.5 GiB RAM, 800 MiB commit):
         //    holds healthy >= 256 MiB floor instead of slamming to 0.

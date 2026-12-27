@@ -24,6 +24,16 @@ pub(crate) const MAX_MOVING_OBJECTS: usize = 256;
 /// Upper bound of TLAS instances scanned per main world TLAS build.
 const MAX_SCAN_INSTANCES: usize = 24_576;
 
+/// Maximum per-key bucket cardinality scanned for moving-object matching.
+/// Static instanced geometry (trees, foliage, curbs, streetlights) shares a single
+/// `(blas_va, instance_id, hit_group_contrib)` key across hundreds of copies; skipping
+/// high-cardinality buckets eliminates `O(K^2)` recording stalls while preserving 100%
+/// exact tracking of dynamic cars, pedestrians, and articulated props.
+const MAX_SHARED_BLAS_BUCKET: u32 = 16;
+
+/// Fixed stack-inline sample count for median TLAS origin estimation (zero heap allocs).
+const MEDIAN_SAMPLE_CAP: usize = 256;
+
 /// Minimum instance count required to treat a TLAS as the full world TLAS
 /// (ignoring tiny shadow/local reflection subset TLASes).
 const MIN_WORLD_TLAS_INSTANCES: u32 = 128;
@@ -90,7 +100,10 @@ impl TrackedInstance {
                 + self.xform[1][c] * self.xform[1][c]
                 + self.xform[2][c] * self.xform[2][c]
         };
-        let max_scale = col_len_sq(0).max(col_len_sq(1)).max(col_len_sq(2)).sqrt();
+        let max_scale = col_len_sq(0)
+            .max(col_len_sq(1))
+            .max(col_len_sq(2))
+            .sqrt();
         if !max_scale.is_finite() || max_scale <= 0.05 {
             return 2.8;
         }
@@ -102,22 +115,35 @@ impl TrackedInstance {
 struct TlasFrameSlot {
     frame_id: u64,
     median_origin: [f32; 3],
-    /// Maps `(blas_va, instance_id, contrib)` -> index span into `instances`.
-    by_key: HashMap<InstanceKey, Vec<u32>>,
+    /// Intrusive zero-allocation bucket directory: maps `(blas_va, instance_id, contrib)`
+    /// to `(head_instance_index, bucket_count)` chained through `next_in_bucket`.
+    key_buckets: HashMap<InstanceKey, (u32, u32)>,
+    next_in_bucket: Vec<u32>,
     instances: Vec<TrackedInstance>,
 }
 
 impl TlasFrameSlot {
     fn populate_from_raw(&mut self, frame_id: u64, raw: &[u8]) {
+        use std::collections::hash_map::Entry;
+
         self.frame_id = frame_id;
-        self.by_key.clear();
+        self.key_buckets.clear();
+        self.next_in_bucket.clear();
         self.instances.clear();
 
         let cap = raw.len() / 64;
-        self.instances.reserve(cap);
-        let mut xs = Vec::with_capacity(cap);
-        let mut ys = Vec::with_capacity(cap);
-        let mut zs = Vec::with_capacity(cap);
+        if self.instances.capacity() < cap {
+            self.instances.reserve(cap - self.instances.len());
+        }
+        if self.next_in_bucket.capacity() < cap {
+            self.next_in_bucket.reserve(cap - self.next_in_bucket.len());
+        }
+        let sample_stride = (cap / MEDIAN_SAMPLE_CAP).max(1);
+        let mut xs = [0.0f32; MEDIAN_SAMPLE_CAP];
+        let mut ys = [0.0f32; MEDIAN_SAMPLE_CAP];
+        let mut zs = [0.0f32; MEDIAN_SAMPLE_CAP];
+        let mut sample_count = 0usize;
+        let mut valid_seen = 0usize;
 
         for chunk in raw.chunks_exact(64) {
             let blas_va = u64::from_le_bytes(chunk[56..64].try_into().unwrap());
@@ -141,19 +167,34 @@ impl TlasFrameSlot {
                 hit_group_contrib: contrib_and_flags & 0x00FF_FFFF,
             };
             let idx = self.instances.len() as u32;
-            xs.push(xform[0][3]);
-            ys.push(xform[1][3]);
-            zs.push(xform[2][3]);
+            if sample_count < MEDIAN_SAMPLE_CAP && valid_seen.is_multiple_of(sample_stride) {
+                xs[sample_count] = xform[0][3];
+                ys[sample_count] = xform[1][3];
+                zs[sample_count] = xform[2][3];
+                sample_count += 1;
+            }
+            valid_seen += 1;
             self.instances.push(TrackedInstance { key, xform });
-            self.by_key.entry(key).or_default().push(idx);
+            match self.key_buckets.entry(key) {
+                Entry::Vacant(slot) => {
+                    self.next_in_bucket.push(u32::MAX);
+                    slot.insert((idx, 1));
+                }
+                Entry::Occupied(mut slot) => {
+                    let (head, count) = slot.get_mut();
+                    self.next_in_bucket.push(*head);
+                    *head = idx;
+                    *count = count.saturating_add(1);
+                }
+            }
         }
 
-        if !xs.is_empty() {
-            let mid = xs.len() / 2;
+        if sample_count > 0 {
+            let mid = sample_count / 2;
             let cmp = |a: &f32, b: &f32| a.total_cmp(b);
-            let (_, &mut mx, _) = xs.select_nth_unstable_by(mid, cmp);
-            let (_, &mut my, _) = ys.select_nth_unstable_by(mid, cmp);
-            let (_, &mut mz, _) = zs.select_nth_unstable_by(mid, cmp);
+            let (_, &mut mx, _) = xs[..sample_count].select_nth_unstable_by(mid, cmp);
+            let (_, &mut my, _) = ys[..sample_count].select_nth_unstable_by(mid, cmp);
+            let (_, &mut mz, _) = zs[..sample_count].select_nth_unstable_by(mid, cmp);
             self.median_origin = [mx, my, mz];
         } else {
             self.median_origin = [0.0; 3];
@@ -229,9 +270,7 @@ impl TlasMotionRing {
             return 0;
         };
 
-        let frame_span = frame_id
-            .saturating_sub(self.slots[prev_idx].frame_id)
-            .max(1) as f32;
+        let frame_span = frame_id.saturating_sub(self.slots[prev_idx].frame_id).max(1) as f32;
         let records = diff_tlas_slots(&self.slots[write_slot], &self.slots[prev_idx], frame_span);
         let count = records.len();
         self.latest_records = records;
@@ -252,9 +291,8 @@ impl TlasMotionRing {
         }
         // Detect camera-relative TLAS (median near 0 while camera is far from origin) vs
         // world-space TLAS (median near `cam_origin`).
-        let cam_dist_sq = cam_origin[0] * cam_origin[0]
-            + cam_origin[1] * cam_origin[1]
-            + cam_origin[2] * cam_origin[2];
+        let cam_dist_sq =
+            cam_origin[0] * cam_origin[0] + cam_origin[1] * cam_origin[1] + cam_origin[2] * cam_origin[2];
         let med = self.latest_median_origin;
         let med_dist_sq = med[0] * med[0] + med[1] * med[1] + med[2] * med[2];
         let diff_sq = (med[0] - cam_origin[0]).powi(2)
@@ -286,8 +324,7 @@ pub(crate) fn shift_record_origin(
     out.center_radius_sq[2] += origin_offset[2];
     for (r, &ox) in origin_offset.iter().enumerate() {
         let row = &mut out.prev_from_curr[r];
-        let lin_o =
-            row[0] * origin_offset[0] + row[1] * origin_offset[1] + row[2] * origin_offset[2];
+        let lin_o = row[0] * origin_offset[0] + row[1] * origin_offset[1] + row[2] * origin_offset[2];
         row[3] = row[3] + ox - lin_o;
     }
     out
@@ -341,24 +378,9 @@ pub(crate) fn invert_affine_3x4(m: &Affine3x4) -> Option<Affine3x4> {
     let itz = -(inv[2][0] * tx + inv[2][1] * ty + inv[2][2] * tz);
 
     let out: Affine3x4 = [
-        [
-            inv[0][0] as f32,
-            inv[0][1] as f32,
-            inv[0][2] as f32,
-            itx as f32,
-        ],
-        [
-            inv[1][0] as f32,
-            inv[1][1] as f32,
-            inv[1][2] as f32,
-            ity as f32,
-        ],
-        [
-            inv[2][0] as f32,
-            inv[2][1] as f32,
-            inv[2][2] as f32,
-            itz as f32,
-        ],
+        [inv[0][0] as f32, inv[0][1] as f32, inv[0][2] as f32, itx as f32],
+        [inv[1][0] as f32, inv[1][1] as f32, inv[1][2] as f32, ity as f32],
+        [inv[2][0] as f32, inv[2][1] as f32, inv[2][2] as f32, itz as f32],
     ];
     out.iter().flatten().all(|v| v.is_finite()).then_some(out)
 }
@@ -419,22 +441,33 @@ fn diff_tlas_slots(
 ) -> Vec<MovingObjectGpuRecord> {
     let max_dist_sq = MAX_MOTION_DIST_SQ * frame_span * frame_span;
     let med = curr.median_origin;
-    let mut candidates: Vec<(f32, MovingObjectGpuRecord)> = Vec::new();
+    let mut candidates: Vec<(f32, MovingObjectGpuRecord)> = Vec::with_capacity(64);
 
     for inst in &curr.instances {
-        let Some(prev_indices) = prev.by_key.get(&inst.key) else {
+        let Some(&(_, curr_count)) = curr.key_buckets.get(&inst.key) else {
             continue;
         };
+        if curr_count > MAX_SHARED_BLAS_BUCKET {
+            continue;
+        }
+        let Some(&(prev_head, prev_count)) = prev.key_buckets.get(&inst.key) else {
+            continue;
+        };
+        if prev_count > MAX_SHARED_BLAS_BUCKET {
+            continue;
+        }
         let cp = inst.translation();
         // Match unique instance directly or pick nearest spatial neighbor within teleport bound.
         let mut best_prev: Option<(&TrackedInstance, f32)> = None;
-        for &pi in prev_indices {
+        let mut pi = prev_head;
+        while pi != u32::MAX {
             let p_inst = &prev.instances[pi as usize];
             let pp = p_inst.translation();
             let d2 = (cp[0] - pp[0]).powi(2) + (cp[1] - pp[1]).powi(2) + (cp[2] - pp[2]).powi(2);
             if d2 <= max_dist_sq && best_prev.is_none_or(|(_, best_d2)| d2 < best_d2) {
                 best_prev = Some((p_inst, d2));
             }
+            pi = prev.next_in_bucket[pi as usize];
         }
         let Some((prev_inst, dist_sq)) = best_prev else {
             continue;
@@ -452,8 +485,7 @@ fn diff_tlas_slots(
             let mut blended = [[0.0f32; 4]; 3];
             for r in 0..3 {
                 for c in 0..4 {
-                    blended[r][c] =
-                        inst.xform[r][c] + (prev_inst.xform[r][c] - inst.xform[r][c]) * inv_span;
+                    blended[r][c] = inst.xform[r][c] + (prev_inst.xform[r][c] - inst.xform[r][c]) * inv_span;
                 }
             }
             blended
@@ -463,8 +495,7 @@ fn diff_tlas_slots(
 
         let prev_from_curr = compose_prev_from_curr(&eff_prev, &inst.xform);
         let radius = inst.estimated_radius();
-        let cam_dist_sq =
-            (cp[0] - med[0]).powi(2) + (cp[1] - med[1]).powi(2) + (cp[2] - med[2]).powi(2);
+        let cam_dist_sq = (cp[0] - med[0]).powi(2) + (cp[1] - med[1]).powi(2) + (cp[2] - med[2]).powi(2);
         // Priority score: closer to camera & actively moving cars rank highest.
         let score = cam_dist_sq / (1.0 + dist_sq.sqrt() * 2.0);
         candidates.push((
@@ -528,6 +559,7 @@ pub(crate) fn observe_tlas_if_active(title_descs_addr: u64, count: u32) {
     if count < max_seen / 2 {
         return;
     }
+    let _stall = crate::stall_prof::scope(crate::stall_prof::StallBucket::RrObjectMvs);
 
     thread_local! {
         static TLAS_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -564,9 +596,9 @@ pub(crate) fn snapshot_for_guide_pass(cam_origin: [f32; 3]) -> Vec<MovingObjectG
     }
     let cur_frame = crate::frame::frame_index();
     let guard = RING.lock().unwrap_or_else(|p| p.into_inner());
-    guard.as_ref().map_or_else(Vec::new, |ring| {
-        ring.snapshot_for_frame(cur_frame, cam_origin)
-    })
+    guard
+        .as_ref()
+        .map_or_else(Vec::new, |ring| ring.snapshot_for_frame(cur_frame, cam_origin))
 }
 
 #[cfg(test)]
@@ -598,7 +630,11 @@ mod tests {
 
     fn rot_z_at(rad: f32, tx: f32, ty: f32, tz: f32) -> Affine3x4 {
         let (s, c) = rad.sin_cos();
-        [[c, -s, 0.0, tx], [s, c, 0.0, ty], [0.0, 0.0, 1.0, tz]]
+        [
+            [c, -s, 0.0, tx],
+            [s, c, 0.0, ty],
+            [0.0, 0.0, 1.0, tz],
+        ]
     }
 
     #[test]
@@ -689,15 +725,40 @@ mod tests {
 
     #[test]
     fn singular_transform_falls_back_cleanly_to_pure_translation() {
-        let singular = [
-            [0.0, 0.0, 0.0, 4.0],
-            [0.0, 0.0, 0.0, 5.0],
-            [0.0, 0.0, 0.0, 6.0],
-        ];
+        let singular = [[0.0, 0.0, 0.0, 4.0], [0.0, 0.0, 0.0, 5.0], [0.0, 0.0, 0.0, 6.0]];
         let prev = identity_at(1.0, 2.0, 3.0);
         assert!(invert_affine_3x4(&singular).is_none());
         let composed = compose_prev_from_curr(&prev, &singular);
         let pt = transform_point(&composed, [4.0, 5.0, 6.0]);
         assert_eq!(pt, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn high_cardinality_shared_blas_skips_quadratic_scan_and_tracks_moving_cars() {
+        let mut ring = TlasMotionRing::default();
+        let build_frame = |frame: u64| {
+            let mut raw = Vec::with_capacity((4096 + 2) * 64);
+            // 4,096 static foliage/tree instances sharing one BLAS key (previously O(K^2)).
+            for i in 0..4096u32 {
+                raw.extend_from_slice(&pack_desc(
+                    identity_at((i % 64) as f32 * 4.0, (i / 64) as f32 * 4.0, 0.0),
+                    100,
+                    0,
+                    0xF000,
+                ));
+            }
+            // Two dynamic cars with distinct/low-cardinality BLAS keys.
+            let t = frame as f32;
+            raw.extend_from_slice(&pack_desc(identity_at(10.0 + t * 1.2, 5.0, 0.0), 1, 0, 0xC001));
+            raw.extend_from_slice(&pack_desc(identity_at(-8.0, 20.0 - t * 0.9, 0.0), 2, 0, 0xC002));
+            raw
+        };
+
+        let f1 = build_frame(1);
+        let f2 = build_frame(2);
+        assert_eq!(ring.ingest_tlas(1, &f1), 0);
+        assert_eq!(ring.ingest_tlas(2, &f2), 2);
+        let snap = ring.snapshot_for_frame(2, [0.0, 0.0, 0.0]);
+        assert_eq!(snap.len(), 2);
     }
 }

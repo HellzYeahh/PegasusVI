@@ -22,7 +22,7 @@
 //! - `classify`: which views are of buffers and how their elements count.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -57,6 +57,7 @@ pub(crate) use bufview::{
 pub(crate) use classify::{PromotedTextureCheck, classify_promoted_texture, is_texture_view};
 pub(crate) use layout::{PORTABLE_VIEWS, UNCAPPED_VIEWS, near_heaps, probe_view_limit, title_end};
 pub(super) use make::make;
+pub(crate) use make::{ClearUavTarget, make_clear_uav};
 pub(super) use nulls::null_for;
 #[cfg(feature = "diagnostics")]
 pub(crate) use texview::kept_texture_check;
@@ -146,19 +147,49 @@ impl Records {
     }
 }
 
+/// Number of non-overlapping slot-range stripes guarding [`BufferSlots`].
+const BUFFER_STRIPES: usize = 4;
+
+/// One cache-line-aligned slot-range stripe of [`BufferSlots`].
+#[repr(align(64))]
+#[derive(Default)]
+struct BufferStripe {
+    /// The buffer-view slots in this stripe's ascending slot range.
+    set: Mutex<std::collections::BTreeSet<u32>>,
+    /// Slots in this stripe that changed since [`HostHeap::buffer_changes`].
+    changed: Mutex<std::collections::HashSet<u32>>,
+    /// Lock-free hint of whether `changed` is non-empty.
+    changed_count: AtomicUsize,
+}
+
 /// The title slots holding buffer views, for shaders that pick buffers out
 /// of the whole heap: such a view gets its host slot (and its memory a host
 /// copy) only when something reads it.
-#[derive(Default)]
 struct BufferSlots {
-    /// The slots, in order.
-    set: Mutex<std::collections::BTreeSet<u32>>,
+    /// Width of each stripe in title slots (non-overlapping ascending ranges).
+    stripe_width: u32,
+    stripes: [BufferStripe; BUFFER_STRIPES],
     /// One bit per title slot mirroring `set`, read without a lock, so
     /// that writing a slot that never held a buffer view takes no lock.
     bits: Box<[AtomicU64]>,
-    /// Slots that entered or left `set`, or were written while in it, since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+}
+
+impl BufferSlots {
+    fn new(title_slots: u32) -> Self {
+        Self {
+            stripe_width: title_slots.div_ceil(BUFFER_STRIPES as u32).max(1),
+            stripes: std::array::from_fn(|_| BufferStripe::default()),
+            bits: (0..title_slots.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        }
+    }
+
+    #[inline]
+    fn stripe(&self, slot: u32) -> &BufferStripe {
+        let idx = ((slot / self.stripe_width) as usize).min(BUFFER_STRIPES - 1);
+        &self.stripes[idx]
+    }
 }
 
 /// The tables shaders read beside a view heap, both of

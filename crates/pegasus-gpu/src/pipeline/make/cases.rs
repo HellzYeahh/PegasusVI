@@ -85,8 +85,8 @@ fn drawn_retention_is_on_unless_refused_and_has_a_commit_floor() {
     assert_eq!(drawn_floor_for(None), 1 << 30);
     assert_eq!(drawn_floor_for(Some(16 << 30)), 1 << 30);
     assert_eq!(drawn_floor_for(Some(24 << 30)), 1 << 30);
-    assert_eq!(drawn_floor_for(Some(32 << 30)), 1 << 30);
-    assert_eq!(drawn_floor_for(Some(64 << 30)), 1280 << 20);
+    assert_eq!(drawn_floor_for(Some(32 << 30)), 1536 << 20);
+    assert_eq!(drawn_floor_for(Some(64 << 30)), 1536 << 20);
     // Transient pagefile-expansion dip (585 MiB commit spare with 8 GiB free RAM) must NOT pause!
     assert!(!should_pause_retention(
         585 << 20,
@@ -135,22 +135,86 @@ fn drawn_retention_is_on_unless_refused_and_has_a_commit_floor() {
 }
 
 #[test]
-fn the_wait_budget_is_a_positive_millisecond_count() {
-    for off in [
-        None,
-        Some(""),
-        Some("0"),
-        Some(" 0 "),
-        Some("-5"),
-        Some("invalid"),
-    ] {
-        assert_eq!(wait_budget_from(off), None, "{off:?}");
+fn the_wait_budget_defaults_to_1ms_and_supports_unbounded_opt_out() {
+    // Default (unset, empty, or invalid): 1 ms per-frame cold PSO wait budget.
+    for default_case in [None, Some(""), Some(" "), Some("-5"), Some("invalid")] {
+        assert_eq!(
+            wait_budget_from(default_case),
+            Some(Duration::from_millis(DEFAULT_WAIT_BUDGET_MS)),
+            "{default_case:?}"
+        );
     }
+    // Explicit opt-out restores unbounded blocking wait.
+    for off in ["0", " 0 ", "off", "OFF", "false", "no", "unbounded", "infinite"] {
+        assert_eq!(wait_budget_from(Some(off)), None, "{off:?}");
+    }
+    assert_eq!(wait_budget_from(Some("1")), Some(Duration::from_millis(1)));
     assert_eq!(wait_budget_from(Some("8")), Some(Duration::from_millis(8)));
     assert_eq!(
         wait_budget_from(Some(" 12 ")),
         Some(Duration::from_millis(12))
     );
+
+    // Bounded drop timeout defaults to 3000 ms and supports unbounded opt-out.
+    assert_eq!(
+        drop_timeout_from(None),
+        Some(Duration::from_millis(DEFAULT_DROP_TIMEOUT_MS))
+    );
+    assert_eq!(drop_timeout_from(Some("0")), None);
+    assert_eq!(drop_timeout_from(Some("off")), None);
+    assert_eq!(
+        drop_timeout_from(Some("1500")),
+        Some(Duration::from_millis(1500))
+    );
+    assert!(!has_drop_timed_out(0, 10_000, Some(Duration::from_millis(3_000))));
+    assert!(!has_drop_timed_out(100, 3_099, Some(Duration::from_millis(3_000))));
+    assert!(has_drop_timed_out(100, 3_100, Some(Duration::from_millis(3_000))));
+    assert!(!has_drop_timed_out(100, 999_999, None));
+}
+
+#[test]
+fn smart_prewarm_tier_filters_cold_graphics_while_preserving_compute_drawn_and_preload() {
+    assert_eq!(PrewarmTier::default(), PrewarmTier::Smart);
+    assert_eq!(PrewarmTier::parse(None), PrewarmTier::Smart);
+    assert_eq!(PrewarmTier::parse(Some("")), PrewarmTier::Smart);
+    assert_eq!(PrewarmTier::parse(Some("full")), PrewarmTier::Full);
+    assert_eq!(PrewarmTier::parse(Some("SMART")), PrewarmTier::Smart);
+    assert_eq!(PrewarmTier::parse(Some("fast")), PrewarmTier::Fast);
+    assert_eq!(PrewarmTier::parse(Some("off")), PrewarmTier::Off);
+    assert_eq!(PrewarmTier::parse(Some("0")), PrewarmTier::Off);
+
+    // Offline preload always promotes to Full so offline warmups cover 100% of catalog.
+    assert_eq!(
+        effective_prewarm_tier(PrewarmTier::Smart, true),
+        PrewarmTier::Full
+    );
+    assert_eq!(
+        effective_prewarm_tier(PrewarmTier::Off, true),
+        PrewarmTier::Full
+    );
+    assert_eq!(
+        effective_prewarm_tier(PrewarmTier::Smart, false),
+        PrewarmTier::Smart
+    );
+
+    // Full: queues everything.
+    assert!(should_prewarm_listed(PrewarmTier::Full, false, false, false, false));
+    // Smart (default, keep_all_graphics=false): queues compute, baked/lasting, and drawn;
+    // defers cold never-drawn graphics pipelines to on-demand 1 ms background compile.
+    assert!(should_prewarm_listed(PrewarmTier::Smart, true, true, false, false));
+    assert!(should_prewarm_listed(PrewarmTier::Smart, false, true, false, false));
+    assert!(should_prewarm_listed(PrewarmTier::Smart, false, false, true, false));
+    assert!(!should_prewarm_listed(PrewarmTier::Smart, false, false, false, false));
+    assert!(should_prewarm_listed(PrewarmTier::Smart, false, false, false, true));
+    // Fast: queues only compute and baked/lasting pipelines.
+    assert!(should_prewarm_listed(PrewarmTier::Fast, true, true, false, false));
+    assert!(should_prewarm_listed(PrewarmTier::Fast, false, true, false, false));
+    assert!(!should_prewarm_listed(PrewarmTier::Fast, false, false, true, false));
+    // Off: queues nothing from startup catalog.
+    assert!(!should_prewarm_listed(PrewarmTier::Off, true, true, true, true));
+
+    // Default keep_graphics_pipelines residency is false (drawn-only residency).
+    assert!(!resident::keep_all_graphics());
 }
 
 #[test]
@@ -230,7 +294,26 @@ fn variants_are_waited_for_by_default_and_allow_explicit_opt_out() {
 }
 
 #[test]
-fn wait_as_planned_waits_unconditionally_for_quad_variant_without_watchdog() {
+fn wait_as_planned_caps_cold_graphics_to_1ms_and_waits_for_unbounded_or_timed_out() {
+    // Default 1 ms budget defers a slow cold graphics PSO cleanly without blocking for 30 ms.
+    let slow_gfx = one_shader("pixel", "cold_gfx_capped_1ms", 8);
+    slow_gfx.place.store(lanes::TAKEN, Ordering::Relaxed);
+    let t0 = std::time::Instant::now();
+    wait_as_planned_with(
+        &slow_gfx,
+        10,
+        Some(Duration::from_millis(1)),
+        Some(Duration::from_millis(3_000)),
+        true,
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "1 ms capped wait must return promptly while background worker compiles"
+    );
+    assert!(slow_gfx.built.get().is_none());
+    assert_ne!(slow_gfx.first_drop_ms.load(Ordering::Relaxed), 0);
+
+    // Explicit unbounded opt-out (`per_frame_cap = None`) still waits unconditionally for quad variants.
     let base = one_shader("pixel", "quad_base_unbounded", 8);
     let variant = Arc::new(Pending::quad_of(&base));
     variant.place.store(lanes::TAKEN, Ordering::Relaxed);
@@ -242,11 +325,11 @@ fn wait_as_planned_waits_unconditionally_for_quad_variant_without_watchdog() {
         announce_built();
     });
 
-    wait_as_planned(&variant, 1);
+    wait_as_planned_with(&variant, 1, None, Some(Duration::from_millis(3_000)), true);
     builder.join().expect("builder thread panicked");
     assert!(
         variant.built.get().is_some(),
-        "default WaitPlan::Usual must wait for quad mask variants to finish compiling"
+        "unbounded opt-out must wait for quad mask variants to finish compiling"
     );
 }
 

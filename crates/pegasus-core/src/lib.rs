@@ -10,6 +10,7 @@ pub mod crash_context;
 pub mod env;
 pub mod env_switch;
 pub mod i18n;
+pub mod inquisitor;
 pub mod logging;
 pub mod pad;
 pub mod policy;

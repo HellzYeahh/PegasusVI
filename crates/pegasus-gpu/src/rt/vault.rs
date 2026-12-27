@@ -1,4 +1,4 @@
-//! Clean-room PegasusVI RT Pipeline 3.0 subsystems:
+//! Clean-room PegasusVI RT Pipeline 3.0 subsystems (Pass 11, Strike 11-3):
 //!
 //! 1. **Persistent Compacted GDDR7 BLAS Vault (`BlasVault`):**
 //!    Parks immutable static world BLASes (`!ALLOW_UPDATE`, slab-backed) by a 256-bit BLAKE3

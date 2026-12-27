@@ -56,9 +56,11 @@ pub(super) const STRIPE_DONE: u64 = 65_536;
 /// microsecond or two without dropping a recording thread into a timer
 /// sleep of a millisecond or two.
 pub(super) const READ_SPINS: u32 = 256;
-/// Yields after the spins, before the reader sleeps.
-#[cfg(not(test))]
-const READ_YIELDS: u32 = 8;
+/// Short `yield_now` backoff steps after [`READ_SPINS`] pauses and before
+/// falling back to the 1 ms timer sleep [`READ_NAP`]. Covers a preempted
+/// writer scheduled back onto a sibling core without incurring a millisecond
+/// OS timer stall.
+pub(super) const READ_YIELDS: u32 = 16;
 /// How long a reader sleeps once its spins and yields are spent.
 const READ_NAP: Duration = Duration::from_millis(1);
 
@@ -103,14 +105,13 @@ pub(crate) fn writing(at: u64) -> WriteGuard {
 #[inline]
 pub(crate) fn read_record<const N: usize>(at: u64) -> [u32; N] {
     #[cfg(test)]
-    use super::seqlock_tests::{nap, pause, read_words};
+    use super::seqlock_tests::{nap, pause, read_words, yield_step};
     #[cfg(not(test))]
     use std::hint::spin_loop as pause;
     #[cfg(not(test))]
-    use std::thread::sleep as nap;
+    use std::thread::{sleep as nap, yield_now as yield_step};
     let word = stripe(at);
     let mut spins = READ_SPINS;
-    #[cfg(not(test))]
     let mut yields = READ_YIELDS;
     #[cfg(feature = "diagnostics")]
     let mut retried = false;
@@ -134,17 +135,16 @@ pub(crate) fn read_record<const N: usize>(at: u64) -> [u32; N] {
             retried = true;
         }
         // A writer preempted at a lower priority needs a processor to finish
-        // on: spin a little for the stores that take ~50 ns, yield a few
-        // times, then sleep on the timer.
+        // on: spin briefly for ~50 ns stores, yield across cores before
+        // paying the 1 ms OS timer sleep.
         if spins > 0 {
             spins -= 1;
             pause();
             continue;
         }
-        #[cfg(not(test))]
         if yields > 0 {
             yields -= 1;
-            std::thread::yield_now();
+            yield_step();
             continue;
         }
         nap(READ_NAP);

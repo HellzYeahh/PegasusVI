@@ -1,5 +1,5 @@
 //! Clean-room Direct RAGE `grcContext` -> `HostList` / `AegisDAG 2.0` / `MegaIndirect`
-//! fast-path bridge (`PEGASUS_DIRECT_RAGE`).
+//! fast-path bridge (`Pass 29C-2`, `PEGASUS_DIRECT_RAGE`).
 //!
 //! Eliminates redundant D3D12.X COM vtable hops and repeated per-call
 //! `TitleList::draw` mutex lock/unlock pairs by decoding RAGE's verified
@@ -89,11 +89,8 @@ pub const TABLE_SLOT_DIRTY_PATTERN: u64 = 0x1011;
 pub const TABLE_SLOTS_ALL_MASK: u64 = 0x0000_0000_0000_F0FF;
 
 /// Complete set of dirty bits safely handled by the direct graphics root-arg fast path.
-pub const GFX_ROOT_KNOWN_MASK: u64 = TABLE_SLOTS_ALL_MASK
-    | ROOT_TABLE_REBIND_GFX_BIT
-    | ROOT_SRVS_BIT
-    | ROOT_UAVS_BIT
-    | ROOT_CONSTANTS_BIT;
+pub const GFX_ROOT_KNOWN_MASK: u64 =
+    TABLE_SLOTS_ALL_MASK | ROOT_TABLE_REBIND_GFX_BIT | ROOT_SRVS_BIT | ROOT_UAVS_BIT | ROOT_CONSTANTS_BIT;
 
 /// Complete set of dirty bits safely handled by the direct graphics state+root fast path.
 pub const GFX_STATE_KNOWN_MASK: u64 = GFX_ROOT_KNOWN_MASK
@@ -142,26 +139,27 @@ pub const MAX_BARRIER_GROUPS: u32 = 256;
 pub const MAX_BARRIER_ENTRIES_PER_GROUP: u32 = 1024;
 
 // -----------------------------------------------------------------------------
-// Runtime Toggle (`PEGASUS_DIRECT_RAGE`, Default Safe OFF)
+// Runtime Toggle (`PEGASUS_DIRECT_RAGE`, Default ON with Opt-Out Kill-Switch)
 // -----------------------------------------------------------------------------
 
 /// Pure toggle evaluator for `PEGASUS_DIRECT_RAGE`.
 ///
-/// Default safe (`false`) unless explicitly enabled (`1`/`on`/`true`), and always
-/// `false` when `rage_hooks_on` (`PEGASUS_RAGE_HOOKS`) is disabled.
+/// Defaults ON (`true`) whenever `rage_hooks_on` (`PEGASUS_RAGE_HOOKS`) is enabled,
+/// honoring explicit opt-out (`0`/`off`/`false`) and always returning `false` when
+/// `rage_hooks_on` is disabled.
 #[inline]
 pub fn evaluate_toggle(rage_hooks_on: bool, raw: Option<&OsStr>) -> bool {
     if !rage_hooks_on {
         return false;
     }
     let trimmed = raw.and_then(OsStr::to_str).map(str::trim);
-    matches!(
+    !matches!(
         trimmed,
-        Some(s) if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+        Some(s) if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")
     )
 }
 
-/// Returns whether the Direct RAGE `grcContext` fast-path is active.
+/// Returns whether the Pass 29C-2 Direct RAGE `grcContext` fast-path is active.
 #[inline]
 pub fn enabled() -> bool {
     static ACTIVE: OnceLock<bool> = OnceLock::new();
@@ -177,7 +175,7 @@ pub fn enabled() -> bool {
             flag = "PEGASUS_DIRECT_RAGE",
             enabled = on,
             rage_hooks_on = rage_on,
-            "Direct RAGE grcContext fast-path toggle"
+            "Pass 29C-2 Direct RAGE grcContext fast-path toggle"
         );
         on
     })
@@ -567,9 +565,7 @@ pub unsafe fn validate_barrier_groups(
         return FastPathDecision::Fallback(FallbackReason::MalformedBarrierGroup);
     }
     // SAFETY: Caller guarantees `group_count` readable `RawBarrierGroup`s.
-    let slice = unsafe {
-        std::slice::from_raw_parts(groups.cast::<RawBarrierGroup>(), group_count as usize)
-    };
+    let slice = unsafe { std::slice::from_raw_parts(groups.cast::<RawBarrierGroup>(), group_count as usize) };
     let mut summary = ValidatedBarrierBatch {
         group_count,
         texture_barriers: 0,
@@ -580,12 +576,8 @@ pub unsafe fn validate_barrier_groups(
             return FastPathDecision::Fallback(FallbackReason::MalformedBarrierGroup);
         }
         match grp.kind {
-            BARRIER_GROUP_TEXTURE => {
-                summary.texture_barriers = summary.texture_barriers.saturating_add(grp.len)
-            }
-            BARRIER_GROUP_BUFFER => {
-                summary.buffer_barriers = summary.buffer_barriers.saturating_add(grp.len)
-            }
+            BARRIER_GROUP_TEXTURE => summary.texture_barriers = summary.texture_barriers.saturating_add(grp.len),
+            BARRIER_GROUP_BUFFER => summary.buffer_barriers = summary.buffer_barriers.saturating_add(grp.len),
             _ => return FastPathDecision::Fallback(FallbackReason::MalformedBarrierGroup),
         }
     }
@@ -722,9 +714,7 @@ impl GfxStateBatch {
     /// Decodes and stages a RAGE index buffer descriptor (`0x14003283C..0x14003286F`).
     #[inline]
     pub fn set_index_buffer_raw(&mut self, gpu_va: u64, elem_count: u32, flags_word: u16) {
-        self.index_buffer = Some(Some(decode_rage_index_buffer(
-            gpu_va, elem_count, flags_word,
-        )));
+        self.index_buffer = Some(Some(decode_rage_index_buffer(gpu_va, elem_count, flags_word)));
     }
 
     /// Stages a null index buffer clear (`IASetIndexBuffer(NULL)`).
@@ -807,6 +797,7 @@ pub fn apply_graphics_state_batch(list: ComPtr, batch: &GfxStateBatch) -> bool {
         note_fallback(DirectSite::GraphicsState);
         return false;
     }
+    let _stall = crate::stall_prof::scope(crate::stall_prof::StallBucket::DirectRage);
     if let Some(pso) = batch.pipeline {
         crate::pipeline::bound(pso);
     }
@@ -891,9 +882,7 @@ pub fn apply_compute_batch(list: ComPtr, pso: Option<ComPtr>, roots: &RootArgBat
         roots.apply_to_draw(draw, true);
     });
     if applied {
-        COUNTERS
-            .compute_flush_direct
-            .fetch_add(1, Ordering::Relaxed);
+        COUNTERS.compute_flush_direct.fetch_add(1, Ordering::Relaxed);
         COUNTERS.com_hops_elided.fetch_add(
             u64::from(pso.is_some())
                 .saturating_add(roots.com_call_count())
@@ -1008,14 +997,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggle_defaults_safe_off_and_respects_rage_hooks_killswitch() {
-        assert!(!evaluate_toggle(true, None));
+    fn toggle_defaults_on_and_respects_opt_out_and_rage_hooks_killswitch() {
+        assert!(evaluate_toggle(true, None));
         assert!(!evaluate_toggle(true, Some(OsStr::new("0"))));
         assert!(!evaluate_toggle(true, Some(OsStr::new("off"))));
+        assert!(!evaluate_toggle(true, Some(OsStr::new("FALSE"))));
         assert!(evaluate_toggle(true, Some(OsStr::new("1"))));
         assert!(evaluate_toggle(true, Some(OsStr::new("on"))));
         assert!(evaluate_toggle(true, Some(OsStr::new("TRUE"))));
         // Master `PEGASUS_RAGE_HOOKS=0` must always disable direct RAGE.
+        assert!(!evaluate_toggle(false, None));
         assert!(!evaluate_toggle(false, Some(OsStr::new("1"))));
     }
 
@@ -1167,15 +1158,9 @@ mod tests {
         );
 
         let ib32 = decode_rage_index_buffer(0x1000_0000, 300, 0xA004);
-        assert_eq!(
-            (ib32.address, ib32.size, ib32.format),
-            (0x1000_0000, 1200, 42)
-        );
+        assert_eq!((ib32.address, ib32.size, ib32.format), (0x1000_0000, 1200, 42));
         let ib16 = decode_rage_index_buffer(0x2000_0000, 300, 0x3002);
-        assert_eq!(
-            (ib16.address, ib16.size, ib16.format),
-            (0x2000_0000, 600, 57)
-        );
+        assert_eq!((ib16.address, ib16.size, ib16.format), (0x2000_0000, 600, 57));
 
         let vb = decode_rage_vertex_buffer(0x3000_0000, 100, 0x1020, (64u64 << 32) | 32);
         assert_eq!(
@@ -1278,9 +1263,7 @@ mod tests {
             len: 1,
             entries: dummy_entries.as_ptr(),
         }];
-        assert!(!unsafe {
-            emit_enhanced_barriers_direct(std::ptr::null(), 1, grp.as_ptr().cast())
-        });
+        assert!(!unsafe { emit_enhanced_barriers_direct(std::ptr::null(), 1, grp.as_ptr().cast()) });
 
         let after = telemetry_snapshot();
         assert!(after.gfx_state_fallback > before.gfx_state_fallback);

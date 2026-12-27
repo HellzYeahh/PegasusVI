@@ -157,6 +157,27 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     })
 }
 
+/// Translates a mesh-paired pixel shader variant with NVIDIA `USER_ZERO` root-CBV scoping.
+pub(crate) fn host_shader_mesh_pixel(container: &[u8]) -> Result<HostShader, String> {
+    fetch_or_emit(container, "shader-mesh-ps.dxil", |bytes| {
+        pegasus_shader::emit::translate_mesh_pixel(bytes).map_err(|e| e.to_string())
+    })
+}
+
+/// Translates a mesh-paired pixel shader baseline (`space0`/`space1`) variant.
+pub(crate) fn host_shader_mesh_pixel_baseline(container: &[u8]) -> Result<HostShader, String> {
+    fetch_or_emit(container, "shader-mesh-ps-baseline.dxil", |bytes| {
+        pegasus_shader::emit::translate_mesh_pixel_baseline(bytes).map_err(|e| e.to_string())
+    })
+}
+
+/// Translates a mesh-paired quad-sample-masked pixel shader variant.
+pub(crate) fn host_shader_mesh_pixel_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+    fetch_or_emit(container, "shader-mesh-ps-quad.dxil", |bytes| {
+        pegasus_shader::emit::translate_mesh_pixel_quad_masked(bytes).map_err(|e| e.to_string())
+    })
+}
+
 fn static_translator_hash() -> &'static [u8; 32] {
     static FINGERPRINT: OnceLock<[u8; 32]> = OnceLock::new();
     FINGERPRINT.get_or_init(|| {
@@ -188,10 +209,13 @@ fn static_translator_hash() -> &'static [u8; 32] {
         hasher.update(&[
             u8::from(pegasus_shader::emit::host_uses_wave32()),
             u8::from(pegasus_shader::emit::host_is_nvidia()),
-            u8::from(pegasus_shader::emit::nv_mesh_ps_cbv_fix()),
+            pegasus_shader::emit::nv_mesh_ps_cbv_mode_tag(),
             u8::from(pegasus_shader::emit::amd_rdna2_safe()),
             u8::from(pegasus_shader::emit::radv_anim_cache()),
         ]);
+        if pegasus_shader::emit::host_needs_wave32_pin() {
+            hasher.update(&pegasus_shader::emit::host_min_wave().to_le_bytes());
+        }
         hasher.update(&pegasus_shader::emit::host_float_bits().to_le_bytes());
         hasher.update(&pegasus_shader::emit::shader_opt().to_le_bytes());
 
@@ -254,8 +278,10 @@ where
     F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 {
     // L1: Zero-syscall `PGSP01` memory-mapped dual-heap shader pack.
+    let pgsp_pack = active_pgsp_pack();
+    let pgsp_present = pgsp_pack.is_some();
     if let Some(variant) = ShaderVariant::from_namespace(namespace)
-        && let Some(pack) = active_pgsp_pack()
+        && let Some(pack) = pgsp_pack
     {
         let _zone = pegasus_tracy::zone!("shader_cache::pgsp_lookup");
         let base_hash = static_translator_hash();
@@ -269,7 +295,26 @@ where
 
     // L2: Loose `PSH4` on-disk cache (fallback when pack absent/outdated or post-pack hotfix).
     let Some(cache) = DISK_CACHE.get() else {
-        return translate(container);
+        let _inq_span = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::ShaderTranslate,
+            namespace,
+            container.len() as u64,
+        );
+        let t0 = pegasus_core::inquisitor::is_enabled().then(std::time::Instant::now);
+        let res = translate(container);
+        if let (Some(start), Ok(sh)) = (t0, &res) {
+            let ms = start.elapsed().as_secs_f32() * 1000.0;
+            crate::inquisitor_bridge::record_shader_miss_runtime(
+                container,
+                crate::inquisitor_bridge::hw_stage_token(sh.stage),
+                namespace,
+                pgsp_present,
+                false,
+                ms,
+                crate::pipeline::blobs::current_thread_label(),
+            );
+        }
+        return res;
     };
 
     let key_blob = assemble_cache_key(container);
@@ -277,6 +322,7 @@ where
         namespace,
         translate,
         ran_emit: AtomicBool::new(false),
+        emit_us: AtomicU64::new(0),
     };
 
     for _ in 0..2 {
@@ -292,6 +338,18 @@ where
         if let Some(shader) = parsed {
             if bridge.ran_emit.load(Ordering::Relaxed) {
                 MISS_COUNTER.fetch_add(1, Ordering::Relaxed);
+                if pegasus_core::inquisitor::is_enabled() {
+                    let ms = bridge.emit_us.load(Ordering::Relaxed) as f32 / 1000.0;
+                    crate::inquisitor_bridge::record_shader_miss_runtime(
+                        container,
+                        crate::inquisitor_bridge::hw_stage_token(shader.stage),
+                        namespace,
+                        pgsp_present,
+                        true,
+                        ms,
+                        crate::pipeline::blobs::current_thread_label(),
+                    );
+                }
                 tracing::trace!(entry = %artifact_path.display(), "shader cache miss populated");
             } else {
                 HIT_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -307,13 +365,33 @@ where
     }
 
     MISS_COUNTER.fetch_add(1, Ordering::Relaxed);
-    (bridge.translate)(container)
+    let _inq_span = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::ShaderTranslate,
+        namespace,
+        container.len() as u64,
+    );
+    let t0 = pegasus_core::inquisitor::is_enabled().then(std::time::Instant::now);
+    let res = (bridge.translate)(container);
+    if let (Some(start), Ok(sh)) = (t0, &res) {
+        let ms = start.elapsed().as_secs_f32() * 1000.0;
+        crate::inquisitor_bridge::record_shader_miss_runtime(
+            container,
+            crate::inquisitor_bridge::hw_stage_token(sh.stage),
+            namespace,
+            pgsp_present,
+            true,
+            ms,
+            crate::pipeline::blobs::current_thread_label(),
+        );
+    }
+    res
 }
 
 struct TranslateConverter<F> {
     namespace: &'static str,
     translate: F,
     ran_emit: AtomicBool,
+    emit_us: AtomicU64,
 }
 
 impl<F> Converter for TranslateConverter<F>
@@ -330,8 +408,20 @@ where
 
     fn convert(&self, keyed_input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran_emit.store(true, Ordering::Relaxed);
+        let _inq_span = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::ShaderTranslate,
+            self.namespace,
+            keyed_input.len() as u64,
+        );
+        let t0 = pegasus_core::inquisitor::is_enabled().then(std::time::Instant::now);
         let shader =
             (self.translate)(&keyed_input[KEY_PREFIX_LEN..]).map_err(anyhow::Error::msg)?;
+        if let Some(start) = t0 {
+            self.emit_us.store(
+                start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                Ordering::Relaxed,
+            );
+        }
         let _zone = pegasus_tracy::zone!("shader_cache::encode");
         Ok(encode_wire(&shader))
     }

@@ -817,7 +817,7 @@ mod tests {
         assert_eq!(root_signature_dwords(56, &[(2, 4), (1, 5)]), 64);
         // Pure baseline: 0 extra DW.
         assert_eq!(root_signature_dwords(48, &[(0, 0), (0, 0)]), 48);
-        // Compute with 8 promoted Tier-1 CBVs: 48 + 16 = 64 DW.
+        // Compute with 8 promoted Tier-1 CBVs (Pass 24B): 48 + 16 = 64 DW.
         assert_eq!(MAX_PROMOTED_CBVS, 8);
         assert_eq!(MAX_PROMOTED_GFX_RAW_CBVS, 4);
         assert_eq!(MAX_PROMOTED_ROOT_VIEWS, 8);

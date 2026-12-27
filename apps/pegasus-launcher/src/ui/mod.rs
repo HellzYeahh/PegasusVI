@@ -12,11 +12,15 @@ use std::path::PathBuf;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::crash_doctor::{self, DoctorAction, DoctorReport};
+use crate::diagnostics::{self, DossierSummary};
 use crate::hardware::HardwareProfile;
 use crate::health::{self, HealthAction, HealthReport};
 use crate::runtime::{LauncherConfig, settings_ini_path};
 use crate::saves_mods::{self, ModItem, SaveSlotSummary};
-use crate::settings_io::{self, ConsoleProfile, FrameGenPreset, HudMode, Provider, QuickSettings};
+use crate::settings_io::{
+    self, ConsoleProfile, FrameGenPreset, HudMode, InquisitorSensitivity, Provider, QuickEdit,
+    QuickSettings,
+};
 use crate::shaders::prepare::{Control, View};
 use crate::shaders::{self, PrewarmProgress, ShaderCacheStats};
 use crate::updater::{self, ReleaseInfo, RollbackSnapshot};
@@ -27,16 +31,18 @@ pub enum Tab {
     Health,
     Shaders,
     ModsSaves,
+    Diagnostics,
     CrashDoctor,
     Updates,
 }
 
 impl Tab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Play,
         Self::Health,
         Self::Shaders,
         Self::ModsSaves,
+        Self::Diagnostics,
         Self::CrashDoctor,
         Self::Updates,
     ];
@@ -47,6 +53,7 @@ impl Tab {
             Self::Health => "PC HEALTH",
             Self::Shaders => "SHADERS",
             Self::ModsSaves => "MODS & SAVES",
+            Self::Diagnostics => "DIAGNOSTICS",
             Self::CrashDoctor => "CRASH DOCTOR",
             Self::Updates => "UPDATES",
         }
@@ -58,6 +65,7 @@ impl Tab {
             Self::Health => "PC Health & 1-Click Auto-Fix",
             Self::Shaders => "Prepare Game",
             Self::ModsSaves => "Save Migrator & Mod Manager",
+            Self::Diagnostics => "Diagnostics, Watchdog & Forensic Telemetry",
             Self::CrashDoctor => "Plain-English Crash Doctor",
             Self::Updates => "GTAHub Releases, Upscaler Packs & Rollback",
         }
@@ -75,6 +83,9 @@ impl Tab {
             Self::ModsSaves => {
                 "SHA-256 verified backup-first save migration & non-destructive mod toggling"
             }
+            Self::Diagnostics => {
+                "Opt-in Inquisitor root-cause watchdog, Augur Sentinel, F2 HUD, D3D12 debug & autopsy dossiers"
+            }
             Self::CrashDoctor => {
                 "Automatic log analysis with privacy-scrubbed clipboard diagnostic export"
             }
@@ -90,8 +101,9 @@ impl Tab {
             Self::Health => 1,
             Self::Shaders => 2,
             Self::ModsSaves => 3,
-            Self::CrashDoctor => 4,
-            Self::Updates => 5,
+            Self::Diagnostics => 4,
+            Self::CrashDoctor => 5,
+            Self::Updates => 6,
         }
     }
 }
@@ -121,6 +133,14 @@ pub enum ActionId {
     SetFrameGen(FrameGenPreset),
     ToggleHighVramResident,
     ToggleVisualSentinel,
+    ToggleInquisitorMode,
+    ToggleInquisitorPause,
+    SetInquisitorSensitivity(InquisitorSensitivity),
+    ResetAllDiagnostics,
+    RefreshDiagnostics,
+    OpenCapturesFolder,
+    OpenLatestVerdict,
+    CopyLatestVerdict,
     SetHudMode(HudMode),
     SetMenuTransparency(u8),
     SetHudTransparency(u8),
@@ -176,6 +196,10 @@ impl ActionId {
                 | OpenModsFolder
                 | OpenSavesFolder
                 | OpenRollbackFolder
+                | OpenCapturesFolder
+                | OpenLatestVerdict
+                | CopyLatestVerdict
+                | RefreshDiagnostics
                 | CopySafeReport
                 | Setup(
                     setup::Action::Cancel
@@ -234,8 +258,8 @@ pub struct UpdateUiState {
 pub struct LauncherState {
     pub runtime_root: PathBuf,
     pub active_tab: Tab,
-    pub scroll_y: [f32; 6],
-    pub max_scroll_y: [f32; 6],
+    pub scroll_y: [f32; Tab::ALL.len()],
+    pub max_scroll_y: [f32; Tab::ALL.len()],
 
     pub setup: setup::Setup,
     pub config: LauncherConfig,
@@ -251,6 +275,7 @@ pub struct LauncherState {
     pub confirm_clear_cache: bool,
     pub saves: SaveSlotSummary,
     pub mods: Vec<ModItem>,
+    pub diagnostics: DossierSummary,
     pub doctor: DoctorReport,
     pub updates: UpdateUiState,
 
@@ -273,6 +298,7 @@ impl LauncherState {
         let shaders = shaders::inspect_shader_cache(&runtime_root);
         let saves = saves_mods::inspect_saves(&runtime_root);
         let mods = saves_mods::scan_mods(&runtime_root);
+        let diagnostics = diagnostics::scan_captures(&runtime_root, config.game_dir.as_deref());
         let doctor = crash_doctor::analyze_runtime_logs_for_vendor(
             &runtime_root,
             config.game_dir.as_deref(),
@@ -317,8 +343,8 @@ impl LauncherState {
             runtime_root,
             setup: setup::Setup::default(),
             active_tab: Tab::Play,
-            scroll_y: [0.0; 6],
-            max_scroll_y: [0.0; 6],
+            scroll_y: [0.0; Tab::ALL.len()],
+            max_scroll_y: [0.0; Tab::ALL.len()],
             config,
             quick_settings,
             hardware,
@@ -332,6 +358,7 @@ impl LauncherState {
             confirm_clear_cache: false,
             saves,
             mods,
+            diagnostics,
             doctor,
             updates,
             toast_text,
@@ -411,8 +438,37 @@ impl LauncherState {
             | ActionId::LaunchGame
             | ActionId::StartPrewarm
             | ActionId::Setup(setup::Action::Prepare) => self.config.title_exe().is_some(),
+            ActionId::ResetAllDiagnostics => self.any_diagnostic_armed(),
+            ActionId::OpenLatestVerdict => self.diagnostics.verdict_file.is_some(),
+            ActionId::CopyLatestVerdict => self.diagnostics.has_dossier(),
             _ => true,
         }
+    }
+
+    /// Returns `true` when any diagnostic/debugging lever or telemetry HUD is armed.
+    pub fn any_diagnostic_armed(&self) -> bool {
+        self.quick_settings.inquisitor_mode
+            || self.quick_settings.inquisitor_pause
+            || self.quick_settings.visual_sentinel
+            || self.config.d3d12_debug
+            || self.quick_settings.hud_mode != HudMode::Off
+    }
+
+    /// Turns OFF every diagnostic, watchdog, sentinel, HUD, and D3D12 debug lever atomically
+    /// across both `settings.ini` and `pegasus-launcher.ini` for zero-overhead default play.
+    pub fn reset_all_diagnostics(&mut self) -> anyhow::Result<()> {
+        let ini = settings_ini_path(&self.runtime_root);
+        let res = settings_io::save_quick_setting(&ini, QuickEdit::ResetAllDiagnostics)?;
+        self.quick_settings = res.settings;
+        self.config.d3d12_debug = false;
+        let _ = self.config.save(&self.runtime_root);
+        self.invalidate_preparation();
+        Ok(())
+    }
+
+    pub fn refresh_diagnostics(&mut self) {
+        self.diagnostics =
+            diagnostics::scan_captures(&self.runtime_root, self.config.game_dir.as_deref());
     }
 
     // Closing the launcher leaves a separately launched game alone. Workers
@@ -502,6 +558,10 @@ fn allows_action(
                 | OpenModsFolder
                 | OpenSavesFolder
                 | OpenRollbackFolder
+                | OpenCapturesFolder
+                | OpenLatestVerdict
+                | CopyLatestVerdict
+                | RefreshDiagnostics
                 | CopySafeReport
         );
     }
@@ -556,5 +616,53 @@ mod prepare_tests {
             assert!(!allows_action(&action, &idle, false, true, false));
         }
         assert!(!allows_action(&PrepareGame, &idle, false, false, true));
+    }
+
+    #[test]
+    fn diagnostics_tab_exists_and_reset_all_clears_every_diagnostic_lever() {
+        use crate::diagnostics::DossierKind;
+        assert_eq!(Tab::ALL.len(), 7);
+        assert_eq!(Tab::ALL[4], Tab::Diagnostics);
+        assert_eq!(Tab::Diagnostics.nav_label(), "DIAGNOSTICS");
+
+        let root = std::env::temp_dir().join(format!(
+            "pegasus-launcher-reset-diag-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut state = preview::tests::fixture(root.clone());
+        assert!(!state.any_diagnostic_armed());
+        assert!(!state.allows(&ResetAllDiagnostics));
+
+        state.quick_settings.inquisitor_mode = true;
+        state.quick_settings.inquisitor_pause = true;
+        state.quick_settings.visual_sentinel = true;
+        state.quick_settings.hud_mode = HudMode::Extended;
+        state.config.d3d12_debug = true;
+        assert!(state.any_diagnostic_armed());
+        assert!(state.allows(&ResetAllDiagnostics));
+
+        state.reset_all_diagnostics().unwrap();
+        assert!(!state.any_diagnostic_armed());
+        assert!(!state.quick_settings.inquisitor_mode);
+        assert!(!state.quick_settings.inquisitor_pause);
+        assert!(!state.quick_settings.visual_sentinel);
+        assert_eq!(state.quick_settings.hud_mode, HudMode::Off);
+        assert!(!state.config.d3d12_debug);
+        assert!(!state.allows(&ResetAllDiagnostics));
+
+        // Verify persisted state on disk matches clean OFF defaults.
+        let reloaded_qs = settings_io::load_quick_settings(&settings_ini_path(&root));
+        let reloaded_cfg = LauncherConfig::load(&root);
+        assert!(!reloaded_qs.inquisitor_mode);
+        assert!(!reloaded_qs.inquisitor_pause);
+        assert!(!reloaded_qs.visual_sentinel);
+        assert_eq!(reloaded_qs.hud_mode, HudMode::Off);
+        assert!(!reloaded_cfg.d3d12_debug);
+        assert_eq!(state.diagnostics.kind, DossierKind::None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

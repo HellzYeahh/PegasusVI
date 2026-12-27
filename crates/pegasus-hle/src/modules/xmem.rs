@@ -72,6 +72,44 @@ const WIN32_MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 /// Standard memory transferred from title budget to system budget via `XMemTransferMemory`.
 static TRANSFERRED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+// === Safe Lazy Commit-on-Map (`PEGASUS_XMEM_LAZY_COMMIT`, default ON) ===
+
+static LAZY_SECTIONS_CREATED: AtomicU64 = AtomicU64::new(0);
+static LAZY_RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
+static LAZY_COMMITTED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn parse_lazy_commit_env(raw: Option<&std::ffi::OsStr>) -> bool {
+    match raw {
+        None => true,
+        Some(v) => {
+            let trimmed = v.to_string_lossy();
+            let s = trimmed.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
+        }
+    }
+}
+
+fn lazy_commit_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_lazy_commit_env(pegasus_core::env::var_os("PEGASUS_XMEM_LAZY_COMMIT").as_deref());
+        tracing::info!(
+            enabled = on,
+            "xmem: physical section safe lazy commit-on-map policy"
+        );
+        on
+    })
+}
+
+/// Returns `(lazy_sections_created, lazy_reserved_bytes, lazy_committed_bytes)` for telemetry.
+pub fn lazy_commit_stats() -> (u64, u64, u64) {
+    (
+        LAZY_SECTIONS_CREATED.load(Ordering::Relaxed),
+        LAZY_RESERVED_BYTES.load(Ordering::Relaxed),
+        LAZY_COMMITTED_BYTES.load(Ordering::Relaxed),
+    )
+}
+
 // === Selective Opt-In 2 MiB Large Pages (`PEGASUS_OPT_LARGE_PAGES`, Artifact #9B) ===
 
 const LARGE_PAGE_BYTES: usize = 2 * ONE_MIB;
@@ -858,6 +896,9 @@ struct BackingSection {
     section_handle: HANDLE,
     page_count: usize,
     is_alias_pool: bool,
+    /// `true` when created with `SEC_COMMIT` (all views start committed);
+    /// `false` when created with `SEC_RESERVE` (pages commit safely on first map).
+    precommitted: bool,
     committed_bits: Box<[AtomicU64]>,
     slot_pool: Mutex<SlotBitmap>,
 }
@@ -912,9 +953,22 @@ fn format_commit_limit_diagnostic(
 
 impl BackingSection {
     fn create(page_count: usize, is_alias_pool: bool) -> Option<Arc<Self>> {
+        Self::create_with_mode(page_count, is_alias_pool, lazy_commit_enabled())
+    }
+
+    fn create_with_mode(
+        page_count: usize,
+        is_alias_pool: bool,
+        use_lazy_commit: bool,
+    ) -> Option<Arc<Self>> {
         let byte_len = page_count.checked_mul(PAGE_BYTES).filter(|&b| b > 0)?;
-        let (handle, precommitted) = if is_alias_pool {
-            (create_pagefile_section(byte_len, SEC_RESERVE), false)
+        let (handle, precommitted) = if is_alias_pool || use_lazy_commit {
+            let reserved = create_pagefile_section(byte_len, SEC_RESERVE);
+            if !reserved.is_null() && !is_alias_pool {
+                LAZY_SECTIONS_CREATED.fetch_add(1, Ordering::Relaxed);
+                LAZY_RESERVED_BYTES.fetch_add(byte_len as u64, Ordering::Relaxed);
+            }
+            (reserved, false)
         } else {
             let committed = create_pagefile_section(byte_len, SEC_COMMIT);
             if !committed.is_null() {
@@ -926,7 +980,12 @@ impl BackingSection {
                     error = %err,
                     "xmem: SEC_COMMIT section creation failed; falling back to on-map SEC_RESERVE"
                 );
-                (create_pagefile_section(byte_len, SEC_RESERVE), false)
+                let reserved = create_pagefile_section(byte_len, SEC_RESERVE);
+                if !reserved.is_null() {
+                    LAZY_SECTIONS_CREATED.fetch_add(1, Ordering::Relaxed);
+                    LAZY_RESERVED_BYTES.fetch_add(byte_len as u64, Ordering::Relaxed);
+                }
+                (reserved, false)
             }
         };
         if handle.is_null() {
@@ -942,6 +1001,7 @@ impl BackingSection {
             section_handle: handle,
             page_count,
             is_alias_pool,
+            precommitted,
             committed_bits,
             slot_pool: Mutex::new(SlotBitmap::default()),
         }))
@@ -954,20 +1014,31 @@ impl BackingSection {
             .claim(self.page_count, preferred)
     }
 
+    /// Returns the number of 64 KiB slots in this section committed so far.
+    #[cfg(test)]
+    fn committed_slot_count(&self) -> usize {
+        self.committed_bits
+            .iter()
+            .map(|w| w.load(Ordering::Acquire).count_ones() as usize)
+            .sum::<usize>()
+            .min(self.page_count)
+    }
+
     /// Commits backing pages for `[first_slot, first_slot + pages)` through `view_va`.
+    ///
+    /// For `SEC_RESERVE` sections, each mapped view calls `VirtualAlloc(MEM_COMMIT)` on its
+    /// mapped span so both native Windows and Wine/Proton mark the view's PTEs committed without
+    /// double-charging already-committed section pages or disturbing existing written contents.
+    /// Newly committed 64 KiB slots are counted once in `LAZY_COMMITTED_BYTES`.
     fn ensure_committed(&self, view_va: usize, first_slot: usize, byte_len: usize) -> bool {
-        if self.is_alias_pool {
+        if self.is_alias_pool || self.precommitted {
             return true;
         }
         let page_count = byte_len.div_ceil(PAGE_BYTES);
         let slot_range = first_slot..first_slot + page_count;
-        let all_done = slot_range.clone().all(|idx| {
-            ((self.committed_bits[idx / 64].load(Ordering::Acquire) >> (idx % 64)) & 1) != 0
-        });
-        if all_done {
-            return true;
-        }
-        // SAFETY: `[view_va, view_va + byte_len)` is a mapped view of this reserved section.
+        // SAFETY: `[view_va, view_va + byte_len)` is a mapped view of this `SEC_RESERVE` section.
+        // Calling `VirtualAlloc(MEM_COMMIT)` on already-committed section slots is idempotent:
+        // Windows preserves existing written bytes and charges commit only for newly committed pages.
         let ok = unsafe {
             !VirtualAlloc(
                 view_va as *const c_void,
@@ -978,8 +1049,19 @@ impl BackingSection {
             .is_null()
         };
         if ok {
+            let mut newly_committed_slots = 0u64;
             for idx in slot_range {
-                self.committed_bits[idx / 64].fetch_or(1u64 << (idx % 64), Ordering::Release);
+                let mask = 1u64 << (idx % 64);
+                let prev = self.committed_bits[idx / 64].fetch_or(mask, Ordering::AcqRel);
+                if (prev & mask) == 0 {
+                    newly_committed_slots += 1;
+                }
+            }
+            if newly_committed_slots != 0 {
+                LAZY_COMMITTED_BYTES.fetch_add(
+                    newly_committed_slots * (PAGE_BYTES as u64),
+                    Ordering::Relaxed,
+                );
             }
             return true;
         }
@@ -2397,5 +2479,94 @@ mod xmem_tests {
         assert!(try_reserve_large_page_budget(4 * ONE_MIB, cap));
         assert!(!try_reserve_large_page_budget(2 * ONE_MIB, cap));
         LARGE_PAGE_BYTES_USED.store(before, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn lazy_commit_env_defaults_on_and_honors_kill_switch() {
+        use std::ffi::OsStr;
+        assert!(parse_lazy_commit_env(None));
+        assert!(parse_lazy_commit_env(Some(OsStr::new("1"))));
+        assert!(parse_lazy_commit_env(Some(OsStr::new("true"))));
+        assert!(!parse_lazy_commit_env(Some(OsStr::new("0"))));
+        assert!(!parse_lazy_commit_env(Some(OsStr::new("off"))));
+        assert!(!parse_lazy_commit_env(Some(OsStr::new("FALSE"))));
+    }
+
+    #[test]
+    fn lazy_commit_section_commits_on_map_zero_inits_and_survives_unmap_remap_and_aliasing() {
+        // Create an 8-page (512 KiB) lazy SEC_RESERVE physical section.
+        let section = BackingSection::create_with_mode(8, false, true).expect("lazy section");
+        assert!(!section.precommitted);
+        assert_eq!(
+            section.committed_slot_count(),
+            0,
+            "fresh lazy section must commit 0 pages before any view is mapped"
+        );
+
+        let (base_va, mut arena) = setup_placeholder_fixture(&[], &[], None);
+        let view_a = base_va;
+        let view_b = base_va + 4 * PAGE_BYTES;
+
+        // 1. Map first 2 pages (slots 0..2) at view_a -> commits ONLY 2 of 8 pages.
+        let run_01 = SectionRun {
+            section: Arc::clone(&section),
+            slot_start: 0,
+        };
+        assert!(arena.install_view(view_a, 2 * PAGE_BYTES, run_01.clone(), (view_a, view_a + 2 * PAGE_BYTES)));
+        assert_eq!(section.committed_slot_count(), 2);
+
+        // Verify zero-init invariant on freshly committed pages and OS state == MEM_COMMIT.
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries our live mapped view.
+        assert!(unsafe { VirtualQuery(view_a as *const c_void, &mut mbi, MBI_LEN) } > 0);
+        assert_eq!(mbi.State, MEM_COMMIT);
+        // SAFETY: view_a owns 2 committed 64 KiB pages.
+        let slice_a = unsafe { std::slice::from_raw_parts_mut(view_a as *mut u8, 2 * PAGE_BYTES) };
+        assert!(slice_a.iter().all(|&b| b == 0), "freshly committed pages must be zero-initialized");
+
+        // Write distinctive sentinel patterns into both pages.
+        slice_a[0] = 0xDE;
+        slice_a[1] = 0xAD;
+        slice_a[PAGE_BYTES] = 0xBE;
+        slice_a[PAGE_BYTES + 1] = 0xEF;
+
+        // 2. Simultaneous alias mapping of slot 0 at view_b sees live writes immediately
+        //    and does not double-count committed slots.
+        let run_alias = SectionRun {
+            section: Arc::clone(&section),
+            slot_start: 0,
+        };
+        assert!(arena.install_view(view_b, PAGE_BYTES, run_alias, (view_b, view_b + PAGE_BYTES)));
+        assert_eq!(section.committed_slot_count(), 2);
+        // SAFETY: view_b maps committed slot 0.
+        let slice_b = unsafe { std::slice::from_raw_parts_mut(view_b as *mut u8, PAGE_BYTES) };
+        assert_eq!(&slice_b[..2], &[0xDE, 0xAD]);
+        slice_b[2] = 0x42;
+        assert_eq!(slice_a[2], 0x42, "aliased view must share coherent physical backing");
+
+        // 3. Unmap BOTH views, then remap slots 0..3 at view_b -> existing slots 0..2 retain
+        //    written bytes while newly mapped slot 2 commits cleanly as zero-initialized!
+        arena.unmap_views_in_range(view_a, 2 * PAGE_BYTES);
+        arena.unmap_views_in_range(view_b, PAGE_BYTES);
+        let run_012 = SectionRun {
+            section: Arc::clone(&section),
+            slot_start: 0,
+        };
+        assert!(arena.install_view(view_b, 3 * PAGE_BYTES, run_012, (view_b, view_b + 3 * PAGE_BYTES)));
+        assert_eq!(section.committed_slot_count(), 3);
+        // SAFETY: view_b maps committed slots 0..3.
+        let remapped = unsafe { std::slice::from_raw_parts(view_b as *const u8, 3 * PAGE_BYTES) };
+        assert_eq!(&remapped[..3], &[0xDE, 0xAD, 0x42]);
+        assert_eq!(&remapped[PAGE_BYTES..PAGE_BYTES + 2], &[0xBE, 0xEF]);
+        assert!(
+            remapped[2 * PAGE_BYTES..3 * PAGE_BYTES].iter().all(|&b| b == 0),
+            "newly mapped slot 2 must be zero-initialized"
+        );
+
+        // Clean up views and test reservation cleanly.
+        arena.unmap_views_in_range(view_b, 3 * PAGE_BYTES);
+        let _ = inspect_and_release_fixture(base_va);
+        let (sections, reserved, committed) = lazy_commit_stats();
+        assert!(sections >= 1 && reserved >= 8 * PAGE_BYTES as u64 && committed >= 3 * PAGE_BYTES as u64);
     }
 }

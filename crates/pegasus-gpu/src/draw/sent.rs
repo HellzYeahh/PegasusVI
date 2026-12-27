@@ -261,7 +261,12 @@ impl HeldArgs {
 
     #[cold]
     #[inline(never)]
-    fn update_constants_overflow(&mut self, side: usize, index: u32, block: &[u32]) -> WordRun {
+    fn update_constants_overflow(
+        &mut self,
+        side: usize,
+        index: u32,
+        block: &[u32],
+    ) -> WordRun {
         let at = index as usize;
         let p = self.overflow_param_mut(side, index);
         let held = (p.known && p.kind_tag == 0).then_some(p.words.as_slice());
@@ -575,13 +580,7 @@ mod tests {
                 }
                 &mut point[at]
             }
-            fn keep_or_record_addr(
-                &mut self,
-                compute: bool,
-                index: u32,
-                kind: Arg,
-                v: u64,
-            ) -> bool {
+            fn keep_or_record_addr(&mut self, compute: bool, index: u32, kind: Arg, v: u64) -> bool {
                 let wanted = Some(LegacyHolds::Address(kind, v));
                 let p = self.param(compute, index);
                 if p.holds == wanted {
@@ -590,12 +589,7 @@ mod tests {
                 p.holds = wanted;
                 false
             }
-            fn update_constants(
-                &mut self,
-                compute: bool,
-                index: u32,
-                block: &[u32],
-            ) -> std::ops::Range<usize> {
+            fn update_constants(&mut self, compute: bool, index: u32, block: &[u32]) -> std::ops::Range<usize> {
                 let p = self.param(compute, index);
                 let held = (p.holds == Some(LegacyHolds::Constants)).then_some(p.words.as_slice());
                 let needed = constant_span(held, block);
@@ -628,8 +622,7 @@ mod tests {
             // Typical RAGE draw: 6 root tables/CBVs/SRVs + 1 b0 16-dword root constant block.
             for slot in 1..7u32 {
                 let addr = 0x1000_0000u64 + ((slot as u64) << 12) + ((i & 1) as u64 * 64);
-                let kept =
-                    legacy.keep_or_record_addr(false, slot, Arg::Table, std::hint::black_box(addr));
+                let kept = legacy.keep_or_record_addr(false, slot, Arg::Table, std::hint::black_box(addr));
                 acc_legacy = acc_legacy.wrapping_add(usize::from(kept));
             }
             let src = if i & 3 == 0 { &block_b } else { &block_a };
@@ -647,12 +640,7 @@ mod tests {
             }
             for slot in 1..7u32 {
                 let addr = 0x1000_0000u64 + ((slot as u64) << 12) + ((i & 1) as u64 * 64);
-                let kept = fast.keep_or_record_address(
-                    false,
-                    slot,
-                    Arg::Table,
-                    std::hint::black_box(addr),
-                );
+                let kept = fast.keep_or_record_address(false, slot, Arg::Table, std::hint::black_box(addr));
                 acc_fast = acc_fast.wrapping_add(usize::from(kept));
             }
             let src = if i & 3 == 0 { &block_b } else { &block_a };

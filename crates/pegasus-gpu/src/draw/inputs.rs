@@ -221,7 +221,7 @@ impl State {
         layout: u32,
         indexed: bool,
     ) -> Option<(
-        crate::mega_indirect::SmallVbViews,
+        crate::omnissiah_mega_indirect::SmallVbViews,
         Option<D3D12_INDEX_BUFFER_VIEW>,
         u64,
     )> {
@@ -289,7 +289,7 @@ impl State {
             mix(0);
         }
         Some((
-            crate::mega_indirect::SmallVbViews::from_array(views, used),
+            crate::omnissiah_mega_indirect::SmallVbViews::from_array(views, used),
             ib_view,
             hash,
         ))

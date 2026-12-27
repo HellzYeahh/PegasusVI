@@ -263,7 +263,7 @@ mod diag {
             .map(|s| lock(s).as_ref().map_or(0, HashMap::len))
             .sum();
         let (handed, returned, slots) = region().map_or((0, 0, 0), |r| {
-            (r.high_water.load(Relaxed), lock(&r.returned).len(), r.len)
+            (r.high_water.load(Relaxed), r.returned_len(), r.len)
         });
         let made = Tally::KeptTableBuffer as usize;
         let refused = Tally::RefusedShaderTexture as usize;

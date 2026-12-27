@@ -206,6 +206,7 @@ impl Host {
         if !upload_heaps {
             return None;
         }
+        let _stall = crate::stall_prof::scope(crate::stall_prof::StallBucket::ResidentBarUpload);
         // Strictly write-only BAR uploads (`!writable`) sub-allocate from pooled `HeapKind::BarUpload`
         // (`64 MiB` `GPU_UPLOAD` heaps with `CREATE_NOT_ZEROED` + Agility 1.621 tight alignment) so
         // per-frame `HostList::upload` and `texevents` slabs never trigger kernel `CreateCommittedResource`

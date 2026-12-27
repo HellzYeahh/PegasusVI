@@ -103,11 +103,13 @@ pub(crate) fn reservations_told() -> u64 {
 
 /// Every reservation made with XMem flags `xmem`, as (base, bytes).
 pub(crate) fn with_flags(xmem: u64) -> Vec<(usize, usize)> {
-    table::table()
-        .iter()
-        .filter(|r| r.labels.flags == xmem)
-        .map(|one| (one.base, one.len))
-        .collect()
+    table::RES_SNAP.with_flags(xmem).unwrap_or_else(|| {
+        table::table()
+            .iter()
+            .filter(|r| r.labels.flags == xmem)
+            .map(|one| (one.base, one.len))
+            .collect()
+    })
 }
 
 /// Whether a call of `XMemVirtualAlloc` with these three arguments is the
@@ -170,6 +172,7 @@ pub(crate) fn in_execute_read(addr: usize, size: usize) -> bool {
     let end = addr.saturating_add(size.max(1));
     VIEWS
         .holds(View::ExecuteRead, addr, end)
+        .or_else(|| table::RES_SNAP.execute_read(addr, end))
         .unwrap_or_else(|| table::execute_read_by_table(&table::table(), addr, end))
 }
 

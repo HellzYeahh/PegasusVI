@@ -113,6 +113,9 @@ pub(super) fn shader(
         translated: OnceLock::from(Some(translated(plain))),
         baseline: OnceLock::new(),
         masked: OnceLock::from(quad.map(translated)),
+        mesh_pixel: OnceLock::new(),
+        mesh_baseline: OnceLock::new(),
+        mesh_masked: OnceLock::new(),
     })
 }
 

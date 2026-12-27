@@ -5,9 +5,12 @@
 
 mod crash_doctor;
 mod crypto;
+mod diagnostics;
 mod first_run;
 mod hardware;
 mod health;
+#[allow(dead_code)]
+pub mod hyperion;
 mod json;
 mod runtime;
 mod saves_mods;
@@ -81,7 +84,7 @@ fn print_usage() {
          Usage:\n\
            pegasus-launcher.exe                                Launch interactive GUI\n\
            pegasus-launcher.exe --version                      Print version and exit\n\
-           pegasus-launcher.exe --render-preview <DIR>         Render all 6 tabs offscreen to PNGs (zero window)\n\
+           pegasus-launcher.exe --render-preview <DIR>         Render all 7 tabs offscreen to PNGs (zero window)\n\
              [--runtime-dir <DIR>] [--dpi <96|120|144>]        Optional runtime root and DPI override\n\
            pegasus-launcher.exe --help                         Show this help text",
         pegasus_core::VERSION

@@ -989,9 +989,11 @@ impl Shader {
         }
         self.m.optimise(passes);
         // Compiler 4.1 Wave32 multi-wave mesh shader folding (`[32*N, 1, 1]` -> `[32, 1, 1]`):
-        // strictly skipped on Wave64 hosts (e.g. AMD RDNA 2/3/4).
+        // strictly skipped on Wave64 hosts (e.g. AMD RDNA 2/3/4) and sub-32 wave hosts
+        // (Intel Arc `WaveLaneCountMin < 32`) because SM 6.6 `ms_6_6` cannot pin `WaveSize(32)`.
         if self.mesh.is_some()
             && super::host_uses_wave32()
+            && !super::host_needs_wave32_pin()
             && self.m.opt_c41_mask & super::C41_FOLD_MESH_W32 != 0
             && let Some([tx, 1, 1]) = self.threads
             && self.m.c41_fold_mesh_wave32(tx)
@@ -1742,13 +1744,17 @@ thread_local! {
 pub(crate) fn capturing_threads<T>(f: impl FnOnce() -> T) -> (T, Option<[u32; 3]>) {
     LAST_THREADS.with(|c| *c.borrow_mut() = Some(None));
     let out = f();
-    let threads = LAST_THREADS.with(|c| c.borrow_mut().take()).flatten();
+    let threads = LAST_THREADS
+        .with(|c| c.borrow_mut().take())
+        .flatten();
     (out, threads)
 }
 
 #[cfg(test)]
 #[allow(dead_code)]
-pub(crate) fn capturing_c4_forensics<T>(f: impl FnOnce() -> T) -> (T, super::bitcode::C4Forensics) {
+pub(crate) fn capturing_c4_forensics<T>(
+    f: impl FnOnce() -> T,
+) -> (T, super::bitcode::C4Forensics) {
     LAST_C4_FORENSICS.with(|c| *c.borrow_mut() = Some(Default::default()));
     let out = f();
     let diag = LAST_C4_FORENSICS

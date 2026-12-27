@@ -1320,3 +1320,32 @@ fn mip_streaming_counts() {
         assert_eq!(tally(name), 0, "{name} after the report");
     }
 }
+
+#[test]
+fn views_clamp_to_first_populated_mip_level_until_top_mips_arrive() {
+    let _one = serial();
+    let key = tex2d(512, 512, 1, 10, RGBA8);
+    let at = 0x7A40_0000u64;
+    let hosted = enter(at, key, 0);
+
+    // Before any populated mip mask is recorded, view starts cleanly at requested level 0.
+    let (_, words0) = found(&pv(key, view_at(RGBA8, 4, 0, u32::MAX, at))).expect("entry");
+    assert_eq!((words0[4], words0[5]), (0, u32::MAX));
+
+    // Only lower mips 3..10 have landed so far: views clamp MostDetailedMip to 3
+    // instead of sampling uninitialized black top mips 0..2!
+    hosted.record_filled_range(3, 7);
+    assert_eq!(hosted.first_populated_level(0), 3);
+    let (_, words_partial) = found(&pv(key, view_at(RGBA8, 4, 0, u32::MAX, at))).expect("entry");
+    assert_eq!((words_partial[4], words_partial[5]), (3, u32::MAX));
+    let (_, words_bounded) = found(&pv(key, view_at(RGBA8, 4, 0, 5, at))).expect("entry");
+    assert_eq!((words_bounded[4], words_bounded[5]), (3, 2));
+
+    // Once top mips 0..3 arrive, views automatically unlock mip 0 again.
+    hosted.record_filled_range(0, 3);
+    assert_eq!(hosted.first_populated_level(0), 0);
+    let (_, words_full) = found(&pv(key, view_at(RGBA8, 4, 0, u32::MAX, at))).expect("entry");
+    assert_eq!((words_full[4], words_full[5]), (0, u32::MAX));
+
+    handle_released(at);
+}

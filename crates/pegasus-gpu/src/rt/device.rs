@@ -134,9 +134,12 @@ pub(super) struct Setup {
     pub(super) device: ID3D12Device5,
     pub(super) decode: ComputePass,
     pub(super) positions: ComputePass,
-    /// A top level with no instances, built and run at start-up: what a view shows before
-    /// anything was built at its address.
+    /// A top level with no instances, built and run at start-up: fallback ONLY for null
+    /// or unmapped structure views (never substituted for a live title TLAS block).
     pub(super) empty: Placed,
+    /// Scratch buffer kept alive for on-demand 0-instance TLAS initialization when a
+    /// command list executes against a live title TLAS block before its first GPU build.
+    pub(super) empty_scratch: Placed,
     /// The counters buffer ([`COUNTS_DWORDS`]), shared memory written by shaders.
     pub(super) counts: Placed,
     /// The counters buffer's persistent mapping, read by the report.
@@ -340,7 +343,7 @@ fn set_up() -> Option<Setup> {
     unsafe { mapping.write_bytes(0, counts_bytes as usize) };
     #[cfg(not(feature = "diagnostics"))]
     let _ = mapping;
-    let empty = Placed::of(empty_top_level(host, &device)?);
+    let (empty, empty_scratch) = empty_top_level(host, &device)?;
     let omm_pol = super::omm::active_policy();
     let omm_baker = (omm_pol.omm_enabled || omm_pol.force_opaque_enabled)
         .then(|| super::omm::OmmBaker::create(&host.device))
@@ -365,6 +368,7 @@ fn set_up() -> Option<Setup> {
         decode: decode_pass,
         positions: positions_pass,
         empty,
+        empty_scratch,
         counts: Placed::of(counts),
         #[cfg(feature = "diagnostics")]
         counts_map: mapping as usize,
@@ -432,16 +436,13 @@ fn make_copies(device: &ID3D12Device, bytes: u64) -> Option<Copies> {
 /// A top level of no instances, built on a list of ours that is submitted at once.
 const AS_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
 
-fn empty_top_level(host: &'static Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+fn empty_top_level(host: &'static Host, device: &ID3D12Device5) -> Option<(Placed, Placed)> {
     let no_instances = host_inputs(true, 0, 0, &[], 0);
     let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: inputs with no descriptions to read.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&no_instances, &mut sizes) };
-    let top_level = buffer(
-        sizes.ResultDataMaxSizeInBytes,
-        AS_STATE,
-        "ray tracing empty top level",
-    )?;
+    let result_bytes = sizes.ResultDataMaxSizeInBytes.max(256);
+    let top_level = buffer(result_bytes, AS_STATE, "ray tracing empty top level")?;
     let scratch = buffer(
         sizes.ScratchDataSizeInBytes.max(256),
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -450,10 +451,13 @@ fn empty_top_level(host: &'static Host, device: &ID3D12Device5) -> Option<ID3D12
     crate::host::name(&top_level, || {
         "host ray tracing: the empty top level".into()
     });
+    crate::host::name(&scratch, || {
+        "host ray tracing: empty top level scratch".into()
+    });
     let recording = host.new_list().ok()?;
     let builder: ID3D12GraphicsCommandList4 = recording.d3d_list().cast().ok()?;
     // SAFETY: an open list of ours; both buffers outlive its execution (the scratch is kept by
-    // the list, the structure by the caller).
+    // the list and by `Setup`, the structure by the caller).
     unsafe {
         let (into, scratch_at) = (
             top_level.GetGPUVirtualAddress(),
@@ -470,7 +474,7 @@ fn empty_top_level(host: &'static Host, device: &ID3D12Device5) -> Option<ID3D12
     recording.keep(&scratch);
     recording.close();
     host.execute(&[&recording]);
-    Some(top_level)
+    Some((Placed::of(top_level), Placed::of(scratch)))
 }
 
 /// A card buffer shaders may write, of at least `size` bytes, starting in `state`; `what` names

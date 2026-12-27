@@ -1,5 +1,5 @@
 // 65de113e23fa4fdd, compute: CS_ShadowRenderTiledMisc (Xbox Series 1.0.2.1, clean-room HLSL 6.6).
-// Structured-CFG & branchless-predication diet: eliminates per-instruction if(ex) and
+// Structured-CFG & branchless-predication diet (Pass 20C): eliminates per-instruction if(ex) and
 // short-circuit -HV 2021 helper branches while preserving bit-exact math, memory ops, and 3 uniform barriers.
 // Dual-heap (1M / 2M) via view_heap_layout.hlsli; portable Wave32/Wave64 (zero [WaveSize] assumption).
 //

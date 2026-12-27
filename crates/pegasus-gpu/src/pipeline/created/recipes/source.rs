@@ -22,23 +22,37 @@ use super::{
 /// bitcode. The desktop bitcode parser cannot establish this for such files.
 pub(super) fn stage(bytes: &[u8]) -> Option<u8> {
     let container = Container::parse(bytes).ok()?;
-    let mut programs = container.parts.iter().filter(|p| p.fourcc == FourCC::DXIL);
-    let part = programs.next()?.data;
-    if bytes.len() != container.size
-        || programs.next().is_some()
-        || part.get(8..12)? != b"DXIL"
-        || part.get(24..28)? != b"XDAT"
-        || u32::from_le_bytes(part[4..8].try_into().ok()?) as usize * 4 != part.len()
-    {
+    if bytes.len() != container.size {
         return None;
     }
-    match u16::from_le_bytes([part[2], part[3]]) {
-        0 => Some(1),  // pixel
-        1 => Some(0),  // vertex
-        5 => Some(5),  // compute
-        13 => Some(7), // mesh
-        _ => None,
+    let mut programs = container.parts.iter().filter(|p| p.fourcc == FourCC::DXIL);
+    if let Some(dxil_part) = programs.next() {
+        let part = dxil_part.data;
+        if programs.next().is_some()
+            || part.get(8..12)? != b"DXIL"
+            || part.get(24..28)? != b"XDAT"
+            || u32::from_le_bytes(part[4..8].try_into().ok()?) as usize * 4 != part.len()
+        {
+            return None;
+        }
+        return match u16::from_le_bytes([part[2], part[3]]) {
+            0 => Some(1),  // pixel
+            1 => Some(0),  // vertex
+            5 => Some(5),  // compute
+            13 => Some(7), // mesh
+            _ => None,
+        };
     }
+    if container.part(FourCC::ACCC).is_some()
+        && let Ok(native) = pegasus_shader::native_programs_from_container(&container)
+        && native.len() == 1
+    {
+        return match native[0].stage {
+            pegasus_shader::HwStage::Cs => Some(5),
+            _ => None,
+        };
+    }
+    None
 }
 
 fn quad_requests(dir: &Path) -> io::Result<HashSet<String>> {

@@ -185,9 +185,10 @@ fn dominators_across_diamond_backedge_and_disconnected_block() {
 }
 
 pub use lower::{
-    amd_rdna2_safe, host_amd_rdna2, host_float_bits, host_is_nvidia, host_native_16bit, host_radv,
-    host_uses_wave32, nv_mesh_ps_cbv_fix, radv_anim_cache, set_host_amd_rdna2, set_host_max_wave,
-    set_host_native_16bit, set_host_nvidia, set_host_radv,
+    amd_rdna2_safe, host_amd_rdna2, host_float_bits, host_is_nvidia, host_min_wave,
+    host_native_16bit, host_needs_wave32_pin, host_radv, host_uses_wave32, nv_mesh_ps_cbv_fix,
+    nv_mesh_ps_cbv_mode_tag, radv_anim_cache, set_host_amd_rdna2, set_host_max_wave,
+    set_host_min_wave, set_host_native_16bit, set_host_nvidia, set_host_radv,
 };
 pub use promote::{
     MAX_PROMOTED_CBV_BYTES, MAX_PROMOTED_CBVS, MAX_PROMOTED_GFX_RAW_CBVS, MAX_PROMOTED_ROOT_VIEWS,
@@ -379,7 +380,7 @@ pub(crate) fn with_c4_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`, default [`P24_ALL`]):
+/// Pass 24B Compiler 3.x optimization bitmask (`PEGASUS_P24_OPT`, default [`P24_ALL`]):
 /// - [`P24_T252_BOUNDS`] (`0x01`): `t252` (`SLOT_TABLES`) host-invariant bounds (`CONSTANTS_REACH` & `view_heap_limit`).
 /// - [`P24_RAW_COALESCE`] (`0x02`): same-block adjacent `rawBufferLoad` vector coalescing (wide-load hosts).
 /// - [`P24_BOOL_SELECT`] (`0x04`): boolean `select.i1` canonicalization (`and`/`or`) & branch/guard propagation.
@@ -402,8 +403,8 @@ pub const P24_ALL: u32 = P24_T252_BOUNDS
     | P24_VGPR_DIET_V2
     | P24_CS_CBVS_8;
 
-/// Active Compiler 3.x optimization bitmask from `PEGASUS_P24_OPT`
-/// (unset defaults to [`P24_ALL`]; `0` disables all Compiler 3.x sub-passes;
+/// Active Pass 24B Compiler 3.x optimization bitmask from `PEGASUS_P24_OPT`
+/// (unset defaults to [`P24_ALL`]; `0` disables all Pass 24B sub-passes;
 /// decimal or `0x` hex selects individual sub-passes). Included in `SWITCHES`.
 #[inline]
 pub fn p24_opt() -> u32 {
@@ -751,6 +752,18 @@ pub fn translate_mesh_pixel(ps_container: &[u8]) -> Result<HostShader, ShaderErr
     lower::with_mesh_ps_paired(|| translate(ps_container))
 }
 
+/// Translates a mesh-paired pixel shader with `space2` promotion forced OFF
+/// (pure `space0`/`space1` baseline interface).
+pub fn translate_mesh_pixel_baseline(ps_container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_ps_paired(|| translate_baseline(ps_container))
+}
+
+/// Translates a mesh-paired pixel shader with an entry quad-sample-mask discard
+/// prologue reading [`USER_QUAD_MASK`].
+pub fn translate_mesh_pixel_quad_masked(ps_container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_ps_paired(|| translate_quad_masked(ps_container))
+}
+
 /// Synthesizes a minimal depth/stencil-only pixel shader that reads `SV_Position`
 /// matching the upstream stage's `OSG1` layout and discards masked-out quad pixels.
 pub fn quad_mask_ps(upstream_dxbc: &[u8]) -> Result<HostShader, ShaderError> {
@@ -812,11 +825,8 @@ pub fn quad_mask_ps(upstream_dxbc: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// Extracts the primary VS/PS/CS/MS native GFX10 program from a parsed container.
 pub(super) fn extract_stage_program(dxbc: &Container) -> Result<NativeProgram, ShaderError> {
-    let dxil = dxbc
-        .part(FourCC::DXIL)
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
     // Keep container order when several supported stages are present.
-    for program in crate::native_programs(dxil.data)? {
+    for program in crate::native_programs_from_container(dxbc)? {
         match program.stage {
             HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs => continue,
             HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs => return Ok(program),
@@ -1296,6 +1306,12 @@ impl EmitDriver<'_> {
                 return attempt.ok().map(|(s, _)| s);
             }
         }
+        if hash_rule != Some(by_hash::Rule::LanePairs) {
+            let paired = self.emit_lane_pairs();
+            if fits_wave32(&paired) {
+                return paired.ok().map(|(s, _)| s);
+            }
+        }
         None
     }
 
@@ -1589,6 +1605,10 @@ fn emit_program(
         e.interp = 1;
         !matches!(e.kind, 10 | 30)
     });
+    let rts_samplers = c
+        .part(FourCC::RTS0)
+        .map(|part| sampler::parse_rts0_static_samplers(part.data))
+        .unwrap_or_default();
     let lower_inputs = lower::Parts {
         native,
         p,
@@ -1599,6 +1619,7 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride: mesh_stride(&native.io, psv),
+        rts_samplers,
     };
     let lowered = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
         lower::with_unwritten_lds(by_hash::unwritten_lds(c), || lower::lower(&lower_inputs))
@@ -1607,7 +1628,15 @@ fn emit_program(
     // The resources are borrowed across lowering retries. Snapshot the binding
     // tables only on success, retaining descriptor order and duplicate views.
     let root_indexed_views = Vec::from(res.root_indexed_views.as_slice());
-    let static_samplers = static_samplers(&lowered.samplers, lowered.cmp_samplers);
+    let mut static_samplers = static_samplers(&lowered.samplers, lowered.cmp_samplers);
+    for (slot, mut desc) in lowered.direct_samplers {
+        if slot < static_samplers.len() {
+            if lowered.cmp_samplers & (1u64 << slot) != 0 {
+                desc.filter |= 0x80;
+            }
+            static_samplers[slot] = desc;
+        }
+    }
     let shader = HostShader {
         stage: native.stage,
         dxil: lowered.dxil,
@@ -1879,4 +1908,69 @@ fn comparison_filter_follows_sampler_slots_even_for_identical_words() {
     expected[0].filter |= 0x80;
     expected[63].filter |= 0x80;
     assert_eq!(static_samplers(&[words; 64], 1 | (1 << 63)), expected);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn accc_fspx_fidelityfx_shaders_translate_and_validate_on_1m_and_2m_hosts() {
+    let Ok(dll_path) = std::env::var("PEGASUS_TEST_FFX_DLL") else {
+        return;
+    };
+    let blob = std::fs::read(&dll_path).expect("read amd_fidelityfx_upscaler_xbox.dll");
+    let val_path = validator::Validator::default_path().expect("dxil.dll must resolve");
+    let mut val = validator::Validator::load(Some(&val_path)).expect("load dxil.dll");
+
+    let mut containers: Vec<(usize, &[u8])> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 32 <= blob.len() {
+        let Some(rel) = blob[pos..].windows(4).position(|w| w == b"DXBC") else {
+            break;
+        };
+        let off = pos + rel;
+        if let Ok(parsed) = Container::parse(&blob[off..])
+            && parsed.part(FourCC::ACCC).is_some()
+        {
+            containers.push((off, parsed.raw));
+            pos = off + parsed.size;
+            continue;
+        }
+        pos = off + 4;
+    }
+    assert!(
+        containers.len() >= 29,
+        "expected >= 29 ACCC containers in FidelityFX DLL, found {}",
+        containers.len()
+    );
+
+    for (tag, is_nv, wave, null_slot, heap_size) in [
+        ("1M_NVIDIA_W32", true, 32u32, 999_999u32, 1_000_000u32),
+        ("2M_AMD_W64", false, 64u32, 2_097_151u32, 2_097_152u32),
+    ] {
+        set_host_nvidia(is_nv);
+        set_host_max_wave(wave);
+        set_host_native_16bit(true);
+        set_view_heap_limit(null_slot);
+        set_view_title_limit(heap_size - (131_072 + 262_144 + 2));
+        let mut failures = Vec::new();
+        for (idx, &(off, raw)) in containers.iter().enumerate() {
+            match translate(raw) {
+                Ok(mut host) => {
+                    assert_eq!(host.stage, HwStage::Cs);
+                    if let Err(e) = val.validate(&mut host.dxil) {
+                        failures.push(format!("{tag} container #{idx} @ {off:#x} dxil.dll failed: {e:?}"));
+                    }
+                }
+                Err(e) => {
+                    failures.push(format!("{tag} container #{idx} @ {off:#x} translate failed: {e:?}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{tag}: {}/{} failed:\n{}",
+            failures.len(),
+            containers.len(),
+            failures.join("\n")
+        );
+    }
 }

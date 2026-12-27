@@ -89,26 +89,41 @@ pub(super) fn all_made() {
 /// variants are queued only for keys whose variant a draw asked for before:
 /// many pipelines share targets with fading draws but never use the mask.
 pub(super) fn queue_listed() {
-    HOLDING.store(true, Ordering::Relaxed);
-    let thread = std::thread::Builder::new().name("pegasus-pipelines-listed".into()).spawn(|| {
+    let tier = settings::effective_prewarm_tier(settings::prewarm_tier(), settings::preload_run());
+    HOLDING.store(tier != settings::PrewarmTier::Off, Ordering::Relaxed);
+    let thread = std::thread::Builder::new().name("pegasus-pipelines-listed".into()).spawn(move || {
         let began = Instant::now();
-        // Before any listed pipeline is queued, so they can be passed over
-        // undescribed (`Pending::build`).
+        // Always load the warm manifest so on-demand draws hit pre-warmed disk blobs cleanly
+        // regardless of startup prewarm tier.
         super::super::manifest::read_in();
         let want_variant = super::super::created::quads();
-        // Pipelines queued, and quad mask variants queued with them.
-        let mut counted = [0u64; 2];
+        let drawn_keys = super::super::created::drawn();
+        let keep_all = resident::keep_all_graphics();
+        // [0] = queued pipelines, [1] = queued quad variants, [2] = deferred by Smart/Fast/Off tier.
+        let mut counted = [0u64; 3];
         // What is read here also seeds the first save of the list
-        // (`created::seed`), so the blob writer need not read and key the
-        // files again; only when both read whole.
+        // (`created::seed`), so the blob writer never truncates `created-pipelines.bin`
+        // even when `Smart` / `Fast` / `Off` skips eager startup queueing.
         let outcome = super::super::blobs::cache_root().map(|dir| {
             super::super::created::read_catalog(dir, |listed| {
                 let p = super::shared(listed);
-                super::offer(&p);
-                counted[0] += 1;
-                if p.state.is_some() && want_variant.contains(p.run_key()) {
-                    super::offer(&super::shared(Pending::quad_of(&p)));
-                    counted[1] += 1;
+                let is_drawn = drawn_keys.contains(p.run_key());
+                let queue_now = settings::should_prewarm_listed(
+                    tier,
+                    p.is_compute(),
+                    p.loss_lasts(),
+                    is_drawn,
+                    keep_all,
+                );
+                if queue_now {
+                    super::offer(&p);
+                    counted[0] += 1;
+                    if p.state.is_some() && want_variant.contains(p.run_key()) {
+                        super::offer(&super::shared(Pending::quad_of(&p)));
+                        counted[1] += 1;
+                    }
+                } else {
+                    counted[2] += 1;
                 }
                 p
             })
@@ -126,12 +141,14 @@ pub(super) fn queue_listed() {
             None => 0,
         };
         tracing::info!(
-            listed = counted[0] + missing_shader,
+            tier = tier.as_str(),
+            listed = counted[0] + counted[2] + missing_shader,
             queued = counted[0],
+            deferred_by_tier = counted[2],
             quad_variants = counted[1],
             no_stored_shader = missing_shader,
             ms = began.elapsed().as_millis() as u64,
-            "pipelines: earlier runs' creations are queued"
+            "pipelines: earlier runs' creations processed"
         );
         LIST_QUEUED.store(true, Ordering::Relaxed);
     });

@@ -154,6 +154,19 @@ impl Queue {
         }
         (taken, early, waited)
     }
+    /// Earliest submit-thread frame at which a young slot can be fenced (`u64::MAX` when empty).
+    #[inline]
+    fn next_fence_frame(&self) -> u64 {
+        self.young
+            .front()
+            .map_or(u64::MAX, |y| y.freed_in.saturating_add(FENCE_AFTER))
+    }
+
+    /// Earliest finished submission fence that frees the oldest fenced slot (`u64::MAX` when empty).
+    #[inline]
+    fn next_ready_fence(&self) -> u64 {
+        self.fenced.front().map_or(u64::MAX, |f| f.fence)
+    }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -165,9 +178,32 @@ fn locked_queue() -> std::sync::MutexGuard<'static, Queue> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Set while [`QUEUE`] may hold a slot, so that [`on_submission`] can skip its lock
-/// when nothing waits.
-static ANY_WAITING: AtomicBool = AtomicBool::new(false);
+/// Lock-free atomic watermarks mirroring [`QUEUE`] so [`on_submission`] skips
+/// acquiring [`QUEUE`] completely when nothing can be fenced or released yet.
+static WAITING_LEN: AtomicUsize = AtomicUsize::new(0);
+static NEXT_FENCE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static NEXT_READY_FENCE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+fn publish_watermarks(queue: &Queue) {
+    NEXT_FENCE_FRAME.store(queue.next_fence_frame(), Ordering::Relaxed);
+    NEXT_READY_FENCE.store(queue.next_ready_fence(), Ordering::Relaxed);
+    WAITING_LEN.store(queue.len(), Ordering::Release);
+}
+
+#[inline]
+fn may_have_ready_work(
+    waiting: usize,
+    next_fence_frame: u64,
+    next_ready_fence: u64,
+    now_frame: u64,
+    done_fence: u64,
+) -> bool {
+    waiting != 0
+        && (waiting > MOST_WAITING
+            || now_frame >= next_fence_frame
+            || done_fence >= next_ready_fence)
+}
 
 /// Address of the title's own `desc_view_pool_free` (the detour's
 /// trampoline); 0 until the front end has placed the detour.
@@ -260,9 +296,19 @@ pub fn defer(record: u64) {
         } else {
             let begun = crate::host::started_through();
             let done = crate::host::finished_through();
-            queue.take_ready(this_frame, begun, done)
+            if may_have_ready_work(
+                queue.len(),
+                queue.next_fence_frame(),
+                queue.next_ready_fence(),
+                this_frame,
+                done,
+            ) {
+                queue.take_ready(this_frame, begun, done)
+            } else {
+                Default::default()
+            }
         };
-        ANY_WAITING.store(queue.len() != 0, Ordering::Release);
+        publish_watermarks(&queue);
         due
     };
     if pool_free != 0 {
@@ -276,22 +322,35 @@ pub fn defer(record: u64) {
 /// one takes the registry's lock and rebuilds the host slot.
 pub(crate) fn on_submission() {
     let pool_free = POOL_FREE.load(Ordering::Relaxed);
-    if pool_free == 0 || !ANY_WAITING.load(Ordering::Acquire) {
+    if pool_free == 0 {
+        return;
+    }
+    let waiting = WAITING_LEN.load(Ordering::Acquire);
+    if waiting == 0 {
+        return;
+    }
+    let this_frame = crate::frame::frame_index();
+    let done = crate::host::finished_through();
+    if !may_have_ready_work(
+        waiting,
+        NEXT_FENCE_FRAME.load(Ordering::Relaxed),
+        NEXT_READY_FENCE.load(Ordering::Relaxed),
+        this_frame,
+        done,
+    ) {
         return;
     }
     let due = {
         let mut queue = locked_queue();
         if queue.len() == 0 {
-            ANY_WAITING.store(false, Ordering::Release);
+            publish_watermarks(&queue);
             return;
         }
         let this_frame = crate::frame::frame_index();
         let begun = crate::host::started_through();
         let done = crate::host::finished_through();
         let due = queue.take_ready(this_frame, begun, done);
-        if queue.len() == 0 {
-            ANY_WAITING.store(false, Ordering::Release);
-        }
+        publish_watermarks(&queue);
         due
     };
     give_back(pool_free, due);
@@ -658,6 +717,60 @@ mod tests {
         }
         assert_eq!(q.take_ready(2, 1, 0), (vec![0x10_0000, 0x10_0020], 2, 2));
         assert_eq!(q.take_ready(2, 1, 0), (vec![], 0, 0));
+    }
+
+    #[test]
+    fn watermarks_skip_idle_ticks_and_never_miss_ready_or_crowded_work() {
+        let mut q = Queue::new();
+        assert!(!may_have_ready_work(
+            q.len(),
+            q.next_fence_frame(),
+            q.next_ready_fence(),
+            100,
+            100
+        ));
+        q.push(0x100, 10);
+        // Frame 12 < 10 + 3, nothing fenced: fast-path skips cleanly.
+        assert!(!may_have_ready_work(
+            q.len(),
+            q.next_fence_frame(),
+            q.next_ready_fence(),
+            12,
+            99
+        ));
+        // Frame 13 == 10 + 3: watermark triggers fencing.
+        assert!(may_have_ready_work(
+            q.len(),
+            q.next_fence_frame(),
+            q.next_ready_fence(),
+            13,
+            5
+        ));
+        assert_eq!(q.take_ready(13, 8, 5), (vec![], 0, 0));
+        // Now fenced at 8, young is empty: done == 7 skips cleanly.
+        assert!(!may_have_ready_work(
+            q.len(),
+            q.next_fence_frame(),
+            q.next_ready_fence(),
+            14,
+            7
+        ));
+        // done == 8 triggers release!
+        assert!(may_have_ready_work(
+            q.len(),
+            q.next_fence_frame(),
+            q.next_ready_fence(),
+            14,
+            8
+        ));
+        assert_eq!(q.take_ready(14, 9, 8), (vec![0x100], 0, 4));
+        assert!(!may_have_ready_work(
+            q.len(),
+            q.next_fence_frame(),
+            q.next_ready_fence(),
+            14,
+            9
+        ));
     }
 
     /// Not a check: one busy frame's frees over a queue already holding

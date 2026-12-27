@@ -274,7 +274,7 @@ fn ecoqos_opt_in(raw: Option<&OsStr>) -> bool {
 /// Configures console-like 1 ms host timer resolution, opts out of Windows 11
 /// EcoQoS execution-speed throttling by default (`PEGASUS_ECOQOS=1` re-enables EcoQoS),
 /// anchors `title-main` via `pegasus_core::topology`, and applies the byte-verified
-/// RAGE `sysDependencyScheduler` worker scaling unlock when `PEGASUS_RAGE_EXTRA_WORKERS`
+/// Tray 11 `sysDependencyScheduler` worker scaling unlock when `PEGASUS_RAGE_EXTRA_WORKERS`
 /// is explicitly enabled.
 ///
 /// Both `ProcessPowerThrottling` flags are submitted in separate calls so OS builds
@@ -320,15 +320,15 @@ pub fn use_console_timers() {
     // Place `title-main` onto physical core 0 of the V-Cache / P-core cluster.
     let _ = apply_thread_topology(pegasus_core::topology::ThreadRole::TitleMain);
 
-    // Optional byte-verified RAGE `sysDependencyScheduler` Pool 0/1 worker scaling
+    // Optional byte-verified Tray 11 `sysDependencyScheduler` Pool 0/1 worker scaling
     // (`PEGASUS_RAGE_EXTRA_WORKERS=auto|N|P0:P1`; disabled by default to preserve stock 8/5).
     if let Some(base) = main_image() {
         let size = image_size(base);
         let plan = pegasus_core::topology::recommended_rage_worker_plan(8);
         if !plan.is_stock() {
             // SAFETY: `base..base+size` is the mapped main title PE image registered by the loader.
-            let report = unsafe { apply_rage_worker_scaling(base, size, plan) };
-            tracing::info!(?report, "runtime: RAGE worker scaling outcome");
+            let report = unsafe { apply_tray11_rage_worker_scaling(base, size, plan) };
+            tracing::info!(?report, "runtime: Tray 11 RAGE worker scaling outcome");
         }
     }
 }
@@ -348,9 +348,9 @@ pub fn apply_background_topology() -> pegasus_core::topology::AppliedPlacement {
     apply_thread_topology(pegasus_core::topology::ThreadRole::Background)
 }
 
-/// Byte-verified retail offsets & signatures for RAGE `sysDependencyScheduler`
+/// Byte-verified retail offsets & signatures for Tray 11 `sysDependencyScheduler`
 /// Pool 0/1 dynamic worker scaling in `game_scarlett_master.exe` (Xbox Series X 1.0.2.1).
-pub mod rage_worker_pools {
+pub mod tray11_rage_workers {
     /// RVA of `sysDependencyScheduler` pool spawner (`+0x1ad0d60`).
     pub const RVA_SPAWNER: usize = 0x1ad_0d60;
     /// Exact 15-byte prologue of `+0x1ad0d60`:
@@ -377,11 +377,14 @@ pub mod rage_worker_pools {
     pub const EXPECTED_DESC_BLOCK: [u8; 96] = [
         // Pool 0 (+0x6188d28)
         0x06, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Pool 1 (+0x6188d40)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // Pool 1 (+0x6188d40)
         0x06, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Pool 3 (+0x6188d58)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // Pool 3 (+0x6188d58)
         0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Pool 2 (+0x6188d70)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        // Pool 2 (+0x6188d70)
         0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xfe, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
@@ -392,7 +395,7 @@ pub mod rage_worker_pools {
     pub const CPU_IDS_OFFSETS: [usize; 4] = [0x10, 0x28, 0x40, 0x58];
 }
 
-/// Outcome of attempting to apply RAGE `sysDependencyScheduler` Pool 0/1 scaling.
+/// Outcome of attempting to apply Tray 11 `sysDependencyScheduler` Pool 0/1 scaling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RageWorkerPatchReport {
     /// Plan matches stock `(8, 5)`; no image bytes touched.
@@ -414,62 +417,54 @@ pub enum RageWorkerPatchReport {
     },
 }
 
-/// Verifies all 4 RAGE worker-pool retail byte fingerprints against `image` without mutating memory.
-pub fn verify_rage_worker_fingerprint(image: &[u8]) -> Result<(), RageWorkerPatchReport> {
-    use rage_worker_pools as rwp;
-    let needed = rwp::RVA_POOL_DESCRIPTORS + rwp::EXPECTED_DESC_BLOCK.len();
+/// Verifies all 4 Tray 11 retail byte fingerprints against `image` without mutating memory.
+pub fn verify_tray11_fingerprint(image: &[u8]) -> Result<(), RageWorkerPatchReport> {
+    use tray11_rage_workers as t11;
+    let needed = t11::RVA_POOL_DESCRIPTORS + t11::EXPECTED_DESC_BLOCK.len();
     if image.len() < needed {
         return Err(RageWorkerPatchReport::ImageTooSmall);
     }
-    if image[rwp::RVA_SPAWNER..rwp::RVA_SPAWNER + rwp::SPAWNER_PROLOGUE.len()]
-        != rwp::SPAWNER_PROLOGUE
+    if image[t11::RVA_SPAWNER..t11::RVA_SPAWNER + t11::SPAWNER_PROLOGUE.len()]
+        != t11::SPAWNER_PROLOGUE
     {
-        return Err(RageWorkerPatchReport::FingerprintMismatch(
-            "spawner_prologue",
-        ));
+        return Err(RageWorkerPatchReport::FingerprintMismatch("spawner_prologue"));
     }
-    if image[rwp::RVA_WORKER_COUNT_READ
-        ..rwp::RVA_WORKER_COUNT_READ + rwp::WORKER_COUNT_READ_BYTES.len()]
-        != rwp::WORKER_COUNT_READ_BYTES
+    if image[t11::RVA_WORKER_COUNT_READ..t11::RVA_WORKER_COUNT_READ + t11::WORKER_COUNT_READ_BYTES.len()]
+        != t11::WORKER_COUNT_READ_BYTES
     {
-        return Err(RageWorkerPatchReport::FingerprintMismatch(
-            "worker_count_read",
-        ));
+        return Err(RageWorkerPatchReport::FingerprintMismatch("worker_count_read"));
     }
-    if image[rwp::RVA_THUNK..rwp::RVA_THUNK + rwp::THUNK_BYTES.len()] != rwp::THUNK_BYTES {
+    if image[t11::RVA_THUNK..t11::RVA_THUNK + t11::THUNK_BYTES.len()] != t11::THUNK_BYTES {
         return Err(RageWorkerPatchReport::FingerprintMismatch("pool_thunk"));
     }
-    let desc = &image
-        [rwp::RVA_POOL_DESCRIPTORS..rwp::RVA_POOL_DESCRIPTORS + rwp::EXPECTED_DESC_BLOCK.len()];
-    for &off in &rwp::CPU_IDS_OFFSETS {
+    let desc = &image[t11::RVA_POOL_DESCRIPTORS..t11::RVA_POOL_DESCRIPTORS + t11::EXPECTED_DESC_BLOCK.len()];
+    for &off in &t11::CPU_IDS_OFFSETS {
         let ptr = u64::from_le_bytes(desc[off..off + 8].try_into().unwrap());
         if ptr != 0 {
             return Err(RageWorkerPatchReport::AffinityArrayPresent);
         }
     }
-    if desc != rwp::EXPECTED_DESC_BLOCK {
-        return Err(RageWorkerPatchReport::FingerprintMismatch(
-            "pool_descriptors",
-        ));
+    if desc != t11::EXPECTED_DESC_BLOCK {
+        return Err(RageWorkerPatchReport::FingerprintMismatch("pool_descriptors"));
     }
     Ok(())
 }
 
 /// Patches a mutable byte buffer representing a mapped PE image after strict fingerprint checks.
 /// Pure safe helper used by unit tests and offline verification.
-pub fn patch_rage_worker_buffer(
+pub fn patch_tray11_buffer(
     image: &mut [u8],
     plan: pegasus_core::topology::RageWorkerPlan,
 ) -> RageWorkerPatchReport {
-    use rage_worker_pools as rwp;
+    use tray11_rage_workers as t11;
     if plan.is_stock() {
         return RageWorkerPatchReport::StockUnchanged;
     }
-    if let Err(err) = verify_rage_worker_fingerprint(image) {
+    if let Err(err) = verify_tray11_fingerprint(image) {
         return err;
     }
-    let p0_off = rwp::RVA_POOL_DESCRIPTORS + rwp::POOL0_WORKERS_OFFSET;
-    let p1_off = rwp::RVA_POOL_DESCRIPTORS + rwp::POOL1_WORKERS_OFFSET;
+    let p0_off = t11::RVA_POOL_DESCRIPTORS + t11::POOL0_WORKERS_OFFSET;
+    let p1_off = t11::RVA_POOL_DESCRIPTORS + t11::POOL1_WORKERS_OFFSET;
     let old_pool0 = u32::from_le_bytes(image[p0_off..p0_off + 4].try_into().unwrap());
     let old_pool1 = u32::from_le_bytes(image[p1_off..p1_off + 4].try_into().unwrap());
     let new_pool0 = plan.pool0.clamp(
@@ -490,34 +485,34 @@ pub fn patch_rage_worker_buffer(
     }
 }
 
-/// Applies RAGE `sysDependencyScheduler` Pool 0/1 worker scaling in-place to the mapped
+/// Applies Tray 11 `sysDependencyScheduler` Pool 0/1 worker scaling in-place to the mapped
 /// title PE image after strict byte-fingerprint verification and scoped `VirtualProtect`.
 ///
 /// # Safety
 /// `image_base..image_base + image_size` must be the readable mapped title PE image, called
 /// strictly before the title executes `+0x221edc0` (pool boot init).
-pub unsafe fn apply_rage_worker_scaling(
+pub unsafe fn apply_tray11_rage_worker_scaling(
     image_base: usize,
     image_size: usize,
     plan: pegasus_core::topology::RageWorkerPlan,
 ) -> RageWorkerPatchReport {
-    use rage_worker_pools as rwp;
+    use tray11_rage_workers as t11;
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
     if plan.is_stock() {
         return RageWorkerPatchReport::StockUnchanged;
     }
-    let needed = rwp::RVA_POOL_DESCRIPTORS + rwp::EXPECTED_DESC_BLOCK.len();
+    let needed = t11::RVA_POOL_DESCRIPTORS + t11::EXPECTED_DESC_BLOCK.len();
     if image_base == 0 || image_size < needed {
         return RageWorkerPatchReport::ImageTooSmall;
     }
     // SAFETY: Caller guarantees `image_base..image_base+image_size` is readable mapped PE memory.
     let img_ro = unsafe { std::slice::from_raw_parts(image_base as *const u8, image_size) };
-    if let Err(err) = verify_rage_worker_fingerprint(img_ro) {
+    if let Err(err) = verify_tray11_fingerprint(img_ro) {
         return err;
     }
-    let desc_addr = (image_base + rwp::RVA_POOL_DESCRIPTORS) as *mut core::ffi::c_void;
-    let desc_len = rwp::EXPECTED_DESC_BLOCK.len();
+    let desc_addr = (image_base + t11::RVA_POOL_DESCRIPTORS) as *mut core::ffi::c_void;
+    let desc_len = t11::EXPECTED_DESC_BLOCK.len();
     let mut old_protect: u32 = 0;
     // SAFETY: temporarily unprotects the 96-byte `.rdata` descriptor block to patch two u32s.
     let ok = unsafe { VirtualProtect(desc_addr, desc_len, PAGE_READWRITE, &mut old_protect) };
@@ -532,8 +527,8 @@ pub unsafe fn apply_rage_worker_scaling(
         pegasus_core::topology::MIN_RAGE_POOL_WORKERS,
         pegasus_core::topology::MAX_RAGE_POOL_WORKERS,
     );
-    let p0_ptr = (image_base + rwp::RVA_POOL_DESCRIPTORS + rwp::POOL0_WORKERS_OFFSET) as *mut u32;
-    let p1_ptr = (image_base + rwp::RVA_POOL_DESCRIPTORS + rwp::POOL1_WORKERS_OFFSET) as *mut u32;
+    let p0_ptr = (image_base + t11::RVA_POOL_DESCRIPTORS + t11::POOL0_WORKERS_OFFSET) as *mut u32;
+    let p1_ptr = (image_base + t11::RVA_POOL_DESCRIPTORS + t11::POOL1_WORKERS_OFFSET) as *mut u32;
     // SAFETY: inside the writable `VirtualProtect` range covering `EXPECTED_DESC_BLOCK`.
     let (old_pool0, old_pool1) = unsafe {
         let o0 = p0_ptr.read_unaligned();
@@ -559,49 +554,50 @@ pub unsafe fn apply_rage_worker_scaling(
 mod runtime_tests {
     use super::{
         RageWorkerPatchReport, Title, ecoqos_opt_in, forget_image, image_named, image_path,
-        patch_rage_worker_buffer, rage_worker_pools as rwp, set_image_path,
+        patch_tray11_buffer, set_image_path, tray11_rage_workers as t11,
     };
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
     #[test]
-    fn rage_worker_patch_verifies_fingerprints_and_scales_pools_safely() {
-        let img_len = rwp::RVA_POOL_DESCRIPTORS + rwp::EXPECTED_DESC_BLOCK.len() + 64;
+    fn tray11_worker_patch_verifies_fingerprints_and_scales_pools_safely() {
+        let img_len = t11::RVA_POOL_DESCRIPTORS + t11::EXPECTED_DESC_BLOCK.len() + 64;
         let mut img = vec![0u8; img_len];
-        img[rwp::RVA_SPAWNER..rwp::RVA_SPAWNER + rwp::SPAWNER_PROLOGUE.len()]
-            .copy_from_slice(&rwp::SPAWNER_PROLOGUE);
-        img[rwp::RVA_WORKER_COUNT_READ
-            ..rwp::RVA_WORKER_COUNT_READ + rwp::WORKER_COUNT_READ_BYTES.len()]
-            .copy_from_slice(&rwp::WORKER_COUNT_READ_BYTES);
-        img[rwp::RVA_THUNK..rwp::RVA_THUNK + rwp::THUNK_BYTES.len()]
-            .copy_from_slice(&rwp::THUNK_BYTES);
-        img[rwp::RVA_POOL_DESCRIPTORS..rwp::RVA_POOL_DESCRIPTORS + rwp::EXPECTED_DESC_BLOCK.len()]
-            .copy_from_slice(&rwp::EXPECTED_DESC_BLOCK);
+        img[t11::RVA_SPAWNER..t11::RVA_SPAWNER + t11::SPAWNER_PROLOGUE.len()]
+            .copy_from_slice(&t11::SPAWNER_PROLOGUE);
+        img[t11::RVA_WORKER_COUNT_READ
+            ..t11::RVA_WORKER_COUNT_READ + t11::WORKER_COUNT_READ_BYTES.len()]
+            .copy_from_slice(&t11::WORKER_COUNT_READ_BYTES);
+        img[t11::RVA_THUNK..t11::RVA_THUNK + t11::THUNK_BYTES.len()]
+            .copy_from_slice(&t11::THUNK_BYTES);
+        img[t11::RVA_POOL_DESCRIPTORS
+            ..t11::RVA_POOL_DESCRIPTORS + t11::EXPECTED_DESC_BLOCK.len()]
+            .copy_from_slice(&t11::EXPECTED_DESC_BLOCK);
 
         // Non-null cpu_ids_ptr MUST abort cleanly with 0 bytes patched.
         let mut bad_aff = img.clone();
-        bad_aff[rwp::RVA_POOL_DESCRIPTORS + 0x10] = 0x10;
+        bad_aff[t11::RVA_POOL_DESCRIPTORS + 0x10] = 0x10;
         let plan_7800 = pegasus_core::topology::compute_rage_worker_plan(
             &pegasus_core::topology::CpuTopology::fallback(16),
             8,
             pegasus_core::topology::RageWorkerOverride::Auto,
         );
         assert_eq!(
-            patch_rage_worker_buffer(&mut bad_aff, plan_7800),
+            patch_tray11_buffer(&mut bad_aff, plan_7800),
             RageWorkerPatchReport::AffinityArrayPresent
         );
 
         // Corrupted prologue MUST abort cleanly.
         let mut bad_code = img.clone();
-        bad_code[rwp::RVA_SPAWNER] ^= 0xff;
+        bad_code[t11::RVA_SPAWNER] ^= 0xff;
         assert_eq!(
-            patch_rage_worker_buffer(&mut bad_code, plan_7800),
+            patch_tray11_buffer(&mut bad_code, plan_7800),
             RageWorkerPatchReport::FingerprintMismatch("spawner_prologue")
         );
 
         // Valid retail bytes patch ONLY Pool 0 (8->4) and Pool 1 (5->2), preserving Pools 2/3 & priorities!
         assert_eq!(
-            patch_rage_worker_buffer(&mut img, plan_7800),
+            patch_tray11_buffer(&mut img, plan_7800),
             RageWorkerPatchReport::Patched {
                 old_pool0: 8,
                 old_pool1: 5,
@@ -610,22 +606,22 @@ mod runtime_tests {
             }
         );
         let p0 = u32::from_le_bytes(
-            img[rwp::RVA_POOL_DESCRIPTORS + 0x04..rwp::RVA_POOL_DESCRIPTORS + 0x08]
+            img[t11::RVA_POOL_DESCRIPTORS + 0x04..t11::RVA_POOL_DESCRIPTORS + 0x08]
                 .try_into()
                 .unwrap(),
         );
         let p1 = u32::from_le_bytes(
-            img[rwp::RVA_POOL_DESCRIPTORS + 0x1c..rwp::RVA_POOL_DESCRIPTORS + 0x20]
+            img[t11::RVA_POOL_DESCRIPTORS + 0x1c..t11::RVA_POOL_DESCRIPTORS + 0x20]
                 .try_into()
                 .unwrap(),
         );
         let p3 = u32::from_le_bytes(
-            img[rwp::RVA_POOL_DESCRIPTORS + 0x34..rwp::RVA_POOL_DESCRIPTORS + 0x38]
+            img[t11::RVA_POOL_DESCRIPTORS + 0x34..t11::RVA_POOL_DESCRIPTORS + 0x38]
                 .try_into()
                 .unwrap(),
         );
         let p2 = u32::from_le_bytes(
-            img[rwp::RVA_POOL_DESCRIPTORS + 0x4c..rwp::RVA_POOL_DESCRIPTORS + 0x50]
+            img[t11::RVA_POOL_DESCRIPTORS + 0x4c..t11::RVA_POOL_DESCRIPTORS + 0x50]
                 .try_into()
                 .unwrap(),
         );

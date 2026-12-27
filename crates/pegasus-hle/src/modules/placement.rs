@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{
     Mutex, Once, OnceLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::modules::files::host;
@@ -405,6 +405,222 @@ fn compute_domain_masks(topology: &HostTopology, allowed: u64) -> DomainMasks {
     }
 }
 
+/// Ideal-processor assignment tables for cooperative soft-affinity placement:
+/// primary physical-core CPUs first, then SMT siblings, across both the active
+/// fast compute domain and (on asymmetric CPUs) the background complement domain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct IdealCorePlan {
+    fast_cpus: Vec<u32>,
+    background_cpus: Vec<u32>,
+}
+
+/// Builds an ordered list of logical CPU indices inside `mask`: all primary
+/// physical-core CPUs first (lowest bit of each core, ascending), followed by
+/// SMT sibling CPUs (remaining bits of each core, ascending).
+fn ordered_cpus_in_mask(topology: &HostTopology, mask: u64) -> Vec<u32> {
+    let mut cores: Vec<u64> = topology
+        .cores
+        .iter()
+        .map(|c| c.logical_mask & mask)
+        .filter(|&m| m != 0)
+        .collect();
+    cores.sort_unstable_by_key(|m| m.trailing_zeros());
+    let mut primary = Vec::with_capacity(cores.len());
+    let mut siblings = Vec::new();
+    for mut m in cores {
+        let first = m.trailing_zeros();
+        primary.push(first);
+        m &= m - 1;
+        while m != 0 {
+            let bit = m.trailing_zeros();
+            siblings.push(bit);
+            m &= m - 1;
+        }
+    }
+    primary.extend(siblings);
+    primary
+}
+
+fn build_ideal_core_plan(
+    topology: &HostTopology,
+    allowed: u64,
+    domains: DomainMasks,
+) -> IdealCorePlan {
+    let fast_mask = domains.fast.unwrap_or(allowed) & allowed;
+    let fast_cpus = ordered_cpus_in_mask(topology, fast_mask);
+    let background_cpus = domains
+        .background
+        .map(|bg| ordered_cpus_in_mask(topology, bg & allowed))
+        .unwrap_or_default();
+    IdealCorePlan {
+        fast_cpus,
+        background_cpus,
+    }
+}
+
+/// Selects the hard-affinity domain mask for a newly created title thread role.
+/// On asymmetric multi-CCD X3D (`7950X3D`/`9950X3D`) and Intel hybrid (`14900K`/`285K`)
+/// CPUs, background `JobPool(2)` (`-2` priority) routes to `domains.background` so it
+/// never pollutes the V-Cache CCD or P-core caches; all other title threads pin to
+/// `domains.fast`. Uniform CPUs (`7800X3D`) remain completely unpinned (`None`).
+#[inline]
+fn select_role_pin_mask(role: TitleThreadRole, domains: DomainMasks) -> Option<u64> {
+    match role {
+        TitleThreadRole::JobPool(2) => domains.background.or(domains.fast),
+        _ => domains.fast,
+    }
+}
+
+/// Selects a soft `SetThreadIdealProcessor` hint for a title worker role so
+/// `Subrender` workers fan out across distinct physical cores starting at core 1
+/// (leaving physical core 0 clear for `title-main` / `rage-render-main`),
+/// `JobPool(0|1)` workers spread across complementary cores/SMT siblings, and
+/// `JobPool(2)` spreads across the background complement domain on asymmetric CPUs.
+#[inline]
+fn ideal_cpu_for_role(
+    role: TitleThreadRole,
+    ordinal: usize,
+    plan: &IdealCorePlan,
+) -> Option<u32> {
+    match role {
+        TitleThreadRole::Subrender => {
+            let n = plan.fast_cpus.len();
+            if n == 0 {
+                return None;
+            }
+            // Start at physical core 1 (index 1) when >= 2 CPUs exist so core 0
+            // remains dedicated to `title-main` / `rage-render-main`.
+            let offset = usize::from(n > 1);
+            Some(plan.fast_cpus[(offset + ordinal) % n])
+        }
+        TitleThreadRole::JobPool(0 | 1) => {
+            let n = plan.fast_cpus.len();
+            if n == 0 {
+                return None;
+            }
+            // Start halfway through the ordered list (SMT siblings on 8C/16T, or
+            // upper physical cores on non-SMT P-core CPUs like 285K) so Pool 0/1
+            // minimizes collision with active subrender recording on low physical cores.
+            let half = n / 2;
+            Some(plan.fast_cpus[(half + ordinal) % n])
+        }
+        TitleThreadRole::JobPool(2) => {
+            let pool = if !plan.background_cpus.is_empty() {
+                &plan.background_cpus
+            } else {
+                &plan.fast_cpus
+            };
+            let n = pool.len();
+            if n == 0 {
+                return None;
+            }
+            Some(pool[(n - 1 - (ordinal % n)) % n])
+        }
+        TitleThreadRole::JobPool(_) | TitleThreadRole::Other => None,
+    }
+}
+
+static IDEAL_CORE_PLAN: OnceLock<IdealCorePlan> = OnceLock::new();
+static NEXT_SUBRENDER_ORDINAL: AtomicUsize = AtomicUsize::new(0);
+static NEXT_JOB_FAST_ORDINAL: AtomicUsize = AtomicUsize::new(0);
+static NEXT_JOB_BG_ORDINAL: AtomicUsize = AtomicUsize::new(0);
+
+fn ideal_core_plan() -> &'static IdealCorePlan {
+    IDEAL_CORE_PLAN.get_or_init(|| {
+        let get_proc =
+            host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void);
+        let get_mask = host!(
+            "kernel32.dll",
+            "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32
+        );
+        let mut process_mask = 0usize;
+        let mut system_mask = 0usize;
+        if get_mask(get_proc(), &mut process_mask, &mut system_mask) == 0 {
+            return IdealCorePlan::default();
+        }
+        let Ok(topology) = HostTopology::query() else {
+            return IdealCorePlan::default();
+        };
+        build_ideal_core_plan(&topology, process_mask as u64, fast_domains())
+    })
+}
+
+/// Applies cooperative soft ideal-processor hints and clears Windows 11 EcoQoS
+/// power throttling on performance-critical `Subrender` and `JobPool(0|1)` threads.
+fn apply_role_topology_hints(handle: *mut c_void, role: TitleThreadRole) {
+    if active_policy() == PlacementPolicy::Unmanaged || handle.is_null() {
+        return;
+    }
+    let ordinal = match role {
+        TitleThreadRole::Subrender => NEXT_SUBRENDER_ORDINAL.fetch_add(1, Ordering::Relaxed),
+        TitleThreadRole::JobPool(0 | 1) => NEXT_JOB_FAST_ORDINAL.fetch_add(1, Ordering::Relaxed),
+        TitleThreadRole::JobPool(2) => NEXT_JOB_BG_ORDINAL.fetch_add(1, Ordering::Relaxed),
+        _ => return,
+    };
+    if let Some(cpu) = ideal_cpu_for_role(role, ordinal, ideal_core_plan()) {
+        let set_ideal = host!(
+            "kernel32.dll",
+            "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32
+        );
+        let _ = set_ideal(handle, cpu);
+    }
+    if matches!(role, TitleThreadRole::Subrender | TitleThreadRole::JobPool(0 | 1)) {
+        disable_thread_eco_qos(handle);
+    }
+}
+
+/// Best-effort clear of `THREAD_POWER_THROTTLING_EXECUTION_SPEED` so Windows 11
+/// Thread Director never demotes active `Subrender` or `JobPool(0|1)` threads to
+/// Intel E-cores under transient power-management heuristics.
+fn disable_thread_eco_qos(handle: *mut c_void) {
+    #[repr(C)]
+    struct ThreadPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    const THREAD_POWER_THROTTLING: i32 = 3;
+    const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 1;
+
+    type SetThreadInfoFn = unsafe extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32;
+    static SET_THREAD_INFO: OnceLock<Option<SetThreadInfoFn>> = OnceLock::new();
+    let func = *SET_THREAD_INFO.get_or_init(|| {
+        let get_mod =
+            host!("kernel32.dll", "GetModuleHandleA": extern "system" fn(*const u8) -> *mut c_void);
+        let get_proc = host!(
+            "kernel32.dll",
+            "GetProcAddress": extern "system" fn(*mut c_void, *const u8) -> *const c_void
+        );
+        let k32 = get_mod(c"kernel32.dll".as_ptr().cast());
+        if k32.is_null() {
+            return None;
+        }
+        let sym = get_proc(k32, c"SetThreadInformation".as_ptr().cast());
+        if sym.is_null() {
+            return None;
+        }
+        // SAFETY: Valid `SetThreadInformation` entry point exported by `kernel32.dll`.
+        Some(unsafe { std::mem::transmute::<*const c_void, SetThreadInfoFn>(sym) })
+    });
+    if let Some(set_info) = func {
+        let state = ThreadPowerThrottlingState {
+            version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: 0,
+        };
+        // SAFETY: Valid `handle` and `ThreadPowerThrottlingState` struct sized exactly 12 bytes.
+        let _ = unsafe {
+            set_info(
+                handle,
+                THREAD_POWER_THROTTLING,
+                (&state as *const ThreadPowerThrottlingState).cast(),
+                size_of::<ThreadPowerThrottlingState>() as u32,
+            )
+        };
+    }
+}
+
 /// Computes the host processor affinity domains for `PlacementPolicy::FastDomain`.
 fn compute_fast_domains() -> DomainMasks {
     let get_proc = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void);
@@ -522,7 +738,7 @@ fn parse_cpu_prio_fix_env(raw: Option<&str>) -> bool {
         || token.eq_ignore_ascii_case("no"))
 }
 
-/// Whether OS priority inversion fixes and Windows dynamic priority boost
+/// Whether Pass 23A OS priority inversion fixes and Windows dynamic priority boost
 /// protection are enabled (`PEGASUS_CPU_PRIO_FIX=1` default ON; `=0`/`off` kill-switch).
 #[inline]
 pub fn cpu_prio_fix_enabled() -> bool {
@@ -573,7 +789,7 @@ fn thread_roles() -> &'static Mutex<HashMap<u32, TitleThreadRole>> {
 /// Pure, multi-hardware thread-priority normalization policy.
 ///
 /// Eliminates BOTH the Xbox console priority inversion (13 `Prio +2` `Pool 0/1` workers
-/// preempting `Prio 0` `rage-subrender-w*`) AND reverse priority inversion
+/// preempting `Prio 0` `rage-subrender-w*`) AND the Pass 23.1 reverse priority inversion
 /// (13 `Prio +1` render/replay/submit threads starving `Prio 0` `Pool 0/1` visibility/LOD/
 /// foliage/streaming and `dstorage` workers during high-speed driving):
 /// - `+2 (HIGHEST)`: `pegasus-frame-pacer` (async FG flips) and `Pool 3` audio/DSP.
@@ -888,7 +1104,15 @@ pub extern "system" fn CreateThread(
         ) -> *mut c_void
     );
     let role = classify_created_thread(start_routine, start_param);
-    if fast_pin_mask().is_none() {
+    let domains = fast_domains();
+    let pin_mask = select_role_pin_mask(role, domains).map(|m| m as usize);
+    let needs_suspend = pin_mask.is_some()
+        || (active_policy() != PlacementPolicy::Unmanaged
+            && matches!(
+                role,
+                TitleThreadRole::Subrender | TitleThreadRole::JobPool(0..=2)
+            ));
+    if !needs_suspend {
         let handle = host_create(
             security_attrs,
             stack_size,
@@ -913,7 +1137,15 @@ pub extern "system" fn CreateThread(
     if handle.is_null() {
         return handle;
     }
-    pin_thread_handle(handle, ThreadOrigin::Title);
+    if let Some(mask) = pin_mask {
+        let origin = if role == TitleThreadRole::JobPool(2) {
+            ThreadOrigin::BackgroundWorker
+        } else {
+            ThreadOrigin::Title
+        };
+        pin_thread_handle_to(handle, mask, origin);
+    }
+    apply_role_topology_hints(handle, role);
     register_thread_role(handle, role);
     if (creation_flags & WIN32_CREATE_SUSPENDED) == 0 {
         let host_resume =
@@ -1516,6 +1748,64 @@ mod placement_tests {
         assert_eq!(d_7800.background, None);
         assert_eq!(d_7800.active_physical_cores, 8);
         assert_eq!(d_7800.active_logical_cpus, 16);
+
+        // Verify cooperative role routing & ideal-core ordering across 7800X3D, 7950X3D,
+        // 14900K (SMT P+E), and Arrow Lake 285K (non-SMT 8P + 16E).
+        use super::{TitleThreadRole, build_ideal_core_plan, ideal_cpu_for_role, select_role_pin_mask};
+
+        // 7950X3D: Subrender/Pool0/1 pin to CCD0 V-Cache; Pool 2 routes to CCD1 background!
+        assert_eq!(select_role_pin_mask(TitleThreadRole::Subrender, d_7950), Some(0x0000_FFFF));
+        assert_eq!(select_role_pin_mask(TitleThreadRole::JobPool(0), d_7950), Some(0x0000_FFFF));
+        assert_eq!(select_role_pin_mask(TitleThreadRole::JobPool(2), d_7950), Some(0xFFFF_0000));
+        let plan_7950 = build_ideal_core_plan(&topo_7950x3d, 0xFFFF_FFFF, d_7950);
+        // Primary physical cores first (0,2,4,6,8,10,12,14), then SMT siblings (1,3,...,15).
+        assert_eq!(
+            plan_7950.fast_cpus,
+            vec![0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]
+        );
+        // Subrender workers 0..7 claim physical cores 1..7 (CPUs 2,4,6,8,10,12,14) keeping core 0 clear.
+        assert_eq!(ideal_cpu_for_role(TitleThreadRole::Subrender, 0, &plan_7950), Some(2));
+        assert_eq!(ideal_cpu_for_role(TitleThreadRole::Subrender, 6, &plan_7950), Some(14));
+        // JobPool(0|1) starts on SMT siblings (index 8 -> CPU 1), avoiding core-0 and primary collision.
+        assert_eq!(ideal_cpu_for_role(TitleThreadRole::JobPool(0), 0, &plan_7950), Some(1));
+        // JobPool(2) lands inside CCD1 (bits 16..31).
+        let bg_cpu = ideal_cpu_for_role(TitleThreadRole::JobPool(2), 0, &plan_7950).unwrap();
+        assert!(bg_cpu >= 16);
+
+        // 7800X3D: uniform -> no hard pinning, but soft ideal-processor hints spread across physical cores!
+        assert_eq!(select_role_pin_mask(TitleThreadRole::Subrender, d_7800), None);
+        assert_eq!(select_role_pin_mask(TitleThreadRole::JobPool(2), d_7800), None);
+        let plan_7800 = build_ideal_core_plan(&topo_7800x3d, 0x0000_FFFF, d_7800);
+        assert_eq!(ideal_cpu_for_role(TitleThreadRole::Subrender, 0, &plan_7800), Some(2));
+        assert_eq!(ideal_cpu_for_role(TitleThreadRole::JobPool(3), 0, &plan_7800), None);
+
+        // Intel Core Ultra 9 285K (8 non-SMT P-cores bits 0..7 + 16 E-cores bits 8..23).
+        let mut cores_285k: Vec<CoreEntry> = (0..8)
+            .map(|i| CoreEntry {
+                efficiency_class: 1,
+                logical_mask: 1u64 << i,
+            })
+            .collect();
+        cores_285k.extend((8..24).map(|i| CoreEntry {
+            efficiency_class: 0,
+            logical_mask: 1u64 << i,
+        }));
+        let topo_285k = HostTopology {
+            cores: cores_285k,
+            l3_domains: vec![L3Domain {
+                size_bytes: 36 << 20,
+                logical_mask: 0x00FF_FFFF,
+            }],
+        };
+        let d_285k = compute_domain_masks(&topo_285k, 0x00FF_FFFF);
+        assert_eq!(d_285k.fast, Some(0x0000_00FF));
+        assert_eq!(d_285k.background, Some(0x00FF_FF00));
+        assert_eq!(select_role_pin_mask(TitleThreadRole::JobPool(2), d_285k), Some(0x00FF_FF00));
+        let plan_285k = build_ideal_core_plan(&topo_285k, 0x00FF_FFFF, d_285k);
+        assert_eq!(plan_285k.fast_cpus, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(ideal_cpu_for_role(TitleThreadRole::Subrender, 0, &plan_285k), Some(1));
+        assert_eq!(ideal_cpu_for_role(TitleThreadRole::JobPool(0), 0, &plan_285k), Some(4));
+        assert!(ideal_cpu_for_role(TitleThreadRole::JobPool(2), 0, &plan_285k).unwrap() >= 8);
     }
 
     #[test]

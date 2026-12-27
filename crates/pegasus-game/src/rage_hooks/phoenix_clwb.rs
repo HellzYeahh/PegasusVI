@@ -1,4 +1,4 @@
-//! Byte-verified `CLWB` hook specifications for
+//! Byte-verified Pass 29C-1 (*Project Phoenix*) hook specifications for
 //! retail `game_scarlett_master.exe` (Xbox Series 1.0.2.1):
 //!
 //! 1. Unified `CLWB` exact-dirty bus:
@@ -15,7 +15,7 @@
 
 use super::{ByteSlice, DetourTarget, ImgRva, StructOff, fn_detour};
 
-/// Complete `CLWB` + direct texture handle hook specification.
+/// Complete Pass 29C-1 `CLWB` + direct texture handle hook specification.
 #[derive(Debug, Clone, Copy)]
 pub struct PhoenixClwbSpec {
     /// `+0x04E4_B670`: 30-byte leaf `xmem_cache_writeback_range(rcx=addr, rdx=len) -> u64`.
@@ -53,7 +53,7 @@ pub struct PhoenixClwbSpec {
     pub placed_base_global_rva: ImgRva,
 }
 
-/// Retail `game_scarlett_master.exe` (v1.0.2.1) byte-verified `CLWB` specification.
+/// Retail `game_scarlett_master.exe` (v1.0.2.1) byte-verified Pass 29C-1 specification.
 pub(super) const RETAIL_PHOENIX_CLWB: PhoenixClwbSpec = PhoenixClwbSpec {
     clwb_range: fn_detour(0x04E4_B670, &[0x48, 0x8D, 0x44, 0x0A, 0xFF]),
     // `lea rax,[rdx+rcx-1]; and rcx,-0x40; nop7; clwb [rcx]; add rcx,0x40; cmp rcx,rax; jbe -13; ret`
@@ -115,10 +115,7 @@ mod tests {
         //    - `clwb [r9]` sits at +0x1A..+0x1F.
         //    - `edx != 0` branch at +0x2D loads `g_grcDeviceMain` (`0x0875_9D00`) and calls `[rax + 0xC0]`.
         assert_eq!(s.clwb_descriptor.rva, 0x04EC_C830);
-        assert!(
-            s.clwb_descriptor_verify
-                .starts_with(s.clwb_descriptor.entry)
-        );
+        assert!(s.clwb_descriptor_verify.starts_with(s.clwb_descriptor.entry));
         let size_disp =
             i32::from_le_bytes(s.clwb_descriptor_verify[13..17].try_into().unwrap()) as i64;
         assert_eq!(

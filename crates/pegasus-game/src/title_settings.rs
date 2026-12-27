@@ -43,7 +43,7 @@ pub enum SettingTarget {
     UpscalerModel, // layer-owned DLSS model preset
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution (`pegasus_gpu::dlss`): 0 off, 1 on.
     RayReconstruction, // layer-owned DLSS-RR toggle
-    /// Clean-room Raw Reflections pre-denoiser bypass for DLSS-RR (`pegasus_gpu::rr`): 0 off, 1 on.
+    /// Clean-room Raw Reflections ("Beer RR") pre-denoiser bypass for DLSS-RR (`pegasus_gpu::rr`): 0 off, 1 on.
     /// Defaults to On whenever Ray Reconstruction is On; strict NO-OP when Ray Reconstruction is Off.
     RawReflections,
     /// Clean-room High-Res CSM resolution override (`0` = Stock, `2048`, `3072`, `4096`).
@@ -78,9 +78,9 @@ pub enum SettingTarget {
     TextureDetail, // layer-owned mip-drop bias
     /// High-VRAM Resident Mode (`pegasus_gpu::resident`): 0 off, 1 on (requires >= 20 GiB VRAM).
     HighVramResident, // layer-owned 24 GB+ VRAM residency toggle
-    /// Pure DXR 1.2 RT Water Reflections plug-in (`pegasus_gpu::rt_plugins`): 0 off, 1 on.
+    /// Section 4.5 Pure DXR 1.2 RT Water Reflections plug-in (`pegasus_gpu::omnissiah_rt_plugins`): 0 off, 1 on.
     FgRtWater,
-    /// Full-Rate RT Local Lights & Directional RT Shadows plug-in (`pegasus_gpu::rt_plugins`): 0 off, 1 on.
+    /// Section 4.5 Full-Rate RT Local Lights & Directional RT Shadows plug-in (`pegasus_gpu::omnissiah_rt_plugins`): 0 off, 1 on.
     FgRtLights,
     /// Display language for PegasusVI UI and advisor (`pegasus_core::i18n`).
     Language, // layer-owned UI locale
@@ -90,6 +90,12 @@ pub enum SettingTarget {
     OverlayStyle, // layer-owned F2 HUD layout style
     /// Augur Sentinel live visual flicker/pop-in/draw-error forensic tracer (`pegasus_gpu::sentinel`): 0 off (default), 1 on.
     VisualSentinel, // layer-owned zero-overhead-when-off anomaly tracer
+    /// PegasusVI Inquisitor live CPU/GPU/shader/lock stall & hitch autopsier (`pegasus_core::inquisitor`): 0 off (default), 1 on.
+    InquisitorMode, // layer-owned zero-overhead-when-off engine watchdog & dossier writer
+    /// Inquisitor Pause-on-Anomaly 1-frame deep GPU autopsy freeze (`pegasus_core::inquisitor`): 0 off (default), 1 on.
+    InquisitorPause, // bounded <= 2.5s frame-boundary autopsy freeze
+    /// Inquisitor adaptive hitch/stall sensitivity (`pegasus_core::inquisitor`): 0 strict, 1 standard (default), 2 relaxed.
+    InquisitorSensitivity, // adaptive threshold curve for hitch detection
     /// Fraction of the scene visible through menus, in percentage points.
     MenuTransparency,
     /// Fraction of the scene visible through the F2 performance HUD, in percentage points.
@@ -135,6 +141,22 @@ pub enum SettingTarget {
     PostFxHeatHaze,
     /// Opt-out zero-shader Cutscene Black Bars toggle (`+0x0191_4670`, default `on` = stock).
     CutsceneBlackBars,
+    /// Opt-in PC Ultra / High-End PC streaming & LOD 4x preset bundle (`off` = pure console stock).
+    HighEndPcPreset,
+    /// Forced 16x anisotropic filtering override for linear/aniso samplers (`pegasus_gpu::sampler`, `off` = stock).
+    Aniso16,
+    /// Live sampler mip bias override (`stock`, `auto` Nyquist upscaler curve, or `-3.0..=+2.0`; `pegasus_gpu::sampler`).
+    TextureBias,
+    /// Opt-in full-rate distant RT shadows (`0x140CD0DA0` / `0x146B53208`, `off` = stock half-rate).
+    RtDistantFull,
+    /// Opt-in GI Ultra steady probe spacing latch (`0x146B4DC84` / `0x146B4DC88`, `off` = stock).
+    GiProbeLatch,
+    /// Opt-in clean-room Standalone RTAO inline RayQuery compute pass (`pegasus_gpu::rt_rtao`, `off` = stock).
+    RtaoEnabled,
+    /// Standalone RTAO quality tier (`performance`, `balanced`, `quality`; `pegasus_gpu::rt_rtao`).
+    RtaoQuality,
+    /// HDR10 tone-mapper selection (`game`, `neutral`, `filmic`; `pegasus_gpu::hdr`).
+    HdrToneMapper,
 }
 
 /// Public compatibility alias for [`SettingTarget`].
@@ -158,9 +180,20 @@ impl SettingTarget {
             | Self::Hdr10
             | Self::PerfOverlay
             | Self::VisualSentinel
+            | Self::InquisitorMode
+            | Self::InquisitorPause
             | Self::FrameWarp
             | Self::UpscalerMipScale
-            | Self::FastDriveMipPopIn => Some("off"),
+            | Self::FastDriveMipPopIn
+            | Self::HighEndPcPreset
+            | Self::Aniso16
+            | Self::RtDistantFull
+            | Self::GiProbeLatch
+            | Self::RtaoEnabled => Some("off"),
+            Self::TextureBias => Some("stock"),
+            Self::RtaoQuality => Some("balanced"),
+            Self::HdrToneMapper => Some("game"),
+            Self::InquisitorSensitivity => Some("standard"),
             Self::WarpBackend => Some("auto"),
             Self::WarpDrawAhead => Some("0.50"),
             Self::WarpInputDelay => Some("0.0 ms"),
@@ -169,7 +202,7 @@ impl SettingTarget {
             Self::DlssNrScale => Some("67%"),
             Self::DlssNrStyle => Some("natural"),
             Self::DlssNrIntensity => Some("100%"),
-            Self::HdrPaperWhite => Some("200"),
+            Self::HdrPaperWhite => Some("203"),
             Self::HdrPeakNits => Some("auto"),
             Self::RawReflections
             | Self::PostFxVignette
@@ -396,11 +429,22 @@ const UNIT_PERCENT_CHOICES: &[OptionChoice] = &[
 ];
 /// Verified two-tier (`0` vs `> 0`) engine switches (`reflection_quality`, `lighting_quality`).
 const TWO_TIER_01_CHOICES: &[OptionChoice] = &[opt("low", 0.0), opt("high", 1.0)];
-/// Verified two-tier (`< 2` vs `>= 2`) engine switches (`subsurface_scatter_quality`,
-/// `decal_quality`, `fur_display_quality`).
-const TWO_TIER_02_CHOICES: &[OptionChoice] = &[opt("low", 0.0), opt("high", 2.0)];
-/// Verified three-tier imposter settings (`0x145EB78D0`: `0 == 1`, `2`, `3`).
-const IMPOSTER_CHOICES: &[OptionChoice] = &[opt("low", 0.0), opt("high", 2.0), opt("ultra", 3.0)];
+/// Three-tier (`0` = low, `1` = medium, `2` = high) engine switches retaining retail
+/// console `1` (`medium`) parity for `subsurface_scatter_quality`, `decal_quality`, and
+/// `fur_display_quality`.
+const THREE_TIER_012_CHOICES: &[OptionChoice] =
+    &[opt("low", 0.0), opt("medium", 1.0), opt("high", 2.0)];
+/// Four-tier imposter settings (`0x145EB78D0`), preserving retail `1` (`medium`) parity.
+const IMPOSTER_CHOICES: &[OptionChoice] = &[
+    opt("low", 0.0),
+    opt("medium", 1.0),
+    opt("high", 2.0),
+    opt("ultra", 3.0),
+];
+/// Verified three-tier alpha transmission (`+0x4F4`): retail native Series S / Series X
+/// value is `2` (`high`); `off = 0`, `medium = 1`, `high = 2`.
+const ALPHA_TRANSMISSION_CHOICES: &[OptionChoice] =
+    &[opt("off", 0.0), opt("medium", 1.0), opt("high", 2.0)];
 /// Verified three-tier terrain virtual texture cache (`0x1407A2A60`: `16x16`, `22x22`, `32x32` tiles).
 const TERRAIN_VT_CHOICES: &[OptionChoice] =
     &[opt("low", 0.0), opt("medium", 1.0), opt("high", 2.0)];
@@ -421,8 +465,11 @@ const CSM_RESOLUTION_CHOICES: &[OptionChoice] = &[
     opt("4096", 4096.0),
 ];
 /// Clean-room PSSM cascade split lambda choices (`ApplyPssmSplitLambda` detour; `0.0` = Stock passthrough).
-const CSM_CASCADE_LAMBDA_CHOICES: &[OptionChoice] =
-    &[opt("stock", 0.0), opt("0.78", 0.78), opt("0.85", 0.85)];
+const CSM_CASCADE_LAMBDA_CHOICES: &[OptionChoice] = &[
+    opt("stock", 0.0),
+    opt("0.78", 0.78),
+    opt("0.85", 0.85),
+];
 /// Verified three-tier water lighting quality (`+0x5EC`): retail native Series X / PS5 Pro
 /// value is `2` (`high`); `off = 0`, `medium = 1`, `high = 2`.
 const WATER_LIGHTING_CHOICES: &[OptionChoice] =
@@ -476,24 +523,52 @@ pub fn is_legacy_ignored_key(key: &str) -> bool {
 /// `0x1403B10A5`), 256px reflections, 0.50 unclamped volumetrics, and native High water
 /// lighting (`2`).
 pub const PS5_PRO_BASE_DIALS: &[(&str, f64)] = &[
-    ("bvh_quality", 3.0),                               // Ultra
-    ("global_illumination_quality", 2.0),               // High
-    ("shadow_alpha_shadow_quality", 2.0),               // Full
-    ("rt_directional_shadows", 0.0),                    // Off (avoids 1024x4096 CSM halving)
-    ("rt_local_shadows", 0.0), // Off (hair tile shadows decoupled via 0x1403B10A5)
-    ("directional_shadow_quality", 2.0), // 2048
-    ("local_shadow_quality", 2.0), // High (512)
-    ("reflection_quality", 1.0), // High (256px)
+    ("bvh_quality", 3.0),                              // Ultra
+    ("global_illumination_quality", 2.0),              // High
+    ("shadow_alpha_shadow_quality", 2.0),              // Full
+    ("rt_directional_shadows", 0.0),                   // Off (avoids 1024x4096 CSM halving)
+    ("rt_local_shadows", 0.0),                         // Off (hair tile shadows decoupled via 0x1403B10A5)
+    ("directional_shadow_quality", 2.0),               // 2048
+    ("local_shadow_quality", 2.0),                     // High (512)
+    ("reflection_quality", 1.0),                       // High (256px)
     ("volumetrics_raymarch_resolution_unclamped", 1.0), // On (0.50 volumetric scale)
-    ("water_lighting_quality", 2.0), // High (retail native 2)
+    ("water_lighting_quality", 2.0),                   // High (retail native 2)
 ];
 
 /// Standard motion blur scale when both motion blur controls remain at default.
 pub const PS5_PRO_MOTION_BLUR_SCALE: f64 = 1.0;
 
-/// Safe world entity LOD distance multipliers (`0.25x..=2.0x`): values above `2.0x` push HD
-/// entity swaps beyond RAGE's fixed streaming bubble, causing parent SLOD bridges/roads to hide
-/// before HD meshes stream in.
+/// Opt-in PC Ultra / High-End PC streaming & LOD 4x profile bundle (`high_end_pc = on`).
+/// Never applied on Xbox Series X, Xbox Series S, or PS5 Pro stock defaults (`high_end_pc = off`).
+/// Yields automatically to any explicit user override in `settings.ini` or `PEGASUS_*` env vars.
+pub const PC_ULTRA_BASE_DIALS: &[(&str, f64)] = &[
+    ("lod_scale", 4.0),
+    ("max_tex_upgrades_per_frame", 40.0),
+    ("vehicle_hd_count", 8.0),
+    ("small_cull_threshold", 0.0),
+    ("directional_screen_space_shadow_quality", 1.0),
+    ("tex_lod_scale_global", 2.0),
+    ("tex_lod_scale_hd", 2.0),
+    ("tex_lod_scale_orphan_hd", 2.0),
+    ("tex_lod_scale_buildings", 2.0),
+    ("tex_lod_scale_objects", 2.0),
+    ("tex_lod_scale_mat_high", 1.0),
+    ("tex_lod_scale_mat_med", 2.0),
+    ("tex_lod_scale_mat_low", 2.0),
+    ("tex_lod_scale_lod", 4.0),
+    ("tex_lod_scale_slod1", 4.0),
+    ("tex_lod_scale_slod2", 8.0),
+    ("tex_lod_scale_slod3", 16.0),
+    ("tex_lod_scale_slod4", 32.0),
+];
+
+/// Sentinel numeric choice value for [`SettingTarget::TextureBias`] Stock passthrough.
+pub const TEXTURE_BIAS_STOCK: f64 = 100.0;
+/// Sentinel numeric choice value for [`SettingTarget::TextureBias`] Auto Nyquist upscaler curve.
+pub const TEXTURE_BIAS_AUTO: f64 = 101.0;
+
+/// World entity LOD distance multipliers (`0.25x..=4.0x`), persisted across save/session
+/// loads via the byte-verified `CLodScale::ResetSession` (`0x141DF5040`) hook.
 const LOD_SCALE_CHOICES: &[OptionChoice] = &[
     opt("0.25", 0.25),
     opt("0.5", 0.5),
@@ -502,6 +577,41 @@ const LOD_SCALE_CHOICES: &[OptionChoice] = &[
     opt("1.25", 1.25),
     opt("1.5", 1.5),
     opt("2", 2.0),
+    opt("2.5", 2.5),
+    opt("3", 3.0),
+    opt("3.5", 3.5),
+    opt("4", 4.0),
+];
+
+const TEXTURE_BIAS_CHOICES: &[OptionChoice] = &[
+    opt("stock", TEXTURE_BIAS_STOCK),
+    opt("auto", TEXTURE_BIAS_AUTO),
+    opt("-3.0", -3.0),
+    opt("-2.5", -2.5),
+    opt("-2.0", -2.0),
+    opt("-1.5", -1.5),
+    opt("-1.0", -1.0),
+    opt("-0.75", -0.75),
+    opt("-0.5", -0.5),
+    opt("-0.25", -0.25),
+    opt("0.0", 0.0),
+    opt("+0.25", 0.25),
+    opt("+0.5", 0.5),
+    opt("+1.0", 1.0),
+    opt("+1.5", 1.5),
+    opt("+2.0", 2.0),
+];
+
+const RTAO_QUALITY_CHOICES: &[OptionChoice] = &[
+    opt("performance", 0.0),
+    opt("balanced", 1.0),
+    opt("quality", 2.0),
+];
+
+const HDR_TONEMAPPER_CHOICES: &[OptionChoice] = &[
+    opt("game", 0.0),
+    opt("neutral", 1.0),
+    opt("filmic", 2.0),
 ];
 const DIST_SCALE_STD: &[OptionChoice] = &[
     opt("0.25", 0.25),
@@ -686,6 +796,7 @@ const HDR_PAPER_WHITE_CHOICES: &[OptionChoice] = &[
     opt("120", 120.0),
     opt("150", 150.0),
     opt("200", 200.0),
+    opt("203", 203.0),
     opt("250", 250.0),
     opt("300", 300.0),
     opt("350", 350.0),
@@ -1063,7 +1174,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Display,
         "hdr_paper_white",
         "UI Paper White",
-        "Sets two-plane UI and HUD paper-white brightness from 80 to 400 nits; 200 nits is the default.",
+        "Sets two-plane UI and HUD paper-white brightness from 80 to 400 nits; 203 nits (ITU-R BT.2408) is the default.",
         SettingTarget::HdrPaperWhite,
         HDR_PAPER_WHITE_CHOICES,
         ApplyTiming::Now,
@@ -1272,6 +1383,36 @@ pub const SETTINGS: &[OptionSpec] = &[
         TOGGLE_CHOICES,
         ApplyTiming::Now,
         Some("PEGASUS_SENTINEL"),
+    ),
+    make_opt(
+        MenuTab::Overlay,
+        "inquisitor_mode",
+        "Inquisitor Mode",
+        "PegasusVI Inquisitor live root-cause autopsier: catches mid-stall call stacks, lock owners, missed shaders/PSOs, draw splits, and GPU/visual anomalies into captures\\inquisitor_*\\. Auto-arms Visual Sentinel while ON. Off by default (0 ms / 0 B overhead).",
+        SettingTarget::InquisitorMode,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_INQUISITOR"),
+    ),
+    make_opt(
+        MenuTab::Overlay,
+        "inquisitor_pause",
+        "Inquisitor Pause-on-Anomaly",
+        "Briefly pauses at the frame boundary (<= 2.5s ceiling, 5s cooldown) on the first occurrence of a new high-severity incident to capture a full 1-frame GPU pass/target autopsy bundle.",
+        SettingTarget::InquisitorPause,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_INQUISITOR_PAUSE"),
+    ),
+    make_opt(
+        MenuTab::Overlay,
+        "inquisitor_sensitivity",
+        "Inquisitor Sensitivity",
+        "Adaptive hitch threshold curve: Strict max(25ms, 2.0x), Standard max(35ms, 2.5x), Relaxed max(60ms, 3.0x) of rolling gameplay median.",
+        SettingTarget::InquisitorSensitivity,
+        &[opt("strict", 0.0), opt("standard", 1.0), opt("relaxed", 2.0)],
+        ApplyTiming::Now,
+        Some("PEGASUS_INQUISITOR_SENSITIVITY"),
     ),
     make_opt(
         MenuTab::Overlay,
@@ -1572,10 +1713,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     gfx_field(
         "subsurface_scatter_quality",
         "Subsurface scattering",
-        "Subsurface scattering resolution on skin and foliage (Low: half-res, High: full-res).",
+        "Subsurface scattering resolution on skin and foliage (Low, Medium, High).",
         0x4C8,
         FieldKind::I32,
-        TWO_TIER_02_CHOICES,
+        THREE_TIER_012_CHOICES,
         ApplyTiming::Reset,
     ),
     gfx_field(
@@ -1590,10 +1731,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     gfx_field(
         "decal_quality",
         "Decal quality",
-        "Surface decal fade distance (Low: 1.0x, High: 1.5x).",
+        "Surface decal fade distance (Low, Medium, High).",
         0x500,
         FieldKind::I32,
-        TWO_TIER_02_CHOICES,
+        THREE_TIER_012_CHOICES,
         ApplyTiming::Now,
     ),
     gfx_field(
@@ -1608,7 +1749,7 @@ pub const SETTINGS: &[OptionSpec] = &[
     gfx_field(
         "lod_scale",
         "Object detail distance",
-        "Distance scale for world object level of detail (max 2.0x to keep HD meshes inside streaming bubble).",
+        "Distance scale for world object level of detail (0.25x to 4.0x; persisted across session loads).",
         0x524,
         FieldKind::F32,
         LOD_SCALE_CHOICES,
@@ -1695,10 +1836,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     adv_field(
         "alpha_transmission",
         "Light through thin surfaces",
-        "Enables light transmission through foliage and cloth (Off or On).",
+        "Light transmission quality through foliage and cloth (Off, Medium, High).",
         0x4F4,
         FieldKind::I32,
-        TOGGLE_CHOICES,
+        ALPHA_TRANSMISSION_CHOICES,
         ApplyTiming::Now,
     ),
     adv_field(
@@ -1731,10 +1872,10 @@ pub const SETTINGS: &[OptionSpec] = &[
     adv_field(
         "fur_display_quality",
         "Fur display quality",
-        "Quality of fur rendering (Low or High).",
+        "Quality of fur rendering (Low, Medium, High).",
         0x514,
         FieldKind::I32,
-        TWO_TIER_02_CHOICES,
+        THREE_TIER_012_CHOICES,
         ApplyTiming::Now,
     ),
     adv_field(
@@ -2306,6 +2447,86 @@ pub const SETTINGS: &[OptionSpec] = &[
         ApplyTiming::Now,
         Some("PEGASUS_CUTSCENE_BLACK_BARS"),
     ),
+    make_opt(
+        MenuTab::Graphics,
+        "high_end_pc",
+        "PC Ultra Streaming Preset",
+        "Opt-in High-End PC bundle: 4x LOD, 40/frame texture upgrades, 8 HD vehicles, Ultra texture distances, 16x Aniso, and Nyquist mip bias. Leaves console stock untouched when off.",
+        SettingTarget::HighEndPcPreset,
+        TOGGLE_CHOICES,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
+        Some("PEGASUS_HIGH_END_PC"),
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "aniso_16",
+        "16x Anisotropic Filtering",
+        "Forces 16x anisotropic filtering on linear/aniso texture samplers live while preserving point and shadow comparison samplers (stock is off).",
+        SettingTarget::Aniso16,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_ANISO_16"),
+    ),
+    make_opt(
+        MenuTab::Advanced,
+        "texture_bias",
+        "Live Texture Mip Bias",
+        "Live sampler mip LOD bias override: Stock passthrough, Auto (Nyquist upscaler curve), or manual -3.0 to +2.0.",
+        SettingTarget::TextureBias,
+        TEXTURE_BIAS_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_TEXTURE_BIAS"),
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "rt_distant_full",
+        "Full-Rate Distant RT Shadows",
+        "Allocates and runs distant ray-traced sun shadows at native 1x1 full rate instead of half-rate checkerboard (stock is off).",
+        SettingTarget::RtDistantFull,
+        TOGGLE_CHOICES,
+        ApplyTiming::Start(START_BOOT_RESOURCES),
+        Some("PEGASUS_RT_DISTANT_FULL"),
+    ),
+    make_opt(
+        MenuTab::Advanced,
+        "gi_probe_latch",
+        "GI Ultra Probe Spacing Latch",
+        "Locks GI Ultra screen-probe spacing steady against dynamic probe-spacing drift without disturbing lower GI tiers (stock is off).",
+        SettingTarget::GiProbeLatch,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_GI_PROBE_LATCH"),
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "rtao_enabled",
+        "Standalone RT Ambient Occlusion",
+        "Opt-in DXR 1.1 Inline RayQuery contact ambient occlusion compute pass over existing TLAS and G-buffer (stock is off; zero overhead when off).",
+        SettingTarget::RtaoEnabled,
+        TOGGLE_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_RTAO"),
+    ),
+    make_opt(
+        MenuTab::Graphics,
+        "rtao_quality",
+        "Standalone RTAO Quality",
+        "Ray count and radius preset for Standalone RT Ambient Occlusion (Performance 1 rpp, Balanced 2 rpp, Quality 4 rpp).",
+        SettingTarget::RtaoQuality,
+        RTAO_QUALITY_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_RTAO_QUALITY"),
+    ),
+    make_opt(
+        MenuTab::Display,
+        "hdr_tonemapper",
+        "HDR Tone Mapper",
+        "Selects the SDR fallback / HDR tone-mapping curve: Game (stock), Neutral (Khronos PBR Neutral), or Filmic (ACES-inspired).",
+        SettingTarget::HdrToneMapper,
+        HDR_TONEMAPPER_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_HDR_TONEMAPPER"),
+    ),
 ];
 
 #[cfg(test)]
@@ -2500,17 +2721,30 @@ mod tests {
             let vals: Vec<f64> = spec.choices.iter().map(|c| c.value).collect();
             assert_eq!(vals, [0.0, 1.0], "{two_tier_01}");
         }
-        for two_tier_02 in [
+        for three_tier_012 in [
             "subsurface_scatter_quality",
             "decal_quality",
             "fur_display_quality",
         ] {
-            let spec = find_setting(two_tier_02);
-            let vals: Vec<f64> = spec.choices.iter().map(|c| c.value).collect();
-            assert_eq!(vals, [0.0, 2.0], "{two_tier_02}");
+            let spec = find_setting(three_tier_012);
+            let pairs: Vec<(&str, f64)> = spec.choices.iter().map(|c| (c.text, c.value)).collect();
+            assert_eq!(
+                pairs,
+                [("low", 0.0), ("medium", 1.0), ("high", 2.0)],
+                "{three_tier_012}"
+            );
         }
+        let alpha_trans = find_setting("alpha_transmission");
+        let alpha_trans_pairs: Vec<(&str, f64)> = alpha_trans
+            .choices
+            .iter()
+            .map(|c| (c.text, c.value))
+            .collect();
+        assert_eq!(
+            alpha_trans_pairs,
+            [("off", 0.0), ("medium", 1.0), ("high", 2.0)]
+        );
         for bool_enum in [
-            "alpha_transmission",
             "shadow_grass_shadows",
             "rt_directional_shadows",
             "rt_local_shadows",
@@ -2532,7 +2766,12 @@ mod tests {
         let gi_pairs: Vec<(&str, f64)> = gi.choices.iter().map(|c| (c.text, c.value)).collect();
         assert_eq!(
             gi_pairs,
-            [("low", 0.0), ("medium", 1.0), ("high", 2.0), ("ultra", 3.0)]
+            [
+                ("low", 0.0),
+                ("medium", 1.0),
+                ("high", 2.0),
+                ("ultra", 3.0)
+            ]
         );
 
         let csm_res = find_setting("csm_resolution");
@@ -2565,7 +2804,7 @@ mod tests {
         let imposter = find_setting("imposter_quality");
         assert_eq!(
             imposter.choices.iter().map(|c| c.value).collect::<Vec<_>>(),
-            [0.0, 2.0, 3.0]
+            [0.0, 1.0, 2.0, 3.0]
         );
         let bvh = find_setting("bvh_quality");
         assert_eq!(
@@ -2690,7 +2929,7 @@ mod tests {
     }
 
     #[test]
-    fn mip_streaming_and_postfx_toggles_preserve_stock_console_defaults() {
+    fn pass31_mip_streaming_and_postfx_toggles_preserve_stock_console_defaults() {
         for (key, target, expected_default, env) in [
             (
                 "upscaler_mip_scale",
@@ -2743,6 +2982,131 @@ mod tests {
             assert_eq!(spec.when, ApplyTiming::Now, "{key}");
             let pairs: Vec<(&str, f64)> = spec.choices.iter().map(|c| (c.text, c.value)).collect();
             assert_eq!(pairs, [("off", 0.0), ("on", 1.0)], "{key}");
+        }
+    }
+
+    #[test]
+    fn pass32_inquisitor_overlay_settings_default_off_and_match_launcher_ini_keys() {
+        let mode = find_setting("inquisitor_mode");
+        assert_eq!(mode.page, MenuTab::Overlay);
+        assert_eq!(mode.target, SettingTarget::InquisitorMode);
+        assert_eq!(mode.target.layer_default(), Some("off"));
+        assert!(!mode.target.writes_title_block());
+        assert_eq!(mode.when, ApplyTiming::Now);
+        assert_eq!(mode.env, Some("PEGASUS_INQUISITOR"));
+        assert_eq!(
+            mode.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            [("off", 0.0), ("on", 1.0)]
+        );
+
+        let pause = find_setting("inquisitor_pause");
+        assert_eq!(pause.page, MenuTab::Overlay);
+        assert_eq!(pause.target, SettingTarget::InquisitorPause);
+        assert_eq!(pause.target.layer_default(), Some("off"));
+        assert!(!pause.target.writes_title_block());
+        assert_eq!(pause.when, ApplyTiming::Now);
+        assert_eq!(pause.env, Some("PEGASUS_INQUISITOR_PAUSE"));
+        assert_eq!(
+            pause.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            [("off", 0.0), ("on", 1.0)]
+        );
+
+        let sens = find_setting("inquisitor_sensitivity");
+        assert_eq!(sens.page, MenuTab::Overlay);
+        assert_eq!(sens.target, SettingTarget::InquisitorSensitivity);
+        assert_eq!(sens.target.layer_default(), Some("standard"));
+        assert!(!sens.target.writes_title_block());
+        assert_eq!(sens.when, ApplyTiming::Now);
+        assert_eq!(sens.env, Some("PEGASUS_INQUISITOR_SENSITIVITY"));
+        assert_eq!(
+            sens.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            [("strict", 0.0), ("standard", 1.0), ("relaxed", 2.0)]
+        );
+    }
+
+    #[test]
+    fn crown_p3_lod4x_pc_ultra_dials_and_new_visual_controls_preserve_console_defaults() {
+        let lod = find_setting("lod_scale");
+        assert_eq!(lod.choices.last(), Some(&opt("4", 4.0)));
+        assert_eq!(lod.when, ApplyTiming::Now);
+
+        // Verify PC Ultra bundle maps 1:1 to real catalog fields and exact selectable choices.
+        assert_eq!(PC_ULTRA_BASE_DIALS.len(), 18);
+        for &(key, val) in PC_ULTRA_BASE_DIALS {
+            let spec = find_setting(key);
+            assert!(
+                spec.target.writes_title_block(),
+                "PC Ultra dial {key} must back a real native CSettings field"
+            );
+            assert!(
+                spec.choices.iter().any(|c| (c.value - val).abs() < 1e-6),
+                "PC Ultra dial {key}={val} must exist in catalog choices"
+            );
+        }
+        // ssro_sample_count (+0x5B8) has 0 retail readers and stays retired (zero placebo).
+        assert!(is_legacy_ignored_key("ssro_sample_count"));
+
+        // Verify HDR paper-white 203 nits ITU-R BT.2408 default and tone-mapper control.
+        let pw = find_setting("hdr_paper_white");
+        assert_eq!(pw.target.layer_default(), Some("203"));
+        assert!(pw.choices.contains(&opt("203", 203.0)));
+
+        // Every new Phase 3 setting defaults to pure Xbox Series X stock NO-OP.
+        for (key, target, expected_default, env) in [
+            (
+                "high_end_pc",
+                SettingTarget::HighEndPcPreset,
+                "off",
+                "PEGASUS_HIGH_END_PC",
+            ),
+            (
+                "aniso_16",
+                SettingTarget::Aniso16,
+                "off",
+                "PEGASUS_ANISO_16",
+            ),
+            (
+                "texture_bias",
+                SettingTarget::TextureBias,
+                "stock",
+                "PEGASUS_TEXTURE_BIAS",
+            ),
+            (
+                "rt_distant_full",
+                SettingTarget::RtDistantFull,
+                "off",
+                "PEGASUS_RT_DISTANT_FULL",
+            ),
+            (
+                "gi_probe_latch",
+                SettingTarget::GiProbeLatch,
+                "off",
+                "PEGASUS_GI_PROBE_LATCH",
+            ),
+            (
+                "rtao_enabled",
+                SettingTarget::RtaoEnabled,
+                "off",
+                "PEGASUS_RTAO",
+            ),
+            (
+                "rtao_quality",
+                SettingTarget::RtaoQuality,
+                "balanced",
+                "PEGASUS_RTAO_QUALITY",
+            ),
+            (
+                "hdr_tonemapper",
+                SettingTarget::HdrToneMapper,
+                "game",
+                "PEGASUS_HDR_TONEMAPPER",
+            ),
+        ] {
+            let spec = find_setting(key);
+            assert_eq!(spec.target, target, "{key}");
+            assert_eq!(spec.target.layer_default(), Some(expected_default), "{key}");
+            assert!(!spec.target.writes_title_block(), "{key}");
+            assert_eq!(spec.env, Some(env), "{key}");
         }
     }
 }

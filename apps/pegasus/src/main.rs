@@ -4,6 +4,7 @@
 //! stdout/stderr or configured cache and data roots outside any source tree.
 
 mod census;
+mod hyperion_cli;
 mod inspect;
 mod shader;
 mod translate;
@@ -14,9 +15,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
+use pegasus_app::{Console, Unimplemented, prepare, resolve_loader_mode, run};
 #[cfg(windows)]
 use pegasus_app::nvprofile;
-use pegasus_app::{Console, Unimplemented, prepare, resolve_loader_mode, run};
 
 #[derive(Parser)]
 #[command(
@@ -29,10 +30,18 @@ struct Cli {
     #[arg(long = "lang", global = true, value_name = "TAG")]
     language: Option<String>,
     /// Boot the title via the non-destructive cached Native PE64 runner (`PEGASUS_NATIVE_PE=1`).
-    #[arg(long = "native-pe", global = true, conflicts_with = "classic_loader")]
+    #[arg(
+        long = "native-pe",
+        global = true,
+        conflicts_with = "classic_loader"
+    )]
     native_pe: bool,
     /// Force the legacy in-process DLL-mapped loader fallback (`PEGASUS_NATIVE_PE=0`).
-    #[arg(long = "classic-loader", global = true, conflicts_with = "native_pe")]
+    #[arg(
+        long = "classic-loader",
+        global = true,
+        conflicts_with = "native_pe"
+    )]
     classic_loader: bool,
     #[command(subcommand)]
     command: Command,
@@ -156,6 +165,8 @@ enum Command {
     Translate(TranslateArgs),
     /// Pre-warm local shader and pipeline caches offline without launching the title.
     Prepare(prepare::Options),
+    /// Optionally bake or verify native PC `.pgtx` texture packs for DirectStorage streaming.
+    BakePacks(hyperion_cli::BakePacksArgs),
     /// Map, bind, hook, and (with `--execute`) launch a title executable.
     Run(RunArgs),
     /// Print resolved `PEGASUS_*` directories and verify workspace-boundary policy.
@@ -187,6 +198,9 @@ fn emit_shader_abi_line() {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    enable_low_fragmentation_heap();
+
     if try_fast_shader_abi_query() {
         return Ok(());
     }
@@ -227,6 +241,7 @@ fn dispatch_command(
         ),
         Command::Translate(args) => execute_translate(args),
         Command::Prepare(opts) => std::process::exit(prepare::run(opts)),
+        Command::BakePacks(args) => std::process::exit(hyperion_cli::run(args)),
         Command::Run(args) => execute_run(args, native_pe, classic_loader, language),
         Command::Config => print_environment_config(),
         Command::ShaderAbi => {
@@ -291,12 +306,32 @@ fn execute_run(
 
 #[cfg(windows)]
 fn dispatch_nv_profile(args: NvProfileArgs) -> Result<()> {
-    let own_name = std::env::current_exe().ok().and_then(|exe_path| {
+    let own_exe = std::env::current_exe().ok();
+    let own_name = own_exe.as_ref().and_then(|exe_path| {
         exe_path
             .file_name()
             .map(|leaf| leaf.to_string_lossy().into_owned())
     });
-    let exe_list = nvprofile::exe_names(own_name.as_deref(), &args.extra_exes);
+
+    let mut cache_dirs: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Ok(cfg) = pegasus_core::Config::load() {
+        cache_dirs.push(cfg.cache_dir);
+    }
+    if let Some(root_cache) = own_exe
+        .as_deref()
+        .and_then(|p| p.parent())
+        .and_then(|bin| bin.parent())
+        .map(|root| root.join("cache"))
+    {
+        cache_dirs.push(root_cache);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cache_dirs.push(cwd.join("cache"));
+    }
+
+    let mut all_extra = nvprofile::discover_native_pe_exes(&cache_dirs);
+    all_extra.extend(args.extra_exes.iter().cloned());
+    let exe_list = nvprofile::exe_names(own_name.as_deref(), &all_extra);
     if args.remove {
         return nvprofile::remove();
     }
@@ -329,6 +364,45 @@ fn print_environment_config() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Enables the Windows Low-Fragmentation Heap (LFH) on the process default heap
+/// at startup so small Rust / HLE heap allocations avoid lock contention and
+/// address fragmentation with zero external allocator dependencies.
+#[cfg(windows)]
+fn enable_low_fragmentation_heap() -> bool {
+    use std::ffi::c_void;
+
+    const HEAP_COMPATIBILITY_INFORMATION: u32 = 0;
+    const HEAP_LFH_VALUE: u32 = 2;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessHeap() -> *mut c_void;
+        fn HeapSetInformation(
+            heap_handle: *mut c_void,
+            heap_information_class: u32,
+            heap_information: *const c_void,
+            heap_information_length: usize,
+        ) -> i32;
+    }
+
+    // SAFETY: `GetProcessHeap()` returns the process default heap handle; passing a
+    // valid 4-byte `u32` (`2` = LFH) with `HeapCompatibilityInformation` is a documented
+    // Win32 call that gracefully returns `0` under debuggers or if already enabled.
+    unsafe {
+        let heap = GetProcessHeap();
+        if heap.is_null() {
+            return false;
+        }
+        let lfh = HEAP_LFH_VALUE;
+        HeapSetInformation(
+            heap,
+            HEAP_COMPATIBILITY_INFORMATION,
+            (&raw const lfh).cast::<c_void>(),
+            std::mem::size_of::<u32>(),
+        ) != 0
+    }
 }
 
 /// Returns `paths` when non-empty, otherwise falls back to `PEGASUS_GAME_DIR`.
@@ -475,5 +549,31 @@ mod cli_tests {
             ])
             .is_ok()
         );
+        assert!(
+            Cli::try_parse_from([
+                "pegasus",
+                "bake-packs",
+                "--game-dir",
+                "game",
+                "--out-dir",
+                "packs",
+                "--resume",
+                "--check",
+                "--codec",
+                "zlib",
+                "--jobs",
+                "4",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn low_fragmentation_heap_helper_is_safe_and_idempotent() {
+        // Calling twice must never panic or corrupt the process heap regardless of
+        // whether a debugger or prior CRT init already configured LFH.
+        let _first = super::enable_low_fragmentation_heap();
+        let _second = super::enable_low_fragmentation_heap();
     }
 }

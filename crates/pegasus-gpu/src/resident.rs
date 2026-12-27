@@ -205,33 +205,38 @@ const fn max_u64(a: u64, b: u64) -> u64 {
 }
 
 /// Proportional Windows virtual commit reserve below which `SoftCapped` begins gentle host
-/// cache throttling (`1/16` of physical RAM, clamped to `1.5..2.5 GiB`: `1.5 GiB` on 16–24 GB
-/// systems, `2.0 GiB` on 32 GB systems, `2.5 GiB` on 48–64+ GB systems).
+/// cache throttling (`2.0 GiB` on 16–24 GB systems, `2.5 GiB` on 32 GB systems, `3.0 GiB` on
+/// 48–64+ GB systems).
 ///
-/// Normal 32 GB Windows desktop usage with GTA VI + pagefile sits around `2.0–3.5 GiB` commit
-/// spare (`5.5–7.5 GiB` free physical RAM) and stays `Normal` instead of falsely panicking.
+/// Active even when free physical DDR5 is abundant so long gameplay sessions trim host spares
+/// and cap cache growth smoothly well before Windows commit approaches 98–99%.
 #[inline]
 pub const fn commit_soft_floor(total_phys_bytes: u64) -> u64 {
     if total_phys_bytes == 0 {
-        2 * GIB
+        2560 * MIB
+    } else if total_phys_bytes >= 48 * GIB {
+        3 * GIB
+    } else if total_phys_bytes >= 30 * GIB {
+        2560 * MIB
     } else {
-        clamp_u64(total_phys_bytes / 16, 1536 * MIB, 2560 * MIB)
+        2 * GIB
     }
 }
 
-/// Windows virtual commit reserve below which `PriorityDowngrade` sheds host-backed caches
-/// (`1.0 GiB` on 16–32 GB systems, `1.25 GiB` on 48–64+ GB systems).
+/// Windows virtual commit reserve below which `PriorityDowngrade` actively sheds host-backed
+/// caches (`1.0 GiB` on 16–24 GB systems, `1.5 GiB` on 32–64+ GB systems).
 #[inline]
 pub const fn commit_downgrade_floor(total_phys_bytes: u64) -> u64 {
-    clamp_u64(
-        commit_soft_floor(total_phys_bytes) / 2,
-        1024 * MIB,
-        1280 * MIB,
-    )
+    if total_phys_bytes == 0 || total_phys_bytes >= 30 * GIB {
+        1536 * MIB
+    } else {
+        1024 * MIB
+    }
 }
 
-/// Windows virtual commit reserve below which `EmergencyEvict` triggers (`512 MiB` on 16–32 GB
-/// systems, `640 MiB` on 48–64+ GB systems) to prevent genuine Windows commit exhaustion.
+/// Windows virtual commit reserve below which `EmergencyEvict` triggers (`512 MiB` on 16–24 GB
+/// systems, `768 MiB` on 32–64+ GB systems) to prevent Windows commit exhaustion and paging
+/// stalls before commit hits 99%.
 #[inline]
 pub const fn commit_emergency_floor(total_phys_bytes: u64) -> u64 {
     commit_downgrade_floor(total_phys_bytes) / 2
@@ -323,14 +328,10 @@ const fn classify_spare_with_hysteresis(
 /// Classifies live Windows virtual commit and physical RAM headroom with `256 MiB` recovery
 /// hysteresis so Resident Mode and RT caches shed smoothly well before paging storms occur.
 ///
-/// When free physical RAM is abundant (`>= ram_soft_floor(total_phys_bytes)` and `>= 3 GiB`,
-/// e.g. `7–9 GiB` free DDR5 on a 32 GB host), Windows dynamically expands its system pagefile
-/// once virtual commit approaches the current commit limit; treating a transient `< 2 GiB`
-/// commit-spare dip as `PriorityDowngrade` / `EmergencyEvict` causes needless host-heap
-/// eviction thrashing during gameplay. Under abundant physical RAM, commit thresholds relax
-/// to `512 MiB` / `256 MiB` / `128 MiB`, while tight physical RAM retains the full
-/// proportional `commit_*_floor` guards (`2 GiB / 1 GiB / 512 MiB` on 32 GB, `1.5 / 1 / 0.5 GiB`
-/// on 16 GB).
+/// Always enforces proportional `commit_*_floor` guards (`2.5 GiB / 1.5 GiB / 768 MiB` on
+/// 32 GB hosts, `2.0 / 1.0 / 0.5 GiB` on 16–24 GB hosts, `3.0 / 1.5 / 0.75 GiB` on 48–64+ GB
+/// hosts) regardless of free physical DDR5 so heavy sessions cannot climb to 98–99% Windows
+/// commit (`~1.0 GiB` spare) while still classifying `host_pressure = Normal`.
 #[inline]
 pub const fn classify_host_pressure(
     total_phys_bytes: u64,
@@ -338,19 +339,9 @@ pub const fn classify_host_pressure(
     commit_spare_bytes: Option<u64>,
     prev: Pressure,
 ) -> Pressure {
-    let abundant_ram = matches!(
-        avail_phys_bytes,
-        Some(avail) if avail >= ram_soft_floor(total_phys_bytes) && avail >= 3 * GIB
-    );
-    let (commit_soft, commit_downgrade, commit_emergency) = if abundant_ram {
-        (512 * MIB, 256 * MIB, 128 * MIB)
-    } else {
-        (
-            commit_soft_floor(total_phys_bytes),
-            commit_downgrade_floor(total_phys_bytes),
-            commit_emergency_floor(total_phys_bytes),
-        )
-    };
+    let commit_soft = commit_soft_floor(total_phys_bytes);
+    let commit_downgrade = commit_downgrade_floor(total_phys_bytes);
+    let commit_emergency = commit_emergency_floor(total_phys_bytes);
     let commit_p = match commit_spare_bytes {
         Some(spare) => classify_spare_with_hysteresis(
             spare,
@@ -442,39 +433,36 @@ pub const fn kept_mip_ceiling_for_split(
     }
     let ram_oom = matches!(avail_phys_bytes, Some(a) if a < 768 * MIB);
     let ram_abundant = matches!(avail_phys_bytes, Some(a) if a >= 3 * GIB);
-    // When physical DDR5 is abundant (>= 3 GiB free) and local VRAM is healthy, transient
-    // Windows commit_spare dips (256..512 MiB) occur right before Windows auto-expands the
-    // pagefile; evicting VRAM-backed mip caches frees zero host commit (heaps_released=0) while
-    // causing severe far-texture/foliage re-streaming pop-in. Only shed aggressively on true
-    // imminent commit exhaustion (< 128 MiB) or when physical RAM itself is constrained.
-    let commit_oom = if matches!(vram_pressure, Pressure::Normal) && ram_abundant {
-        matches!(commit_spare_bytes, Some(c) if c < 128 * MIB)
-    } else {
-        matches!(commit_spare_bytes, Some(c) if c < 256 * MIB)
-    };
+    let commit_emerg = commit_emergency_floor(total_phys_bytes);
+    let commit_down = commit_downgrade_floor(total_phys_bytes);
+    // Drain kept mips before Windows hits commit exhaustion (< 768 MiB on 32+ GB, < 512 MiB on
+    // 16–24 GB) or critical physical RAM exhaustion (< 768 MiB) so pagefile thrashing never starts.
+    let commit_oom = matches!(commit_spare_bytes, Some(c) if c < commit_emerg);
     if ram_oom || commit_oom {
         return 0;
     }
     let ram_critical = matches!(avail_phys_bytes, Some(a) if a < 1536 * MIB);
-    let commit_critical = if matches!(vram_pressure, Pressure::Normal) && ram_abundant {
-        false
-    } else {
-        matches!(commit_spare_bytes, Some(c) if c < 512 * MIB)
-    };
-    if ram_critical || commit_critical {
+    if ram_critical {
+        return min_u64(vram_cap, 512 * MIB);
+    }
+    // Below `commit_downgrade_floor` (`1.5 GiB` on 32 GB, `1.0 GiB` on 16–24 GB), taper kept mips
+    // smoothly: `<= 512 MiB` when `< 1.0 GiB` spare or tight physical RAM, or `min(vram_cap / 2,
+    // 1.5 GiB)` across `1.0..1.5 GiB` spare with abundant DDR5 and healthy local VRAM.
+    if let Some(c) = commit_spare_bytes
+        && c < commit_down
+    {
+        if matches!(vram_pressure, Pressure::Normal) && ram_abundant && c >= 1024 * MIB {
+            return min_u64(vram_cap / 2, 1536 * MIB);
+        }
         return min_u64(vram_cap, 512 * MIB);
     }
     let ram_healthy = match avail_phys_bytes {
         Some(a) => a >= 2 * GIB,
         None => !matches!(host_pressure, Pressure::EmergencyEvict),
     };
-    let commit_healthy = if matches!(vram_pressure, Pressure::Normal) && ram_abundant {
-        matches!(commit_spare_bytes, Some(c) if c >= 128 * MIB) || commit_spare_bytes.is_none()
-    } else {
-        match commit_spare_bytes {
-            Some(c) => c >= 512 * MIB,
-            None => !matches!(host_pressure, Pressure::EmergencyEvict),
-        }
+    let commit_healthy = match commit_spare_bytes {
+        Some(c) => c >= commit_down,
+        None => !matches!(host_pressure, Pressure::EmergencyEvict),
     };
     if matches!(vram_pressure, Pressure::Normal) && ram_healthy && commit_healthy {
         let vram_floor = min_u64(base, RESIDENT_KEPT_MIN_BYTES);
@@ -830,6 +818,9 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
         if emergency || prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= 5_000 {
             LAST_HOST_TRIM_MS.store(now_ms, Ordering::Relaxed);
             crate::heaps::trim_host_spares();
+            if emergency {
+                let _ = crate::wcdemand::trim_keep_lru(0);
+            }
         }
     }
 }
@@ -866,17 +857,21 @@ pub(crate) fn card_spare_heaps() -> usize {
     }
 }
 
-/// Idle unmap timeout for `crate::sparse` reserved-buffer chunks (microseconds).
+/// Idle unmap timeout for `crate::sparse` reserved-buffer chunks (microseconds),
+/// bounded by the proactive age-tiered VRAM trim window (`300s / 60s / 20s / 5s / 2s`).
 #[inline]
 pub(crate) fn sparse_idle_us() -> u64 {
-    if !is_active() {
-        return 2 * 1_000_000;
-    }
-    match vram_pressure() {
-        Pressure::Normal => 30 * 1_000_000,
-        Pressure::SoftCapped | Pressure::PriorityDowngrade => 5 * 1_000_000,
-        Pressure::EmergencyEvict => 500_000,
-    }
+    let tier_us = crate::cardmem::current_trim_age_ms().saturating_mul(1_000);
+    let base_us = if !is_active() {
+        2 * 1_000_000
+    } else {
+        match vram_pressure() {
+            Pressure::Normal => 30 * 1_000_000,
+            Pressure::SoftCapped | Pressure::PriorityDowngrade => 5 * 1_000_000,
+            Pressure::EmergencyEvict => 500_000,
+        }
+    };
+    base_us.min(tier_us)
 }
 
 /// Smallest title buffer promoted to VRAM (`crate::shadow::card`).
@@ -912,19 +907,21 @@ pub(crate) fn shadow_window_mapped_most() -> u64 {
     }
 }
 
-/// Idle retention timeout (ms) for loose title-memory shadow windows (`crate::shadow::idle`).
+/// Idle retention timeout (ms) for loose title-memory shadow windows (`crate::shadow::idle`),
+/// combining proactive age-tiered VRAM trim (`300s / 60s / 20s / 5s / 2s`) with host RAM headroom.
 #[inline]
 pub(crate) fn shadow_idle_ms(avail_phys: Option<u64>) -> u64 {
-    if is_active() {
+    let vram_age_ms = crate::cardmem::current_trim_age_ms();
+    let host_ms = if is_active() {
         match pressure() {
-            Pressure::EmergencyEvict => return 2_000,
-            Pressure::Normal if avail_phys.is_none_or(|free| free >= PLENTIFUL_RAM_BYTES) => {
-                return 30_000;
-            }
-            _ => {}
+            Pressure::EmergencyEvict => 2_000,
+            Pressure::Normal if avail_phys.is_none_or(|free| free >= PLENTIFUL_RAM_BYTES) => 30_000,
+            _ => crate::host::ram_idle_ms(avail_phys),
         }
-    }
-    crate::host::ram_idle_ms(avail_phys)
+    } else {
+        crate::host::ram_idle_ms(avail_phys)
+    };
+    host_ms.min(vram_age_ms)
 }
 
 /// Headroom allowance for `16 MiB` GPU-owned shadow slabs (`crate::ownedslab`).
@@ -937,17 +934,21 @@ pub(crate) fn owned_slab_headroom() -> u64 {
     }
 }
 
-/// Idle retention timeout (ms) for spare upload staging arenas (`crate::staging`).
+/// Idle retention timeout (ms) for spare upload staging arenas (`crate::staging`),
+/// capped by the proactive age-tiered VRAM trim window (`300s / 60s / 20s / 5s / 2s`).
 #[inline]
 pub(crate) fn staging_spare_idle_ms() -> u64 {
-    if !is_active() {
-        return 5_000;
-    }
-    match pressure() {
-        Pressure::Normal => 30_000,
-        Pressure::SoftCapped | Pressure::PriorityDowngrade => 5_000,
-        Pressure::EmergencyEvict => 2_000,
-    }
+    let vram_age_ms = crate::cardmem::current_trim_age_ms();
+    let base_ms = if !is_active() {
+        5_000
+    } else {
+        match pressure() {
+            Pressure::Normal => 30_000,
+            Pressure::SoftCapped | Pressure::PriorityDowngrade => 5_000,
+            Pressure::EmergencyEvict => 2_000,
+        }
+    };
+    base_ms.min(vram_age_ms)
 }
 
 /// Spare byte cap for pooled command-list scratch chunks (`crate::host::scratch`).
@@ -1099,6 +1100,9 @@ pub(crate) fn per_second_report() {
     let omm = crate::rt::omm_telemetry();
     let bar_allocs = BAR_UPLOAD_ALLOCS.load(Ordering::Relaxed);
     let bar_mb = BAR_UPLOAD_BYTES.load(Ordering::Relaxed) >> 20;
+    let wc_lru = crate::wcdemand::keep_lru_stats();
+    let com_reaper = crate::cardmem::com_reaper_stats();
+    let trim_tier = crate::cardmem::current_trim_tier().label();
     let [_, _, _, active_heaps, released_heaps] = crate::heaps::heap_counts();
     let mode = if is_active() {
         vram_p
@@ -1124,8 +1128,14 @@ pub(crate) fn per_second_report() {
         reclaimed_ddr5_mb = total_reclaimed_mb,
         reclaimed_tex_mb = tex_reclaimed >> 20,
         reclaimed_pieces_mb = uma.pieces_bytes >> 20,
+        reclaimed_vertex_mb = uma.vertex_bytes >> 20,
+        reclaimed_fenced_mb = uma.fence_verified_bytes >> 20,
         reclaimed_blas_mb = uma.blas_bytes >> 20,
         reclaimed_wc_mb = uma.wc_bytes >> 20,
+        wc_lru_cached_mb = wc_lru.cached_bytes >> 20,
+        wc_lru_hit_mb = wc_lru.hit_bytes >> 20,
+        com_reaper_reaped = com_reaper.reaped_items,
+        vram_trim_tier = trim_tier,
         kept_mips_mb = stock.idle_bytes >> 20,
         kept_mips_count = stock.idle_count,
         kept_mips_cap_mb = stock.ceiling >> 20,
@@ -1262,39 +1272,37 @@ mod tests {
 
     #[test]
     fn host_commit_and_ram_pressure_scales_proportionally_with_hysteresis() {
-        // 16 GiB RAM -> 1.5/1.0/0.5 GiB commit floors, 2.5/2.125/0.75 GiB RAM floors.
-        assert_eq!(commit_soft_floor(16 * GIB), 1536 * MIB);
+        // 16 GiB RAM -> 2.0/1.0/0.5 GiB commit floors, 2.5/2.125/0.75 GiB RAM floors.
+        assert_eq!(commit_soft_floor(16 * GIB), 2 * GIB);
         assert_eq!(commit_downgrade_floor(16 * GIB), 1024 * MIB);
         assert_eq!(commit_emergency_floor(16 * GIB), 512 * MIB);
         assert_eq!(ram_soft_floor(16 * GIB), 2560 * MIB);
         assert_eq!(ram_downgrade_floor(16 * GIB), 2176 * MIB);
         assert_eq!(ram_emergency_floor(16 * GIB), 768 * MIB);
 
-        // 24 GiB RAM -> 1.5/1.0/0.5 GiB commit floors, 3.75/3.1875/1.125 GiB RAM floors.
-        assert_eq!(commit_soft_floor(24 * GIB), 1536 * MIB);
+        // 24 GiB RAM -> 2.0/1.0/0.5 GiB commit floors, 3.75/3.1875/1.125 GiB RAM floors.
+        assert_eq!(commit_soft_floor(24 * GIB), 2 * GIB);
         assert_eq!(commit_downgrade_floor(24 * GIB), 1024 * MIB);
         assert_eq!(commit_emergency_floor(24 * GIB), 512 * MIB);
         assert_eq!(ram_soft_floor(24 * GIB), 3840 * MIB);
         assert_eq!(ram_downgrade_floor(24 * GIB), 3264 * MIB);
         assert_eq!(ram_emergency_floor(24 * GIB), 1152 * MIB);
 
-        // 32 GiB RAM -> 2.0/1.0/0.5 GiB commit floors, 5.0/4.25/1.5 GiB RAM floors.
-        assert_eq!(commit_soft_floor(32 * GIB), 2 * GIB);
-        assert_eq!(commit_downgrade_floor(32 * GIB), 1024 * MIB);
-        assert_eq!(commit_emergency_floor(32 * GIB), 512 * MIB);
+        // 32 GiB RAM -> 2.5/1.5/0.75 GiB commit floors, 5.0/4.25/1.5 GiB RAM floors.
+        assert_eq!(commit_soft_floor(32 * GIB), 2560 * MIB);
+        assert_eq!(commit_downgrade_floor(32 * GIB), 1536 * MIB);
+        assert_eq!(commit_emergency_floor(32 * GIB), 768 * MIB);
         assert_eq!(ram_soft_floor(32 * GIB), 5 * GIB);
         assert_eq!(ram_downgrade_floor(32 * GIB), 4352 * MIB);
         assert_eq!(ram_emergency_floor(32 * GIB), 1536 * MIB);
 
-        // 64 GiB RAM -> 2.5/1.25/0.625 GiB commit floors, 5.0/4.25/1.5 GiB RAM floors.
-        assert_eq!(commit_soft_floor(64 * GIB), 2560 * MIB);
-        assert_eq!(commit_downgrade_floor(64 * GIB), 1280 * MIB);
-        assert_eq!(commit_emergency_floor(64 * GIB), 640 * MIB);
+        // 64 GiB RAM -> 3.0/1.5/0.75 GiB commit floors, 5.0/4.25/1.5 GiB RAM floors.
+        assert_eq!(commit_soft_floor(64 * GIB), 3 * GIB);
+        assert_eq!(commit_downgrade_floor(64 * GIB), 1536 * MIB);
+        assert_eq!(commit_emergency_floor(64 * GIB), 768 * MIB);
         assert_eq!(ram_soft_floor(64 * GIB), 5 * GIB);
 
-        // Normal 32 GiB Windows desktop usage with abundant free DDR5 (5.5-8.5 GiB free RAM)
-        // stays Normal across Windows pagefile-expansion commit dips (>= 512 MiB commit spare)
-        // instead of thrashing into PriorityDowngrade/EmergencyEvict!
+        // Healthy 32 GiB desktop headroom (5.5-8.5 GiB free DDR5, >= 2.5 GiB commit spare) stays Normal.
         assert_eq!(
             classify_host_pressure(
                 32 * GIB,
@@ -1304,29 +1312,24 @@ mod tests {
             ),
             Pressure::Normal
         );
+        // Live play.log regression: commit spare at 2,547 MiB (< 2.5 GiB) engages SoftCapped
+        // even with 7.6 GiB free DDR5; commit spare at 1,047 MiB (< 1.5 GiB) engages
+        // PriorityDowngrade instead of falsely reporting Normal!
         assert_eq!(
             classify_host_pressure(
                 32 * GIB,
-                Some(8347 * MIB),
-                Some(600 * MIB),
+                Some(7642 * MIB),
+                Some(2547 * MIB),
                 Pressure::Normal
             ),
-            Pressure::Normal
-        );
-        assert_eq!(
-            classify_host_pressure(32 * GIB, Some(6 * GIB), Some(1938 * MIB), Pressure::Normal),
-            Pressure::Normal
-        );
-        assert_eq!(
-            classify_host_pressure(32 * GIB, Some(8 * GIB), Some(450 * MIB), Pressure::Normal),
             Pressure::SoftCapped
         );
         assert_eq!(
             classify_host_pressure(
                 32 * GIB,
-                Some(8 * GIB),
-                Some(200 * MIB),
-                Pressure::SoftCapped
+                Some(8347 * MIB),
+                Some(1047 * MIB),
+                Pressure::Normal
             ),
             Pressure::PriorityDowngrade
         );
@@ -1334,13 +1337,12 @@ mod tests {
             classify_host_pressure(
                 32 * GIB,
                 Some(8 * GIB),
-                Some(100 * MIB),
+                Some(768 * MIB - 1),
                 Pressure::PriorityDowngrade
             ),
             Pressure::EmergencyEvict
         );
-        // Tight physical RAM (< 5 GiB free on 32 GiB) retains full 2 GiB / 1 GiB / 512 MiB
-        // commit floors to protect constrained systems.
+        // Tight physical RAM (< 5 GiB free on 32 GiB) retains full RAM + commit guards.
         assert_eq!(
             classify_host_pressure(32 * GIB, Some(4 * GIB), Some(1938 * MIB), Pressure::Normal),
             Pressure::PriorityDowngrade
@@ -1357,26 +1359,6 @@ mod tests {
         assert_eq!(
             classify_host_pressure(
                 32 * GIB,
-                Some(4608 * MIB),
-                Some(1024 * MIB - 1),
-                Pressure::SoftCapped
-            ),
-            Pressure::PriorityDowngrade
-        );
-        // True critical starvation (< 512 MiB commit spare with tight RAM, OR < 1.5 GiB free RAM)
-        // still enters EmergencyEvict to protect Windows stability.
-        assert_eq!(
-            classify_host_pressure(
-                32 * GIB,
-                Some(4608 * MIB),
-                Some(512 * MIB - 1),
-                Pressure::PriorityDowngrade
-            ),
-            Pressure::EmergencyEvict
-        );
-        assert_eq!(
-            classify_host_pressure(
-                32 * GIB,
                 Some(1536 * MIB - 1),
                 Some(4 * GIB),
                 Pressure::Normal
@@ -1388,7 +1370,7 @@ mod tests {
             classify_host_pressure(
                 32 * GIB,
                 Some(10 * GIB),
-                Some(512 * MIB + 128 * MIB),
+                Some(2560 * MIB + 128 * MIB),
                 Pressure::SoftCapped
             ),
             Pressure::SoftCapped
@@ -1397,7 +1379,7 @@ mod tests {
             classify_host_pressure(
                 32 * GIB,
                 Some(10 * GIB),
-                Some(512 * MIB + 256 * MIB),
+                Some(2560 * MIB + 256 * MIB),
                 Pressure::SoftCapped
             ),
             Pressure::Normal
@@ -1406,7 +1388,7 @@ mod tests {
             classify_host_pressure(
                 32 * GIB,
                 Some(10 * GIB),
-                Some(128 * MIB + 128 * MIB),
+                Some(768 * MIB + 128 * MIB),
                 Pressure::EmergencyEvict
             ),
             Pressure::EmergencyEvict
@@ -1415,7 +1397,7 @@ mod tests {
             classify_host_pressure(
                 32 * GIB,
                 Some(10 * GIB),
-                Some(128 * MIB + 256 * MIB),
+                Some(768 * MIB + 256 * MIB),
                 Pressure::EmergencyEvict
             ),
             Pressure::PriorityDowngrade
@@ -1459,12 +1441,12 @@ mod tests {
     }
 
     #[test]
-    fn kept_mip_ceiling_split_protects_vram_cache_from_host_commit_false_eviction() {
+    fn kept_mip_ceiling_split_protects_vram_cache_while_enforcing_early_commit_backoff() {
         let soft32 = soft_ceiling(32 * GIB);
         let soft24 = soft_ceiling(24 * GIB);
 
-        // User's live RTX 5090 downtown state: 19 GiB free VRAM (Normal), 5.5 GiB free RAM,
-        // 1,938 MiB commit spare -> NEVER slams to 0; retains >= 4.5 GiB (well above 2 GiB floor).
+        // Healthy SoftCapped commit headroom (1,938 MiB >= 1.5 GiB downgrade floor on 32 GB)
+        // trims gently to 75% (4.5 GiB) without storm-evicting VRAM mips.
         let cap_downtown = kept_mip_ceiling_for_split(
             soft32,
             32 * GIB,
@@ -1477,51 +1459,65 @@ mod tests {
         assert_eq!(cap_downtown, (6 * GIB * 3) / 4);
         assert!(cap_downtown >= 2 * GIB);
 
-        // Even if host pressure hits EmergencyEvict while physical RAM >= 2 GiB and commit >= 512 MiB
-        // and VRAM is Normal, Resident Mode holds a healthy >= 2 GiB VRAM-backed floor!
-        for (soft, ram) in [(soft32, 32 * GIB), (soft24, 24 * GIB), (soft32, 64 * GIB)] {
+        // Above commit_downgrade_floor with healthy RAM (>= 2 GiB) and Normal VRAM, even
+        // elevated host_pressure holds at least the 2 GiB VRAM-backed floor.
+        for (soft, ram, commit) in [
+            (soft32, 32 * GIB, 2 * GIB),
+            (soft24, 24 * GIB, 1200 * MIB),
+            (soft32, 64 * GIB, 2 * GIB),
+        ] {
             let cap = kept_mip_ceiling_for_split(
                 soft,
                 ram,
                 Pressure::Normal,
                 Pressure::EmergencyEvict,
                 Some(2 * GIB),
-                Some(600 * MIB),
+                Some(commit),
                 None,
             );
             assert!(cap >= 2 * GIB, "ram={} cap={}", ram >> 30, cap >> 20);
         }
 
-        // Transient Windows pagefile-expansion dip while physical RAM is abundant (>= 3 GiB free)
-        // and local VRAM is Normal (e.g. 8 GiB free RAM, 275-400 MiB commit spare) MUST hold the
-        // >= 2 GiB VRAM-backed mip floor instead of storm-evicting 149K cached mips!
+        // Live play.log regression: 1,047 MiB commit spare on 32 GB with abundant DDR5
+        // smoothly caps kept mips to 1.5 GiB (below 1.0 GiB -> 512 MiB; below 768 MiB -> 0).
         assert_eq!(
             kept_mip_ceiling_for_split(
                 soft32,
                 32 * GIB,
                 Pressure::Normal,
-                Pressure::EmergencyEvict,
-                Some(8 * GIB),
-                Some(275 * MIB),
+                Pressure::PriorityDowngrade,
+                Some(7 * GIB),
+                Some(1047 * MIB),
                 None,
             ),
-            3 * GIB
+            1536 * MIB
         );
-        // True hard commit exhaustion (< 128 MiB even with abundant RAM) still drops to 0.
+        assert_eq!(
+            kept_mip_ceiling_for_split(
+                soft32,
+                32 * GIB,
+                Pressure::Normal,
+                Pressure::PriorityDowngrade,
+                Some(7 * GIB),
+                Some(900 * MIB),
+                None,
+            ),
+            512 * MIB
+        );
         assert_eq!(
             kept_mip_ceiling_for_split(
                 soft32,
                 32 * GIB,
                 Pressure::Normal,
                 Pressure::EmergencyEvict,
-                Some(5 * GIB),
-                Some(100 * MIB),
+                Some(7 * GIB),
+                Some(700 * MIB),
                 None,
             ),
             0
         );
-        // Genuine critical host pressure (< 1.5 GiB free RAM, OR tight RAM < 3 GiB + < 512 MiB commit)
-        // dampens to 512 MiB; imminent OOM (< 768 MiB RAM OR tight RAM + < 256 MiB commit) drains to 0.
+        // Genuine critical physical RAM pressure (< 1.5 GiB free RAM) dampens to 512 MiB;
+        // imminent RAM OOM (< 768 MiB) or tight-RAM commit emergency (< 512 MiB on 24 GB) drains to 0.
         assert_eq!(
             kept_mip_ceiling_for_split(
                 soft32,
@@ -1540,18 +1536,6 @@ mod tests {
                 32 * GIB,
                 Pressure::Normal,
                 Pressure::EmergencyEvict,
-                Some(2 * GIB),
-                Some(400 * MIB),
-                None,
-            ),
-            512 * MIB
-        );
-        assert_eq!(
-            kept_mip_ceiling_for_split(
-                soft32,
-                32 * GIB,
-                Pressure::Normal,
-                Pressure::EmergencyEvict,
                 Some(512 * MIB),
                 Some(2 * GIB),
                 None,
@@ -1560,12 +1544,12 @@ mod tests {
         );
         assert_eq!(
             kept_mip_ceiling_for_split(
-                soft32,
-                32 * GIB,
+                soft24,
+                24 * GIB,
                 Pressure::Normal,
                 Pressure::EmergencyEvict,
                 Some(2 * GIB),
-                Some(200 * MIB),
+                Some(400 * MIB),
                 None,
             ),
             0
@@ -1596,7 +1580,7 @@ mod tests {
             12 * GIB,
             32 * GIB,
             Some(2 * GIB),
-            Some(900 * MIB),
+            Some(1800 * MIB),
             Pressure::Normal,
         );
         assert_eq!(split_hi_vram.vram, Pressure::Normal);
@@ -1624,8 +1608,8 @@ mod tests {
             crate::rt::vault::vault_caps_for(32 * GIB, 30 * GIB, true, false, split_hi_vram.vram);
         assert!(vault_blas >= 2048 * MIB && vault_pos == 512 * MIB);
 
-        // VRAM-backed kept-mip cache dampens gently under host PriorityDowngrade while keeping
-        // a healthy >= 2 GiB VRAM floor (3 GiB on 32 GiB RAM) instead of storm-evicting to 0!
+        // VRAM-backed kept-mip cache dampens gently under host PriorityDowngrade when commit is
+        // still above 1.5 GiB (holding 3 GiB on 32 GiB RAM) instead of storm-evicting to 0!
         assert_eq!(
             kept_mip_ceiling_for_split(
                 soft_ceiling(30 * GIB),
@@ -1633,7 +1617,7 @@ mod tests {
                 split_hi_vram.vram,
                 split_hi_vram.host,
                 Some(2 * GIB),
-                Some(900 * MIB),
+                Some(1800 * MIB),
                 None
             ),
             3 * GIB

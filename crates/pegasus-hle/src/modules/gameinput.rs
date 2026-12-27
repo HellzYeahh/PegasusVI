@@ -2900,7 +2900,7 @@ mod gameinput_unit_tests {
         perf::set_style(OverlayStyle::Extended);
         let _ = super::filter_perf_hotkey(Vec::new());
 
-        // Shift+F2 shows HUD if hidden and cycles Extended -> Simple.
+        // Shift+F2 shows HUD if hidden and cycles Extended -> Mini -> Simple -> Medium -> Extended.
         let out =
             super::filter_perf_hotkey(vec![key(0xA0), key(super::PERF_HUD_HOTKEY_VK), key(b'W')]);
         assert!(
@@ -2909,9 +2909,12 @@ mod gameinput_unit_tests {
         );
         assert!(out.iter().any(|k| k.virtual_key == b'W'));
         assert!(perf::is_shown());
-        assert_eq!(perf::style(), OverlayStyle::Simple);
+        assert_eq!(perf::style(), OverlayStyle::Mini);
 
-        // Release and Shift+F2 again -> Medium -> Extended.
+        // Release and Shift+F2 again -> Simple -> Medium -> Extended.
+        let _ = super::filter_perf_hotkey(Vec::new());
+        let _ = super::filter_perf_hotkey(vec![key(0x10), key(super::PERF_HUD_HOTKEY_VK)]);
+        assert_eq!(perf::style(), OverlayStyle::Simple);
         let _ = super::filter_perf_hotkey(Vec::new());
         let _ = super::filter_perf_hotkey(vec![key(0x10), key(super::PERF_HUD_HOTKEY_VK)]);
         assert_eq!(perf::style(), OverlayStyle::Medium);

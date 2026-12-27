@@ -42,20 +42,32 @@ const POPUP_BG: [u8; 3] = [20, 24, 32];
 const POPUP_HOVER_BG: [u8; 3] = [40, 34, 24];
 
 const BADGE_LIVE_FG: [u8; 3] = [110, 231, 183];
-
+const BADGE_LIVE_BG: [u8; 3] = [18, 38, 32];
+const BADGE_RESET_FG: [u8; 3] = [112, 186, 248];
+const BADGE_RESET_BG: [u8; 3] = [20, 32, 46];
 const BADGE_RESTART_FG: [u8; 3] = [251, 191, 36];
-
+const BADGE_RESTART_BG: [u8; 3] = [44, 34, 18];
 const BADGE_BIND_FG: [u8; 3] = [176, 194, 224];
+const BADGE_BIND_BG: [u8; 3] = [26, 32, 44];
+
+const BANNER_BG: [u8; 3] = [44, 34, 18];
+const BANNER_BORDER: [u8; 3] = [176, 132, 52];
+
+const DANGER_BG: [u8; 3] = [38, 18, 22];
+const DANGER_HOVER_BG: [u8; 3] = [68, 24, 30];
+const DANGER_BORDER: [u8; 3] = [176, 58, 66];
+const DANGER_FG: [u8; 3] = [248, 168, 174];
 
 const TOGGLE_OFF_BG: [u8; 3] = [34, 40, 52];
 const TOGGLE_ON_BG: [u8; 3] = [229, 184, 105];
 const TOGGLE_KNOB_OFF: [u8; 3] = [164, 174, 192];
 const TOGGLE_KNOB_ON: [u8; 3] = [14, 16, 20];
 
-/// Status badge rendered beside a setting label.
+/// Status badge rendered beside a setting label (`• Live`, `• Resets frame`, `• Restart`, `• Keybind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeKind {
     Live,
+    ResetsFrame,
     Restart,
     Bind, // keybind input badge
 }
@@ -111,11 +123,15 @@ pub struct MenuView {
     pub tabs: Vec<String>,
     pub active_tab: usize,
     pub hovered_tab: Option<usize>,
+    pub view_mode_label: String,
+    pub view_mode_simple: bool,
+    pub view_mode_hovered: bool,
     pub close_hovered: bool,
     pub rows: Vec<MenuRowView>,
     pub scroll_offset: usize,
     pub total_rows: usize,
     pub dropdown: Option<DropdownPopupView>,
+    pub restart_banner: Option<String>,
     pub footer_description: String,
     pub footer_effect: String,
     pub footer_effect_is_live: bool,
@@ -123,10 +139,14 @@ pub struct MenuView {
     pub footer_status_amber: bool,
     pub footer_hint: String,
     pub reset_label: String,
+    pub export_label: String,
     pub restart_label: String,
+    pub exit_label: String,
     pub close_label: String,
     pub reset_hovered: bool,
+    pub export_hovered: bool,
     pub restart_hovered: bool,
+    pub exit_hovered: bool,
     pub footer_close_hovered: bool,
     pub restart_needed: bool,
 }
@@ -169,6 +189,7 @@ pub fn live_menu_rect() -> Option<MenuScreenRect> {
 pub struct MenuLayout {
     pub card: Rect,
     pub header: Rect,
+    pub view_mode_btn: Rect,
     pub header_close: Rect,
     pub tabs: Vec<Rect>,
     pub list_viewport: Rect,
@@ -180,14 +201,18 @@ pub struct MenuLayout {
     pub dropdown_items: Vec<(usize, Rect)>,
     pub dropdown_scrollbar: Option<Rect>,
     pub footer: Rect,
+    pub restart_banner_rect: Option<Rect>,
     pub reset_btn: Rect,
+    pub export_btn: Rect,
     pub restart_btn: Rect,
+    pub exit_btn: Rect,
     pub footer_close_btn: Rect,
 }
 
 /// Result of hit-testing a logical modal point `(lx, ly)` against [`MenuLayout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuHit {
+    ViewModeToggle,
     HeaderClose,
     Tab(usize),
     DropdownItem(usize),
@@ -196,7 +221,9 @@ pub enum MenuHit {
     Row(usize),
     ScrollbarTrack(i32),
     ResetTab,
+    ExportPreset,
     SaveAndRestart,
+    ExitGame,
     FooterClose,
     ModalBody,
     Outside, // outside modal bounds
@@ -213,25 +240,26 @@ pub fn menu_scale(output_w: u32, output_h: u32) -> f32 {
 }
 
 const TAB_W: i32 = 158;
-const ROW_H: i32 = 68;
+const ROW_H: i32 = 62;
 const MARGIN: i32 = 20;
 
 fn tab_cell(i: usize) -> Rect {
     Rect::new(
         MARGIN + i as i32 % 3 * (TAB_W + 7),
-        96 + i as i32 / 3 * 46,
+        86 + i as i32 / 3 * 44,
         TAB_W,
-        40,
+        38,
     )
 }
 
 /// All interactive boxes stay fixed while the contents ease into place.
 pub fn compute_layout(view: &MenuView) -> MenuLayout {
     let card = Rect::new(0, 0, LOGICAL_W, LOGICAL_H);
-    let header = Rect::new(0, 0, LOGICAL_W, 84);
-    let header_close = Rect::new(LOGICAL_W - MARGIN - 40, 22, 40, 40);
+    let header = Rect::new(0, 0, LOGICAL_W, 78);
+    let header_close = Rect::new(LOGICAL_W - MARGIN - 40, 19, 40, 40);
+    let view_mode_btn = Rect::new(header_close.x - 108, 21, 100, 36);
     let tabs = (0..view.tabs.len()).map(tab_cell).collect();
-    let list_y = 196;
+    let list_y = 178;
     let list_h = VISIBLE_ROWS as i32 * ROW_H;
     let list_viewport = Rect::new(12, list_y, LOGICAL_W - 32, list_h);
     let has_scroll = view.total_rows > VISIBLE_ROWS;
@@ -240,7 +268,7 @@ pub fn compute_layout(view: &MenuView) -> MenuLayout {
     for slot in 0..view.rows.len().min(VISIBLE_ROWS) {
         let y = list_y + slot as i32 * ROW_H;
         let row = Rect::new(list_viewport.x, y, list_viewport.w, ROW_H);
-        control_rects.push(Rect::new(row.right() - 244, y + 12, 234, 44));
+        control_rects.push(Rect::new(row.right() - 244, y + 10, 234, 42));
         row_rects.push(row);
     }
 
@@ -263,10 +291,19 @@ pub fn compute_layout(view: &MenuView) -> MenuLayout {
 
     let footer_y = list_viewport.bottom() + 8;
     let footer = Rect::new(0, footer_y, LOGICAL_W, LOGICAL_H - footer_y);
-    let btn_y = LOGICAL_H - 64;
-    let reset_btn = Rect::new(MARGIN, btn_y, 138, 44);
-    let restart_btn = Rect::new(reset_btn.right() + 8, btn_y, 207, 44);
-    let footer_close_btn = Rect::new(restart_btn.right() + 8, btn_y, 127, 44);
+    let restart_banner_rect = view
+        .restart_banner
+        .as_ref()
+        .filter(|s| !s.is_empty())
+        .map(|_| Rect::new(MARGIN, footer_y + 8, LOGICAL_W - MARGIN * 2, 30));
+
+    let row1_y = LOGICAL_H - 106;
+    let row2_y = LOGICAL_H - 60;
+    let reset_btn = Rect::new(MARGIN, row1_y, 156, 38);
+    let export_btn = Rect::new(reset_btn.right() + 8, row1_y, 160, 38);
+    let footer_close_btn = Rect::new(export_btn.right() + 8, row1_y, 156, 38);
+    let restart_btn = Rect::new(MARGIN, row2_y, 276, 44);
+    let exit_btn = Rect::new(restart_btn.right() + 8, row2_y, 204, 44);
 
     // Floating dropdown popup geometry.
     let mut dropdown_box = None;
@@ -328,6 +365,7 @@ pub fn compute_layout(view: &MenuView) -> MenuLayout {
     MenuLayout {
         card,
         header,
+        view_mode_btn,
         header_close,
         tabs,
         list_viewport,
@@ -339,8 +377,11 @@ pub fn compute_layout(view: &MenuView) -> MenuLayout {
         dropdown_items,
         dropdown_scrollbar,
         footer,
+        restart_banner_rect,
         reset_btn,
+        export_btn,
         restart_btn,
+        exit_btn,
         footer_close_btn,
     }
 }
@@ -361,6 +402,9 @@ impl MenuLayout {
                 }
             }
             return MenuHit::DropdownBackground;
+        }
+        if self.view_mode_btn.contains(lx, ly) {
+            return MenuHit::ViewModeToggle;
         }
         if self.header_close.contains(lx, ly) {
             return MenuHit::HeaderClose;
@@ -392,8 +436,14 @@ impl MenuLayout {
         if self.reset_btn.contains(lx, ly) {
             return MenuHit::ResetTab;
         }
+        if self.export_btn.contains(lx, ly) {
+            return MenuHit::ExportPreset;
+        }
         if self.restart_btn.contains(lx, ly) {
             return MenuHit::SaveAndRestart;
+        }
+        if self.exit_btn.contains(lx, ly) {
+            return MenuHit::ExitGame;
         }
         if self.footer_close_btn.contains(lx, ly) {
             return MenuHit::FooterClose;
@@ -405,14 +455,17 @@ impl MenuLayout {
     pub fn is_interactive(&self, lx: i32, ly: i32) -> bool {
         matches!(
             self.hit_test(lx, ly),
-            MenuHit::HeaderClose
+            MenuHit::ViewModeToggle
+                | MenuHit::HeaderClose
                 | MenuHit::Tab(_)
                 | MenuHit::DropdownItem(_)
                 | MenuHit::RowControl(_)
                 | MenuHit::Row(_)
                 | MenuHit::ScrollbarTrack(_)
                 | MenuHit::ResetTab
+                | MenuHit::ExportPreset
                 | MenuHit::SaveAndRestart
+                | MenuHit::ExitGame
                 | MenuHit::FooterClose
         )
     }

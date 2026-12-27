@@ -29,8 +29,8 @@ pub mod frame;
 pub mod framewaits;
 mod indirect;
 pub mod list;
-mod mega_indirect;
-mod parallel_replay;
+mod omnissiah_mega_indirect;
+mod omnissiah_parallel;
 mod pegasus_async;
 mod pegasus_coalesce;
 mod pegasus_record;
@@ -40,6 +40,7 @@ pub mod queue;
 mod queues;
 pub mod signature;
 mod stall;
+pub mod stall_prof;
 
 // --- Memory, Heaps, Residency & Unified Address Translation ---
 mod bar_memory;
@@ -83,7 +84,7 @@ mod formatviews;
 pub mod pipeline;
 pub mod root;
 pub mod rootsize;
-mod sampler;
+pub mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod slotfree;
@@ -91,6 +92,7 @@ pub mod tablefill;
 mod titleviews;
 
 // --- Textures & Mip Streaming ---
+pub mod hyperion_dstorage;
 pub mod mips;
 pub mod streamed;
 pub mod texevents;
@@ -112,12 +114,18 @@ pub mod fullrt;
 pub mod hdr;
 mod hdr_color;
 mod hudless;
+pub mod inquisitor_bridge;
 pub mod latewarp;
+pub mod nvapi_rt;
+pub mod omnissiah_rt_plugins;
 pub mod overlay;
 pub mod reflex;
 pub mod rr;
 mod rt;
-pub mod rt_plugins;
+#[path = "rt/distant_shadows.rs"]
+pub mod rt_distant_shadows;
+#[path = "rt/rtao.rs"]
+pub mod rt_rtao;
 pub mod sentinel;
 pub mod sharpen;
 
@@ -129,14 +137,14 @@ pub mod rt_control {
     pub use crate::rt::{is_user_disabled, set_user_disabled, user_status_text};
 }
 
-/// Unified `CLWB` exact-dirty-range bus (`PEGASUS_CLWB_LEDGER`).
+/// Pass 29C-1 unified `CLWB` exact-dirty-range bus (`PEGASUS_CLWB_LEDGER`).
 pub mod clwb {
     pub use crate::shadow::clwb::{
         ClwbSource, ClwbStatsSnapshot, announce_outside_fed, is_enabled, stats_snapshot,
     };
 }
 
-/// O(1) sharded direct `HostTextureHandle` registry (`PEGASUS_DIRECT_TEX_HANDLES`).
+/// Pass 29C-1 O(1) sharded direct `HostTextureHandle` registry (`PEGASUS_DIRECT_TEX_HANDLES`).
 pub mod direct_tex {
     pub use crate::resource::{
         DirectTextureInfo, HostTextureHandle, direct_handle_stats, lookup_direct_texture_by_owner,
@@ -185,6 +193,14 @@ pub use host::{
     on_presenter_message, on_report, pass_presenter_message,
 };
 pub use hostmem::note_title_wc_allocator;
+
+/// Flushes deferred host D3D12 command submissions if the host is currently
+/// pipelining ahead of a title GPU fence wait (mirrors `fence.rs` null-event wait).
+pub fn settle_for_fence_if_ahead() {
+    if host::sending_ahead() {
+        host::settle_for_fence();
+    }
+}
 
 /// Returns this process's resident private working-set bytes (falling back to
 /// private commit on older OS builds / Wine where the extended counter is zero).

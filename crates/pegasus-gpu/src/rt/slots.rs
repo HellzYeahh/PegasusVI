@@ -70,15 +70,21 @@ fn empty_shown() -> Option<Shown> {
     })
 }
 
-/// Writes host slot `at` for title slot `handle`, whose structure view names the top level
-/// `title`: a view of the newest top level finished there, else of the empty one. Returns what
-/// the slot keeps alive; `None` before the host side is ready, in which case the slot is left
-/// null and made again at the first bind of a program that reads it.
+/// Writes host slot `host_slot` for title slot `title_slot`, whose structure view names the top
+/// level `top_name`: a view of the newest top level at `top_name` (or its real live host AS
+/// block address directly before its first build completes, never substituting the dummy empty
+/// top level for a live title TLAS block). Returns what the slot keeps alive; `None` before the
+/// host side is ready, in which case the slot is left null and made again at the first bind.
 pub(crate) fn show(
     title_slot: u64,
     top_name: u64,
     host_slot: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<ID3D12Resource> {
+    let _inq_slot = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::RtSlotRemake,
+        "rt::slots::show",
+        top_name,
+    );
     with_registry(|registry| {
         let Some(shown) = registry
             .finished
@@ -132,9 +138,9 @@ pub(crate) fn show(
 }
 
 /// The top level named `name` was just recorded as built on `list` into card address `gpu`.
-/// On its first build the slots of `name` switch to it once `list`'s submission has finished
-/// ([`Reshow`]) and show the empty top level until then; on a rebuild in place they only swap
-/// what they keep alive for what the new build holds.
+/// Marks `gpu` built on `list` for submit-order tracking, updates `registry.finished`
+/// immediately, and rewrites any view-heap slots not yet pointing at `gpu` without waiting
+/// 1-2 frames for GPU retirement (so view-heap rays never miss on the first frame).
 pub(super) fn shown_built(
     list: &HostList,
     name: u64,
@@ -143,90 +149,57 @@ pub(super) fn shown_built(
     mapping: &Option<Arc<ChunkHold>>,
     keeps: &Option<Arc<BottomKeep>>,
 ) {
-    let rebuilt = with_registry(|registry| {
-        if registry.finished.get(&name).is_none_or(|f| f.gpu != gpu) {
-            return false;
-        }
-        // The bottom levels of the previous build go once the work running now has finished; a
-        // list that binds these slots keeps them as well (`heap_structures`).
-        let slot_copies = registry
-            .views
-            .values_mut()
-            .filter(|v| v.top_name == name)
-            .filter_map(|v| v.showing.as_mut());
-        for shown in registry
-            .finished
-            .get_mut(&name)
-            .into_iter()
-            .chain(slot_copies)
-            .filter(|shown| shown.gpu == gpu)
-        {
-            if let Some(old) = std::mem::replace(&mut shown.keeps, keeps.clone()) {
-                crate::host::retire(old);
-            }
-            if let Some(old) = std::mem::replace(&mut shown.mapping, mapping.clone()) {
-                crate::host::retire(old);
-            }
-        }
-        true
-    });
-    if rebuilt {
-        return;
-    }
-    let first = Shown {
+    let _inq_slot = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::RtSlotRemake,
+        "rt::slots::shown_built",
+        name,
+    );
+    list.note_tlas_build(gpu);
+    let _stall = crate::stall_prof::scope(crate::stall_prof::StallBucket::RtSlotsRemake);
+    let now = Shown {
         buffer: resource.clone(),
         gpu,
         mapping: mapping.clone(),
         keeps: keeps.clone(),
     };
-    list.defer_host(move || {
-        SlotEvent::RemakeQueued.note();
-        crate::host::retire(Reshow {
-            top_name: name,
-            pending: Some(first.clone()),
-        });
-    });
-}
-
-/// Dropped by the retire queue once the submission that first built the top level `top_name` has
-/// finished: from then on the slots of that name show it. `crate::host` relies on this drop doing
-/// its work without holding any lock of the retire queue.
-struct Reshow {
-    top_name: u64,
-    pending: Option<Shown>,
-}
-
-impl Drop for Reshow {
-    fn drop(&mut self) {
-        let Some(now) = self.pending.take() else {
-            return;
-        };
-        SlotEvent::RemakeRan.note();
-        let name = self.top_name;
-        let gpu = now.gpu;
-        let behind: Vec<u64> = with_registry(|registry| {
-            if let Some(old) = registry.finished.insert(name, now) {
-                crate::host::retire(old);
-            }
-            let outdated = |v: &SlotView| {
-                v.top_name == name && v.showing.as_ref().is_none_or(|s| s.gpu != gpu)
-            };
-            registry
-                .views
-                .iter()
-                .filter(|(_, v)| outdated(v))
-                .map(|(&handle, _)| handle)
-                .collect()
-        });
-        // A slot the title has since written with another view leaves the registry; the rest
-        // are written again (which comes back through `show`, so no lock is held here).
-        let (rewrite, dropped): (Vec<u64>, Vec<u64>) = behind
-            .into_iter()
-            .partition(|&handle| crate::descriptor::structure_view_at(handle) == Some(name));
-        forget(&dropped);
-        for handle in rewrite {
-            crate::descriptor::remake(handle, MirrorCause::Write);
+    let behind: Vec<u64> = with_registry(|registry| {
+        if let Some(old) = registry.finished.insert(name, now) {
+            crate::host::retire(old);
         }
+        // Keep in-place rebuilds updating slot keeps without rewriting unchanged GPU addresses.
+        let mut outdated = Vec::new();
+        for (&handle, view) in &mut registry.views {
+            if view.top_name != name {
+                continue;
+            }
+            if let Some(shown) = view.showing.as_mut()
+                && shown.gpu == gpu
+            {
+                if let Some(old) = std::mem::replace(&mut shown.keeps, keeps.clone()) {
+                    crate::host::retire(old);
+                }
+                if let Some(old) = std::mem::replace(&mut shown.mapping, mapping.clone()) {
+                    crate::host::retire(old);
+                }
+            } else {
+                outdated.push(handle);
+            }
+        }
+        outdated
+    });
+    if behind.is_empty() {
+        return;
+    }
+    SlotEvent::RemakeQueued.note();
+    SlotEvent::RemakeRan.note();
+    // A slot the title has since written with another view leaves the registry; the rest
+    // are rewritten immediately (which comes back through `show`, so no lock is held here).
+    let (rewrite, dropped): (Vec<u64>, Vec<u64>) = behind
+        .into_iter()
+        .partition(|&handle| crate::descriptor::structure_view_at(handle) == Some(name));
+    forget(&dropped);
+    for handle in rewrite {
+        crate::descriptor::remake(handle, MirrorCause::Write);
     }
 }
 
@@ -260,10 +233,11 @@ pub(super) fn top_ended(name: u64) {
 /// slot's name (an in-place rebuild changes what a top level holds). False before the host side
 /// is ready: the dispatch is dropped and counted for `hash`.
 pub(crate) fn heap_structures(bind_list: &HostList, program: &str) -> bool {
-    let Some(_) = made() else {
+    let Some(setup) = made() else {
         Bound::DroppedUnready.note(program);
         return false;
     };
+    let empty_gpu = setup.empty.gpu;
     bind_list.mark_reads_rt();
     SlotEvent::Dispatches.note();
     // Slots the title has written with another view since are let go.
@@ -306,6 +280,16 @@ pub(crate) fn heap_structures(bind_list: &HostList, program: &str) -> bool {
                 keep_span(bind_list, &shown.mapping);
                 if let Some(holds) = &shown.keeps {
                     keep_holds(bind_list, holds);
+                }
+                if shown.gpu != empty_gpu
+                    && !super::records::is_gpu_built_tlas(shown.gpu)
+                    && !bind_list.has_tlas_build(shown.gpu)
+                {
+                    bind_list.note_pending_tlas_read(
+                        shown.gpu,
+                        shown.buffer.clone(),
+                        shown.mapping.clone(),
+                    );
                 }
             }
             if !names.contains(&view.top_name) {

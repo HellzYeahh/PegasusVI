@@ -2,7 +2,7 @@
 //! the shared pool of free slots, and the per-slot words that say which
 //! per-frame set currently owns a slot.
 
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12DescriptorHeap};
@@ -10,6 +10,20 @@ use windows::core::Interface;
 
 use super::frames::Framed;
 use super::lock;
+
+/// Number of cache-line-aligned shards for [`Region::returned`] free staging slots.
+pub(super) const RETURNED_STRIPES: usize = 4;
+
+static NEXT_RETURNED_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static RETURNED_STRIPE: usize = NEXT_RETURNED_STRIPE.fetch_add(1, Relaxed) % RETURNED_STRIPES;
+}
+
+#[inline]
+fn thread_returned_stripe() -> usize {
+    RETURNED_STRIPE.with(|&s| s)
+}
 
 /// Keeps a value on its own 64-byte cache line, so the counters recording
 /// threads write do not evict the lines every bind reads.
@@ -38,8 +52,9 @@ pub(super) struct Region {
     pub(super) shifts: Option<Arc<super::super::host::ShiftTable>>,
     /// Staging slots below this were handed out at least once.
     pub(super) high_water: OwnLine<AtomicU32>,
-    /// Slots given back, reused before new ones are handed out.
-    pub(super) returned: OwnLine<Mutex<Vec<u32>>>,
+    /// Slots given back, sharded across [`RETURNED_STRIPES`] queues to avoid
+    /// contention between recording threads and list retirement.
+    pub(super) returned: [OwnLine<Mutex<Vec<u32>>>; RETURNED_STRIPES],
     /// Per staging slot: serial of the per-frame set that owns the view
     /// there, or 0 (a kept view's slot, a free slot, or one a change met).
     pub(super) owner: Box<[AtomicU64]>,
@@ -83,7 +98,7 @@ pub(crate) fn set_up_region(
         len: count,
         shifts: shift_table,
         high_water: OwnLine(AtomicU32::new(0)),
-        returned: OwnLine(Mutex::new(Vec::new())),
+        returned: std::array::from_fn(|_| OwnLine(Mutex::new(Vec::new()))),
         owner: std::iter::repeat_with(|| AtomicU64::new(0))
             .take(slots)
             .collect(),
@@ -123,6 +138,50 @@ impl Region {
     pub(super) fn index_of(&self, slot: u32) -> u32 {
         self.base + slot
     }
+
+    /// Returns one staging slot to the shard matching `slot`.
+    pub(super) fn push_returned(&self, slot: u32) {
+        let idx = (slot as usize) & (RETURNED_STRIPES - 1);
+        lock(&self.returned[idx]).push(slot);
+    }
+
+    /// Returns a batch of staging slots to this thread's preferred shard.
+    pub(super) fn extend_returned(&self, slots: impl IntoIterator<Item = u32>) {
+        let idx = thread_returned_stripe();
+        lock(&self.returned[idx]).extend(slots);
+    }
+
+    /// Drains up to `max` returned staging slots into `out`, preferring an
+    /// uncontended shard before falling back to blocking locks.
+    pub(super) fn take_returned(&self, out: &mut Vec<u32>, max: usize) {
+        let start = thread_returned_stripe();
+        // Pass 1: try-lock preferred shard first, then siblings.
+        for step in 0..RETURNED_STRIPES {
+            let idx = (start + step) & (RETURNED_STRIPES - 1);
+            if let Ok(mut bucket) = self.returned[idx].try_lock()
+                && !bucket.is_empty()
+            {
+                let keep = bucket.len().saturating_sub(max);
+                out.extend(bucket.drain(keep..));
+                return;
+            }
+        }
+        // Pass 2: check shards with a regular lock if try_lock saw contention or emptiness.
+        for step in 0..RETURNED_STRIPES {
+            let idx = (start + step) & (RETURNED_STRIPES - 1);
+            let mut bucket = lock(&self.returned[idx]);
+            if !bucket.is_empty() {
+                let keep = bucket.len().saturating_sub(max);
+                out.extend(bucket.drain(keep..));
+                return;
+            }
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn returned_len(&self) -> usize {
+        self.returned.iter().map(|bucket| lock(bucket).len()).sum()
+    }
 }
 
 /// A host view in a staging slot and the host resource it shows. Dropping
@@ -145,7 +204,7 @@ unsafe impl Sync for StagingSlot {}
 impl Drop for StagingSlot {
     fn drop(&mut self) {
         if let Some(region) = region() {
-            lock(&region.returned).push(self.slot);
+            region.push_returned(self.slot);
         }
         // Submitted work may still read through the view.
         if let Some(shown) = self.resource.take() {

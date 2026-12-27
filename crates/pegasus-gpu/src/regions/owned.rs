@@ -222,11 +222,254 @@ impl SpanBoard {
     }
 }
 
-/// The owned ranges with their published spans.
+/// Capacity of the lock-free sorted range snapshot for alias pool ranges.
+const POOL_SNAP_CAP: usize = 32;
+/// Capacity of the lock-free sorted range snapshot for taken WC-heap buffers.
+const TAKEN_SNAP_CAP: usize = 1024;
+/// Sentinel stored in [`RangeSeq::count`] when the live map exceeds `CAP`.
+const OVERFLOW: usize = usize::MAX;
+
+/// Lock-free sequence-locked sorted array of disjoint `[start, end)` ranges.
+///
+/// Writers are serialized under `Owned::book`'s write lock. Readers perform
+/// wait-free binary search over `starts` with zero lock or RMW traffic and
+/// validate the sequence stamp before trusting any answer (falling back to the
+/// `RwLock<Book>` only on concurrent writes or overflow past `CAP`).
+#[repr(C, align(64))]
+struct RangeSeq<const CAP: usize> {
+    stamp: AtomicU64,
+    count: AtomicUsize,
+    starts: [AtomicUsize; CAP],
+    ends: [AtomicUsize; CAP],
+}
+
+impl<const CAP: usize> RangeSeq<CAP> {
+    const fn new() -> Self {
+        Self {
+            stamp: AtomicU64::new(0),
+            count: AtomicUsize::new(0),
+            starts: [const { AtomicUsize::new(0) }; CAP],
+            ends: [const { AtomicUsize::new(0) }; CAP],
+        }
+    }
+
+    /// Publishes sorted disjoint `(start, end)` pairs under the book write lock.
+    /// Skips bumping the stamp completely when the published snapshot is unchanged.
+    fn publish<I>(&self, iter: I)
+    where
+        I: ExactSizeIterator<Item = (usize, usize)>,
+    {
+        let len = iter.len();
+        let prev = self.count.load(Relaxed);
+        if len > CAP {
+            if prev == OVERFLOW {
+                return;
+            }
+            let odd = self.stamp.load(Relaxed).wrapping_add(1);
+            self.stamp.store(odd, Relaxed);
+            atomic::fence(Release);
+            self.count.store(OVERFLOW, Relaxed);
+            self.stamp.store(odd.wrapping_add(1), Release);
+            return;
+        }
+
+        // Fast no-op check when the other kind was edited: scan until the first
+        // difference before opening the seqlock write window.
+        let mut opened_stamp: Option<u64> = None;
+        let open = |opened: &mut Option<u64>| {
+            if opened.is_none() {
+                let odd = self.stamp.load(Relaxed).wrapping_add(1);
+                self.stamp.store(odd, Relaxed);
+                atomic::fence(Release);
+                *opened = Some(odd);
+            }
+        };
+
+        if prev != len {
+            open(&mut opened_stamp);
+            self.count.store(len, Relaxed);
+        }
+
+        for (i, (lo, hi)) in iter.enumerate() {
+            if opened_stamp.is_none()
+                && self.starts[i].load(Relaxed) == lo
+                && self.ends[i].load(Relaxed) == hi
+            {
+                continue;
+            }
+            open(&mut opened_stamp);
+            if self.starts[i].load(Relaxed) != lo {
+                self.starts[i].store(lo, Relaxed);
+            }
+            if self.ends[i].load(Relaxed) != hi {
+                self.ends[i].store(hi, Relaxed);
+            }
+        }
+
+        if let Some(odd) = opened_stamp {
+            self.stamp.store(odd.wrapping_add(1), Release);
+        }
+    }
+
+    /// First index in `0..len` with `starts[idx] > target` (bounded, panic-free
+    /// even under torn relaxed reads).
+    #[inline(always)]
+    fn upper_bound(&self, len: usize, target: usize) -> usize {
+        let mut lo = 0usize;
+        let mut hi = len;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if self.starts[mid].load(Relaxed) <= target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// First index in `0..len` with `starts[idx] >= target`.
+    #[inline(always)]
+    fn lower_bound(&self, len: usize, target: usize) -> usize {
+        let mut lo = 0usize;
+        let mut hi = len;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if self.starts[mid].load(Relaxed) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    #[inline(always)]
+    fn read<R>(&self, look: impl FnOnce(usize) -> R) -> Option<R> {
+        let before = self.stamp.load(Acquire);
+        if before & 1 == 1 {
+            return None;
+        }
+        let len = self.count.load(Relaxed);
+        if len > CAP {
+            return None;
+        }
+        let seen = look(len);
+        atomic::fence(Acquire);
+        (self.stamp.load(Relaxed) == before).then_some(seen)
+    }
+
+    /// Whether one range holds all of `[at, end)`.
+    #[inline(always)]
+    fn covers(&self, at: usize, end: usize) -> Option<bool> {
+        self.read(|len| {
+            let idx = self.upper_bound(len, at);
+            if idx == 0 {
+                return false;
+            }
+            let i = idx - 1;
+            self.starts[i].load(Relaxed) <= at && end <= self.ends[i].load(Relaxed)
+        })
+    }
+
+    /// Whether any range shares a byte with `[at, end)`.
+    #[inline(always)]
+    fn crosses(&self, at: usize, end: usize) -> Option<bool> {
+        self.read(|len| {
+            let idx = self.lower_bound(len, end);
+            if idx == 0 {
+                return false;
+            }
+            let i = idx - 1;
+            self.starts[i].load(Relaxed) < end && self.ends[i].load(Relaxed) > at
+        })
+    }
+
+    /// The single range holding `address`, if any.
+    #[inline(always)]
+    fn range_of(&self, address: usize) -> Option<Option<(usize, usize)>> {
+        self.read(|len| {
+            let idx = self.upper_bound(len, address);
+            if idx == 0 {
+                return None;
+            }
+            let i = idx - 1;
+            let lo = self.starts[i].load(Relaxed);
+            let hi = self.ends[i].load(Relaxed);
+            (lo <= address && address < hi).then_some((lo, hi))
+        })
+    }
+
+    /// Starts of ranges crossing `[at, end)`, highest first.
+    fn crossing_starts_rev(&self, at: usize, end: usize) -> Option<Vec<usize>> {
+        self.read(|len| {
+            let mut idx = self.lower_bound(len, end);
+            if idx == 0 || self.ends[idx - 1].load(Relaxed) <= at {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            while idx > 0 {
+                idx -= 1;
+                let hi = self.ends[idx].load(Relaxed);
+                if hi <= at {
+                    break;
+                }
+                let lo = self.starts[idx].load(Relaxed);
+                if lo < end {
+                    out.push(lo);
+                }
+            }
+            out
+        })
+    }
+
+    /// Ranges crossing `[at, end)`, ascending.
+    fn crossing_ranges_asc(&self, at: usize, end: usize) -> Option<Vec<(usize, usize)>> {
+        self.read(|len| {
+            let idx = self.lower_bound(len, end);
+            if idx == 0 || self.ends[idx - 1].load(Relaxed) <= at {
+                return Vec::new();
+            }
+            let mut first = idx;
+            while first > 0 {
+                if self.ends[first - 1].load(Relaxed) <= at {
+                    break;
+                }
+                first -= 1;
+            }
+            let mut out = Vec::with_capacity(idx - first);
+            for i in first..idx {
+                let lo = self.starts[i].load(Relaxed);
+                let hi = self.ends[i].load(Relaxed);
+                if lo < end && hi > at {
+                    out.push((lo, hi));
+                }
+            }
+            out
+        })
+    }
+
+    /// Every published range, ascending.
+    fn all_ranges(&self) -> Option<Vec<(usize, usize)>> {
+        self.read(|len| {
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push((self.starts[i].load(Relaxed), self.ends[i].load(Relaxed)));
+            }
+            out
+        })
+    }
+}
+
+/// The owned ranges with their published spans and lock-free sorted range directories.
 pub(super) struct Owned {
     book: RwLock<Book>,
-    /// Pool count, low, high; taken count, low, high.
+    /// Pool count, low, high; taken count, low, high (single cache line L0 filter).
     spans: SpanBoard,
+    /// Lock-free sorted range directory for alias pool segments.
+    pool_seq: RangeSeq<POOL_SNAP_CAP>,
+    /// Lock-free sorted range directory for taken write-combined heap buffers.
+    taken_seq: RangeSeq<TAKEN_SNAP_CAP>,
 }
 
 impl Owned {
@@ -234,6 +477,8 @@ impl Owned {
         Self {
             book: RwLock::new(Book::new()),
             spans: SpanBoard::new(),
+            pool_seq: RangeSeq::new(),
+            taken_seq: RangeSeq::new(),
         }
     }
 
@@ -241,10 +486,17 @@ impl Owned {
         self.book.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Changes the maps through `change`, then publishes their new spans.
+    /// Changes the maps through `change`, then publishes their sorted seqlock
+    /// directories and summary spans.
     pub(super) fn edit<R>(&self, change: impl FnOnce(&mut Book) -> R) -> R {
         let mut book = self.book.write().unwrap_or_else(|e| e.into_inner());
         let out = change(&mut book);
+        // Publish directories BEFORE summary spans so any reader observing
+        // `Verdict::Look` from `spans` sees up-to-date range snapshots.
+        self.pool_seq
+            .publish(book.pool.iter().map(|(&lo, &hi)| (lo, hi)));
+        self.taken_seq
+            .publish(book.taken.iter().map(|(&lo, buf)| (lo, buf.end)));
         let [pool, taken] = book.spans();
         self.spans.post([pool, taken]);
         out
@@ -267,18 +519,31 @@ impl Owned {
     #[inline(always)]
     pub(super) fn owned(&self, at: usize, len: usize) -> bool {
         let end = stretch(at, len);
-        let quick = self.judged(|pool, taken| {
-            let (in_pool, in_taken) = (pool.covers(at, end), taken.covers(at, end));
-            let single = (pool.count == 1 && in_pool) || (taken.count == 1 && in_taken);
-            let ask = (pool.count > 1 && in_pool) || (taken.count > 1 && in_taken);
-            if single {
-                Some(true)
-            } else {
-                (!ask).then_some(false)
+        if let Some([pool, taken]) = self.spans.look() {
+            let pool_v = pool.verdict(pool.covers(at, end));
+            let taken_v = taken.verdict(taken.covers(at, end));
+            if pool_v == Verdict::Yes || taken_v == Verdict::Yes {
+                return true;
             }
-        });
-        if let Some(Some(known)) = quick {
-            return known;
+            if pool_v == Verdict::No && taken_v == Verdict::No {
+                return false;
+            }
+            let pool_hit = match pool_v {
+                Verdict::No => Some(false),
+                Verdict::Yes => Some(true),
+                Verdict::Look => self.pool_seq.covers(at, end),
+            };
+            if pool_hit == Some(true) {
+                return true;
+            }
+            let taken_hit = match taken_v {
+                Verdict::No => Some(false),
+                Verdict::Yes => Some(true),
+                Verdict::Look => self.taken_seq.covers(at, end),
+            };
+            if let (Some(p), Some(t)) = (pool_hit, taken_hit) {
+                return p || t;
+            }
         }
         self.book().covers(at, end)
     }
@@ -286,18 +551,31 @@ impl Owned {
     #[inline(always)]
     pub(super) fn touches_owned(&self, at: usize, len: usize) -> bool {
         let end = stretch(at, len);
-        let quick = self.judged(|pool, taken| {
-            let (in_pool, in_taken) = (pool.crosses(at, end), taken.crosses(at, end));
-            let single = (pool.count == 1 && in_pool) || (taken.count == 1 && in_taken);
-            let ask = (pool.count > 1 && in_pool) || (taken.count > 1 && in_taken);
-            if single {
-                Some(true)
-            } else {
-                (!ask).then_some(false)
+        if let Some([pool, taken]) = self.spans.look() {
+            let pool_v = pool.verdict(pool.crosses(at, end));
+            let taken_v = taken.verdict(taken.crosses(at, end));
+            if pool_v == Verdict::Yes || taken_v == Verdict::Yes {
+                return true;
             }
-        });
-        if let Some(Some(known)) = quick {
-            return known;
+            if pool_v == Verdict::No && taken_v == Verdict::No {
+                return false;
+            }
+            let pool_hit = match pool_v {
+                Verdict::No => Some(false),
+                Verdict::Yes => Some(true),
+                Verdict::Look => self.pool_seq.crosses(at, end),
+            };
+            if pool_hit == Some(true) {
+                return true;
+            }
+            let taken_hit = match taken_v {
+                Verdict::No => Some(false),
+                Verdict::Yes => Some(true),
+                Verdict::Look => self.taken_seq.crosses(at, end),
+            };
+            if let (Some(p), Some(t)) = (pool_hit, taken_hit) {
+                return p || t;
+            }
         }
         self.book().crosses(at, end)
     }
@@ -308,7 +586,11 @@ impl Owned {
         match self.judged(|_, t| t.verdict(t.crosses(at, end))) {
             Some(Verdict::No) => false,
             Some(Verdict::Yes) => true,
-            _ => self.book().taken_crossing(at, end).next().is_some(),
+            Some(Verdict::Look) => self
+                .taken_seq
+                .crosses(at, end)
+                .unwrap_or_else(|| self.book().taken_crossing(at, end).next().is_some()),
+            None => self.book().taken_crossing(at, end).next().is_some(),
         }
     }
 
@@ -318,7 +600,11 @@ impl Owned {
         match self.judged(|_, t| t.verdict(t.covers(at, end))) {
             Some(Verdict::No) => false,
             Some(Verdict::Yes) => true,
-            _ => self.book().taken_covers(at, end),
+            Some(Verdict::Look) => self
+                .taken_seq
+                .covers(at, end)
+                .unwrap_or_else(|| self.book().taken_covers(at, end)),
+            None => self.book().taken_covers(at, end),
         }
     }
 
@@ -327,7 +613,16 @@ impl Owned {
         match self.judged(|_, t| (t, t.verdict(t.crosses(at, end)))) {
             Some((_, Verdict::No)) => Vec::new(),
             Some((t, Verdict::Yes)) => vec![t.lo],
-            _ => self
+            Some((_, Verdict::Look)) => self
+                .taken_seq
+                .crossing_starts_rev(at, end)
+                .unwrap_or_else(|| {
+                    self.book()
+                        .taken_crossing(at, end)
+                        .map(|(lo, _)| lo)
+                        .collect()
+                }),
+            None => self
                 .book()
                 .taken_crossing(at, end)
                 .map(|(lo, _)| lo)
@@ -341,7 +636,19 @@ impl Owned {
         match self.judged(|_, t| (t, t.verdict(t.crosses(at, end)))) {
             Some((_, Verdict::No)) => Vec::new(),
             Some((t, Verdict::Yes)) => vec![(t.lo, t.hi)],
-            _ => {
+            Some((_, Verdict::Look)) => self
+                .taken_seq
+                .crossing_ranges_asc(at, end)
+                .unwrap_or_else(|| {
+                    let mut ranges: Vec<(usize, usize)> = self
+                        .book()
+                        .taken_crossing(at, end)
+                        .map(|(lo, buf)| (lo, buf.end))
+                        .collect();
+                    ranges.reverse();
+                    ranges
+                }),
+            None => {
                 let mut ranges: Vec<(usize, usize)> = self
                     .book()
                     .taken_crossing(at, end)
@@ -357,7 +664,11 @@ impl Owned {
         match self.judged(|p, _| (p, p.verdict(true))) {
             Some((_, Verdict::No)) => Vec::new(),
             Some((p, Verdict::Yes)) => vec![(p.lo, p.hi)],
-            _ => self.book().pool.iter().map(|(&lo, &hi)| (lo, hi)).collect(),
+            Some((_, Verdict::Look)) => self
+                .pool_seq
+                .all_ranges()
+                .unwrap_or_else(|| self.book().pool.iter().map(|(&lo, &hi)| (lo, hi)).collect()),
+            None => self.book().pool.iter().map(|(&lo, &hi)| (lo, hi)).collect(),
         }
     }
 
@@ -366,7 +677,15 @@ impl Owned {
         match self.judged(|p, _| (p, p.verdict(p.lo <= address && address < p.hi))) {
             Some((_, Verdict::No)) => None,
             Some((p, Verdict::Yes)) => Some((p.lo, p.hi)),
-            _ => self
+            Some((_, Verdict::Look)) => self.pool_seq.range_of(address).unwrap_or_else(|| {
+                self.book()
+                    .pool
+                    .range(..=address)
+                    .next_back()
+                    .filter(|(_, stop)| address < **stop)
+                    .map(|(&lo, &hi)| (lo, hi))
+            }),
+            None => self
                 .book()
                 .pool
                 .range(..=address)

@@ -9,17 +9,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use windows::Win32::Graphics::Dxgi as dxgi;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// Baseline back-buffer count for XeSS proxy swap chains (3 triple-buffered flip-discard).
+/// Baseline back-buffer count for flip-discard swap chains (3 triple-buffered: zero
+/// multi-buffer queue bloat, minimal latency, and clean VRR/FG pacing across all VRAM tiers).
 pub(super) const BUFFERS: u32 = 3;
 
-/// Back-buffer count for standard and Multi-FG non-XeSS swap chains on `> 10 GiB` GPUs:
-/// 5 buffers leave 4 writable slots beyond DWM's 1 scanout buffer so `2x..4x` FG never
-/// hits DXGI backbuffer stalls on non-tearing (`4K->1440p` / VSync) displays.
-pub(super) const PRESENT_BUFFERS_STANDARD: u32 = 5;
+/// Back-buffer count for standard FG swap chains: 3 buffers (`vsync = false` + tearing VRR
+/// eliminates back-buffer bloat and queue-depth sawtooth without stalling scanout).
+pub(super) const PRESENT_BUFFERS_STANDARD: u32 = 3;
 
-/// Back-buffer count for low-VRAM (`<= 10 GiB`) GPUs: 4 buffers save ~33 MiB at 4K while
-/// still providing 3 writable slots beyond DWM scanout for smooth `2x` FG.
-pub(super) const PRESENT_BUFFERS_LOW_VRAM: u32 = 4;
+/// Back-buffer count for low-VRAM (`<= 10 GiB`) GPUs: 3 buffers.
+pub(super) const PRESENT_BUFFERS_LOW_VRAM: u32 = 3;
 
 /// Dedicated VRAM ceiling (`<= 10 GiB`) below/at which dedicated `present_queue` swap chains
 /// step back from 5 to 4 back buffers.
@@ -88,14 +87,6 @@ pub(super) static SHOWN_IN: AtomicUsize = AtomicUsize::new(0);
 /// Width, then height, of the swap chain's buffers as last made; both 0 before the first.
 pub(super) static PRESENT_SIZE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
-/// `with` when presents may tear ([`TEARING`]), `without` when they may not.
-fn by_tearing<F>(with: F, without: F) -> F {
-    match TEARING.load(Relaxed) {
-        true => with,
-        false => without,
-    }
-}
-
 /// Pure combination of swap-chain creation/resize flags from `tearing` and `waitable`.
 pub(super) fn swap_chain_flags_for(tearing: bool, waitable: bool) -> dxgi::DXGI_SWAP_CHAIN_FLAG {
     let mut raw = 0i32;
@@ -113,12 +104,50 @@ pub(super) fn swap_chain_flags() -> dxgi::DXGI_SWAP_CHAIN_FLAG {
     swap_chain_flags_for(TEARING.load(Relaxed), WAITABLE_SWAPCHAIN.load(Relaxed))
 }
 
-/// The flags for a present at sync interval 0.
+/// Set when VSync is explicitly requested (`false` by default so tearing VRR stays active
+/// and FG/Reflex pacing is never locked to a fixed display refresh interval).
+pub(super) static VSYNC_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables swap-chain VSync (`false` = default VRR / tearing when supported).
+#[allow(dead_code)]
+pub(crate) fn set_vsync(enabled: bool) {
+    VSYNC_ENABLED.store(enabled, Relaxed);
+}
+
+/// Reports whether swap-chain VSync is currently enabled (`false` by default).
+#[allow(dead_code)]
+pub(crate) fn vsync_enabled() -> bool {
+    VSYNC_ENABLED.load(Relaxed)
+}
+
+/// Pure resolver returning `(sync_interval, present_flags)` for `IDXGISwapChain::Present`.
+///
+/// - When `vsync == false` (default): `SyncInterval = 0` with `DXGI_PRESENT_ALLOW_TEARING`
+///   whenever tearing/VRR is active on the swap chain.
+/// - When `vsync == true`: `SyncInterval = 1` with `DXGI_PRESENT(0)` (DXGI strictly forbids
+///   `DXGI_PRESENT_ALLOW_TEARING` with non-zero sync intervals).
+pub(super) const fn present_sync_and_flags(
+    vsync: bool,
+    tearing_active: bool,
+) -> (u32, dxgi::DXGI_PRESENT) {
+    if vsync {
+        (1, dxgi::DXGI_PRESENT(0))
+    } else if tearing_active {
+        (0, dxgi::DXGI_PRESENT_ALLOW_TEARING)
+    } else {
+        (0, dxgi::DXGI_PRESENT(0))
+    }
+}
+
+/// The swap-chain `Present` sync interval (`0` with VSync off / VRR, `1` when VSync is on).
+pub(crate) fn present_sync_interval() -> u32 {
+    present_sync_and_flags(VSYNC_ENABLED.load(Relaxed), TEARING.load(Relaxed)).0
+}
+
+/// The flags for a swap-chain `Present` call (enables `DXGI_PRESENT_ALLOW_TEARING` whenever
+/// VSync is off and tearing VRR is active).
 pub(crate) fn present_flags() -> dxgi::DXGI_PRESENT {
-    by_tearing(
-        dxgi::DXGI_PRESENT_ALLOW_TEARING,
-        dxgi::DXGI_PRESENT::default(),
-    )
+    present_sync_and_flags(VSYNC_ENABLED.load(Relaxed), TEARING.load(Relaxed)).1
 }
 
 /// The swap chain's buffer size, `[width, height]`: `[0, 0]` until the first is made.

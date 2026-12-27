@@ -850,8 +850,8 @@ fn try_queue_homogeneous_call(
         transforms = transforms.saturating_add(task.transform_count());
     }
 
-    let rdna2_rt_safe = crate::host::Host::rdna2_rt_safe_enabled();
-    let max_tasks = effective_max_pending_tasks(is_top, rdna2_rt_safe);
+    let rt_safe = crate::host::Host::rt_safe_enabled();
+    let max_tasks = effective_max_pending_tasks(is_top, rt_safe);
     let scratch_cap = max_scratch_bytes.min(HARD_MAX_BATCH_SCRATCH_BYTES);
     let oversized_alone = tasks.len() > max_tasks
         || scratch_est > scratch_cap
@@ -880,7 +880,7 @@ fn try_queue_homogeneous_call(
                 decode_est,
                 transforms,
                 max_scratch_bytes,
-                rdna2_rt_safe,
+                rt_safe,
             ) {
                 Some(SuperBatchFlushReason::CapacityCap)
             } else {
@@ -925,7 +925,7 @@ pub(crate) fn try_absorb_scratch_barrier_groups(
     count: u32,
     groups_ptr: *const u8,
 ) -> bool {
-    if !allow_scratch_barrier_absorption(crate::host::Host::rdna2_rt_safe_enabled())
+    if !allow_scratch_barrier_absorption(crate::host::Host::rt_safe_enabled())
         || count == 0
         || count > MOST_BARRIER_GROUPS
         || groups_ptr.is_null()
@@ -1063,7 +1063,7 @@ pub(crate) fn try_absorb_scratch_barrier_legacy(
     count: u32,
     barriers_ptr: *const u8,
 ) -> bool {
-    if !allow_scratch_barrier_absorption(crate::host::Host::rdna2_rt_safe_enabled())
+    if !allow_scratch_barrier_absorption(crate::host::Host::rt_safe_enabled())
         || count == 0
         || count > MOST_BARRIER_ENTRIES
         || barriers_ptr.is_null()
@@ -1227,7 +1227,7 @@ pub(crate) fn try_absorb_async_rt_scratch_barrier_groups(
     count: u32,
     groups_ptr: *const u8,
 ) -> bool {
-    if !allow_scratch_barrier_absorption(crate::host::Host::rdna2_rt_safe_enabled())
+    if !allow_scratch_barrier_absorption(crate::host::Host::rt_safe_enabled())
         || count == 0
         || count > MOST_BARRIER_GROUPS
         || groups_ptr.is_null()
@@ -1288,7 +1288,7 @@ pub(crate) fn try_absorb_async_rt_scratch_barrier_legacy(
     count: u32,
     barriers_ptr: *const u8,
 ) -> bool {
-    if !allow_scratch_barrier_absorption(crate::host::Host::rdna2_rt_safe_enabled())
+    if !allow_scratch_barrier_absorption(crate::host::Host::rt_safe_enabled())
         || count == 0
         || count > MOST_BARRIER_ENTRIES
         || barriers_ptr.is_null()

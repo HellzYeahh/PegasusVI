@@ -45,6 +45,11 @@ pub(super) struct Record {
     pub(super) gpu_owned: bool,
     /// True once whole 4 KiB pages of `source` have been reclaimed via `uma_reclaim`.
     pub(super) ddr5_reclaimed: bool,
+    /// Submission fence that uploads this piece's bytes to GPU VRAM (`0` while still queued).
+    pub(super) upload_mark: u64,
+    /// Set once `pieces::filled` rewrites this piece's CPU buffer (permanently disqualifies
+    /// dynamic/rewritten vertex copies from guest page trimming).
+    pub(super) dirty_refilled: bool,
     /// Fast sampled BLAKE3 content digest computed from `[source, source + source_len)` during
     /// `pieces::make` while bytes are hot in L1/L2 cache (used by `rt::vault` without re-reading
     /// DDR5 after reclamation).
@@ -115,7 +120,12 @@ pub(super) struct Ledger {
     pub(super) waiting: VecDeque<(u64, Waiting)>,
     /// Copies queued for the next submission, and upload bytes queued or being written.
     pub(super) queued: super::Uploads,
+    /// `(piece_address, making)` pairs whose initial upload copies sit in `queued` and await
+    /// fence stamping when `pieces::take()` submits them.
+    pub(super) queued_pieces: Vec<(u64, u64)>,
     pub(super) queued_bytes: u64,
+    /// GPU-fence-verified guest CPU page trim queue for immutable placed/vertex shadows.
+    pub(super) pending_trim: crate::uma_reclaim::FenceGatedReclaimQueue,
     pub(super) staging: Option<super::upload_memory::Shared>,
     pub(super) makings: u64,
 }
@@ -163,6 +173,97 @@ impl Ledger {
     fn publish_wait(&self) {
         let soonest = self.waiting.front().map_or(u64::MAX, |w| w.0);
         super::SOONEST_WAIT.store(soonest, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Publishes the soonest GPU upload fence any pending guest page trim waits for.
+    pub(super) fn publish_trim_wait(&self) {
+        let soonest = self.pending_trim.soonest_ready_fence();
+        super::SOONEST_TRIM_FENCE.store(soonest, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Stamps all queued unsubmitted pieces and pending trims with `upload_fence`.
+    pub(super) fn stamp_submitted_uploads(&mut self, upload_fence: u64) {
+        for (addr, making) in self.queued_pieces.drain(..) {
+            if let Some(p) = self.live.get_mut(&addr)
+                && p.making == making
+                && p.upload_mark == 0
+            {
+                p.upload_mark = upload_fence;
+            }
+        }
+        self.pending_trim.stamp_unsubmitted(upload_fence);
+        self.publish_trim_wait();
+    }
+
+    /// Drains all guest page trim entries whose GPU upload fence has provably completed
+    /// (`completed_fence >= ready_fence`), re-validating every piece against live state
+    /// and returning `(placed_page_runs, static_vertex_page_runs)` to discard unlocked.
+    pub(super) fn drain_verified_trims(
+        &mut self,
+        completed_fence: u64,
+    ) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+        use crate::uma_reclaim::{AssetClass, whole_page_runs};
+
+        let ready = self.pending_trim.drain_ready(completed_fence);
+        self.publish_trim_wait();
+        if ready.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let mut placed_verified: Vec<(u64, usize, usize)> = Vec::new();
+        let mut placed_spans: Vec<(usize, usize)> = Vec::new();
+        let mut vertex_verified: Vec<(u64, usize, usize)> = Vec::new();
+        let mut vertex_spans: Vec<(usize, usize)> = Vec::new();
+
+        for entry in ready {
+            let Some(end) = entry.base.checked_add(entry.len) else {
+                continue;
+            };
+            let still_safe = self.live.get(&entry.id).is_some_and(|p| {
+                p.making == entry.generation
+                    && p.source == entry.base
+                    && p.source_len == entry.len
+                    && !p.gpu_owned
+                    && !p.dirty_refilled
+                    && !p.ddr5_reclaimed
+                    && (p.bind & 0x20) == 0
+                    && (p.bind & 4) == 0
+            });
+            if !still_safe {
+                continue;
+            }
+            match entry.class {
+                AssetClass::PlacedGeometry => {
+                    placed_verified.push((entry.id, entry.base, end));
+                    placed_spans.push((entry.base, end));
+                }
+                AssetClass::StaticVertexBuffer => {
+                    vertex_verified.push((entry.id, entry.base, end));
+                    vertex_spans.push((entry.base, end));
+                }
+                _ => {}
+            }
+        }
+
+        let placed_pages = whole_page_runs(placed_spans);
+        for (piece_addr, at, end) in placed_verified {
+            if placed_pages.iter().any(|&(pf, pl)| at < pl && end > pf)
+                && let Some(p) = self.live.get_mut(&piece_addr)
+            {
+                p.ddr5_reclaimed = true;
+            }
+        }
+
+        let vertex_pages = whole_page_runs(vertex_spans);
+        for (piece_addr, at, end) in vertex_verified {
+            if vertex_pages.iter().any(|&(pf, pl)| at < pl && end > pf)
+                && let Some(p) = self.live.get_mut(&piece_addr)
+            {
+                p.ddr5_reclaimed = true;
+            }
+        }
+
+        (placed_pages, vertex_pages)
     }
 
     /// Frees what waited for submissions that have now finished. What must
@@ -340,6 +441,11 @@ impl Ledger {
         let Some(piece) = self.live.remove(&address) else {
             return;
         };
+        let _ = self.pending_trim.invalidate_id(address);
+        let _ = self
+            .pending_trim
+            .invalidate_range(piece.source, piece.source.saturating_add(piece.source_len.max(1)));
+        self.publish_trim_wait();
         crate::descriptor::stage::entries_left(address, address + piece.size.max(1));
         for block in blocks(piece.source, piece.source + piece.source_len.max(1)) {
             if let Some(listed) = self.by_block.get_mut(&block) {

@@ -63,6 +63,7 @@ mod report;
 mod stock;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Resource};
@@ -178,10 +179,35 @@ pub(crate) enum DrainStep {
 unsafe impl Send for DrainStep {}
 
 static DRAIN: Mutex<Vec<DrainStep>> = Mutex::new(Vec::new());
+/// Lock-free item count mirroring [`DRAIN`] so idle frames skip the mutex completely.
+static DRAIN_LEN: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(super) fn push_drain(step: DrainStep) {
+    let mut queue = DRAIN.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push(step);
+    DRAIN_LEN.store(queue.len(), Ordering::Release);
+}
+
+#[inline]
+pub(super) fn lock_drain_and_append(
+    before_append: impl FnOnce(),
+    ops: &mut Vec<DrainStep>,
+) {
+    let mut queue = DRAIN.lock().unwrap_or_else(|e| e.into_inner());
+    before_append();
+    queue.append(ops);
+    DRAIN_LEN.store(queue.len(), Ordering::Release);
+}
 
 /// Everything queued for the submission about to start, in order.
+/// Takes zero locks on idle ticks when nothing is queued.
 pub(crate) fn take_queued() -> Vec<DrainStep> {
+    if DRAIN_LEN.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let mut queue = DRAIN.lock().unwrap_or_else(|e| e.into_inner());
+    DRAIN_LEN.store(0, Ordering::Release);
     std::mem::take(&mut *queue)
 }
 
@@ -232,7 +258,10 @@ static LAYER: Mutex<Option<Layer>> = Mutex::new(None);
 
 fn with_layer<T>(work: impl FnOnce(&mut Layer) -> T) -> T {
     let mut guard = LAYER.lock().unwrap_or_else(|e| e.into_inner());
-    work(guard.get_or_insert_with(Layer::default))
+    let layer = guard.get_or_insert_with(Layer::default);
+    let out = work(layer);
+    stock::sync_idle_mirrors(&layer.store);
+    out
 }
 
 /// (live handles, buffers awaiting bytes), for the periodic line.

@@ -708,7 +708,17 @@ impl<T: Send + 'static> FifoWorker<T> {
                     break;
                 };
                 drop(guard);
-                execute(pkt, after_idle);
+                crate::inquisitor_bridge::ensure_thread_registered(
+                    pegasus_core::inquisitor::ThreadRole::SubmitWorker,
+                );
+                {
+                    let _inq_exec = pegasus_core::inquisitor::span(
+                        pegasus_core::inquisitor::SpanKind::QueueSubmit,
+                        "pegasus_submit::exec",
+                        0,
+                    );
+                    execute(pkt, after_idle);
+                }
                 let remaining = inf.fetch_sub(1, Ordering::AcqRel) - 1;
                 guard = st.lock.lock().unwrap_or_else(|e| e.into_inner());
                 if remaining == 0 && guard.queue.is_empty() {
@@ -758,7 +768,15 @@ impl<T: Send + 'static> FifoWorker<T> {
         if self.in_flight.load(Ordering::Acquire) == 0 {
             return;
         }
+        let _inq_drain = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::QueueLockWait,
+            "pegasus_submit::drain",
+            self.in_flight.load(Ordering::Relaxed) as u64,
+        );
+        let _lock_wait = pegasus_core::inquisitor::lock_wait_begin("PEGASUS_SUBMIT_QUEUE");
         let mut guard = self.state.lock.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_lock_wait);
+        let _lock_hold = pegasus_core::inquisitor::lock_acquired("PEGASUS_SUBMIT_QUEUE");
         while guard.active || !guard.queue.is_empty() || self.in_flight.load(Ordering::Acquire) > 0
         {
             guard = self

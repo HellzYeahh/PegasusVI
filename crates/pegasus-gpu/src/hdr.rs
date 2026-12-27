@@ -33,8 +33,50 @@ use windows::core::Interface;
 /// Coined telemetry identity for the PegasusVI two-plane HDR10 presentation pipeline.
 pub const HDR_IDENTITY: &str = "VesperHDR";
 
-/// Default UI / HUD paper white over an HDR10 world plane, in nits.
-pub const DEFAULT_PAPER_WHITE_NITS: f32 = 200.0;
+/// Default UI / HUD paper white over an HDR10 world plane, in nits
+/// (ITU-R BT.2408 HDR reference white).
+pub const DEFAULT_PAPER_WHITE_NITS: f32 = 203.0;
+
+/// Selectable HDR-to-SDR tone-mapping operator used by capture / SDR fallback paths
+/// (`hdr_tonemapper`, `PEGASUS_HDR_TONEMAPPER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum HdrToneMapper {
+    /// Rockstar/PegasusVI hue-preserving highlight knee (stock default).
+    #[default]
+    Game = 0,
+    /// PBR Neutral luminance-preserving highlight shoulder (clean neutral rolloff).
+    Neutral = 1,
+    /// ACES-inspired filmic S-curve with gentle shadow toe and soft peak rolloff.
+    Filmic = 2,
+}
+
+impl HdrToneMapper {
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Neutral,
+            2 => Self::Filmic,
+            _ => Self::Game,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Game => "game",
+            Self::Neutral => "neutral",
+            Self::Filmic => "filmic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "game" | "stock" | "default" => Some(Self::Game),
+            "1" | "neutral" | "pbr" => Some(Self::Neutral),
+            "2" | "filmic" | "aces" => Some(Self::Filmic),
+            _ => None,
+        }
+    }
+}
 const MIN_PAPER_WHITE_NITS: f32 = 80.0;
 const MAX_PAPER_WHITE_NITS: f32 = 400.0;
 const FALLBACK_MIN_LUMINANCE_NITS: f32 = 0.001;
@@ -62,6 +104,8 @@ static PAPER_WHITE_BITS: AtomicU32 = AtomicU32::new(0);
 /// Peak override from the settings layer (`f32` bits, `0` = Auto from EDID).
 static PEAK_REQUEST_BITS: AtomicU32 = AtomicU32::new(0);
 static PEAK_ASKED: AtomicBool = AtomicBool::new(false);
+/// Tone-mapper selection (`0` unset -> env fallback, `1` Game, `2` Neutral, `3` Filmic).
+static TONEMAPPER_REQUEST: AtomicU8 = AtomicU8::new(0);
 /// Whether HDR10 was requested when the display decision was latched for this session.
 static LATCHED_REQUEST: AtomicBool = AtomicBool::new(false);
 static CACHED_BOUNDS: OnceLock<Option<[f32; 3]>> = OnceLock::new();
@@ -261,6 +305,28 @@ pub fn ask_peak_nits(nits: Option<f64>) {
         .map_or(0, f32::to_bits);
     PEAK_REQUEST_BITS.store(bits, Ordering::Relaxed);
     PEAK_ASKED.store(true, Ordering::Relaxed);
+}
+
+/// Sets the live HDR tone-mapper curve (`game`, `neutral`, or `filmic`).
+pub fn ask_tonemapper(mapper: HdrToneMapper) {
+    TONEMAPPER_REQUEST.store((mapper as u8) + 1, Ordering::Relaxed);
+}
+
+/// Returns the active [`HdrToneMapper`] (`hdr_tonemapper`, else `PEGASUS_HDR_TONEMAPPER`,
+/// default [`HdrToneMapper::Game`]).
+pub fn tonemapper() -> HdrToneMapper {
+    static ENV_MAPPER: OnceLock<HdrToneMapper> = OnceLock::new();
+    match TONEMAPPER_REQUEST.load(Ordering::Relaxed) {
+        1 => HdrToneMapper::Game,
+        2 => HdrToneMapper::Neutral,
+        3 => HdrToneMapper::Filmic,
+        _ => *ENV_MAPPER.get_or_init(|| {
+            pegasus_core::env::var("PEGASUS_HDR_TONEMAPPER")
+                .ok()
+                .and_then(|v| HdrToneMapper::parse(&v))
+                .unwrap_or(HdrToneMapper::Game)
+        }),
+    }
 }
 
 /// Returns whether HDR10 presentation is requested (settings layer, else `PEGASUS_HDR=1`).
@@ -465,14 +531,31 @@ mod vesper_hdr_tests {
 
     #[test]
     fn paper_white_clamps_range_and_ignores_invalid_values() {
-        assert_eq!(parse_paper_white_nits(None), 200.0);
-        assert_eq!(parse_paper_white_nits(Some("")), 200.0);
-        assert_eq!(parse_paper_white_nits(Some("NaN")), 200.0);
-        assert_eq!(parse_paper_white_nits(Some("inf")), 200.0);
+        assert_eq!(parse_paper_white_nits(None), 203.0);
+        assert_eq!(parse_paper_white_nits(Some("")), 203.0);
+        assert_eq!(parse_paper_white_nits(Some("NaN")), 203.0);
+        assert_eq!(parse_paper_white_nits(Some("inf")), 203.0);
         assert_eq!(parse_paper_white_nits(Some("20")), 80.0);
         assert_eq!(parse_paper_white_nits(Some(" 240.5 ")), 240.5);
         assert_eq!(parse_paper_white_nits(Some("999")), 400.0);
         assert_eq!(clamp_paper_white(f32::NAN), DEFAULT_PAPER_WHITE_NITS);
+    }
+
+    #[test]
+    fn tonemapper_parses_and_roundtrips_cleanly() {
+        assert_eq!(HdrToneMapper::parse("game"), Some(HdrToneMapper::Game));
+        assert_eq!(HdrToneMapper::parse("neutral"), Some(HdrToneMapper::Neutral));
+        assert_eq!(HdrToneMapper::parse("filmic"), Some(HdrToneMapper::Filmic));
+        assert_eq!(HdrToneMapper::parse("aces"), Some(HdrToneMapper::Filmic));
+        assert_eq!(HdrToneMapper::parse("invalid"), None);
+        let prev = TONEMAPPER_REQUEST.load(Ordering::Relaxed);
+        ask_tonemapper(HdrToneMapper::Neutral);
+        assert_eq!(tonemapper(), HdrToneMapper::Neutral);
+        ask_tonemapper(HdrToneMapper::Filmic);
+        assert_eq!(tonemapper(), HdrToneMapper::Filmic);
+        ask_tonemapper(HdrToneMapper::Game);
+        assert_eq!(tonemapper(), HdrToneMapper::Game);
+        TONEMAPPER_REQUEST.store(prev, Ordering::Relaxed);
     }
 
     #[test]

@@ -27,13 +27,13 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 
 static const uint MAX_BYTE = 2147483584u;
 
-// Wave-agnostic cross-wave combine storage (supports up to 4 waves per 64-thread group:
-// 1 wave on Wave64, 2 waves on Wave32, 4 waves on Wave16).
-groupshared float3 gs_pos_sum[4];
-groupshared uint gs_valid_cnt[4];
-groupshared uint gs_first_gi[4];
-groupshared uint3 gs_first_meta[4];
-groupshared float gs_max_dist2[4];
+// Wave-agnostic cross-wave combine storage (supports up to 8 waves per 64-thread group:
+// 1 wave on Wave64, 2 waves on Wave32, 4 waves on Wave16, 8 waves on Intel Arc SIMD8).
+groupshared float3 gs_pos_sum[8];
+groupshared uint gs_valid_cnt[8];
+groupshared uint gs_first_gi[8];
+groupshared uint3 gs_first_meta[8];
+groupshared float gs_max_dist2[8];
 groupshared uint gs_decal_mask[4];
 
 uint table_word(uint table_base, uint byte_off)
@@ -305,9 +305,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     }
 
     // ---- Top-level Wave-Agnostic 64-Lane Reduction Part 1: Centroid & First Active Metadata ----
-    uint wave_lanes = WaveGetLaneCount();
-    uint num_waves = 64u / wave_lanes;
-    uint wave_id = gi / wave_lanes;
+    uint wave_lanes = max(WaveGetLaneCount(), 8u);
+    uint num_waves = min(64u / wave_lanes, 8u);
+    uint wave_id = min(gi / wave_lanes, 7u);
 
     float3 w_sum = WaveActiveSum(valid_pixel ? pos : float3(0.0f, 0.0f, 0.0f));
     uint w_cnt = WaveActiveCountBits(valid_pixel);
@@ -320,10 +320,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         gs_pos_sum[wave_id] = w_sum;
         gs_valid_cnt[wave_id] = w_cnt;
         gs_first_gi[wave_id] = w_first;
-        gs_first_meta[wave_id] = uint3(0u, 0u, 0u);
     }
-    if (gi == w_first) {
-        gs_first_meta[wave_id] = uint3(decal_obj_id, decal_slot, decal_sub);
+    // Race-free single-writer metadata publish: `w_first` is wave-uniform, so exactly one lane writes.
+    if (w_first < 64u) {
+        if (gi == w_first) {
+            gs_first_meta[wave_id] = uint3(decal_obj_id, decal_slot, decal_sub);
+        }
+    } else if (WaveIsFirstLane()) {
+        gs_first_meta[wave_id] = uint3(0u, 0u, 0u);
     }
 
     // Barrier 1 (top-level uniform): publish wave sums, counts, first-lane metadata, and zeroed mask.

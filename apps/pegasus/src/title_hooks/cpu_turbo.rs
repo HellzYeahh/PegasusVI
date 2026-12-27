@@ -18,7 +18,7 @@
 
 use std::ffi::{OsStr, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::title_mem::{TitleImage, TrampolineSlot, rel32_call_target, verify_call_site};
@@ -29,19 +29,142 @@ pub(crate) const FENCE_VALUE_MASK: u64 = (1u64 << 56) - 1;
 const FENCE_BRIEF_SPIN_ITERS: u32 = 256;
 /// Bounded timeout (ms) per `WaitOnAddress` sleep so external waiters never deadlock.
 const FENCE_WAIT_TIMEOUT_MS: u32 = 2;
-/// Adaptive spin budget (µs) for RAGE job workers before entering `WaitForSingleObject`.
-const JOB_WORKER_SPIN_BUDGET_US: u64 = 60;
+/// Phase-aware spin budgets (µs) for RAGE `SysDependency` job workers before
+/// entering `WaitForSingleObject`:
+/// - Update/sim phase (no active subrender workers, no blocked GPU fence waits):
+///   `12 µs` on Pool 0/1 to catch rapid job fan-out without kernel round-trips.
+/// - Light subrender overlap or audio Pool 3: `4 µs`.
+/// - Blocked GPU/render fence waits, background Pool 2 (`-2`), or saturated 8-core
+///   subrender recording: `0 µs` (never burn V-Cache or steal cores spinning!).
+const JOB_SPIN_UPDATE_PHASE_US: u64 = 12;
+const JOB_SPIN_OVERLAP_PHASE_US: u64 = 4;
+const JOB_SPIN_AUDIO_PHASE_US: u64 = 4;
+/// Byte offset of `pool_id: u32` inside RAGE's `SysDependency` job pool struct
+/// (verified at `0x14221C229: mov eax, dword ptr [rdi + 0x10]`).
+const JOB_POOL_ID_OFFSET: usize = 0x10;
+/// Initial and ceiling `spin_loop` pause counts for progressive job-pool probe backoff.
+const JOB_SPIN_PAUSE_INIT: u32 = 32;
+const JOB_SPIN_PAUSE_MAX: u32 = 128;
 /// `HRESULT` for invalid null argument (`E_INVALIDARG`).
 const HRESULT_E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 
 static FENCE_WAIT_ORIG: TrampolineSlot = TrampolineSlot::empty();
 static JOB_POP_ORIG_ADDR: AtomicUsize = AtomicUsize::new(0);
 static CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
+static ACTIVE_JOB_SPINNERS: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_FENCE_WAITERS: AtomicU32 = AtomicU32::new(0);
+static HOST_LOGICAL_CPUS: OnceLock<usize> = OnceLock::new();
+static MAX_JOB_SPINNERS: OnceLock<u32> = OnceLock::new();
 
 static STAT_FENCE_FAST_HITS: AtomicU64 = AtomicU64::new(0);
 static STAT_FENCE_WAKE_WAITS: AtomicU64 = AtomicU64::new(0);
 static STAT_JOB_SPIN_HITS: AtomicU64 = AtomicU64::new(0);
 static STAT_XBL_INIT_STUBBED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn host_logical_cpus() -> usize {
+    *HOST_LOGICAL_CPUS
+        .get_or_init(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
+/// Phase-aware `SysDependency` spin budget in microseconds.
+#[inline]
+pub(crate) const fn phase_spin_budget_us(
+    pool_id: u32,
+    active_fence_waiters: u32,
+    active_subrender_workers: u32,
+    logical_cpus: usize,
+) -> u64 {
+    // Never spin background pool 2 or while any render/GPU fence wait is blocked.
+    if pool_id == 2 || active_fence_waiters > 0 {
+        return 0;
+    }
+    // On 6C–8C (<= 16T) CPUs, yield immediately when active subrender workers saturate
+    // physical cores so job workers never burn L3 V-Cache or preempt drawlist recording.
+    let phys_saturation = (logical_cpus / 2) as u32;
+    if logical_cpus <= 16 && phys_saturation > 0 && active_subrender_workers >= phys_saturation {
+        return 0;
+    }
+    match pool_id {
+        0 | 1 => {
+            if active_subrender_workers == 0 {
+                JOB_SPIN_UPDATE_PHASE_US
+            } else {
+                JOB_SPIN_OVERLAP_PHASE_US
+            }
+        }
+        3 => JOB_SPIN_AUDIO_PHASE_US,
+        _ => 0,
+    }
+}
+
+/// Unwind-safe RAII guard marking a thread as actively blocked in a GPU fence wait.
+struct FenceWaiterGuard;
+
+impl FenceWaiterGuard {
+    #[inline]
+    fn enter() -> Self {
+        ACTIVE_FENCE_WAITERS.fetch_add(1, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for FenceWaiterGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_FENCE_WAITERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Limits concurrent spinning RAGE job workers by host logical core count so
+/// idle job workers never starve `sim`, `rage-render-main`, or `pegasus-submit`
+/// on 6C–8C CPUs (`1` concurrent spinner on `<= 16` logical threads, `2` above).
+#[inline]
+pub(crate) const fn max_job_spinners_for_logical_cpus(logical_cpus: usize) -> u32 {
+    if logical_cpus <= 16 { 1 } else { 2 }
+}
+
+#[inline]
+fn max_job_spinners() -> u32 {
+    *MAX_JOB_SPINNERS.get_or_init(|| max_job_spinners_for_logical_cpus(host_logical_cpus()))
+}
+
+/// Attempts to claim one concurrent job-spinner slot without blocking.
+#[inline]
+pub(crate) fn try_acquire_spinner_slot(active: &AtomicU32, limit: u32) -> bool {
+    let mut cur = active.load(Ordering::Relaxed);
+    while cur < limit {
+        match active.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+    false
+}
+
+/// Unwind-safe RAII guard releasing a claimed job-spinner slot on scope exit.
+struct SpinnerSlotGuard<'a> {
+    active: &'a AtomicU32,
+}
+
+impl<'a> SpinnerSlotGuard<'a> {
+    #[inline]
+    fn try_enter(active: &'a AtomicU32, limit: u32) -> Option<Self> {
+        try_acquire_spinner_slot(active, limit).then(|| Self { active })
+    }
+}
+
+impl Drop for SpinnerSlotGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Release);
+    }
+}
 
 #[cfg(windows)]
 type WaitOnAddressFn = unsafe extern "system" fn(
@@ -184,6 +307,17 @@ extern "system" fn hook_gpu_fence_wait(fence: usize, target_raw: u64, spin: u8) 
     }
 
     STAT_FENCE_WAKE_WAITS.fetch_add(1, Ordering::Relaxed);
+    let _fence_waiter = FenceWaiterGuard::enter();
+    let _stall =
+        pegasus_hle::stall_prof::scope(pegasus_hle::stall_prof::StallBucket::CpuTurboFenceWait);
+    let _inq_turbo = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::CpuTurbo,
+        "cpu_turbo::gpu_fence_wait",
+        target,
+    );
+    // Flush any deferred host D3D12 command batches before blocking so this thread
+    // never stalls waiting on an unsubmitted GPU signal (matches `fence.rs` null-event wait).
+    pegasus_hle::settle_for_fence_if_ahead();
     loop {
         // SAFETY: Same validated 8-byte fence word.
         let observed = unsafe { TitleImage::read_volatile::<u64>(word_ptr) };
@@ -220,31 +354,73 @@ extern "system" fn hook_job_worker_try_pop(pool: usize) -> usize {
         return 0;
     }
     // SAFETY: Matches verified 1-arg `0x144D9D9F0(pool) -> job_ptr` ABI.
-    let orig =
-        unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(orig_addr) };
+    let orig = unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(orig_addr) };
 
     let first = orig(pool);
     if first != 0 || pool < 0x10000 {
         return first;
     }
 
-    // Adaptive spin before falling through to `WaitForSingleObject` at `+0x0221_C3BD`.
+    // Read verified `pool_id` (`pool + 0x10`) and compute phase-aware spin budget:
+    // 0 µs during blocked render/GPU waits, Pool 2 background work, or saturated 8C recording.
+    // SAFETY: `pool` is the live RAGE `SysDependency` job pool passed to `try_pop_job`.
+    let pool_id = unsafe { TitleImage::read_volatile::<u32>(pool + JOB_POOL_ID_OFFSET) };
+    let spin_budget_us = phase_spin_budget_us(
+        pool_id,
+        ACTIVE_FENCE_WAITERS.load(Ordering::Acquire),
+        super::subrender_sched::active_subrender_workers(),
+        host_logical_cpus(),
+    );
+    if spin_budget_us == 0 {
+        return 0;
+    }
+
+    // At most 1–2 workers spin concurrently so excess idle workers park immediately
+    // in `WaitForSingleObject` instead of contending on RAGE's job pool lock and
+    // starving `sim`, `rage-render-main`, and `pegasus-submit`.
+    let Some(_spin_slot) = SpinnerSlotGuard::try_enter(&ACTIVE_JOB_SPINNERS, max_job_spinners())
+    else {
+        return 0;
+    };
+
+    // Bounded brief phase-aware spin with progressive pause backoff before kernel sleep.
+    let _inq_turbo = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::CpuTurbo,
+        "cpu_turbo::job_worker_spin",
+        pool as u64,
+    );
     let start_us = now_us();
-    while now_us().saturating_sub(start_us) < JOB_WORKER_SPIN_BUDGET_US {
-        // Check pool active flag (`*(u32*)(pool + 0x20)`); exit promptly on shutdown.
+    let mut pause_iters = JOB_SPIN_PAUSE_INIT;
+    while now_us().saturating_sub(start_us) < spin_budget_us {
+        // Exit immediately if the pool is shutting down or a GPU fence wait starts.
         // SAFETY: `pool` is the live RAGE job pool passed to `try_pop_job`.
-        if unsafe { TitleImage::read_volatile::<u32>(pool + 0x20) } == 0 {
+        if ACTIVE_FENCE_WAITERS.load(Ordering::Relaxed) > 0
+            || unsafe { TitleImage::read_volatile::<u32>(pool + 0x20) } == 0
+        {
+            pegasus_hle::stall_prof::record_us(
+                pegasus_hle::stall_prof::StallBucket::CpuTurboJobSpin,
+                now_us().saturating_sub(start_us),
+            );
             return 0;
         }
-        for _ in 0..16 {
+        for _ in 0..pause_iters {
             std::hint::spin_loop();
         }
+        pause_iters = (pause_iters << 1).min(JOB_SPIN_PAUSE_MAX);
         let job = orig(pool);
         if job != 0 {
             STAT_JOB_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            pegasus_hle::stall_prof::record_us(
+                pegasus_hle::stall_prof::StallBucket::CpuTurboJobSpin,
+                now_us().saturating_sub(start_us),
+            );
             return job;
         }
     }
+    pegasus_hle::stall_prof::record_us(
+        pegasus_hle::stall_prof::StallBucket::CpuTurboJobSpin,
+        now_us().saturating_sub(start_us),
+    );
     0
 }
 
@@ -345,8 +521,10 @@ pub fn install(build_hash: &str, img: TitleImage) {
                     installed += 1;
                     tracing::info!(
                         rva = format_args!("{:#x}", spec.job_worker_pop_call.rva),
-                        spin_budget_us = JOB_WORKER_SPIN_BUDGET_US,
-                        "cpu_turbo: installed RAGE job worker adaptive spin-before-sleep"
+                        update_spin_us = JOB_SPIN_UPDATE_PHASE_US,
+                        overlap_spin_us = JOB_SPIN_OVERLAP_PHASE_US,
+                        max_spinners = max_job_spinners(),
+                        "cpu_turbo: installed phase-aware RAGE job worker spin-before-sleep"
                     );
                 }
                 Err(err) => tracing::warn!(
@@ -434,5 +612,48 @@ mod tests {
         assert!(!parse_env_default_on(Some(OsStr::new("0"))));
         assert!(!parse_env_default_on(Some(OsStr::new("off"))));
         assert!(!parse_env_default_on(Some(OsStr::new("FALSE"))));
+    }
+
+    #[test]
+    fn job_spinner_concurrency_cap_bounds_8c_and_releases_on_drop() {
+        assert_eq!(max_job_spinners_for_logical_cpus(8), 1);
+        assert_eq!(max_job_spinners_for_logical_cpus(16), 1);
+        assert_eq!(max_job_spinners_for_logical_cpus(24), 2);
+        assert_eq!(max_job_spinners_for_logical_cpus(32), 2);
+
+        let active = AtomicU32::new(0);
+        let g1 = SpinnerSlotGuard::try_enter(&active, 1).expect("first spinner acquires");
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+        assert!(
+            SpinnerSlotGuard::try_enter(&active, 1).is_none(),
+            "second spinner must park immediately when cap is 1"
+        );
+        drop(g1);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+        let _g2 = SpinnerSlotGuard::try_enter(&active, 1).expect("slot reusable after drop");
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn phase_aware_spin_budget_zeros_on_blocked_waits_background_pool_and_8c_saturation() {
+        // Active update/sim phase on 8C/16T (7800X3D): Pool 0/1 gets 12 µs, Pool 3 gets 4 µs, Pool 2 gets 0 µs.
+        assert_eq!(phase_spin_budget_us(0, 0, 0, 16), JOB_SPIN_UPDATE_PHASE_US);
+        assert_eq!(phase_spin_budget_us(1, 0, 0, 16), JOB_SPIN_UPDATE_PHASE_US);
+        assert_eq!(phase_spin_budget_us(3, 0, 0, 16), JOB_SPIN_AUDIO_PHASE_US);
+        assert_eq!(phase_spin_budget_us(2, 0, 0, 16), 0);
+
+        // Blocked render/GPU fence wait: 0 µs across ALL pools so 8C never burns V-Cache spinning!
+        for pool in 0..=3 {
+            assert_eq!(phase_spin_budget_us(pool, 1, 0, 16), 0);
+            assert_eq!(phase_spin_budget_us(pool, 1, 0, 32), 0);
+        }
+
+        // Light subrender overlap on 8C/16T (4 workers < 8 physical cores): brief 4 µs spin.
+        assert_eq!(phase_spin_budget_us(0, 0, 4, 16), JOB_SPIN_OVERLAP_PHASE_US);
+        // Saturated 8C/16T subrender (8 workers >= 8 physical cores): 0 µs spin!
+        assert_eq!(phase_spin_budget_us(0, 0, 8, 16), 0);
+        assert_eq!(phase_spin_budget_us(1, 0, 8, 16), 0);
+        // High-core 16C/32T CPU with 8 subrender workers still retains 4 µs overlap spin.
+        assert_eq!(phase_spin_budget_us(0, 0, 8, 32), JOB_SPIN_OVERLAP_PHASE_US);
     }
 }

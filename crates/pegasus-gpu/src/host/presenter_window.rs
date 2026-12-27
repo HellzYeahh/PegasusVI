@@ -211,7 +211,14 @@ pub fn alt_enter(target: *mut std::ffi::c_void, message: u32, word: usize, long:
             }
             true
         }
+        WM_ACTIVATEAPP => {
+            pegasus_core::inquisitor::set_window_focused(word != 0 || hidden_window_on());
+            false
+        }
         WM_ACTIVATE if is_shown_in(target) => {
+            pegasus_core::inquisitor::set_window_focused(
+                (word & 0xFFFF) != 0 || hidden_window_on(),
+            );
             follow_activation(target, word);
             false
         }

@@ -29,7 +29,10 @@ fn report_nvidia_shader_heap() {
     if let Some(configured_mb) = crate::nvprofile::query_heap_mb(&exe_leaf)
         && configured_mb.is_none_or(|mb| mb < 1024)
     {
-        eprintln!("{}", pegasus_core::i18n::text("advisor.nv_heap_warn"));
+        eprintln!(
+            "{} [process: {exe_leaf}]",
+            pegasus_core::i18n::text("advisor.nv_heap_warn")
+        );
         eprintln!("{}", pegasus_core::i18n::text("advisor.nv_heap_fix"));
     }
 }

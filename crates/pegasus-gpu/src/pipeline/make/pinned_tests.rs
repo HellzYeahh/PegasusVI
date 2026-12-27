@@ -16,6 +16,9 @@ fn shader(stage: &'static str, hash: &str) -> Arc<Shader> {
         translated: OnceLock::new(),
         baseline: OnceLock::new(),
         masked: OnceLock::default(),
+        mesh_pixel: OnceLock::new(),
+        mesh_baseline: OnceLock::new(),
+        mesh_masked: OnceLock::new(),
     })
 }
 

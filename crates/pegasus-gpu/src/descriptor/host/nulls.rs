@@ -4,6 +4,7 @@
 //! mismatch GPU-based validation reports and the hardware does not always
 //! survive), so each null takes the shape of the view it stands for.
 
+use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -456,4 +457,172 @@ pub(super) fn null_promoted(
             crate::shows::wrote(slot, None, "null promoted uav");
         }
     }
+}
+
+/// Number of pre-baked descriptors per null kind in the CPU-only null block heap.
+const NULL_BLOCK_LEN: u32 = 64;
+const NULL_KIND_COUNT: u32 = 5;
+
+/// CPU-only (`D3D12_DESCRIPTOR_HEAP_FLAG_NONE`) pre-baked null descriptor runs for
+/// all 5 cacheable [`kind`] values (`CONSTANTS..=BUFFER_RAW_WRITE`).
+///
+/// Copying from a non-shader-visible heap via `ID3D12Device::CopyDescriptorsSimple`
+/// is strictly D3D12-legal on all hardware (NVIDIA, AMD, Intel, vkd3d-proton) and
+/// turns contiguous null/deferred-buffer runs in descriptor table copies into a
+/// single vectorized driver transfer instead of `N` individual `Create*View` calls.
+struct NullBlocks {
+    _heap: ID3D12DescriptorHeap,
+    base_cpu: usize,
+    step: u32,
+}
+
+// SAFETY: D3D12 CPU-only descriptor heap read-only after creation.
+unsafe impl Send for NullBlocks {}
+// SAFETY: read-only once published in `OnceLock`.
+unsafe impl Sync for NullBlocks {}
+
+static NULL_BLOCKS: OnceLock<Option<NullBlocks>> = OnceLock::new();
+
+fn init_null_blocks() -> Option<NullBlocks> {
+    let host = host()?;
+    let device = &host.device;
+    let heap_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: heap_type,
+        NumDescriptors: NULL_KIND_COUNT * NULL_BLOCK_LEN,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        NodeMask: 0,
+    };
+    // SAFETY: valid CPU-only descriptor heap description.
+    let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc).ok()? };
+    // SAFETY: live descriptor heap and device queries.
+    let (base_cpu, step) = unsafe {
+        (
+            heap.GetCPUDescriptorHandleForHeapStart().ptr,
+            device.GetDescriptorHandleIncrementSize(heap_type),
+        )
+    };
+    let handle_at = |index: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: base_cpu + (index as usize) * (step as usize),
+    };
+    for block in 0..NULL_KIND_COUNT {
+        let kind_code = (block + 1) as u8;
+        let start = block * NULL_BLOCK_LEN;
+        let first = handle_at(start);
+        match kind_code {
+            kind::CONSTANTS => {
+                let empty = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+                // SAFETY: valid slot inside CPU-only staging heap.
+                unsafe { device.CreateConstantBufferView(Some(&empty), first) };
+            }
+            kind::BUFFER_READ => {
+                let d = raw_read_desc(0, 1);
+                // SAFETY: valid slot inside CPU-only staging heap.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), first) };
+            }
+            kind::BUFFER_TYPED_WRITE => {
+                let d = buffer_write_desc(false);
+                // SAFETY: valid slot inside CPU-only staging heap.
+                unsafe {
+                    device.CreateUnorderedAccessView(
+                        None::<&ID3D12Resource>,
+                        None::<&ID3D12Resource>,
+                        Some(&d),
+                        first,
+                    )
+                };
+            }
+            kind::PLAIN => {
+                let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    ..Default::default()
+                };
+                d.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                };
+                // SAFETY: valid slot inside CPU-only staging heap.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), first) };
+            }
+            kind::BUFFER_RAW_WRITE => {
+                let d = buffer_write_desc(true);
+                // SAFETY: valid slot inside CPU-only staging heap.
+                unsafe {
+                    device.CreateUnorderedAccessView(
+                        None::<&ID3D12Resource>,
+                        None::<&ID3D12Resource>,
+                        Some(&d),
+                        first,
+                    )
+                };
+            }
+            _ => unreachable!(),
+        }
+        // Fill the rest of this kind's block via doubling `CopyDescriptorsSimple`.
+        let mut ready = 1u32;
+        while ready < NULL_BLOCK_LEN {
+            let chunk = ready.min(NULL_BLOCK_LEN - ready);
+            // SAFETY: non-overlapping ranges inside the same CPU-only heap.
+            unsafe {
+                device.CopyDescriptorsSimple(chunk, handle_at(start + ready), first, heap_type)
+            };
+            ready += chunk;
+        }
+    }
+    Some(NullBlocks {
+        _heap: heap,
+        base_cpu,
+        step,
+    })
+}
+
+/// Copies `count` identical null descriptors of cacheable `kind_code`
+/// (`CONSTANTS..=BUFFER_RAW_WRITE`) into `dst_cpu` via batched
+/// `ID3D12Device::CopyDescriptorsSimple`. Returns `false` if `kind_code` is
+/// `NOT_NULL` or the host device is unavailable.
+pub(super) fn copy_null_run(
+    kind_code: u8,
+    dst_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    count: u32,
+    dst_step: u32,
+) -> bool {
+    if count == 0 || !(kind::CONSTANTS..=kind::BUFFER_RAW_WRITE).contains(&kind_code) {
+        return false;
+    }
+    let Some(host) = host() else { return false };
+    let Some(blocks) = NULL_BLOCKS.get_or_init(init_null_blocks).as_ref() else {
+        return false;
+    };
+    let block_index = u32::from(kind_code - 1);
+    let src_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: blocks.base_cpu + (block_index * NULL_BLOCK_LEN) as usize * blocks.step as usize,
+    };
+    let mut copied = 0u32;
+    while copied < count {
+        let chunk = (count - copied).min(NULL_BLOCK_LEN);
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: dst_cpu.ptr + (copied as usize) * (dst_step as usize),
+        };
+        // SAFETY: `src_cpu` lives in a CPU-only (`FLAG_NONE`) heap with `NULL_BLOCK_LEN`
+        // valid null descriptors; `at..at + chunk` lies inside the caller's live heap.
+        unsafe {
+            host.device.CopyDescriptorsSimple(
+                chunk,
+                at,
+                src_cpu,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        copied += chunk;
+    }
+    #[cfg(feature = "diagnostics")]
+    for i in 0..count {
+        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: dst_cpu.ptr + (i as usize) * (dst_step as usize),
+        };
+        crate::shows::wrote(at, None, "null");
+    }
+    true
 }

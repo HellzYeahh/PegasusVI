@@ -698,7 +698,7 @@ fn corpus_wave64_amd_audit() {
     }
 }
 
-/// Hot-shader forensic DXIL profiler & dual-mode validator.
+/// Pass 24B Top-13 Tray 12 hot-shader forensic DXIL profiler & dual-mode validator.
 const P24B_TOP13: &[(&str, &str, &str)] = &[
     ("5d31643ffcd84085", "CS", "#1 CS_Gather_Classified_27"),
     ("e5008781a83e9e6d", "CS", "#2 CS_Gather_Classified_26"),
@@ -720,7 +720,7 @@ const P24B_TOP13: &[(&str, &str, &str)] = &[
 ];
 
 #[test]
-#[ignore = "Hot-shader forensic DXIL & liveness profiler"]
+#[ignore = "Pass 24B Top-13 Tray 12 forensic DXIL & liveness profiler"]
 fn p24b_xray_top13() {
     use std::collections::{BTreeMap, HashSet};
 
@@ -997,7 +997,7 @@ const TRAY12_TOP60: &[&str] = &[
 ];
 
 #[test]
-#[ignore = "Dual-mode Wave32 (1M) + Wave64 (2M) dxil.dll validation on Top-60 hot shaders"]
+#[ignore = "Pass 24B mandatory dual-mode Wave32 (1M) + Wave64 (2M) dxil.dll validation on Tray 12 Top-60 + BEFORE/AFTER table"]
 fn p24b_validate_tray12_dual_mode() {
     use std::collections::HashSet;
     let want: HashSet<&str> = TRAY12_TOP60.iter().copied().collect();
@@ -1260,7 +1260,7 @@ fn p24b_validate_tray12_dual_mode() {
 }
 
 #[test]
-#[ignore = "Per-bit optimizer ablation table on Top-13 hot shaders"]
+#[ignore = "Pass 24B per-bit ablation table on Top-13 hot shaders"]
 fn p24b_ablation_top13() {
     use std::collections::HashSet;
     set_host_nvidia(true);
@@ -1357,7 +1357,7 @@ fn c4_forensic_survey() {
     crate::emit::set_view_title_limit(1_000_000 - (131_072 + 262_144 + 2));
 
     let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
-        .expect("set PEGASUS_CORPUS_BIN to path of created-shaders.bin");
+        .unwrap_or_else(|_| r"cache\pipelines\created-shaders.bin".to_owned());
     let bytes = std::fs::read(&bin_path).expect("read corpus");
     assert!(bytes.starts_with(b"VICPSHD1"));
 
@@ -1587,45 +1587,15 @@ fn c4_forensic_survey() {
         }
     });
 
-    println!(
-        "\n=== FULL CORPUS C4 FORENSIC SURVEY ({} translated shaders) ===",
-        ok.load(Ordering::Relaxed)
-    );
+    println!("\n=== FULL CORPUS C4 FORENSIC SURVEY ({} translated shaders) ===", ok.load(Ordering::Relaxed));
     println!("Total DXIL insts : {}", c_insts.load(Ordering::Relaxed));
-    println!(
-        "CFG              : trampolines={} single_pred_merges={} same_target_condbr={}",
-        c_trmp.load(Ordering::Relaxed),
-        c_mrg.load(Ordering::Relaxed),
-        c_eqbr.load(Ordering::Relaxed)
-    );
-    println!(
-        "C4-1 CBV         : loop_inv={} dup_same_ty={} dup_xtype={}",
-        c_cbinv.load(Ordering::Relaxed),
-        c_cbdup.load(Ordering::Relaxed),
-        c_cbxty.load(Ordering::Relaxed)
-    );
-    println!(
-        "C4-1 RO RawLoad  : loop_inv={} dup_same_ty={} dup_xtype={}",
-        c_rawinv.load(Ordering::Relaxed),
-        c_rawdup.load(Ordering::Relaxed),
-        c_rawxty.load(Ordering::Relaxed)
-    );
-    println!(
-        "C4-1 HeapHandle  : loop_inv={} dup_sib={}",
-        c_hndinv.load(Ordering::Relaxed),
-        c_hnddup.load(Ordering::Relaxed)
-    );
+    println!("CFG              : trampolines={} single_pred_merges={} same_target_condbr={}", c_trmp.load(Ordering::Relaxed), c_mrg.load(Ordering::Relaxed), c_eqbr.load(Ordering::Relaxed));
+    println!("C4-1 CBV         : loop_inv={} dup_same_ty={} dup_xtype={}", c_cbinv.load(Ordering::Relaxed), c_cbdup.load(Ordering::Relaxed), c_cbxty.load(Ordering::Relaxed));
+    println!("C4-1 RO RawLoad  : loop_inv={} dup_same_ty={} dup_xtype={}", c_rawinv.load(Ordering::Relaxed), c_rawdup.load(Ordering::Relaxed), c_rawxty.load(Ordering::Relaxed));
+    println!("C4-1 HeapHandle  : loop_inv={} dup_sib={}", c_hndinv.load(Ordering::Relaxed), c_hnddup.load(Ordering::Relaxed));
     println!("C4-3 FMad cands  : {}", c_fmad.load(Ordering::Relaxed));
-    println!(
-        "C4-4 f16         : legacyF16ToF32={} FpExt={} FpTrunc={} narrowable_f32={} i32_sel_phi={}",
-        f16_lf16.load(Ordering::Relaxed),
-        f16_ext.load(Ordering::Relaxed),
-        f16_trn.load(Ordering::Relaxed),
-        f16_nar.load(Ordering::Relaxed),
-        f16_sel.load(Ordering::Relaxed)
-    );
-    println!(
-        "C4-4 Atomics     : shaders={} total={} add={} add_unif_addr={} add_unif_k1={} add_unif_ret_used={} other_unif_addr={}",
+    println!("C4-4 f16         : legacyF16ToF32={} FpExt={} FpTrunc={} narrowable_f32={} i32_sel_phi={}", f16_lf16.load(Ordering::Relaxed), f16_ext.load(Ordering::Relaxed), f16_trn.load(Ordering::Relaxed), f16_nar.load(Ordering::Relaxed), f16_sel.load(Ordering::Relaxed));
+    println!("C4-4 Atomics     : shaders={} total={} add={} add_unif_addr={} add_unif_k1={} add_unif_ret_used={} other_unif_addr={}",
         atm_shaders.load(Ordering::Relaxed),
         atm_total.load(Ordering::Relaxed),
         atm_add.load(Ordering::Relaxed),
@@ -1650,7 +1620,7 @@ fn c4_ablation_and_xray() {
     crate::emit::set_view_title_limit(1_000_000 - (131_072 + 262_144 + 2));
 
     let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
-        .expect("set PEGASUS_CORPUS_BIN to path of created-shaders.bin");
+        .unwrap_or_else(|_| r"cache\pipelines\created-shaders.bin".to_owned());
     let bytes = std::fs::read(&bin_path).expect("read corpus");
     let want: HashSet<&str> = P24B_TOP13.iter().map(|&(h, _, _)| h).collect();
     let atomic_hashes: HashSet<&str> = [
@@ -1702,33 +1672,11 @@ fn c4_ablation_and_xray() {
 
     println!(
         "{:<16} {:>7} {:>5} {:>5} {:>5} {:>5} {:>6} {:>5} {:>5} {:>5} {:>5} {:>5} | #1pk #8pk #19pk",
-        "config",
-        "insts",
-        "blks",
-        "raw",
-        "cbuf",
-        "hnd",
-        "sel",
-        "bc",
-        "umin",
-        "pkLv",
-        "pkLp",
-        "pkMm"
+        "config", "insts", "blks", "raw", "cbuf", "hnd", "sel", "bc", "umin", "pkLv", "pkLp", "pkMm"
     );
     for &(label, mask) in configs {
-        let (
-            mut insts,
-            mut blks,
-            mut raw,
-            mut cbuf,
-            mut hnd,
-            mut sel,
-            mut bc,
-            mut umin,
-            mut pklv,
-            mut pklp,
-            mut pkmm,
-        ) = (0usize, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        let (mut insts, mut blks, mut raw, mut cbuf, mut hnd, mut sel, mut bc, mut umin, mut pklv, mut pklp, mut pkmm) =
+            (0usize, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         let mut pks = [0usize; 13];
         super::with_c4_opt(mask, || {
             for (idx, &(hash, _, _)) in P24B_TOP13.iter().enumerate() {
@@ -1770,7 +1718,7 @@ fn c4_ablation_and_xray() {
         let mut fail = 0usize;
         let mut converted = 0usize;
         for (h, slice) in &amap {
-            let (_, (_, ops_before), _) =
+            let (_, ( _, ops_before), _) =
                 super::with_c4_opt(0, || shader::capturing_op_stats(|| translate(slice)));
             let (res, (_, ops_after), _) = super::with_c4_opt(super::C4_ALL, || {
                 shader::capturing_op_stats(|| translate(slice))
@@ -1810,8 +1758,10 @@ fn c4_ablation_and_xray() {
 fn c4_corpus_benchmark_and_validate() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
-        .expect("set PEGASUS_CORPUS_BIN to path of created-shaders.bin");
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN").unwrap_or_else(|_| {
+        r"cache\pipelines\created-shaders.bin"
+            .to_owned()
+    });
     let bytes = std::fs::read(&bin_path).expect("read corpus");
     assert!(bytes.starts_with(b"VICPSHD1"));
 
@@ -1827,9 +1777,7 @@ fn c4_corpus_benchmark_and_validate() {
         slices.push((h, slice));
     }
     let total_containers = slices.len();
-    println!(
-        "=== COMPILER 4.0 FULL-CORPUS BENCHMARK & DUAL-MODE VALIDATION ({total_containers} containers) ==="
-    );
+    println!("=== COMPILER 4.0 FULL-CORPUS BENCHMARK & DUAL-MODE VALIDATION ({total_containers} containers) ===");
 
     let val_path = Validator::default_path().expect("dxil.dll required for validation");
     let n_threads = std::thread::available_parallelism()
@@ -1920,8 +1868,7 @@ fn c4_corpus_benchmark_and_validate() {
             self.pkmm_a.fetch_add(a.peak_live_mem, Ordering::Relaxed);
             self.wave_atomics.fetch_add(wave_atm, Ordering::Relaxed);
             if wave_atm > 0 {
-                self.atomic_shaders_converted
-                    .fetch_add(1, Ordering::Relaxed);
+                self.atomic_shaders_converted.fetch_add(1, Ordering::Relaxed);
             }
             self.lf16_b.fetch_add(lf16_b, Ordering::Relaxed);
             self.lf16_a.fetch_add(lf16_a, Ordering::Relaxed);
@@ -2002,9 +1949,7 @@ fn c4_corpus_benchmark_and_validate() {
                     }
                     let (ref hash, slice) = slices_ref[i];
                     let ((res_b, (_, ops_b), _), diag_b) = super::with_c4_opt(0, || {
-                        shader::capturing_p24_diag(|| {
-                            shader::capturing_op_stats(|| translate(slice))
-                        })
+                        shader::capturing_p24_diag(|| shader::capturing_op_stats(|| translate(slice)))
                     });
                     if res_b.is_err() {
                         continue;
@@ -2209,14 +2154,8 @@ fn c4_corpus_benchmark_and_validate() {
         println!("  {msg}");
     }
 
-    assert_eq!(
-        w32_fail_new_n, 0,
-        "NV Wave32 1M had NEW dxil.dll validation failures!"
-    );
-    assert_eq!(
-        w64_fail_new_n, 0,
-        "AMD Wave64 2M had NEW dxil.dll validation failures!"
-    );
+    assert_eq!(w32_fail_new_n, 0, "NV Wave32 1M had NEW dxil.dll validation failures!");
+    assert_eq!(w64_fail_new_n, 0, "AMD Wave64 2M had NEW dxil.dll validation failures!");
     assert_eq!(w32_tray60_fail.load(Ordering::Relaxed), 0);
     assert_eq!(w64_tray60_fail.load(Ordering::Relaxed), 0);
     assert_eq!(w32_hot42_fail.load(Ordering::Relaxed), 0);
@@ -2224,12 +2163,14 @@ fn c4_corpus_benchmark_and_validate() {
 }
 
 #[test]
-#[ignore = "Compiler 4.1 full-corpus dual-mode (1M W32 + 2M W64) benchmark & dxil.dll validation"]
+#[ignore = "Compiler 4.1 + Pass 31 full-corpus dual-mode (1M W32 + 2M W64) benchmark & dxil.dll validation"]
 fn c41_corpus_benchmark_and_validate() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let bin_path =
-        std::env::var("PEGASUS_CORPUS_BIN").expect("set PEGASUS_CORPUS_BIN to created-shaders.bin");
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN").unwrap_or_else(|_| {
+        r"cache\pipelines\created-shaders.bin"
+            .to_owned()
+    });
     let val_path = Validator::default_path().expect("dxil.dll required");
     let bytes = std::fs::read(&bin_path).expect("read corpus");
     assert!(bytes.starts_with(b"VICPSHD1"));
@@ -2274,7 +2215,7 @@ fn c41_corpus_benchmark_and_validate() {
         .map(|n| n.get().min(8))
         .unwrap_or(4);
     println!(
-        "=== Compiler 4.1 Dual-Mode Corpus Gate ({} containers, {} threads) ===",
+        "=== Compiler 4.1 + Pass 31 Dual-Mode Corpus Gate ({} containers, {} threads) ===",
         slices.len(),
         n_threads
     );
@@ -2411,10 +2352,7 @@ fn c41_corpus_benchmark_and_validate() {
                                 w32_fail_new.fetch_add(1, Ordering::Relaxed);
                                 let mut g = w32_fails.lock().unwrap();
                                 if g.len() < 25 {
-                                    g.push(format!(
-                                        "[W32 NEW FAIL] {hash} ({:?}): {e}",
-                                        hs_on.stage
-                                    ));
+                                    g.push(format!("[W32 NEW FAIL] {hash} ({:?}): {e}", hs_on.stage));
                                 }
                             }
                         }
@@ -2541,10 +2479,7 @@ fn c41_corpus_benchmark_and_validate() {
                                 w64_fail_new.fetch_add(1, Ordering::Relaxed);
                                 let mut g = w64_fails.lock().unwrap();
                                 if g.len() < 25 {
-                                    g.push(format!(
-                                        "[W64 NEW FAIL] {hash} ({:?}): {e}",
-                                        hs_on.stage
-                                    ));
+                                    g.push(format!("[W64 NEW FAIL] {hash} ({:?}): {e}", hs_on.stage));
                                 }
                             }
                         }
@@ -2621,21 +2556,9 @@ fn c41_corpus_benchmark_and_validate() {
         pct(trim_bytes_before, trim_bytes_after),
     );
 
-    assert_eq!(
-        w32_fail_new.load(Ordering::Relaxed),
-        0,
-        "NV Wave32 1M had NEW dxil.dll failures!"
-    );
-    assert_eq!(
-        w64_fail_new.load(Ordering::Relaxed),
-        0,
-        "AMD Wave64 2M had NEW dxil.dll failures!"
-    );
-    assert_eq!(
-        w64_mesh_folded.load(Ordering::Relaxed),
-        0,
-        "Wave64 AMD MUST NOT fold mesh shaders!"
-    );
+    assert_eq!(w32_fail_new.load(Ordering::Relaxed), 0, "NV Wave32 1M had NEW dxil.dll failures!");
+    assert_eq!(w64_fail_new.load(Ordering::Relaxed), 0, "AMD Wave64 2M had NEW dxil.dll failures!");
+    assert_eq!(w64_mesh_folded.load(Ordering::Relaxed), 0, "Wave64 AMD MUST NOT fold mesh shaders!");
 }
 
 #[test]
@@ -2643,8 +2566,10 @@ fn c41_corpus_benchmark_and_validate() {
 fn c41_mesh_fold_full_corpus_validate() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let bin_path =
-        std::env::var("PEGASUS_CORPUS_BIN").expect("set PEGASUS_CORPUS_BIN to created-shaders.bin");
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN").unwrap_or_else(|_| {
+        r"cache\pipelines\created-shaders.bin"
+            .to_owned()
+    });
     let val_path = Validator::default_path().expect("dxil.dll");
     let bytes = std::fs::read(&bin_path).expect("read corpus");
     let mut mesh_slices: Vec<(String, &[u8])> = Vec::new();
@@ -2655,15 +2580,9 @@ fn c41_mesh_fold_full_corpus_validate() {
             break;
         };
         rest = tail;
-        let Ok(c) = Container::parse(slice) else {
-            continue;
-        };
-        let Some(dxil_part) = c.part(crate::FourCC::DXIL) else {
-            continue;
-        };
-        let Ok(progs) = native_programs(dxil_part.data) else {
-            continue;
-        };
+        let Ok(c) = Container::parse(slice) else { continue };
+        let Some(dxil_part) = c.part(crate::FourCC::DXIL) else { continue };
+        let Ok(progs) = native_programs(dxil_part.data) else { continue };
         if progs.iter().any(|p| p.stage == HwStage::Ms) {
             let hash = blake3::hash(slice).to_hex()[..16].to_owned();
             mesh_slices.push((hash, slice));
@@ -2685,8 +2604,7 @@ fn c41_mesh_fold_full_corpus_validate() {
     let fail_total = AtomicUsize::new(0);
     let fail_new = AtomicUsize::new(0);
     let folded_n = AtomicUsize::new(0);
-    let reasons_mu =
-        std::sync::Mutex::new(std::collections::BTreeMap::<&'static str, usize>::new());
+    let reasons_mu = std::sync::Mutex::new(std::collections::BTreeMap::<&'static str, usize>::new());
     let fails_mu = std::sync::Mutex::new(Vec::<String>::new());
 
     std::thread::scope(|sc| {
@@ -2715,8 +2633,8 @@ fn c41_mesh_fold_full_corpus_validate() {
                     let (res_on, threads_on) = super::with_c41_opt(super::C41_ALL, || {
                         shader::capturing_threads(|| translate(slice))
                     });
-                    let reason =
-                        super::bitcode::compiler41::LAST_MESH_FOLD_REASON.with(|r| *r.borrow());
+                    let reason = super::bitcode::compiler41::LAST_MESH_FOLD_REASON
+                        .with(|r| *r.borrow());
                     *local_reasons.entry(reason).or_insert(0) += 1;
                     let Ok(mut hs_on) = res_on else {
                         continue;

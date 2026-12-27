@@ -1,4 +1,4 @@
-//! `pegasus_runtime.dll`: Native PE64 runtime companion for PegasusVI.
+//! `pegasus_runtime.dll`: Native PE64 runtime companion for PegasusVI (Pass 29 *Project Phoenix*).
 //!
 //! Exports:
 //! - `pegasus_runtime_bootstrap(image_base, orig_entry_rva)` invoked by `.pgtext`

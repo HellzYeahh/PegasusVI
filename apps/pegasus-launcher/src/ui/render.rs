@@ -1,4 +1,4 @@
-//! Shared Direct2D rendering pipeline for all 6 PegasusVI Launcher tabs.
+//! Shared Direct2D rendering pipeline for all 7 PegasusVI Launcher tabs.
 //!
 //! Used identically by both the live Win32 `ID2D1HwndRenderTarget` and the zero-popup
 //! `--render-preview` `CreateWicBitmapRenderTarget` PNG exporter.
@@ -10,11 +10,13 @@ use windows::Win32::Graphics::Direct2D::{
 };
 
 use crate::crash_doctor::DiagnosisSeverity;
+use crate::diagnostics::DossierKind;
 use crate::hardware::{GpuVendor, VramTier};
 use crate::health::{HealthStatus, XessFiles};
 use crate::runtime::format_bytes;
 use crate::settings_io::{
-    ConsoleProfile, FrameGenPreset, HudMode, MENU_TRANSPARENCIES, Provider, SCALE_PRESETS,
+    ConsoleProfile, FrameGenPreset, HudMode, InquisitorSensitivity, MENU_TRANSPARENCIES, Provider,
+    SCALE_PRESETS,
 };
 use crate::shaders::CacheFreshness;
 use crate::shaders::prepare::{Control, Outcome};
@@ -100,6 +102,9 @@ pub(super) fn draw_launcher(
         Tab::Health => draw_health_tab(&mut ctx, state, content_x, content_top, content_w),
         Tab::Shaders => draw_shaders_tab(&mut ctx, state, content_x, content_top, content_w),
         Tab::ModsSaves => draw_mods_saves_tab(&mut ctx, state, content_x, content_top, content_w),
+        Tab::Diagnostics => {
+            draw_diagnostics_tab(&mut ctx, state, content_x, content_top, content_w)
+        }
         Tab::CrashDoctor => {
             draw_crash_doctor_tab(&mut ctx, state, content_x, content_top, content_w)
         }
@@ -177,12 +182,13 @@ fn draw_sidebar(ctx: &mut DrawCtx<'_>, state: &LauncherState, height: f32) {
         theme::TEXT_MUTED,
     );
 
-    // 6 Sidebar Navigation Items
-    let nav_top = 124.0;
-    let stride = 50.0;
+    // 7 Sidebar Navigation Items
+    let nav_top = 120.0;
+    let item_h = 40.0;
+    let stride = 45.0;
     let mut y = nav_top;
     for tab in Tab::ALL {
-        let r = rect_wh(14.0, y, w - 28.0, 44.0);
+        let r = rect_wh(14.0, y, w - 28.0, item_h);
         let active = state.active_tab == tab;
         let action = ActionId::SelectTab(tab);
         let (_, fx) = ctx.control(r, action, true, active);
@@ -203,10 +209,10 @@ fn draw_sidebar(ctx: &mut DrawCtx<'_>, state: &LauncherState, height: f32) {
         );
         let icon_col = mix(label_col, theme::GOLD_BRIGHT, fx.selection);
 
-        ctx.draw_tab_icon(tab, r.left + 24.0, r.top + 22.0, icon_col);
+        ctx.draw_tab_icon(tab, r.left + 24.0, r.top + item_h * 0.5, icon_col);
         ctx.draw_text(
             tab.nav_label(),
-            rect_wh(r.left + 44.0, r.top, r.right - r.left - 68.0, 44.0),
+            rect_wh(r.left + 44.0, r.top, r.right - r.left - 68.0, item_h),
             &ctx.text.body_semi,
             label_col,
         );
@@ -227,6 +233,19 @@ fn draw_sidebar(ctx: &mut DrawCtx<'_>, state: &LauncherState, height: f32) {
                 CacheFreshness::StaleExeNewer => Some(theme::AMBER),
                 CacheFreshness::ColdMissing => Some(theme::TEXT_MUTED),
             },
+            Tab::Diagnostics => {
+                if state.config.d3d12_debug {
+                    Some(theme::CRIMSON)
+                } else if state.quick_settings.inquisitor_mode {
+                    Some(theme::GOLD_BRIGHT)
+                } else if state.quick_settings.visual_sentinel
+                    || state.quick_settings.inquisitor_pause
+                {
+                    Some(theme::AMBER)
+                } else {
+                    Some(theme::EMERALD)
+                }
+            }
             Tab::CrashDoctor => match state.doctor.primary.severity {
                 DiagnosisSeverity::Critical => Some(theme::CRIMSON),
                 DiagnosisSeverity::Historical | DiagnosisSeverity::Warning => Some(theme::AMBER),
@@ -236,31 +255,31 @@ fn draw_sidebar(ctx: &mut DrawCtx<'_>, state: &LauncherState, height: f32) {
             _ => None,
         };
         if let Some(col) = dot_color {
-            ctx.fill_circle(r.right - 14.0, r.top + 22.0, 4.0, col);
+            ctx.fill_circle(r.right - 14.0, r.top + item_h * 0.5, 4.0, col);
         }
 
         y += stride;
     }
     ctx.fill_rounded(
-        rect_wh(14.0, nav_top + 8.0 + stride * ctx.motion.rail(), 3.0, 28.0),
+        rect_wh(14.0, nav_top + 7.0 + stride * ctx.motion.rail(), 3.0, 26.0),
         1.5,
         theme::GOLD_BRIGHT,
     );
 
     ctx.draw_button(
-        rect_wh(14.0, y + 8.0, w - 28.0, 38.0),
+        rect_wh(14.0, y + 7.0, w - 28.0, 36.0),
         "Easy Setup",
         ActionId::EasySetup,
         state.can_open_setup(),
         false,
     );
-    y += 46.0;
+    y += 43.0;
 
     // Bottom Hardware Identity Card inside Sidebar
     let foot_h = 98.0;
     let foot_r = rect_wh(
         14.0,
-        (height - foot_h - 14.0).max(y + 16.0),
+        (height - foot_h - 14.0).max(y + 14.0),
         w - 28.0,
         foot_h,
     );
@@ -490,10 +509,15 @@ fn console_profile_items(selected: ConsoleProfile) -> [(&'static str, ActionId, 
 
 const PLAY_HERO_HEIGHT: f32 = 146.0;
 const PLAY_SECTION_GAP: f32 = 14.0;
-const QUICK_HEIGHT: f32 = 498.0;
+const QUICK_HEIGHT: f32 = 440.0;
 const CONSOLE_PRESET_BOX_H: f32 = 124.0;
 const PROVIDER_HEIGHT: f32 = 96.0;
 const PRESET_LABEL_WIDTH: f32 = 70.0;
+
+const DIAG_HERO_H: f32 = 84.0;
+const DIAG_MID_H: f32 = 280.0;
+const DIAG_DOSSIER_H: f32 = 200.0;
+const DIAG_FOOTER_H: f32 = 44.0;
 type Segment = (&'static str, ActionId, bool);
 
 fn provider_items(selected: Provider, generator: bool, files: XessFiles) -> Vec<Segment> {
@@ -857,7 +881,7 @@ fn draw_play_tab(
         theme::EMERALD,
     );
 
-    let mut ry = qs_r.top + 40.0;
+    let mut ry = qs_r.top + 42.0;
     let ctrl_w = (left_col_w - 40.0).max(200.0);
 
     // 1. First-Class 1:1 Console Preset Switcher (Xbox Series S | Xbox Series X | PS5 Pro)
@@ -937,7 +961,7 @@ fn draw_play_tab(
             theme::TEXT_MUTED,
         );
     }
-    ry = preset.panel.bottom + 10.0;
+    ry = preset.panel.bottom + 14.0;
 
     draw_provider_rows(ctx, state, generator_request, qs_r.left + 20.0, ry, ctrl_w);
     ry += 2.0 * PROVIDER_HEIGHT - 4.0;
@@ -949,7 +973,7 @@ fn draw_play_tab(
         theme::BORDER_SUBTLE,
         1.0,
     );
-    ry += 10.0;
+    ry += 14.0;
 
     // 4. High-VRAM Resident Mode (24 GB+) — locked with padlock on < 20 GiB GPUs
     let resident_allowed = state.hardware.vram_tier.allows_high_vram_resident();
@@ -970,7 +994,7 @@ fn draw_play_tab(
     };
     ctx.draw_text(
         res_sub,
-        rect_wh(qs_r.left + 20.0, ry + 18.0, ctrl_w - 86.0, 16.0),
+        rect_wh(qs_r.left + 20.0, ry + 19.0, ctrl_w - 86.0, 16.0),
         &ctx.text.caption,
         if resident_allowed {
             theme::TEXT_MUTED
@@ -980,55 +1004,25 @@ fn draw_play_tab(
     );
     ctx.draw_toggle(
         qs_r.right - 68.0,
-        ry + 17.0,
+        ry + 18.0,
         resident_allowed && state.quick_settings.high_vram_resident,
         ActionId::ToggleHighVramResident,
         resident_allowed,
     );
-    ry += 43.0;
-    ctx.line(
-        qs_r.left + 20.0,
-        ry,
-        qs_r.right - 20.0,
-        ry,
-        theme::BORDER_SUBTLE,
-        1.0,
-    );
-    ry += 10.0;
 
-    // 5. F2 Performance HUD Mode
-    ctx.draw_text(
-        "F2 Performance Telemetry HUD",
-        rect_wh(qs_r.left + 20.0, ry, ctrl_w, 20.0),
-        &ctx.text.body_semi,
-        theme::TEXT_PRIMARY,
-    );
-    ry += 22.0;
-    let hud_items: Vec<(&str, ActionId, bool)> = HudMode::ALL
-        .iter()
-        .map(|&m| {
-            (
-                m.label(),
-                ActionId::SetHudMode(m),
-                state.quick_settings.hud_mode == m,
-            )
-        })
-        .collect();
-    ctx.draw_segmented(rect_wh(qs_r.left + 20.0, ry, ctrl_w, 32.0), &hud_items);
-
-    // RIGHT COLUMN: Hardware Telemetry & Readiness + Launch Flags
-    let hw_h = 198.0;
+    // RIGHT COLUMN: Hardware Telemetry & Readiness + Launch & Overlay Preferences
+    let hw_h = 204.0;
     let hw_r = rect_wh(right_x, y, right_col_w, hw_h);
     ctx.draw_card(hw_r, false);
 
     ctx.draw_text(
         "SYSTEM READINESS",
-        rect_wh(hw_r.left + 18.0, hw_r.top + 11.0, right_col_w - 36.0, 16.0),
+        rect_wh(hw_r.left + 18.0, hw_r.top + 12.0, right_col_w - 36.0, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
 
-    let mut hy = hw_r.top + 30.0;
+    let mut hy = hw_r.top + 32.0;
     let row_w = right_col_w - 36.0;
     let draw_kv = |ctx: &DrawCtx<'_>, yy: f32, k: &str, v: &str, vcol| {
         ctx.draw_text(
@@ -1052,7 +1046,7 @@ fn draw_play_tab(
         &state.hardware.gpu_name,
         theme::TEXT_PRIMARY,
     );
-    hy += 19.5;
+    hy += 20.0;
     draw_kv(
         ctx,
         hy,
@@ -1068,7 +1062,7 @@ fn draw_play_tab(
         ),
         theme::GOLD_BRIGHT,
     );
-    hy += 19.5;
+    hy += 20.0;
     draw_kv(
         ctx,
         hy,
@@ -1084,7 +1078,7 @@ fn draw_play_tab(
         ),
         theme::TEXT_PRIMARY,
     );
-    hy += 19.5;
+    hy += 20.0;
     draw_kv(
         ctx,
         hy,
@@ -1096,7 +1090,7 @@ fn draw_play_tab(
         ),
         theme::TEXT_SECONDARY,
     );
-    hy += 19.5;
+    hy += 20.0;
     let (sh_txt, sh_col) = match state.shaders.freshness {
         _ if state.prepare.active() => ("In progress".to_owned(), theme::GOLD_BRIGHT),
         _ if play && state.prepare.outcome == Some(Outcome::Ready) => {
@@ -1113,7 +1107,7 @@ fn draw_play_tab(
         CacheFreshness::ColdMissing => ("Cold · Prepare Game".to_owned(), theme::AMBER),
     };
     draw_kv(ctx, hy, "Shader Cache", &sh_txt, sh_col);
-    hy += 19.5;
+    hy += 20.0;
     let health_col = if state.health.missing_count > 0 {
         theme::CRIMSON
     } else if state.health.warn_count > 0 {
@@ -1152,95 +1146,53 @@ fn draw_play_tab(
         false,
     );
 
-    // Launch Flags Card (bottom-right)
+    // Launch & Overlay UI Preferences Card (bottom-right) — all diagnostic/debug controls live in Diagnostics tab
     let opt_y = y + hw_h + 14.0;
     let opt_h = qs_h - hw_h - 14.0;
     let opt_r = rect_wh(right_x, opt_y, right_col_w, opt_h);
     ctx.draw_card(opt_r, false);
 
     ctx.draw_text(
-        "LAUNCH FLAGS & RUNTIME",
-        rect_wh(opt_r.left + 18.0, opt_r.top + 11.0, row_w, 16.0),
+        "LAUNCH & OVERLAY UI",
+        rect_wh(opt_r.left + 18.0, opt_r.top + 13.0, row_w, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
 
-    let f1_y = opt_r.top + 31.0;
+    let f1_y = opt_r.top + 38.0;
     ctx.draw_text(
         "Skip Intro Movies (-skipToIIS)",
-        rect_wh(opt_r.left + 18.0, f1_y, row_w - 64.0, 17.0),
+        rect_wh(opt_r.left + 18.0, f1_y, row_w - 64.0, 18.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
     ctx.draw_text(
         "Go straight to the loading screen",
-        rect_wh(opt_r.left + 18.0, f1_y + 17.0, row_w - 64.0, 15.0),
+        rect_wh(opt_r.left + 18.0, f1_y + 18.0, row_w - 64.0, 16.0),
         &ctx.text.caption,
         theme::TEXT_MUTED,
     );
     ctx.draw_toggle(
         opt_r.right - 66.0,
-        f1_y + 14.0,
+        f1_y + 16.0,
         state.config.skip_intro,
         ActionId::ToggleSkipIntro,
         true,
     );
 
-    let f2_y = f1_y + 38.0;
-    ctx.draw_text(
-        "D3D12 Debug Layer (Developers)",
-        rect_wh(opt_r.left + 18.0, f2_y, row_w - 64.0, 17.0),
-        &ctx.text.body_semi,
-        theme::TEXT_PRIMARY,
-    );
-    ctx.draw_text(
-        "Enable D3D12 validation",
-        rect_wh(opt_r.left + 18.0, f2_y + 17.0, row_w - 64.0, 15.0),
-        &ctx.text.caption,
-        theme::TEXT_MUTED,
-    );
-    ctx.draw_toggle(
-        opt_r.right - 66.0,
-        f2_y + 14.0,
-        state.config.d3d12_debug,
-        ActionId::ToggleD3d12Debug,
-        true,
-    );
-
-    let f3_y = f2_y + 38.0;
-    ctx.draw_text(
-        "Visual Sentinel (Anomaly Tracer)",
-        rect_wh(opt_r.left + 18.0, f3_y, row_w - 64.0, 17.0),
-        &ctx.text.body_semi,
-        theme::TEXT_PRIMARY,
-    );
-    ctx.draw_text(
-        "Detects flicker, pop-ins & draw errors (slight FPS cost; off by default)",
-        rect_wh(opt_r.left + 18.0, f3_y + 17.0, row_w - 64.0, 15.0),
-        &ctx.text.caption,
-        theme::TEXT_MUTED,
-    );
-    ctx.draw_toggle(
-        opt_r.right - 66.0,
-        f3_y + 14.0,
-        qs.visual_sentinel,
-        ActionId::ToggleVisualSentinel,
-        true,
-    );
-
-    let menu_y = opt_r.top + 154.0;
     let menu_x = opt_r.left + 18.0;
+    let menu_y = opt_r.top + 96.0;
     ctx.line(
         menu_x,
-        menu_y - 6.5,
+        menu_y - 10.5,
         opt_r.right - 18.0,
-        menu_y - 6.5,
+        menu_y - 10.5,
         theme::BORDER_SUBTLE,
         1.0,
     );
     ctx.draw_text(
         "Menu Transparency",
-        rect_wh(menu_x, menu_y, row_w, 17.0),
+        rect_wh(menu_x, menu_y, row_w, 18.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
@@ -1253,12 +1205,12 @@ fn draw_play_tab(
             qs.menu_transparency == value,
         )
     });
-    ctx.draw_segmented(rect_wh(menu_x, menu_y + 19.0, row_w, 28.0), &menu_items);
+    ctx.draw_segmented(rect_wh(menu_x, menu_y + 20.0, row_w, 28.0), &menu_items);
 
-    let hud_y = opt_r.top + 209.0;
+    let hud_y = opt_r.top + 158.0;
     ctx.draw_text(
         "Stats HUD Transparency",
-        rect_wh(menu_x, hud_y, row_w, 17.0),
+        rect_wh(menu_x, hud_y, row_w, 18.0),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );
@@ -1270,7 +1222,7 @@ fn draw_play_tab(
             qs.hud_transparency == value,
         )
     });
-    ctx.draw_segmented(rect_wh(menu_x, hud_y + 19.0, row_w, 28.0), &hud_items);
+    ctx.draw_segmented(rect_wh(menu_x, hud_y + 20.0, row_w, 28.0), &hud_items);
 
     y + qs_h
 }
@@ -1986,7 +1938,635 @@ fn draw_mods_saves_tab(
 }
 
 // =================================================================================================
-// TAB 5: PLAIN-ENGLISH CRASH DOCTOR
+// TAB 5: DIAGNOSTICS, WATCHDOG & FORENSIC TELEMETRY
+// =================================================================================================
+fn draw_diagnostics_tab(
+    ctx: &mut DrawCtx<'_>,
+    state: &LauncherState,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    let qs = &state.quick_settings;
+    let d3d_dbg = state.config.d3d12_debug;
+    let any_armed = state.any_diagnostic_armed();
+
+    // 1. Hero Banner / Overhead Status Strip
+    let hr = rect_wh(x, y, w, DIAG_HERO_H);
+    ctx.draw_card(hr, true);
+
+    let (accent, pill_text, pbg, pbd, pfg) = if d3d_dbg {
+        (
+            theme::CRIMSON,
+            "D3D12 DEBUG ARMED · SEVERE COST",
+            theme::CRIMSON_BG,
+            theme::CRIMSON_BORDER,
+            theme::CRIMSON,
+        )
+    } else if qs.inquisitor_mode {
+        (
+            theme::GOLD_BRIGHT,
+            "INQUISITOR ARMED · OPT-IN OVERHEAD",
+            theme::GOLD_WASH,
+            theme::GOLD_DIM,
+            theme::GOLD_BRIGHT,
+        )
+    } else if qs.visual_sentinel || qs.inquisitor_pause {
+        (
+            theme::AMBER,
+            "SENTINEL ARMED · OPT-IN OVERHEAD",
+            theme::AMBER_BG,
+            theme::AMBER_BORDER,
+            theme::AMBER,
+        )
+    } else if qs.hud_mode != HudMode::Off {
+        (
+            theme::GOLD,
+            "F2 HUD ACTIVE · LOW OVERHEAD",
+            theme::GOLD_WASH,
+            theme::GOLD_DIM,
+            theme::GOLD_BRIGHT,
+        )
+    } else {
+        (
+            theme::EMERALD,
+            "ALL OFF · 0.00 ms / 0 B VRAM",
+            theme::EMERALD_BG,
+            theme::EMERALD_BORDER,
+            theme::EMERALD,
+        )
+    };
+
+    ctx.fill_rounded(
+        rect_wh(hr.left + 1.0, hr.top + 10.0, 4.0, DIAG_HERO_H - 20.0),
+        2.0,
+        accent,
+    );
+
+    let right_ctrl_w = 248.0;
+    let right_ctrl_x = hr.right - 18.0 - right_ctrl_w;
+    let left_text_x = hr.left + 20.0;
+    let left_text_w = (right_ctrl_x - left_text_x - 14.0).max(200.0);
+
+    ctx.draw_text(
+        "DIAGNOSTICS & FORENSIC TELEMETRY COMMAND DECK",
+        rect_wh(left_text_x, hr.top + 11.0, left_text_w, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+
+    let mut active_tags: Vec<&str> = Vec::new();
+    if qs.inquisitor_mode {
+        active_tags.push("Inquisitor Watchdog");
+    }
+    if qs.inquisitor_pause {
+        active_tags.push("Pause-on-Anomaly");
+    }
+    if qs.visual_sentinel {
+        active_tags.push("Augur Sentinel");
+    }
+    if d3d_dbg {
+        active_tags.push("D3D12 Debug");
+    }
+    if qs.hud_mode != HudMode::Off {
+        active_tags.push("F2 Telemetry HUD");
+    }
+
+    let hero_title = if active_tags.is_empty() {
+        "Zero-Overhead Default Mode (All Diagnostics Off)".to_owned()
+    } else {
+        format!("Armed: {}", active_tags.join(" · "))
+    };
+    ctx.draw_text(
+        &hero_title,
+        rect_wh(left_text_x, hr.top + 30.0, left_text_w, 22.0),
+        &ctx.text.card_title,
+        theme::TEXT_PRIMARY,
+    );
+    let hero_sub = if any_armed {
+        "Opt-in developer/triage hooks active · Synced losslessly with settings.ini [overlay] & PEGASUS_INQUISITOR=1"
+    } else {
+        "Every watchdog, visual tracer, debug layer, and HUD is OFF by default for maximum FPS."
+    };
+    ctx.draw_text(
+        hero_sub,
+        rect_wh(left_text_x, hr.top + 55.0, left_text_w, 18.0),
+        &ctx.text.caption,
+        theme::TEXT_SECONDARY,
+    );
+
+    ctx.draw_pill(
+        rect_wh(right_ctrl_x, hr.top + 12.0, right_ctrl_w, 22.0),
+        pill_text,
+        pbg,
+        pbd,
+        pfg,
+    );
+    ctx.draw_button(
+        rect_wh(right_ctrl_x, hr.top + 42.0, right_ctrl_w, 30.0),
+        "Reset All to Off (Zero Overhead)",
+        ActionId::ResetAllDiagnostics,
+        any_armed,
+        false,
+    );
+
+    y += DIAG_HERO_H + 14.0;
+
+    // 2. Two-column Control Row: Card 1 (Inquisitor Autopsy Harness) + Card 2 (Visual & Engine Diagnostics)
+    let col_gap = 16.0;
+    let left_w = ((w - col_gap) * 0.54).round();
+    let right_w = w - col_gap - left_w;
+    let right_x = x + left_w + col_gap;
+
+    // CARD 1 (Left): Inquisitor Autopsy Harness
+    let c1 = rect_wh(x, y, left_w, DIAG_MID_H);
+    ctx.draw_card(c1, qs.inquisitor_mode);
+
+    let c1_x = c1.left + 18.0;
+    let c1_w = left_w - 36.0;
+    ctx.draw_text(
+        "INQUISITOR AUTOPSY HARNESS",
+        rect_wh(c1_x, c1.top + 12.0, c1_w - 124.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    ctx.draw_pill(
+        rect_wh(c1.right - 134.0, c1.top + 10.0, 116.0, 20.0),
+        if qs.inquisitor_mode {
+            "WATCHDOG ARMED"
+        } else {
+            "OPT-IN · OFF"
+        },
+        if qs.inquisitor_mode {
+            theme::GOLD_WASH
+        } else {
+            theme::SLATE_PILL_BG
+        },
+        if qs.inquisitor_mode {
+            theme::GOLD_DIM
+        } else {
+            theme::SLATE_PILL_BORDER
+        },
+        if qs.inquisitor_mode {
+            theme::GOLD_BRIGHT
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+
+    // Master toggle: Inquisitor Root-Cause Watchdog
+    let r1_y = c1.top + 38.0;
+    ctx.draw_text(
+        "Inquisitor Root-Cause Watchdog",
+        rect_wh(c1_x, r1_y, c1_w - 64.0, 18.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        "2 ms live watchdog · mid-stall stack & lock-owner trace · missed shaders/PSOs · bottleneck verdict · zero clean-frame noise",
+        rect_wh(c1_x, r1_y + 19.0, c1_w - 64.0, 32.0),
+        &ctx.text.caption_wrap,
+        theme::TEXT_SECONDARY,
+    );
+    ctx.draw_toggle(
+        c1.right - 66.0,
+        r1_y + 20.0,
+        qs.inquisitor_mode,
+        ActionId::ToggleInquisitorMode,
+        true,
+    );
+
+    ctx.line(
+        c1_x,
+        c1.top + 95.5,
+        c1.right - 18.0,
+        c1.top + 95.5,
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+
+    // Sub-toggle: Pause-on-Anomaly Deep Autopsy
+    let r2_y = c1.top + 103.0;
+    ctx.draw_text(
+        "Pause-on-Anomaly Deep Autopsy",
+        rect_wh(c1_x, r2_y, c1_w - 64.0, 18.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    let pause_sub = if qs.inquisitor_pause && !qs.inquisitor_mode {
+        "Armed in settings.ini — turn Inquisitor Watchdog ON above to capture GPU passes, targets & stacks with auto-resume guard"
+    } else {
+        "Briefly pauses on verified anomalies to grab full GPU pass timings, targets & call stacks (auto-resumes safely)"
+    };
+    ctx.draw_text(
+        pause_sub,
+        rect_wh(c1_x, r2_y + 19.0, c1_w - 64.0, 32.0),
+        &ctx.text.caption_wrap,
+        if qs.inquisitor_pause && !qs.inquisitor_mode {
+            theme::AMBER
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    ctx.draw_toggle(
+        c1.right - 66.0,
+        r2_y + 20.0,
+        qs.inquisitor_pause,
+        ActionId::ToggleInquisitorPause,
+        true,
+    );
+
+    ctx.line(
+        c1_x,
+        c1.top + 160.5,
+        c1.right - 18.0,
+        c1.top + 160.5,
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+
+    // Segmented selector: Hitch Sensitivity
+    let r3_y = c1.top + 168.0;
+    ctx.draw_text(
+        "Hitch Sensitivity",
+        rect_wh(c1_x, r3_y, 132.0, 18.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        qs.inquisitor_sensitivity.threshold_hint(),
+        rect_wh(c1_x + 132.0, r3_y, c1_w - 132.0, 18.0),
+        &ctx.text.body_right,
+        if qs.inquisitor_mode {
+            theme::GOLD_BRIGHT
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    let use_full_sens = c1_w >= 415.0;
+    let sens_items: [(&str, ActionId, bool); 3] = InquisitorSensitivity::ALL.map(|s| {
+        (
+            if use_full_sens {
+                s.label()
+            } else {
+                s.compact_label()
+            },
+            ActionId::SetInquisitorSensitivity(s),
+            qs.inquisitor_sensitivity == s,
+        )
+    });
+    ctx.draw_segmented(rect_wh(c1_x, r3_y + 21.0, c1_w, 30.0), &sens_items);
+
+    // Honest opt-in overhead note box
+    let note_r = rect_wh(c1_x, c1.top + 227.0, c1_w, 40.0);
+    ctx.fill_rounded(note_r, 6.0, theme::CARD_INSET);
+    ctx.stroke_rounded(note_r, 6.0, theme::BORDER_SUBTLE, 1.0);
+    ctx.draw_text(
+        "Opt-in developer/triage mode — uses extra CPU/GPU while active; clean frames are discarded automatically. CLI override: PEGASUS_INQUISITOR=1",
+        rect(
+            note_r.left + 10.0,
+            note_r.top + 4.0,
+            note_r.right - 10.0,
+            note_r.bottom - 2.0,
+        ),
+        &ctx.text.caption_wrap,
+        theme::TEXT_MUTED,
+    );
+
+    // CARD 2 (Right): Visual & Engine Diagnostics
+    let c2 = rect_wh(right_x, y, right_w, DIAG_MID_H);
+    ctx.draw_card(c2, false);
+
+    let c2_x = c2.left + 18.0;
+    let c2_w = right_w - 36.0;
+    ctx.draw_text(
+        "VISUAL & ENGINE DIAGNOSTICS",
+        rect_wh(c2_x, c2.top + 12.0, c2_w, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+
+    // Augur Sentinel toggle
+    let s1_y = c2.top + 38.0;
+    ctx.draw_text(
+        "Augur Sentinel (Visual Anomaly Tracer)",
+        rect_wh(c2_x, s1_y, c2_w - 64.0, 18.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    let sentinel_sub = if qs.inquisitor_mode {
+        "Coordinated automatically while Inquisitor is ON · Traces flicker, exposure flashes, shadow drops & pop-ins"
+    } else {
+        "Traces flicker, exposure flashes, shadow drops & pop-ins · Coordinated automatically when Inquisitor is ON"
+    };
+    ctx.draw_text(
+        sentinel_sub,
+        rect_wh(c2_x, s1_y + 19.0, c2_w - 64.0, 36.0),
+        &ctx.text.caption_wrap,
+        if qs.inquisitor_mode {
+            theme::GOLD_BRIGHT
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    ctx.draw_toggle(
+        c2.right - 66.0,
+        s1_y + 20.0,
+        qs.visual_sentinel,
+        ActionId::ToggleVisualSentinel,
+        true,
+    );
+
+    ctx.line(
+        c2_x,
+        c2.top + 101.5,
+        c2.right - 18.0,
+        c2.top + 101.5,
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+
+    // D3D12 Debug Layer toggle + severe perf cost warning badge
+    let s2_y = c2.top + 109.0;
+    let warn_pill_w = 88.0;
+    let warn_pill_x = c2.right - 66.0 - 10.0 - warn_pill_w;
+    ctx.draw_text(
+        "D3D12 Debug Layer",
+        rect(c2_x, s2_y, (warn_pill_x - 6.0).max(c2_x + 110.0), s2_y + 18.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_pill(
+        rect_wh(warn_pill_x, s2_y, warn_pill_w, 18.0),
+        "SEVERE COST",
+        if d3d_dbg {
+            theme::CRIMSON_BG
+        } else {
+            theme::AMBER_BG
+        },
+        if d3d_dbg {
+            theme::CRIMSON_BORDER
+        } else {
+            theme::AMBER_BORDER
+        },
+        if d3d_dbg {
+            theme::CRIMSON
+        } else {
+            theme::AMBER
+        },
+    );
+    ctx.draw_text(
+        "Developers only · Full D3D12 GPU/API validation (PEGASUS_D3D12_DEBUG=1) with severe FPS & CPU cost",
+        rect_wh(c2_x, s2_y + 21.0, c2_w - 64.0, 36.0),
+        &ctx.text.caption_wrap,
+        if d3d_dbg {
+            theme::CRIMSON
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    ctx.draw_toggle(
+        c2.right - 66.0,
+        s2_y + 22.0,
+        d3d_dbg,
+        ActionId::ToggleD3d12Debug,
+        true,
+    );
+
+    ctx.line(
+        c2_x,
+        c2.top + 178.5,
+        c2.right - 18.0,
+        c2.top + 178.5,
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+
+    // F2 Performance Telemetry HUD segmented selector
+    let s3_y = c2.top + 191.0;
+    ctx.draw_text(
+        "F2 Performance Telemetry HUD",
+        rect_wh(c2_x, s3_y, c2_w, 18.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        "In-game frametime, FPS & GPU pacing overlay (Off by default)",
+        rect_wh(c2_x, s3_y + 19.0, c2_w, 16.0),
+        &ctx.text.caption,
+        theme::TEXT_MUTED,
+    );
+    let hud_items: Vec<(&str, ActionId, bool)> = HudMode::ALL
+        .iter()
+        .map(|&m| (m.label(), ActionId::SetHudMode(m), qs.hud_mode == m))
+        .collect();
+    ctx.draw_segmented(rect_wh(c2_x, s3_y + 40.0, c2_w, 32.0), &hud_items);
+
+    y += DIAG_MID_H + 14.0;
+
+    // 3. Card 3: Latest Autopsy Dossier & Quick Actions (live captures\ scanner)
+    let dr = rect_wh(x, y, w, DIAG_DOSSIER_H);
+    ctx.draw_card(dr, false);
+
+    let d = &state.diagnostics;
+    let snap_pill_w = 132.0;
+    let kind_pill_w = 148.0;
+    let snap_pill_x = dr.right - 18.0 - snap_pill_w;
+    let kind_pill_x = snap_pill_x - 8.0 - kind_pill_w;
+
+    ctx.draw_text(
+        "LATEST AUTOPSY DOSSIER & CAPTURES (captures\\)",
+        rect(
+            dr.left + 18.0,
+            dr.top + 13.0,
+            (kind_pill_x - 10.0).max(dr.left + 200.0),
+            dr.top + 29.0,
+        ),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+
+    let (kbg, kbd, kfg) = match d.kind {
+        DossierKind::Inquisitor => (theme::GOLD_WASH, theme::GOLD_DIM, theme::GOLD_BRIGHT),
+        DossierKind::Sentinel => (theme::AMBER_BG, theme::AMBER_BORDER, theme::AMBER),
+        DossierKind::None => (
+            theme::SLATE_PILL_BG,
+            theme::SLATE_PILL_BORDER,
+            theme::TEXT_SECONDARY,
+        ),
+    };
+    ctx.draw_pill(
+        rect_wh(kind_pill_x, dr.top + 11.0, kind_pill_w, 22.0),
+        d.kind.pill_label(),
+        kbg,
+        kbd,
+        kfg,
+    );
+    ctx.draw_pill(
+        rect_wh(snap_pill_x, dr.top + 11.0, snap_pill_w, 22.0),
+        &format!("{} F10 SNAPSHOTS", d.diag_snapshot_count),
+        theme::SLATE_PILL_BG,
+        theme::SLATE_PILL_BORDER,
+        theme::TEXT_PRIMARY,
+    );
+
+    let inset = rect_wh(dr.left + 18.0, dr.top + 42.0, w - 36.0, 96.0);
+    ctx.fill_rounded(inset, 8.0, theme::CARD_INSET);
+    ctx.stroke_rounded(inset, 8.0, theme::BORDER_SUBTLE, 1.0);
+
+    let sess_headline = match d.kind {
+        DossierKind::Inquisitor => format!(
+            "Session: {}  ·  {} incident(s)  ·  {} unique culprit(s)",
+            d.session_name.as_deref().unwrap_or("inquisitor"),
+            d.incident_count,
+            d.unique_culprits
+        ),
+        DossierKind::Sentinel => format!(
+            "Session: {}  ·  {} anomaly(s)  ·  {} unique source(s)",
+            d.session_name.as_deref().unwrap_or("sentinel"),
+            d.incident_count,
+            d.unique_culprits
+        ),
+        DossierKind::None => "No Inquisitor or Sentinel dossiers recorded yet.".to_owned(),
+    };
+    let tally = format!(
+        "{} Inquisitor · {} Sentinel · {} diag_*",
+        d.inquisitor_sessions, d.sentinel_sessions, d.diag_snapshot_count
+    );
+    ctx.draw_text(
+        &sess_headline,
+        rect_wh(
+            inset.left + 14.0,
+            inset.top + 8.0,
+            (inset.right - inset.left - 242.0).max(200.0),
+            20.0,
+        ),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_text(
+        &tally,
+        rect_wh(inset.right - 224.0, inset.top + 8.0, 210.0, 20.0),
+        &ctx.text.body_right,
+        theme::TEXT_MUTED,
+    );
+
+    ctx.line(
+        inset.left + 14.0,
+        inset.top + 32.5,
+        inset.right - 14.0,
+        inset.top + 32.5,
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+
+    let verdict_col = match d.kind {
+        DossierKind::None => theme::TEXT_SECONDARY,
+        _ if d.incident_count == 0 => theme::EMERALD,
+        DossierKind::Inquisitor => theme::GOLD_BRIGHT,
+        DossierKind::Sentinel => theme::AMBER,
+    };
+    ctx.draw_text(
+        &d.top_verdict,
+        rect_wh(
+            inset.left + 14.0,
+            inset.top + 38.0,
+            inset.right - inset.left - 28.0,
+            20.0,
+        ),
+        &ctx.text.mono_line,
+        verdict_col,
+    );
+    ctx.draw_text(
+        &d.detail_line,
+        rect_wh(
+            inset.left + 14.0,
+            inset.top + 61.0,
+            inset.right - inset.left - 28.0,
+            28.0,
+        ),
+        &ctx.text.caption_wrap,
+        theme::TEXT_SECONDARY,
+    );
+
+    let btn_y = dr.top + 150.0;
+    ctx.draw_button(
+        rect_wh(dr.left + 18.0, btn_y, 168.0, 34.0),
+        "Open Captures Folder",
+        ActionId::OpenCapturesFolder,
+        true,
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(dr.left + 196.0, btn_y, 162.0, 34.0),
+        "Open Latest Verdict",
+        ActionId::OpenLatestVerdict,
+        d.verdict_file.is_some(),
+        false,
+    );
+    ctx.draw_gold_button(
+        rect_wh(dr.left + 368.0, btn_y, 178.0, 34.0),
+        "COPY LATEST VERDICT",
+        ActionId::CopyLatestVerdict,
+        d.has_dossier(),
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(dr.right - 18.0 - 108.0, btn_y, 108.0, 34.0),
+        "Refresh",
+        ActionId::RefreshDiagnostics,
+        true,
+        false,
+    );
+
+    y += DIAG_DOSSIER_H + 12.0;
+
+    // 4. Compact In-Game Forensic Hotkeys Footer Strip
+    let fr = rect_wh(x, y, w, DIAG_FOOTER_H);
+    ctx.draw_card(fr, false);
+    ctx.draw_text(
+        "IN-GAME HOTKEYS",
+        rect_wh(fr.left + 18.0, fr.top, 124.0, DIAG_FOOTER_H),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+
+    let hotkeys: [(&str, f32, &str, f32); 4] = [
+        ("F2", 34.0, "Toggle HUD", 0.20),
+        ("Shift+F2", 62.0, "Cycle HUD Style", 0.24),
+        ("F10", 38.0, "Black-Box Snapshot", 0.25),
+        ("Shift+F10", 68.0, "Snapshot + Anomaly Marker", 0.31),
+    ];
+    let mut hx = fr.left + 148.0;
+    let total_hk_w = (fr.right - 18.0 - hx).max(320.0);
+    for (key, pill_w, desc, share) in hotkeys {
+        let slot_w = (total_hk_w * share).floor();
+        ctx.draw_pill(
+            rect_wh(hx, fr.top + 11.0, pill_w, 22.0),
+            key,
+            theme::CARD_INSET,
+            theme::BORDER_STRONG,
+            theme::GOLD_BRIGHT,
+        );
+        ctx.draw_text(
+            desc,
+            rect_wh(
+                hx + pill_w + 7.0,
+                fr.top,
+                (slot_w - pill_w - 11.0).max(40.0),
+                DIAG_FOOTER_H,
+            ),
+            &ctx.text.caption,
+            theme::TEXT_SECONDARY,
+        );
+        hx += slot_w;
+    }
+
+    y + DIAG_FOOTER_H
+}
+
+// =================================================================================================
+// TAB 6: PLAIN-ENGLISH CRASH DOCTOR
 // =================================================================================================
 fn draw_crash_doctor_tab(
     ctx: &mut DrawCtx<'_>,
@@ -2799,13 +3379,20 @@ mod tests {
         let inner = width - PRESET_LABEL_WIDTH - 6.0;
         assert!(inner / SCALE_PRESETS.len() as f32 >= 56.0);
         assert!(inner / FrameGenPreset::ALL.len() as f32 >= 56.0);
-        // Header (40) + preset card (124) + gap (10) + 2 providers (188 + 10) + resident (53) + HUD (54) <= QUICK_HEIGHT.
+        // Header (42) + preset card (124) + gap (14) + 2 providers (188 + 14) + resident (44) <= QUICK_HEIGHT.
         let quick_used =
-            40.0 + CONSOLE_PRESET_BOX_H + 10.0 + (2.0 * PROVIDER_HEIGHT - 4.0) + 10.0 + 53.0 + 54.0;
-        assert!(quick_used + 16.0 <= QUICK_HEIGHT);
+            42.0 + CONSOLE_PRESET_BOX_H + 14.0 + (2.0 * PROVIDER_HEIGHT - 4.0) + 14.0 + 44.0;
+        assert!(quick_used + 10.0 <= QUICK_HEIGHT);
         let viewport = theme::DEFAULT_HEIGHT - theme::TOPBAR_H - theme::TOAST_H;
         assert!(36.0 + PLAY_HERO_HEIGHT + PLAY_SECTION_GAP + QUICK_HEIGHT <= viewport);
         assert!(36.0 + 88.0 + 54.0 + 7.0 * 74.0 <= viewport);
+        // Diagnostics tab fits completely inside the default 1280x800 viewport with zero scroll.
+        let diag_total =
+            36.0 + DIAG_HERO_H + 14.0 + DIAG_MID_H + 14.0 + DIAG_DOSSIER_H + 12.0 + DIAG_FOOTER_H;
+        assert!(
+            diag_total <= viewport,
+            "Diagnostics tab height {diag_total} exceeds default viewport {viewport}"
+        );
     }
 
     #[test]

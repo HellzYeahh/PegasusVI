@@ -83,7 +83,7 @@ impl SetParts {
             for &slot in &slot_list {
                 region.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
-            lock(&region.returned).extend(slot_list);
+            region.extend_returned(slot_list);
         }
         drop(views);
         // Submitted work may still read through these views.
@@ -464,11 +464,7 @@ impl Thread {
         if let Some(cached) = self.spare.pop() {
             return Some(cached);
         }
-        {
-            let mut returned = lock(&region.returned);
-            let keep = returned.len().saturating_sub(REFILL as usize);
-            self.spare.extend(returned.drain(keep..));
-        }
+        region.take_returned(&mut self.spare, REFILL as usize);
         if self.spare.is_empty() {
             let first = region.high_water.fetch_add(REFILL, Relaxed);
             let fits = first

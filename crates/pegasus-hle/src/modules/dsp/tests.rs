@@ -72,8 +72,39 @@ impl TestStreamGuard {
 
     fn poll_status(&self) -> (u32, u32, HRESULT) {
         // SAFETY: `self.status` stays valid while `self.handle` is active.
-        let st = unsafe { &*self.status };
-        (st.submitted, st.completed, st.result)
+        let base = self.status.cast_mut();
+        unsafe {
+            let completed = AtomicU32::from_ptr(&raw mut (*base).completed).load(Ordering::Acquire);
+            let submitted = AtomicU32::from_ptr(&raw mut (*base).submitted).load(Ordering::Acquire);
+            let result = std::ptr::read_volatile(&raw const (*base).result);
+            (submitted, completed, result)
+        }
+    }
+
+    fn wait_completed(&self, ticket: u32) -> (u32, u32, HRESULT) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let st = self.poll_status();
+            if st.1.wrapping_sub(ticket) < 0x8000_0000 {
+                return st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async_dsp ticket {ticket} (status={st:?})"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn last_worker_thread(&self) -> Option<std::thread::ThreadId> {
+        // SAFETY: `self.handle` is live until `Drop`.
+        let stream = unsafe { &*self.handle };
+        stream
+            .core
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_worker_thread
     }
 }
 
@@ -175,9 +206,9 @@ fn fallback_stream_shapes_zero_exact_output_span_without_overrun() {
                 output_buf.as_mut_ptr(),
             );
             assert_eq!(seq, 1);
+            assert_eq!(stream.wait_completed(seq), (1, 1, S_OK));
             assert!(output_buf[..active_len].iter().all(|&s| s == 0.0));
             assert!(output_buf[active_len..].iter().all(|&s| s == sentinel_val));
-            assert_eq!(stream.poll_status(), (1, 1, S_OK));
         }
     }
 }
@@ -205,7 +236,7 @@ fn mono_reverb_matches_analytical_tone_both_in_place_and_separate() {
         };
         let seq = stream.submit(gain_ramp, primary.as_ptr(), dst_ptr);
         assert_eq!(seq, 1);
-        assert_eq!(stream.poll_status(), (1, 1, S_OK));
+        assert_eq!(stream.wait_completed(seq), (1, 1, S_OK));
 
         let rendered = if alias_buffers { &primary } else { &secondary };
         for (k, &got) in rendered.iter().enumerate() {
@@ -242,4 +273,87 @@ fn verify_console_dsp_struct_layouts() {
         0x20,
         { gains: 0, input: 8, output: 16, reserved_tail: 24 }
     );
+}
+
+/// Verifies `async_dsp` runs convolution off the caller thread, preserves strict
+/// per-stream FIFO ordering across pipelined blocks, handles concurrent streams,
+/// and drains cleanly on `XDspDeactivate`.
+#[test]
+fn async_dsp_offloads_off_caller_thread_and_matches_sync_fifo_bit_for_bit() {
+    use std::ffi::OsStr;
+
+    assert!(parse_async_dsp_env(None));
+    assert!(parse_async_dsp_env(Some(OsStr::new("1"))));
+    assert!(!parse_async_dsp_env(Some(OsStr::new("0"))));
+    assert!(!parse_async_dsp_env(Some(OsStr::new("off"))));
+
+    let dsp = TestDspGuard::open(0x4_0000, 8, 4);
+    let mut ir = vec![0.0f32; 4 * TRANSFORM_LEN];
+    for (i, slot) in ir.iter_mut().enumerate() {
+        *slot = ((i % 31) as f32 - 15.0) * 0.01;
+    }
+    let desc = make_stream_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+
+    // Build 12 distinct input blocks and compute synchronous reference outputs.
+    const BLOCKS: usize = 12;
+    let inputs: Vec<[f32; BLOCK_SIZE]> = (0..BLOCKS)
+        .map(|b| std::array::from_fn(|i| (((b * BLOCK_SIZE + i) as f32) * 0.05).sin()))
+        .collect();
+    let mut ref_reverb = PartitionedReverb::try_from_desc(&desc).expect("reference reverb");
+    let mut expected_outputs = vec![[0.0f32; BLOCK_SIZE]; BLOCKS];
+    for b in 0..BLOCKS {
+        let g = [0.25 + 0.05 * (b as f32), 0.30 + 0.05 * (b as f32)];
+        ref_reverb.process_block(&inputs[b], &mut expected_outputs[b], g);
+    }
+
+    // Pipeline all 12 blocks asynchronously onto one stream without waiting between submits!
+    let async_stream = TestStreamGuard::activate(&dsp, &desc);
+    let mut async_outputs = vec![[0.0f32; BLOCK_SIZE]; BLOCKS];
+    let mut last_ticket = 0u32;
+    for b in 0..BLOCKS {
+        let g = [0.25 + 0.05 * (b as f32), 0.30 + 0.05 * (b as f32)];
+        last_ticket = async_stream.submit(g, inputs[b].as_ptr(), async_outputs[b].as_mut_ptr());
+        assert_eq!(last_ticket, (b + 1) as u32);
+    }
+    assert_eq!(
+        async_stream.wait_completed(last_ticket),
+        (BLOCKS as u32, BLOCKS as u32, S_OK)
+    );
+    assert_ne!(
+        async_stream.last_worker_thread(),
+        Some(std::thread::current().id()),
+        "async_dsp must execute convolution off the title caller thread"
+    );
+    for b in 0..BLOCKS {
+        assert_eq!(
+            async_outputs[b], expected_outputs[b],
+            "pipelined async_dsp block {b} diverged from sequential FIFO reference"
+        );
+    }
+
+    // Concurrent multi-stream dispatch + immediate deactivate drain safety.
+    let mut multi_outputs = vec![[0.0f32; BLOCK_SIZE]; 4];
+    {
+        let streams: Vec<TestStreamGuard> = (0..4)
+            .map(|_| TestStreamGuard::activate(&dsp, &desc))
+            .collect();
+        for (idx, s) in streams.iter().enumerate() {
+            let _ = s.submit(
+                [0.25, 0.30],
+                inputs[0].as_ptr(),
+                multi_outputs[idx].as_mut_ptr(),
+            );
+        }
+        // Dropping `streams` calls `XDspDeactivate`, which must synchronously drain every
+        // in-flight job before freeing `Stream` & `Status`.
+    }
+    for (idx, rendered) in multi_outputs.iter().enumerate() {
+        assert_eq!(
+            *rendered, expected_outputs[0],
+            "stream {idx} did not finish draining cleanly during XDspDeactivate"
+        );
+    }
+
+    let (submitted, completed) = async_dsp_stats();
+    assert!(submitted >= (BLOCKS + 4) as u64 && completed >= (BLOCKS + 4) as u64);
 }

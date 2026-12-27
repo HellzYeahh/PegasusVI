@@ -10,15 +10,15 @@
 //! - [`view`]: gameplay director projection and frustum setup.
 //! - [`safeframe`]: optional HUD placement on extended outputs.
 //! - [`platform`]: UI resolution pool sizing, audio mix lock fix, settings manager,
-//!   and AVX-512 SIMD hot-loop accelerators.
-//! - [`timecycle`]: Live zero-`.rpf`-edit `CTimecycle` PC visual dials.
-//! - [`subrender_sched`]: Deadlock-free LPT Subrender phase scheduler
+//!   and Pass 4 RAGE Zen 4 AVX-512 SIMD replacements.
+//! - [`timecycle`]: Pass 15B-2 live zero-`.rpf`-edit `CTimecycle` PC visual dials.
+//! - [`subrender_sched`]: Pass 23B/31 deadlock-free LPT Subrender phase scheduler
 //!   with `ready_at` readiness tracking and critical-path lighting priority boost.
-//! - [`crash_shields`]: Four byte-verified engine crash-prevention shields.
-//! - [`cpu_turbo`]: Zero-spin `WaitOnAddress` GPU fence waiter, job-worker
+//! - [`crash_shields`]: Pass 31 four byte-verified RAGE engine crash-prevention shields.
+//! - [`cpu_turbo`]: Pass 31 zero-spin `WaitOnAddress` GPU fence waiter, job-worker
 //!   adaptive spin-before-sleep, and embedded `XblInitialize` stub.
-//! - [`mip_streaming`]: Opt-in upscaler mip-streaming scale & `28 m/s` pop-in removal.
-//! - [`postfx`]: Zero-shader opt-in CPU PostFX toggles (Series X stock defaults).
+//! - [`mip_streaming`]: Pass 31 opt-in upscaler mip-streaming scale & `28 m/s` pop-in removal.
+//! - [`postfx`]: Pass 31 zero-shader opt-in CPU PostFX toggles (Series X stock defaults).
 //! - [`diag`]: diagnostics-only mip streaming and speech instrumentation.
 
 mod cpu_turbo;
@@ -53,8 +53,8 @@ pub use platform::{audio_mix_unlock, rage_accel, rage_hooks_on, settings, ui_poo
 pub use postfx::install as postfx;
 pub use rendering::{
     csm_quality, descriptor_tables, gi_ultra_and_sr_control, global_tables, hair_tile_shadows,
-    rain_height_range, reflex, render_phases, render_phases_create, stream_band_choice,
-    tree_lod_clamp, video_planes,
+    lod_scale_persist, rain_height_range, reflex, render_phases, render_phases_create,
+    rt_distant_full, sampler_live_rebuild, stream_band_choice, tree_lod_clamp, video_planes,
 };
 pub use timecycle::timecycle;
 pub use upscaling::{camera_source, upscaler_mode};

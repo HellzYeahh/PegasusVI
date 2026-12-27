@@ -10,6 +10,87 @@ use std::time::Duration;
 use crate::runtime::{self, LauncherConfig};
 use crate::settings_io::QuickSettings;
 
+/// Pre-warming depth tier offered for fresh setups (`Smart` default; full pre-warmed caches
+/// remain 100% compatible across all tiers).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrewarmTier {
+    Full,
+    #[default]
+    Smart,
+    Fast,
+    Off,
+}
+
+#[allow(dead_code)]
+impl PrewarmTier {
+    pub const ALL: [Self; 4] = [Self::Full, Self::Smart, Self::Fast, Self::Off];
+
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("full" | "all") => Self::Full,
+            Some("fast" | "minimal" | "compute") => Self::Fast,
+            Some("off" | "none" | "0" | "false" | "no") => Self::Off,
+            _ => Self::Smart,
+        }
+    }
+
+    pub const fn as_env(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Smart => "smart",
+            Self::Fast => "fast",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full (all shaders & pipelines)",
+            Self::Smart => "Smart (compute + drawn + baked)",
+            Self::Fast => "Fast (compute + baked only)",
+            Self::Off => "Off (compile lazily on demand)",
+        }
+    }
+}
+
+/// Maximum isolated stale local recipes tolerated on a full catalog (`>= 100` entries)
+/// so a single stale `created-pipelines.bin` entry (`99672/99672 · 1 failed`) never fails
+/// `Prepare Game`, while small plans and systemic failures still report `Partial`.
+pub const fn max_tolerable_recipe_skips(total: u64) -> u64 {
+    if total < 100 {
+        0
+    } else {
+        let tenth_pct = total / 1000;
+        if tenth_pct == 0 {
+            1
+        } else if tenth_pct > 32 {
+            32
+        } else {
+            tenth_pct
+        }
+    }
+}
+
+/// Returns `true` when a `partial ... build_failed` report represents an otherwise complete
+/// full-catalog prepare with only isolated stale recipe skip(s) within tolerance.
+pub const fn is_resilient_stale_skip(
+    wire_phase: &str,
+    done: u64,
+    total: u64,
+    failed: u64,
+    token: &str,
+) -> bool {
+    let valid_phase = matches!(wire_phase.as_bytes(), b"pipelines" | b"flush");
+    let build_failed = matches!(token.as_bytes(), b"build_failed");
+    valid_phase
+        && build_failed
+        && total >= 100
+        && done == total
+        && failed > 0
+        && failed <= max_tolerable_recipe_skips(total)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
     Pause,
@@ -225,7 +306,13 @@ fn parse(line: &[u8]) -> Option<Frame> {
             }
             Some((Outcome::Ready, 0))
         }
-        "partial" => Some((Outcome::Partial(reason(token)), 3)),
+        "partial" => {
+            if is_resilient_stale_skip(wire_phase, done, total, failed, token) {
+                Some((Outcome::Ready, 3))
+            } else {
+                Some((Outcome::Partial(reason(token)), 3))
+            }
+        }
         "cancelled" => Some((Outcome::Cancelled, 4)),
         "error" => Some((Outcome::Failed(reason(token)), 1)),
         _ => return None,
@@ -303,27 +390,36 @@ pub fn run(
     let Ok(mut cmd) = runtime::prepare_command(root, config, settings) else {
         return Outcome::Failed("Locate the game and check the runtime");
     };
-    if ["cache", "data"]
+    if ["cache", "data", "logs"]
         .iter()
         .any(|dir| std::fs::create_dir_all(root.join(dir)).is_err())
     {
         return Outcome::Failed("Cache or data folder unavailable");
     }
-    drive(&mut cmd, controls, progress).unwrap_or(Outcome::Failed("Could not run preparation"))
+    let log_path = root.join("logs").join("prepare.log");
+    drive(&mut cmd, Some(&log_path), controls, progress)
+        .unwrap_or(Outcome::Failed("Could not run preparation"))
 }
 
 fn drive(
     cmd: &mut Command,
+    stderr_log_path: Option<&Path>,
     controls: Receiver<Control>,
     progress: impl FnMut(Progress) + Send,
 ) -> io::Result<Outcome> {
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
+    let log_file = stderr_log_path.and_then(|p| std::fs::File::create(p).ok());
     std::thread::scope(|scope| {
         let result = (|| {
-            let diagnostics = std::thread::Builder::new()
-                .spawn_scoped(scope, move || io::copy(&mut stderr, &mut io::sink()))?;
+            let diagnostics = std::thread::Builder::new().spawn_scoped(scope, move || {
+                if let Some(mut f) = log_file {
+                    io::copy(&mut stderr, &mut f)
+                } else {
+                    io::copy(&mut stderr, &mut io::sink())
+                }
+            })?;
             let output = std::thread::Builder::new()
                 .spawn_scoped(scope, move || read_report(BufReader::new(stdout), progress))?;
             let code = supervise(&mut child, controls)?;

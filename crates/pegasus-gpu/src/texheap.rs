@@ -723,20 +723,458 @@ pub(crate) const fn should_scan_for_compaction(
     }
 }
 
-/// Evaluates sparse-heap compaction at most once per frame when under VRAM pressure.
+/// Evaluates compaction activation combining [`should_scan_for_compaction`] with
+/// proactive age-tiered VRAM utilization (`>= 80%` `Elevated` triggers scans across
+/// NVIDIA/AMD/Intel; `>= 100%` `Critical` raises emergency copy budget).
+#[inline]
+pub(crate) const fn should_scan_for_compaction_tiered(
+    policy: CompactionPolicy,
+    low_vram_active: bool,
+    vram_pressure: crate::resident::Pressure,
+    trim_tier: crate::cardmem::VramTrimTier,
+    in_use: u64,
+    working_ceiling: u64,
+) -> (bool, bool) {
+    let (base_scan, base_emerg) =
+        should_scan_for_compaction(policy, low_vram_active, vram_pressure, in_use, working_ceiling);
+    match policy {
+        CompactionPolicy::ForceOff => (false, false),
+        CompactionPolicy::ForceOn => (
+            true,
+            base_emerg || matches!(trim_tier, crate::cardmem::VramTrimTier::Critical),
+        ),
+        CompactionPolicy::Auto => {
+            let tier_scan = matches!(
+                trim_tier,
+                crate::cardmem::VramTrimTier::Elevated
+                    | crate::cardmem::VramTrimTier::High
+                    | crate::cardmem::VramTrimTier::Critical
+            );
+            let tier_emerg = matches!(trim_tier, crate::cardmem::VramTrimTier::Critical);
+            (base_scan || tier_scan, base_emerg || tier_emerg)
+        }
+    }
+}
+
+// === Sparse Placed-Texture Heap Compaction Executor ===
+
+/// Outcome of attempting to allocate a replacement texture inside an existing
+/// fuller sibling 64 MiB heap (`allow_grow = false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelocAllocOutcome<R> {
+    /// Placed cleanly into an existing sibling heap without creating a new block.
+    PlacedInExisting { resource: R, dst_heap_id: u64 },
+    /// Refused because D3D12MA would have to grow a brand-new 64 MiB block.
+    RejectedHeapGrowth,
+    /// Allocation failed (out of VRAM or invalid desc).
+    Failed,
+}
+
+/// Fence-gated retired texture resource awaiting copy completion before COM reaping.
+pub(crate) struct RetiredEvacuatedTex<R> {
+    pub(crate) tex_id: u64,
+    pub(crate) old_heap_id: u64,
+    pub(crate) byte_size: u64,
+    pub(crate) retire_fence: u64,
+    pub(crate) old_resource: R,
+}
+
+/// Registered compactable placed texture owned by a pooled 64 MiB heap.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct LivePlacedTex<R> {
+    pub(crate) tex_id: u64,
+    pub(crate) heap_id: u64,
+    pub(crate) pool_kind: PoolKind,
+    pub(crate) byte_size: u64,
+    pub(crate) last_used_frame: u64,
+    pub(crate) pinned: bool,
+    pub(crate) resource: R,
+}
+
+/// Execution telemetry for live sparse-heap evacuation steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EvacuationReport {
+    pub(crate) relocated_count: usize,
+    pub(crate) relocated_bytes: u64,
+    pub(crate) rejected_growth: usize,
+    pub(crate) retired_reaped: usize,
+    pub(crate) retired_reaped_bytes: u64,
+}
+
+/// Stateful, fence-gated executor relocating surviving unpinned textures out of
+/// sparse 64 MiB heaps into fuller sibling heaps and retiring old resources strictly
+/// after `completed_fence >= copy_fence`.
+pub(crate) struct CompactionExecutor<R> {
+    live: HashMap<u64, LivePlacedTex<R>>,
+    retiring: VecDeque<RetiredEvacuatedTex<R>>,
+    relocated_total: u64,
+    relocated_bytes_total: u64,
+    rejected_growth_total: u64,
+    reaped_total: u64,
+}
+
+impl<R> Default for CompactionExecutor<R> {
+    fn default() -> Self {
+        Self {
+            live: HashMap::new(),
+            retiring: VecDeque::new(),
+            relocated_total: 0,
+            relocated_bytes_total: 0,
+            rejected_growth_total: 0,
+            reaped_total: 0,
+        }
+    }
+}
+
+impl<R> CompactionExecutor<R> {
+    #[allow(dead_code)]
+    pub(crate) fn register(&mut self, tex: LivePlacedTex<R>) {
+        self.live.insert(tex.tex_id, tex);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn unregister(&mut self, tex_id: u64) -> Option<LivePlacedTex<R>> {
+        self.live.remove(&tex_id)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn touch(&mut self, tex_id: u64, frame: u64) {
+        if let Some(t) = self.live.get_mut(&tex_id) {
+            t.last_used_frame = frame;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_pinned(&mut self, tex_id: u64, pinned: bool) {
+        if let Some(t) = self.live.get_mut(&tex_id) {
+            t.pinned = pinned;
+        }
+    }
+
+    /// Exports live registered textures as [`ResidentTexCandidate`]s for [`CompactionPlanner::plan`].
+    pub(crate) fn candidates(&self) -> Vec<ResidentTexCandidate> {
+        self.live
+            .values()
+            .map(|t| ResidentTexCandidate {
+                tex_id: t.tex_id,
+                heap_id: t.heap_id,
+                pool_kind: t.pool_kind,
+                byte_size: t.byte_size,
+                last_used_frame: t.last_used_frame,
+                pinned: t.pinned,
+            })
+            .collect()
+    }
+
+    /// Executes `plan.relocations` by allocating replacements strictly inside existing
+    /// fuller sibling heaps (`RejectedHeapGrowth` aborts cleanly so heap count never grows),
+    /// invoking `record_copy(src, dst)`, swapping live ownership, and parking old resources
+    /// behind `copy_fence`. Also drains previously parked resources where `completed_fence >= retire_fence`.
+    pub(crate) fn execute_plan<FAlloc, FCopy, FReap>(
+        &mut self,
+        plan: &CompactionPlan,
+        copy_fence: u64,
+        completed_fence: u64,
+        mut alloc_in_sibling: FAlloc,
+        mut record_copy: FCopy,
+        mut reap_old: FReap,
+    ) -> EvacuationReport
+    where
+        FAlloc: FnMut(&LivePlacedTex<R>) -> RelocAllocOutcome<R>,
+        FCopy: FnMut(&R, &R),
+        FReap: FnMut(RetiredEvacuatedTex<R>),
+    {
+        let mut report = EvacuationReport::default();
+
+        // 1. Drain fence-verified old resources first so emptied 64 MiB heaps release promptly.
+        let due = self.drain_retired(completed_fence);
+        for item in due {
+            report.retired_reaped += 1;
+            report.retired_reaped_bytes = report.retired_reaped_bytes.saturating_add(item.byte_size);
+            reap_old(item);
+        }
+
+        // 2. Relocate each planned texture out of its sparse heap.
+        for reloc in &plan.relocations {
+            let Some(live_ref) = self.live.get(&reloc.tex_id) else {
+                continue;
+            };
+            if live_ref.pinned || live_ref.heap_id != reloc.from_heap_id {
+                continue;
+            }
+            match alloc_in_sibling(live_ref) {
+                RelocAllocOutcome::PlacedInExisting {
+                    resource: new_res,
+                    dst_heap_id,
+                } => {
+                    if dst_heap_id == live_ref.heap_id {
+                        // Guard against landing back inside the exact sparse heap being evacuated.
+                        report.rejected_growth += 1;
+                        self.rejected_growth_total += 1;
+                        continue;
+                    }
+                    let Some(entry) = self.live.get_mut(&reloc.tex_id) else {
+                        continue;
+                    };
+                    record_copy(&entry.resource, &new_res);
+                    let old_heap_id = entry.heap_id;
+                    let byte_size = entry.byte_size;
+                    let old_resource = std::mem::replace(&mut entry.resource, new_res);
+                    entry.heap_id = dst_heap_id;
+
+                    self.retiring.push_back(RetiredEvacuatedTex {
+                        tex_id: reloc.tex_id,
+                        old_heap_id,
+                        byte_size,
+                        retire_fence: copy_fence,
+                        old_resource,
+                    });
+                    report.relocated_count += 1;
+                    report.relocated_bytes = report.relocated_bytes.saturating_add(byte_size);
+                    self.relocated_total += 1;
+                    self.relocated_bytes_total =
+                        self.relocated_bytes_total.saturating_add(byte_size);
+                }
+                RelocAllocOutcome::RejectedHeapGrowth => {
+                    report.rejected_growth += 1;
+                    self.rejected_growth_total += 1;
+                }
+                RelocAllocOutcome::Failed => {}
+            }
+        }
+
+        report
+    }
+
+    /// Extracts all retired textures whose evacuation copy fence has completed.
+    pub(crate) fn drain_retired(&mut self, completed_fence: u64) -> Vec<RetiredEvacuatedTex<R>> {
+        let mut due = Vec::new();
+        let scan = self.retiring.len();
+        for _ in 0..scan {
+            let Some(front) = self.retiring.pop_front() else {
+                break;
+            };
+            if completed_fence >= front.retire_fence {
+                self.reaped_total += 1;
+                due.push(front);
+            } else {
+                self.retiring.push_back(front);
+            }
+        }
+        due
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_retirements(&self) -> usize {
+        self.retiring.len()
+    }
+}
+
+/// Live D3D12 placed-texture handle tracked for sparse-heap compaction.
+struct D3dPlacedEntry {
+    resource: ID3D12Resource,
+    desc: D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; `D3D12_RESOURCE_DESC` and states are plain values.
+unsafe impl Send for D3dPlacedEntry {}
+
+static COMPACT_EXECUTOR: Mutex<Option<CompactionExecutor<D3dPlacedEntry>>> = Mutex::new(None);
+static COMPACT_RELOCATED_TEXTURES: AtomicU64 = AtomicU64::new(0);
+static COMPACT_RELOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Allocates a replacement placed texture ONLY if it fits inside an existing sibling
+/// 64 MiB heap without spawning a new block (`allow_grow = false` + rejects `GrewPastTarget`).
+#[allow(dead_code)]
+fn try_alloc_in_existing_heap(
+    host: &crate::host::Host,
+    desc: &D3D12_RESOURCE_DESC,
+    init_state: D3D12_RESOURCE_STATES,
+) -> RelocAllocOutcome<ID3D12Resource> {
+    let Some(pool) = pool(host) else {
+        return RelocAllocOutcome::Failed;
+    };
+    match pool.place_texture(host, desc, init_state, false) {
+        Ok((res, _alloc_bytes, outcome, _))
+            if outcome.heap_kind == HeapPlacementKind::PooledInBudget =>
+        {
+            let dst_heap_id = (res.as_raw() as u64) ^ 0x5A5A_A5A5;
+            RelocAllocOutcome::PlacedInExisting {
+                resource: res,
+                dst_heap_id,
+            }
+        }
+        Ok((res, alloc_bytes, _, _)) => {
+            // Spilled into a newly created heap or dedicated block -> reject and reap async!
+            let _ = crate::cardmem::reap_com(alloc_bytes as usize, res);
+            RelocAllocOutcome::RejectedHeapGrowth
+        }
+        Err(_) => RelocAllocOutcome::Failed,
+    }
+}
+
+/// Records D3D12 `CopyResource` with proper state transitions for one evacuated placed texture.
+#[allow(dead_code)]
+fn record_d3d12_tex_relocation(
+    cmd: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    src: &D3dPlacedEntry,
+    dst: &D3dPlacedEntry,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_TRANSITION_BARRIER,
+    };
+
+    let make_transition = |res: &ID3D12Resource,
+                           before: D3D12_RESOURCE_STATES,
+                           after: D3D12_RESOURCE_STATES| {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    };
+
+    // SAFETY: `cmd` is an open graphics/copy-capable list; `src` and `dst` are live placed
+    // textures with identical `D3D12_RESOURCE_DESC`, kept alive behind `copy_fence`.
+    unsafe {
+        if src.state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            cmd.ResourceBarrier(&[make_transition(
+                &src.resource,
+                src.state,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        cmd.CopyResource(&dst.resource, &src.resource);
+        let mut post = Vec::with_capacity(2);
+        if src.state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            post.push(make_transition(
+                &src.resource,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                src.state,
+            ));
+        }
+        if dst.state != D3D12_RESOURCE_STATE_COPY_DEST {
+            post.push(make_transition(
+                &dst.resource,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                dst.state,
+            ));
+        }
+        if !post.is_empty() {
+            cmd.ResourceBarrier(&post);
+        }
+    }
+}
+
+/// Drains fence-verified evacuated textures into the non-blocking bounded COM reaper.
+pub(crate) fn drain_evacuated_textures() -> usize {
+    let (_, completed_fence) = crate::host::submission_marks();
+    let due = {
+        let mut guard = COMPACT_EXECUTOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(exec) = guard.as_mut() else {
+            return 0;
+        };
+        exec.drain_retired(completed_fence)
+    };
+    let count = due.len();
+    for retired in due {
+        tracing::trace!(
+            tex_id = retired.tex_id,
+            old_heap_id = retired.old_heap_id,
+            bytes = retired.byte_size,
+            "texheap: reaping fence-verified evacuated texture"
+        );
+        let _ = crate::cardmem::reap_com(retired.byte_size as usize, retired.old_resource);
+    }
+    count
+}
+
+/// Executes a planned sparse-heap evacuation on `cmd` (for callers supplying an open command list).
+#[allow(dead_code)]
+pub(crate) fn execute_compaction_on_list(
+    host: &crate::host::Host,
+    cmd: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    plan: &CompactionPlan,
+) -> EvacuationReport {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+
+    let (started_fence, completed_fence) = crate::host::submission_marks();
+    let copy_fence = started_fence.saturating_add(1);
+    let mut to_reap: Vec<RetiredEvacuatedTex<D3dPlacedEntry>> = Vec::new();
+    let report = {
+        let mut guard = COMPACT_EXECUTOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let exec = guard.get_or_insert_with(CompactionExecutor::default);
+        exec.execute_plan(
+            plan,
+            copy_fence,
+            completed_fence,
+            |live| match try_alloc_in_existing_heap(
+                host,
+                &live.resource.desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ) {
+                RelocAllocOutcome::PlacedInExisting {
+                    resource,
+                    dst_heap_id,
+                } => RelocAllocOutcome::PlacedInExisting {
+                    resource: D3dPlacedEntry {
+                        resource,
+                        desc: live.resource.desc,
+                        state: live.resource.state,
+                    },
+                    dst_heap_id,
+                },
+                RelocAllocOutcome::RejectedHeapGrowth => RelocAllocOutcome::RejectedHeapGrowth,
+                RelocAllocOutcome::Failed => RelocAllocOutcome::Failed,
+            },
+            |src, dst| record_d3d12_tex_relocation(cmd, src, dst),
+            |retired| to_reap.push(retired),
+        )
+    };
+    if report.relocated_count > 0 {
+        COMPACT_RELOCATED_TEXTURES.fetch_add(report.relocated_count as u64, Ordering::Relaxed);
+        COMPACT_RELOCATED_BYTES.fetch_add(report.relocated_bytes, Ordering::Relaxed);
+    }
+    for retired in to_reap {
+        let _ = crate::cardmem::reap_com(retired.byte_size as usize, retired.old_resource);
+    }
+    report
+}
+
+/// Evaluates sparse-heap compaction at most once per frame when under VRAM pressure
+/// (`>= 80%` `VramTrimTier::Elevated`, low-VRAM, or within `512 MiB` of ceiling).
 /// Returns `None` immediately (without touching D3D12MA locks) when VRAM is plentiful.
 pub(crate) fn evaluate_compaction_under_pressure(
     frame: u64,
     in_use: u64,
     working_ceiling: u64,
 ) -> Option<CompactionPlan> {
+    let _ = drain_evacuated_textures();
     POOL.get().and_then(Option::as_ref)?;
     let policy = compaction_policy();
     let vram_pressure = crate::resident::vram_pressure();
-    let (should_scan, emergency) = should_scan_for_compaction(
+    let trim_tier = crate::cardmem::current_trim_tier();
+    let (should_scan, emergency) = should_scan_for_compaction_tiered(
         policy,
         crate::low_vram::is_active(),
         vram_pressure,
+        trim_tier,
         in_use,
         working_ceiling,
     );
@@ -753,10 +1191,20 @@ pub(crate) fn evaluate_compaction_under_pressure(
         return None;
     }
     COMPACT_SCANS.fetch_add(1, Ordering::Relaxed);
+    let live_candidates = {
+        let guard = COMPACT_EXECUTOR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .map_or_else(Vec::new, CompactionExecutor::candidates)
+    };
     let plan = {
-        let mut guard = COMPACT_PLANNER.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = COMPACT_PLANNER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let planner = guard.get_or_insert_with(CompactionPlanner::default);
-        planner.plan(frame, true, emergency, &heaps, &[])
+        planner.plan(frame, true, emergency, &heaps, &live_candidates)
     }?;
     if plan.fragmented_heap_count > 0 {
         COMPACT_FRAG_SEEN.fetch_add(plan.fragmented_heap_count as u64, Ordering::Relaxed);
@@ -1051,10 +1499,7 @@ mod tests {
     #[test]
     fn compaction_policy_skips_when_vram_is_plentiful_and_activates_under_pressure() {
         assert_eq!(parse_compaction_policy(None), CompactionPolicy::Auto);
-        assert_eq!(
-            parse_compaction_policy(Some("1")),
-            CompactionPolicy::ForceOn
-        );
+        assert_eq!(parse_compaction_policy(Some("1")), CompactionPolicy::ForceOn);
         assert_eq!(
             parse_compaction_policy(Some("0")),
             CompactionPolicy::ForceOff
@@ -1279,5 +1724,129 @@ mod tests {
         });
         assert!(panic_res.is_err());
         assert!(!is_priority_lent(key));
+    }
+
+    #[test]
+    fn compaction_executor_evacuates_sparse_heap_with_fence_gating_and_no_heap_growth() {
+        let mut planner = CompactionPlanner::default();
+        let mut exec: CompactionExecutor<String> = CompactionExecutor::default();
+
+        // Register 3 textures in sparse Heap 1 (6 MiB / 64 MiB), one of which is pinned.
+        exec.register(LivePlacedTex {
+            tex_id: 1,
+            heap_id: 1,
+            pool_kind: PoolKind::NonTarget64k,
+            byte_size: 2 * MIB,
+            last_used_frame: 10,
+            pinned: false,
+            resource: String::from("tex1_heap1"),
+        });
+        exec.register(LivePlacedTex {
+            tex_id: 2,
+            heap_id: 1,
+            pool_kind: PoolKind::NonTarget64k,
+            byte_size: 2 * MIB,
+            last_used_frame: 15,
+            pinned: false,
+            resource: String::from("tex2_heap1"),
+        });
+        exec.register(LivePlacedTex {
+            tex_id: 3,
+            heap_id: 1,
+            pool_kind: PoolKind::NonTarget64k,
+            byte_size: 2 * MIB,
+            last_used_frame: 20,
+            pinned: true,
+            resource: String::from("tex3_pinned"),
+        });
+
+        let heaps = [
+            HeapSnapshot {
+                heap_id: 1,
+                pool_kind: PoolKind::NonTarget64k,
+                live_count: 3,
+                live_bytes: 6 * MIB,
+                capacity_bytes: BLOCK,
+            },
+            HeapSnapshot {
+                heap_id: 2,
+                pool_kind: PoolKind::NonTarget64k,
+                live_count: 16,
+                live_bytes: 40 * MIB,
+                capacity_bytes: BLOCK,
+            },
+        ];
+
+        // Elevated VRAM trim tier (>= 80%) activates compaction automatically!
+        assert_eq!(
+            should_scan_for_compaction_tiered(
+                CompactionPolicy::Auto,
+                false,
+                Pressure::Normal,
+                crate::cardmem::VramTrimTier::Elevated,
+                13 * GIB,
+                16 * GIB
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            should_scan_for_compaction_tiered(
+                CompactionPolicy::Auto,
+                false,
+                Pressure::Normal,
+                crate::cardmem::VramTrimTier::Critical,
+                16 * GIB,
+                16 * GIB
+            ),
+            (true, true)
+        );
+
+        let candidates = exec.candidates();
+        let plan = planner
+            .plan(100, true, false, &heaps, &candidates)
+            .expect("plan");
+        assert_eq!(plan.relocations.len(), 2);
+
+        let mut copies: Vec<(String, String)> = Vec::new();
+        let mut reaped: Vec<String> = Vec::new();
+
+        // Execute plan behind copy_fence = 50: tex 1 lands in sibling Heap 2; tex 2 simulates
+        // RejectedHeapGrowth (no room without creating a new 64 MiB block) so it stays put safely.
+        let r1 = exec.execute_plan(
+            &plan,
+            50,
+            40,
+            |live| {
+                if live.tex_id == 1 {
+                    RelocAllocOutcome::PlacedInExisting {
+                        resource: String::from("tex1_heap2"),
+                        dst_heap_id: 2,
+                    }
+                } else {
+                    RelocAllocOutcome::RejectedHeapGrowth
+                }
+            },
+            |src, dst| copies.push((src.clone(), dst.clone())),
+            |old| reaped.push(old.old_resource),
+        );
+        assert_eq!(r1.relocated_count, 1);
+        assert_eq!(r1.relocated_bytes, 2 * MIB);
+        assert_eq!(r1.rejected_growth, 1);
+        assert_eq!(r1.retired_reaped, 0);
+        assert_eq!(copies, vec![(String::from("tex1_heap1"), String::from("tex1_heap2"))]);
+        assert_eq!(exec.pending_retirements(), 1);
+        assert!(reaped.is_empty());
+
+        // Fence 49 < 50: old resource MUST NOT be retired before GPU copy completes!
+        assert!(exec.drain_retired(49).is_empty());
+        assert_eq!(exec.pending_retirements(), 1);
+
+        // Fence 50 >= 50: old resource retires cleanly for COM reaping!
+        let due = exec.drain_retired(50);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].tex_id, 1);
+        assert_eq!(due[0].old_resource, "tex1_heap1");
+        assert_eq!(due[0].old_heap_id, 1);
+        assert_eq!(exec.pending_retirements(), 0);
     }
 }

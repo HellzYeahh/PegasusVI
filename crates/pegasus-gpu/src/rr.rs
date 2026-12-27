@@ -1,5 +1,5 @@
 //! PegasusVI DLSS Ray Reconstruction G-buffer guide extractor and
-//! clean-room Raw Reflections controller.
+//! clean-room Raw Reflections ("Beer RR") controller.
 //!
 //! Unpacks the title's deferred opaque render targets (diffuse albedo, packed
 //! smoothness + 24-bit octahedral world normal, encoded specular F0) plus the
@@ -20,7 +20,8 @@ pub use guides::{
     rr2_guides_requested, rr2_guides_status, set_rr2_guides,
 };
 pub use raw_refl::{
-    raw_reflections_active, raw_reflections_requested, raw_reflections_status, set_raw_reflections,
+    raw_reflections_active, raw_reflections_requested, raw_reflections_status,
+    set_raw_reflections,
 };
 
 use std::ffi::c_void;
@@ -519,7 +520,7 @@ pub(crate) fn before_compute(
         return;
     }
     if is_spatial_filter(shader_hash) {
-        // Raw Reflections: capture raw pre-denoiser RT reflection radiance (+0x100), linear
+        // Beer RR: capture raw pre-denoiser RT reflection radiance (+0x100), linear
         // hit distance (+0x40), and ray direction (+0x60) before CS_SpatialFilter runs.
         raw_refl::capture_before_spatial(cmd_list, draw_state);
 
@@ -641,7 +642,7 @@ pub(crate) fn before_compute(
 }
 
 /// Called right AFTER a compute dispatch finishes:
-/// - When Raw Reflections is active, overwrites the console spatial or
+/// - When Beer RR Raw Reflections is active, overwrites the console spatial or
 ///   temporal reflection denoiser radiance UAV with sanitized raw pre-denoiser
 ///   specular radiance so `nvngx_dlssd.dll` is never fed double-denoised input.
 /// - Snapshots the active `f10` sub-rect right after `CS_SpatialFilter`
@@ -741,10 +742,10 @@ pub(crate) fn note_raytrace_vbuffer(
 }
 
 enum HitDistSource {
-    /// Raw Reflections primary: raw pre-denoiser `RaytraceVBuffer` linear `SpecularHitDistance`
+    /// Beer RR primary: raw pre-denoiser `RaytraceVBuffer` linear `SpecularHitDistance`
     /// captured directly from `CS_SpatialFilter*` `table1 + 0x40` into an owned texture.
     RawOwned(Arc<raw_refl::OwnedSnapTex>),
-    /// Primary when Raw Reflections is off: full-res Opaque `CS_SpatialFilter` `f10` copied into
+    /// Primary when Beer RR is off: full-res Opaque `CS_SpatialFilter` `f10` copied into
     /// our owned texture (pre-cleared, zero stale trails, immune to `poolheap` aliasing).
     SpatialOwned(Arc<SpatialSnap>),
     /// Defense-in-depth fallback: Opaque-only (`u6 == 0`) `RaytraceVBuffer` `f34`,
@@ -779,7 +780,7 @@ impl HitDistSource {
 
     fn source_label(&self) -> &'static str {
         match self {
-            Self::RawOwned(_) => "raw_refl_f34",
+            Self::RawOwned(_) => "beer_rr_raw_f34",
             Self::SpatialOwned(_) => "spatial_filter_f10",
             Self::RaytraceTitle(_) => "raytrace_vbuffer_f34_fallback",
         }
@@ -842,7 +843,7 @@ pub(crate) fn follow(active: bool) {
     }
 }
 
-/// Clears cached G-buffer, hit-distance, translucency, 4-TLAS motion ring, and Raw Reflections snapshots.
+/// Clears cached G-buffer, hit-distance, translucency, 4-TLAS motion ring, and Beer RR snapshots.
 pub(crate) fn forget() {
     let mut cache = GBUFFER_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     cache.clear();
@@ -2618,11 +2619,15 @@ pub(crate) fn record_guide_pass(
     let mut out_firefly_ptr: Option<*mut c_void> = None;
 
     if let Some((rr2_ctx, rr2_pso, rr2_extra)) = rr2_setup.as_ref() {
+        let _inq_rr = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::RrObjectMvs,
+            "rr::object_mvs_guide_pass",
+            0,
+        );
         let moving_objs = object_mvs::snapshot_for_guide_pass(cam.cam_origin);
         let ring_frame = rr2_ctx.alloc_ring_frame();
         let base_slot = ring_frame * RR2_SLOTS_PER_DISPATCH;
-        let (first_elem, moving_obj_count) =
-            rr2_ctx.upload_moving_objects(ring_frame, &moving_objs);
+        let (first_elem, moving_obj_count) = rr2_ctx.upload_moving_objects(ring_frame, &moving_objs);
 
         let (trans_scale, trans_max, trans_flag_bit) = match trans_hit.as_ref() {
             Some(th) => (
@@ -2703,11 +2708,7 @@ pub(crate) fn record_guide_pass(
             let hd_dst = rr2_ctx.cpu_handle(base_slot + 3);
             host.device
                 .CreateShaderResourceView(hd_tex, Some(&tex2d_srv(hd_fmt)), hd_dst);
-            crate::shows::wrote(
-                hd_dst,
-                Some(hd_tex),
-                "pegasus RR2 specular hit-distance SRV",
-            );
+            crate::shows::wrote(hd_dst, Some(hd_tex), "pegasus RR2 specular hit-distance SRV");
 
             let raw_dst = rr2_ctx.cpu_handle(base_slot + 4);
             host.device
@@ -2717,11 +2718,7 @@ pub(crate) fn record_guide_pass(
             let tr_dst = rr2_ctx.cpu_handle(base_slot + 5);
             host.device
                 .CreateShaderResourceView(tr_tex, Some(&tex2d_srv(tr_fmt)), tr_dst);
-            crate::shows::wrote(
-                tr_dst,
-                Some(tr_tex),
-                "pegasus RR2 translucency hit-dist SRV",
-            );
+            crate::shows::wrote(tr_dst, Some(tr_tex), "pegasus RR2 translucency hit-dist SRV");
 
             let obj_dst = rr2_ctx.cpu_handle(base_slot + 6);
             host.device.CreateShaderResourceView(
@@ -2819,11 +2816,7 @@ pub(crate) fn record_guide_pass(
             let raw_dst = ctx.cpu_handle(base_slot + 4);
             host.device
                 .CreateShaderResourceView(raw_tex, Some(&tex2d_srv(raw_fmt)), raw_dst);
-            crate::shows::wrote(
-                raw_dst,
-                Some(raw_tex),
-                "pegasus Raw Reflections raw radiance SRV",
-            );
+            crate::shows::wrote(raw_dst, Some(raw_tex), "pegasus Beer RR raw radiance SRV");
 
             for (idx, (tex, fmt)) in guides.resources.iter().zip(TARGET_FORMATS).enumerate() {
                 let dst = ctx.cpu_handle(base_slot + SRV_SLOTS + idx as u32);
@@ -2839,12 +2832,7 @@ pub(crate) fn record_guide_pass(
             raw_list.SetDescriptorHeaps(&[Some(ctx.heap.clone())]);
             raw_list.SetComputeRootSignature(&ctx.root_sig);
             raw_list.SetPipelineState(pso);
-            raw_list.SetComputeRoot32BitConstants(
-                0,
-                UNIFORM_DWORDS,
-                (&raw const uniforms).cast(),
-                0,
-            );
+            raw_list.SetComputeRoot32BitConstants(0, UNIFORM_DWORDS, (&raw const uniforms).cast(), 0);
             raw_list.SetComputeRootDescriptorTable(1, ctx.gpu_handle(base_slot));
             raw_list.Dispatch(
                 render_dims[0].div_ceil(GROUP_EDGE),

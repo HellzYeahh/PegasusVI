@@ -42,10 +42,18 @@ pub(crate) fn changed(low: u64, high: u64) {
     }
     // Everything below runs after the count, so a making that misses this
     // pass finds the change in the log instead.
-    clear_entries(&RANGED, |i| TABLE.made(i), Tally::LookedTable, low, high);
+    clear_entries(
+        &RANGED,
+        |i| TABLE.made(i),
+        super::sweep::note_ended_table,
+        Tally::LookedTable,
+        low,
+        high,
+    );
     clear_entries(
         &RANGED_ENTRIES,
         |i| PLACED_TABLE.made(i),
+        super::sweep::note_ended_placed,
         Tally::LookedPlaced,
         low,
         high,
@@ -56,6 +64,7 @@ pub(crate) fn changed(low: u64, high: u64) {
         let (looked, searched) = index.meeting(low, high, |_, hit| {
             if !hit.met.swap(true, AcqRel) {
                 slot_moved();
+                super::sweep::note_ended_shard(hit.key);
                 tally(Tally::FlaggedByAddress);
             }
         });
@@ -70,6 +79,7 @@ pub(crate) fn changed(low: u64, high: u64) {
 fn clear_entries(
     index: &Mutex<Option<super::ranges::RangeIndex<u32, u32>>>,
     entry: impl Fn(u32) -> Option<&'static super::entries::Entry>,
+    on_ended: impl Fn(u32),
     looked_as: Tally,
     start: u64,
     end: u64,
@@ -85,6 +95,7 @@ fn clear_entries(
                         .is_ok()
                 {
                     slot_moved();
+                    on_ended(i);
                     tally(Tally::KeysCleared);
                 }
             }

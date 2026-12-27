@@ -17,7 +17,7 @@ const DXBC_MAGIC: &[u8; 4] = b"DXBC";
 const HEADER_LEN: usize = 0x20;
 const MAX_PART_COUNT: usize = 256;
 const ABSENT_SLOT: u16 = u16::MAX;
-const KNOWN_SLOT_COUNT: usize = 11;
+const KNOWN_SLOT_COUNT: usize = 12;
 
 /// Four-byte ASCII section tag inside a DXBC container.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,6 +36,8 @@ impl FourCC {
     pub const HASH: FourCC = FourCC(*b"HASH");
     pub const ILDB: FourCC = FourCC(*b"ILDB");
     pub const ILDN: FourCC = FourCC(*b"ILDN");
+    /// Xbox precompiled GFX10 (`FSPX`) compute shader payload (e.g. FidelityFX).
+    pub const ACCC: FourCC = FourCC(*b"ACCC");
 
     #[inline]
     const fn known_slot(self) -> Option<usize> {
@@ -51,6 +53,7 @@ impl FourCC {
             b"HASH" => Some(8),
             b"ILDB" => Some(9),
             b"ILDN" => Some(10),
+            b"ACCC" => Some(11),
             _ => None,
         }
     }
@@ -149,7 +152,9 @@ impl<'a> Header<'a> {
         let part_count = cursor.take_u32()? as usize;
 
         if size < HEADER_LEN || size > data.len() {
-            return Err(ShaderError::Malformed("container size disagrees with data"));
+            return Err(ShaderError::Malformed(
+                "container size disagrees with data",
+            ));
         }
         if part_count > MAX_PART_COUNT {
             return Err(ShaderError::Malformed("implausible part count"));
@@ -271,10 +276,7 @@ impl<'a> Container<'a> {
     #[inline]
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
         if fourcc.known_slot().is_some() {
-            return self
-                .index
-                .lookup(fourcc)
-                .and_then(|idx| self.parts.get(idx));
+            return self.index.lookup(fourcc).and_then(|idx| self.parts.get(idx));
         }
         self.parts.iter().find(|entry| entry.fourcc == fourcc)
     }
@@ -288,7 +290,9 @@ impl<'a> Container<'a> {
 
 #[inline]
 fn read_fixed<const N: usize>(data: &[u8], at: usize) -> Result<[u8; N], ShaderError> {
-    let tail = data.get(at..).ok_or(ShaderError::Malformed("truncated"))?;
+    let tail = data
+        .get(at..)
+        .ok_or(ShaderError::Malformed("truncated"))?;
     tail.first_chunk::<N>()
         .copied()
         .ok_or(ShaderError::Malformed("truncated"))

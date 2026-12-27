@@ -57,6 +57,7 @@ pub(crate) fn drops_so_far() -> u64 {
 pub(super) fn not_run() {
     TOTALS.not_run.fetch_add(1, Relaxed);
     crate::sentinel::note_draw_dropped();
+    crate::inquisitor_bridge::note_draw_dropped();
 }
 
 /// One list's counts not yet added to the totals.

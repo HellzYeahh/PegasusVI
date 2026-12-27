@@ -976,7 +976,7 @@ fn upload_one(job: Job, tiled: &[u8], counts: &EventCounts) -> Option<(This, Arc
         buffer,
         copies: job.plan.copies_at(offset),
     };
-    with_queue(|outbox| outbox.objects.push(upload));
+    with_queue(|outbox| outbox.push_object(upload));
     Some((job.object, job.host))
 }
 

@@ -81,7 +81,7 @@ impl State {
             heap: bind.heap_id,
             writes,
         };
-        let valid = tl.made && tl.home == home;
+        let valid = !matches!(described, TableSource::Unknown) && tl.made && tl.home == home;
         let records = Records {
             table,
             in_heap: entries_in(bind.heap, table),
@@ -165,7 +165,10 @@ impl State {
             tl.count
         } else {
             tl.entries.clear();
-            let count = tablefill::entries(described, &mut tl.entries)?;
+            let count = match described {
+                TableSource::Unknown => entries_from_reads(reads, records, &mut tl.entries)?,
+                _ => tablefill::entries(described, &mut tl.entries)?,
+            };
             let null = bind.host.null_slot();
             tl.words.clear();
             tl.words.resize(count.max(1) as usize, null);
@@ -511,4 +514,108 @@ fn lapse(tl: &mut TableList, now: &Epochs) {
     }
     tl.owe();
     tl.epochs = *now;
+}
+
+/// Converts a stage's declared [`pegasus_shader::ResourceType`] into the packed
+/// `tablefill` class code.
+#[inline]
+fn class_of(kind: pegasus_shader::ResourceType) -> u32 {
+    use pegasus_shader::ResourceType;
+    match kind {
+        ResourceType::Srv => tablefill::SRV_RUN,
+        ResourceType::Uav => tablefill::UAV_RUN,
+        ResourceType::Cbv => tablefill::CBV_RUN,
+        ResourceType::Sampler | ResourceType::Other(_) => tablefill::SRV_RUN,
+    }
+}
+
+/// Synthesizes table entries directly from the translated stage's declared
+/// reads when the table was populated via standard D3D12 descriptor calls
+/// without RAGE's private `tablefill` hooks (e.g., native Xbox FidelityFX DLLs).
+fn entries_from_reads(
+    reads: StageReads<'_>,
+    records: &Records,
+    into: &mut Vec<u32>,
+) -> Option<u32> {
+    let mut max_plus_one = 0u32;
+    let limit = records.in_heap.min(tablefill::INDEX + 1);
+    for (idx, kind) in reads.named.iter().enumerate() {
+        let Some(rt) = kind else { continue };
+        let Ok(pos) = u32::try_from(idx) else {
+            break;
+        };
+        if pos >= limit {
+            break;
+        }
+        into.push(pos | (class_of(*rt) << tablefill::CLASS_SHIFT));
+        max_plus_one = max_plus_one.max(pos + 1);
+    }
+    for &pos in reads.extra {
+        if pos >= limit || reads.names(pos) {
+            continue;
+        }
+        let class = match records.read(pos).and_then(crate::descriptor::view_from_words) {
+            Some(crate::descriptor::View::Unordered(..))
+            | Some(crate::descriptor::View::Placed(true, ..)) => tablefill::UAV_RUN,
+            Some(crate::descriptor::View::Constant(..)) => tablefill::CBV_RUN,
+            _ => tablefill::SRV_RUN,
+        };
+        into.push(pos | (class << tablefill::CLASS_SHIFT));
+        max_plus_one = max_plus_one.max(pos + 1);
+    }
+    (max_plus_one > 0).then_some(max_plus_one)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pegasus_shader::ResourceType;
+
+    #[test]
+    fn undescribed_table_synthesizes_entries_from_stage_reads() {
+        let named = [
+            Some(ResourceType::Srv),
+            None,
+            Some(ResourceType::Uav),
+            Some(ResourceType::Cbv),
+            Some(ResourceType::Srv),
+        ];
+        let reads = StageReads {
+            named: &named,
+            bits: &[0b11101],
+            extra: &[],
+        };
+        let records = Records {
+            table: 0,
+            in_heap: 4, // caps at index 3 so slot 4 is safely clipped
+            transient: false,
+        };
+        let mut out = Vec::new();
+        let count = entries_from_reads(reads, &records, &mut out).expect("entries synthesized");
+        assert_eq!(count, 4);
+        assert_eq!(out.len(), 3);
+        assert_eq!(mark::slot(out[0]), 0);
+        assert_eq!(mark::class(out[0]), ResourceType::Srv);
+        assert_eq!(mark::slot(out[1]), 2);
+        assert_eq!(mark::class(out[1]), ResourceType::Uav);
+        assert_eq!(mark::slot(out[2]), 3);
+        assert_eq!(mark::class(out[2]), ResourceType::Cbv);
+    }
+
+    #[test]
+    fn undescribed_table_with_no_reads_returns_none() {
+        let reads = StageReads {
+            named: &[],
+            bits: &[],
+            extra: &[],
+        };
+        let records = Records {
+            table: 0,
+            in_heap: 16,
+            transient: false,
+        };
+        let mut out = Vec::new();
+        assert_eq!(entries_from_reads(reads, &records, &mut out), None);
+        assert!(out.is_empty());
+    }
 }

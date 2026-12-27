@@ -34,6 +34,9 @@ fn shader(stage: &'static str, hash: &str) -> Shader {
         translated: OnceLock::new(),
         baseline: OnceLock::new(),
         masked: OnceLock::new(),
+        mesh_pixel: OnceLock::new(),
+        mesh_baseline: OnceLock::new(),
+        mesh_masked: OnceLock::new(),
     }
 }
 

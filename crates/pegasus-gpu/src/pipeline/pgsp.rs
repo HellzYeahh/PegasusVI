@@ -180,6 +180,12 @@ pub enum ShaderVariant {
     Baseline = 1,
     /// Quad-sample-masked pixel shader variant (`shader-quad-mask.dxil`).
     QuadMasked = 2,
+    /// Mesh-paired NVIDIA `USER_ZERO` promoted pixel shader (`shader-mesh-ps.dxil`).
+    MeshPixel = 3,
+    /// Mesh-paired NVIDIA `USER_ZERO` baseline pixel shader (`shader-mesh-ps-baseline.dxil`).
+    MeshPixelBaseline = 4,
+    /// Mesh-paired NVIDIA `USER_ZERO` quad-masked pixel shader (`shader-mesh-ps-quad.dxil`).
+    MeshPixelQuad = 5,
 }
 
 impl ShaderVariant {
@@ -188,6 +194,9 @@ impl ShaderVariant {
             0 => Some(Self::Promoted),
             1 => Some(Self::Baseline),
             2 => Some(Self::QuadMasked),
+            3 => Some(Self::MeshPixel),
+            4 => Some(Self::MeshPixelBaseline),
+            5 => Some(Self::MeshPixelQuad),
             _ => None,
         }
     }
@@ -197,6 +206,9 @@ impl ShaderVariant {
             "shader.dxil" => Some(Self::Promoted),
             "shader-baseline.dxil" => Some(Self::Baseline),
             "shader-quad-mask.dxil" => Some(Self::QuadMasked),
+            "shader-mesh-ps.dxil" => Some(Self::MeshPixel),
+            "shader-mesh-ps-baseline.dxil" => Some(Self::MeshPixelBaseline),
+            "shader-mesh-ps-quad.dxil" => Some(Self::MeshPixelQuad),
             _ => None,
         }
     }
@@ -470,9 +482,11 @@ impl PgspBuilder {
     /// Adds or selects an ABI section matching `key.profile` + `key.translator_hash`.
     /// Returns the section index, or `None` if `MAX_SECTIONS` would be exceeded.
     pub fn add_section(&mut self, key: SectionKey) -> Option<usize> {
-        if let Some(idx) = self.sections.iter().position(|s| {
-            s.key.profile == key.profile && s.key.translator_hash == key.translator_hash
-        }) {
+        if let Some(idx) = self
+            .sections
+            .iter()
+            .position(|s| s.key.profile == key.profile && s.key.translator_hash == key.translator_hash)
+        {
             return Some(idx);
         }
         if self.sections.len() >= MAX_SECTIONS {
@@ -913,8 +927,7 @@ impl PgspPack {
                     .blob_rel_off
                     .checked_add(u64::from(entry.compressed_len))
                     .ok_or_else(|| invalid("blob range overflow"))?;
-                if rel_end > payload_bytes
-                    || (entry.unpacked_len as usize) > MAX_UNPACKED_BLOB_BYTES
+                if rel_end > payload_bytes || (entry.unpacked_len as usize) > MAX_UNPACKED_BLOB_BYTES
                 {
                     return Err(invalid("PGSP01 blob out of section payload bounds"));
                 }
@@ -1163,13 +1176,9 @@ impl DiscoveryCensus {
 /// DXIL `ShaderKind` header word when inspecting synthetic or minimal DXBC containers.
 pub fn classify_dxbc_stage(bytes: &[u8]) -> Option<HwStage> {
     let container = Container::parse(bytes).ok()?;
-    let dxil = container.part(FourCC::DXIL)?;
-    if let Ok(programs) = pegasus_shader::native_programs(dxil.data) {
+    if let Ok(programs) = pegasus_shader::native_programs_from_container(&container) {
         for p in &programs {
-            if matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            ) {
+            if matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs) {
                 return Some(p.stage);
             }
         }
@@ -1177,6 +1186,7 @@ pub fn classify_dxbc_stage(bytes: &[u8]) -> Option<HwStage> {
             return Some(first.stage);
         }
     }
+    let dxil = container.part(FourCC::DXIL)?;
     // Fallback: DXIL part program version word (`(kind << 16) | (major << 4) | minor`).
     let ver = u32::from_le_bytes(dxil.data.get(0..4)?.try_into().ok()?);
     match ver >> 16 {
@@ -1259,10 +1269,8 @@ pub fn default_pack_path(shader_cache_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pegasus_shader::emit::{HostShader, PromotedBinding, PromotedKind, StaticSampler, UserData};
     use pegasus_shader::RootType;
-    use pegasus_shader::emit::{
-        HostShader, PromotedBinding, PromotedKind, StaticSampler, UserData,
-    };
 
     fn sample_section_key(profile: AbiProfile, seed: u8) -> SectionKey {
         SectionKey {

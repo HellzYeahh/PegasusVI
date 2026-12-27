@@ -530,6 +530,7 @@ mod perm_unit_tests {
                 outputs: vec![],
                 prims: vec![],
                 mesh_stride: 0u32,
+                rts_samplers: vec![],
             };
             let lowered = super::super::super::lower(&parts).expect("DXIL lowering");
 

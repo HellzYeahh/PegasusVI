@@ -107,6 +107,8 @@ mod api {
                     kind: super::super::Kind::Other,
                     gpu_owned: false,
                     ddr5_reclaimed: false,
+                    upload_mark: 0,
+                    dirty_refilled: false,
                     content_hash: 0,
                     chunks: None,
                     #[cfg(feature = "diagnostics")]

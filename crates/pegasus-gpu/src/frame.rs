@@ -22,10 +22,48 @@ const ISSUE_TOKEN_ON_TIMEOUT_FLAG: u32 = 2;
 const FALLBACK_60HZ_NS: u64 = 16_667_000;
 const PACER_CHANNEL_COUNT: usize = 3;
 
+/// Default frame-rate cap applied while the game window is unfocused (`30 FPS`, zero CPU spin).
+pub(crate) const DEFAULT_UNFOCUSED_FPS: u32 = 30;
+/// Environment switch overriding unfocused window FPS cap (`0`/`off` disables).
+pub const UNFOCUSED_FPS_ENV: &str = "PEGASUS_UNFOCUSED_FPS";
+
 /// Spin tail left after waking from `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`.
 const HIGH_RES_SPIN_TAIL: Duration = Duration::from_micros(1_200);
 /// Spin tail left after waking from standard timers / OS sleep fallbacks.
 const FALLBACK_SPIN_TAIL: Duration = Duration::from_micros(2_000);
+
+/// Parses `PEGASUS_UNFOCUSED_FPS` (default `30`; `0|off|false|no` disables; clamped `1..=240`).
+pub(crate) fn parse_unfocused_fps(raw: Option<&str>) -> u32 {
+    let Some(text) = raw.map(str::trim) else {
+        return DEFAULT_UNFOCUSED_FPS;
+    };
+    if text.is_empty() {
+        return DEFAULT_UNFOCUSED_FPS;
+    }
+    let lower = text.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "off" | "false" | "no") {
+        return 0;
+    }
+    match lower.parse::<u32>() {
+        Ok(0) => 0,
+        Ok(fps) => fps.clamp(1, 240),
+        Err(_) => DEFAULT_UNFOCUSED_FPS,
+    }
+}
+
+#[inline]
+fn configured_unfocused_fps() -> u32 {
+    static CAP: OnceLock<u32> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = pegasus_core::env::var(UNFOCUSED_FPS_ENV).ok();
+        let cap = parse_unfocused_fps(raw.as_deref());
+        tracing::info!(
+            unfocused_fps = cap,
+            "frame pacing: unfocused background FPS cap configured"
+        );
+        cap
+    })
+}
 
 /// Converts a positive integer FPS target into a rounded nanosecond period (`0` -> `0`).
 #[inline]
@@ -56,6 +94,7 @@ struct PaceStep {
 struct FrameScheduler {
     guest_period_ns: u64,
     override_fps: u32,
+    was_unfocused: bool,
     channels: [ChannelClock; PACER_CHANNEL_COUNT],
 }
 
@@ -64,6 +103,7 @@ impl FrameScheduler {
         Self {
             guest_period_ns: FALLBACK_60HZ_NS,
             override_fps: 0,
+            was_unfocused: false,
             channels: [ChannelClock {
                 tick_seq: 0,
                 due_ns: None,
@@ -72,13 +112,18 @@ impl FrameScheduler {
     }
 
     #[inline]
-    fn active_period_ns(&self, uncapped: bool) -> u64 {
-        if uncapped {
+    fn active_period_ns(&self, uncapped: bool, unfocused_cap_fps: u32) -> u64 {
+        let focused_period = if uncapped {
             0
         } else if self.override_fps != 0 {
             fps_to_period_ns(self.override_fps)
         } else {
             self.guest_period_ns.max(1)
+        };
+        if unfocused_cap_fps != 0 {
+            focused_period.max(fps_to_period_ns(unfocused_cap_fps))
+        } else {
+            focused_period
         }
     }
 
@@ -110,9 +155,28 @@ impl FrameScheduler {
     }
 
     /// Computes wait duration and advances the monotonic deadline for `channel` at `now_ns`.
+    #[cfg(test)]
     fn advance(&mut self, channel: u32, now_ns: u64, timeout_ns: u64, uncapped: bool) -> PaceStep {
+        self.advance_with_unfocused_cap(channel, now_ns, timeout_ns, uncapped, 0)
+    }
+
+    /// Computes wait duration with optional unfocused background FPS cap (`0` = focused).
+    /// Clears stale anchors on focus transitions so alt-tabbing back resumes immediately.
+    fn advance_with_unfocused_cap(
+        &mut self,
+        channel: u32,
+        now_ns: u64,
+        timeout_ns: u64,
+        uncapped: bool,
+        unfocused_cap_fps: u32,
+    ) -> PaceStep {
+        let is_unfocused = unfocused_cap_fps != 0;
+        if self.was_unfocused != is_unfocused {
+            self.was_unfocused = is_unfocused;
+            self.clear_anchors();
+        }
         let slot_idx = (channel as usize).min(PACER_CHANNEL_COUNT - 1);
-        let period_ns = self.active_period_ns(uncapped);
+        let period_ns = self.active_period_ns(uncapped, unfocused_cap_fps);
         let ch = &mut self.channels[slot_idx];
 
         if period_ns == 0 {
@@ -432,12 +496,23 @@ pub(crate) extern "system" fn wait(
 
     // When XeLL is active, XeLL owns the frame-rate cap before simulation.
     let uncapped = is_uncapped() || crate::dlssfg::xess::latency::active();
+    let unfocused_cap = if !pegasus_core::inquisitor::is_window_focused() {
+        configured_unfocused_fps()
+    } else {
+        0
+    };
     let start_instant = Instant::now();
     let now_ns = elapsed_monotonic_ns();
     let timeout_dur = Duration::from_millis(u64::from(timeout_ms));
     let timeout_ns = timeout_dur.as_nanos().min(u128::from(u64::MAX)) as u64;
 
-    let step = lock_scheduler().advance(event_kind, now_ns, timeout_ns, uncapped);
+    let step = lock_scheduler().advance_with_unfocused_cap(
+        event_kind,
+        now_ns,
+        timeout_ns,
+        uncapped,
+        unfocused_cap,
+    );
     let period_dur = Duration::from_nanos(step.period_ns);
     let sleep_dur = Duration::from_nanos(step.wait_ns);
 
@@ -451,7 +526,12 @@ pub(crate) extern "system" fn wait(
     let sleep_us = sleep_dur.as_micros() as u64;
     crate::framewaits::slept(sleep_us);
     if !sleep_dur.is_zero() {
-        sleep_until_precise(start_instant + sleep_dur);
+        if unfocused_cap != 0 {
+            // Pure OS sleep with zero QPC spin when alt-tabbed / unfocused.
+            std::thread::sleep(sleep_dur);
+        } else {
+            sleep_until_precise(start_instant + sleep_dur);
+        }
     }
 
     let hr = if step.timed_out { S_FALSE } else { S_OK };
@@ -623,5 +703,42 @@ mod unit_tests {
             actual < Duration::from_millis(15),
             "overshot excessively: {actual:?}"
         );
+    }
+
+    #[test]
+    fn unfocused_window_caps_at_30_fps_even_when_uncapped_and_resets_cleanly_on_focus() {
+        use super::{DEFAULT_UNFOCUSED_FPS, parse_unfocused_fps};
+
+        assert_eq!(parse_unfocused_fps(None), DEFAULT_UNFOCUSED_FPS);
+        assert_eq!(parse_unfocused_fps(Some("")), DEFAULT_UNFOCUSED_FPS);
+        assert_eq!(parse_unfocused_fps(Some("0")), 0);
+        assert_eq!(parse_unfocused_fps(Some("off")), 0);
+        assert_eq!(parse_unfocused_fps(Some("20")), 20);
+        assert_eq!(parse_unfocused_fps(Some("999")), 240);
+        assert_eq!(parse_unfocused_fps(Some("invalid")), DEFAULT_UNFOCUSED_FPS);
+
+        let p30 = fps_to_period_ns(30);
+        let p20 = fps_to_period_ns(20);
+        let mut sched = FrameScheduler::new();
+
+        // Uncapped while focused -> 0 wait.
+        let s0 = sched.advance_with_unfocused_cap(0, 1_000_000, 1_000_000_000, true, 0);
+        assert_eq!((s0.period_ns, s0.wait_ns), (0, 0));
+
+        // Window loses focus -> immediately paces at 30 FPS (33.333 ms) even though uncapped=true.
+        let s1 = sched.advance_with_unfocused_cap(0, 2_000_000, 1_000_000_000, true, 30);
+        assert_eq!((s1.period_ns, s1.wait_ns), (p30, 0));
+        let s2 = sched.advance_with_unfocused_cap(0, 7_000_000, 1_000_000_000, true, 30);
+        assert_eq!((s2.period_ns, s2.wait_ns), (p30, p30 - 5_000_000));
+
+        // Lower explicit cap (20 FPS) is respected instead of speeding up to 30 FPS.
+        sched.update_override_fps(20);
+        let s3 = sched.advance_with_unfocused_cap(0, 40_000_000, 1_000_000_000, false, 30);
+        assert_eq!(s3.period_ns, p20);
+
+        // Regaining focus clears stale unfocused anchor immediately (zero hangover wait).
+        sched.update_override_fps(60);
+        let s4 = sched.advance_with_unfocused_cap(0, 45_000_000, 1_000_000_000, true, 0);
+        assert_eq!((s4.period_ns, s4.wait_ns), (0, 0));
     }
 }

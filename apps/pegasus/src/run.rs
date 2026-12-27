@@ -220,12 +220,12 @@ fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
     let config = pegasus_core::Config::load()?;
     let bin_dir = pegasus_core::runtime_bin_dir()
         .context("unable to resolve PegasusVI bin directory for Native PE launch")?;
-    let host_exe = pegasus_core::runtime_exe_path().unwrap_or_else(|_| bin_dir.join("pegasus.exe"));
+    let host_exe = pegasus_core::runtime_exe_path()
+        .unwrap_or_else(|_| bin_dir.join("pegasus.exe"));
     let orig_exe = std::path::absolute(opts.exe).unwrap_or_else(|_| opts.exe.to_path_buf());
     let title_dir = orig_exe.parent().unwrap_or_else(|| Path::new("."));
 
-    let cached =
-        pegasus_native_pe::ensure_cached_native_pe(&orig_exe, &config.cache_dir, &bin_dir)?;
+    let cached = pegasus_native_pe::ensure_cached_native_pe(&orig_exe, &config.cache_dir, &bin_dir)?;
     println!(
         "phoenix        native PE {} ({})",
         cached.native_exe_path.display(),
@@ -274,17 +274,11 @@ fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
         None => remove_env(ENV_NATIVE_CONSOLE),
     }
     match opts.stream_budget_mb {
-        Some(mb) => set_env(
-            ENV_NATIVE_STREAM_BUDGET_MB,
-            OsString::from(mb.to_string()).as_os_str(),
-        ),
+        Some(mb) => set_env(ENV_NATIVE_STREAM_BUDGET_MB, OsString::from(mb.to_string()).as_os_str()),
         None => remove_env(ENV_NATIVE_STREAM_BUDGET_MB),
     }
     match opts.card_budget_mb {
-        Some(mb) => set_env(
-            ENV_NATIVE_CARD_BUDGET_MB,
-            OsString::from(mb.to_string()).as_os_str(),
-        ),
+        Some(mb) => set_env(ENV_NATIVE_CARD_BUDGET_MB, OsString::from(mb.to_string()).as_os_str()),
         None => remove_env(ENV_NATIVE_CARD_BUDGET_MB),
     }
     if opts.title_args.is_empty() {
@@ -309,8 +303,9 @@ fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
     }
     set_env("PATH", &new_path);
 
-    let to_wide =
-        |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+    let to_wide = |s: &std::ffi::OsStr| -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    };
     let app_wide = to_wide(cached.native_exe_path.as_os_str());
     let cmd_str = build_windows_command_line(&orig_exe, opts.title_args);
     let mut cmd_wide = to_wide(std::ffi::OsStr::new(&cmd_str));
@@ -503,6 +498,12 @@ fn parse_cli_console_env(raw: Option<&str>) -> Option<CliConsole> {
     }
 }
 
+fn flush_runtime_blackbox(reason: &str) {
+    pegasus_gpu::sentinel::flush_crash_blackbox(reason);
+    pegasus_core::inquisitor::flush_reports();
+    pegasus_core::inquisitor::shutdown();
+}
+
 /// Full ordered Native PE bootstrap invoked by `pegasus_runtime.dll!pegasus_runtime_bootstrap`
 /// from the `.pgtext` entry stub BEFORE retail `WinMainCRTStartup` runs a single instruction.
 ///
@@ -528,9 +529,9 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
     pegasus_hle::modules::lifecycle::wait_for_previous();
     let config = pegasus_core::Config::load()?;
 
-    // Arm VEH/UEF + `logs\crashes.log` + sentinel blackbox before any D3D12/mod loads.
+    // Arm VEH/UEF + `logs\crashes.log` + sentinel & inquisitor blackbox before any D3D12/mod loads.
     pegasus_loader::log_crashes_to(resolve_runtime_crash_log(&config.data_dir));
-    pegasus_loader::register_blackbox_hook(pegasus_gpu::sentinel::flush_crash_blackbox);
+    pegasus_loader::register_blackbox_hook(flush_runtime_blackbox);
     pegasus_loader::report_crashes();
 
     // Reserve low-4 GiB headroom BEFORE d3d12.dll / dxgi.dll (delay-loaded) or any
@@ -559,8 +560,9 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
         Some("zero") => UnimplementedPolicy::ReturnZero,
         _ => UnimplementedPolicy::Trap,
     };
-    let cli_console =
-        parse_cli_console_env(pegasus_core::env::var(ENV_NATIVE_CONSOLE).ok().as_deref());
+    let cli_console = parse_cli_console_env(
+        pegasus_core::env::var(ENV_NATIVE_CONSOLE).ok().as_deref(),
+    );
     let stream_budget_mb = pegasus_core::env::var(ENV_NATIVE_STREAM_BUDGET_MB)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
@@ -594,8 +596,7 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
     }
 
     // SAFETY: `live_base` is the live OS-mapped primary executable matching `orig_info`.
-    let mapped =
-        unsafe { LoadedImage::from_native_mapping(live_base, orig_info, orig_exe.clone()) };
+    let mapped = unsafe { LoadedImage::from_native_mapping(live_base, orig_info, orig_exe.clone()) };
 
     // Verify native OS TLS slot 0 (ZERO of 53,246 runtime TLS instruction rewrites!).
     // SAFETY: `live_base` is the live primary executable before any title instructions execute.
@@ -614,8 +615,7 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
 
     // Patch AMD-only `clzero` instructions on non-CLZERO CPUs (0 sites touched on Zen 4).
     // SAFETY: Single-threaded pre-entry phase before any title instructions execute.
-    let _ =
-        unsafe { pegasus_loader::clzero_patch::patch_image_if_needed(live_base, mapped.info()) };
+    let _ = unsafe { pegasus_loader::clzero_patch::patch_image_if_needed(live_base, mapped.info()) };
 
     if let Some(hb_addr) = pegasus_loader::watchdog_heartbeat(live_base, &orig_hash) {
         hle_d3d12x::feed_watchdog_at(hb_addr);
@@ -714,6 +714,15 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
 
     // Install every RAGE hook, upscaler/BVH bridge, mod bridge, and dynamic title DLL loader
     // using the exact same shared function as `--classic-loader`.
+    struct InquisitorGuard;
+    impl Drop for InquisitorGuard {
+        fn drop(&mut self) {
+            pegasus_core::inquisitor::flush_reports();
+            pegasus_core::inquisitor::shutdown();
+        }
+    }
+    let _inquisitor_guard = InquisitorGuard;
+
     install_all_title_hooks(HookInstallContext {
         mapped: &mapped,
         known_build,
@@ -741,6 +750,11 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
     use std::io::Write;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
+    // Bootstrap succeeded and control now transfers to retail `WinMainCRTStartup`.
+    // Keep Inquisitor armed for the live game session (clean shutdown runs via
+    // `lifecycle`, `host::removal`, and `flush_runtime_blackbox`); only unwind/Err
+    // drops `_inquisitor_guard`.
+    std::mem::forget(_inquisitor_guard);
     Ok(())
 }
 
@@ -755,7 +769,7 @@ fn launch_classic(opts: LaunchOptions<'_>) -> Result<()> {
     // or upscaler crashes are captured before title execution begins.
     if opts.execute {
         pegasus_loader::log_crashes_to(resolve_runtime_crash_log(&config.data_dir));
-        pegasus_loader::register_blackbox_hook(pegasus_gpu::sentinel::flush_crash_blackbox);
+        pegasus_loader::register_blackbox_hook(flush_runtime_blackbox);
         pegasus_loader::report_crashes();
     }
     let _cache_access = crate::prepare::run_access(&config)?;
@@ -825,7 +839,8 @@ fn launch_classic(opts: LaunchOptions<'_>) -> Result<()> {
     let settings_path = title_meta.settings_file();
     let console = select_console_profile(opts.console, &settings_path);
     pegasus_hle::settings::apply_boot_ray_tracing(&settings_path);
-    pegasus_hle::modules::d3d12x::shader_replace::load_overrides().map_err(anyhow::Error::msg)?;
+    pegasus_hle::modules::d3d12x::shader_replace::load_overrides()
+        .map_err(anyhow::Error::msg)?;
     pegasus_hle::runtime::set_title(title_meta);
     pegasus_hle::console::set(console);
     println!("console        {}", pegasus_hle::console::current().name());
@@ -885,6 +900,15 @@ fn launch_classic(opts: LaunchOptions<'_>) -> Result<()> {
         }
     }
     let _upscalers = UpscalerGuard;
+
+    struct InquisitorGuard;
+    impl Drop for InquisitorGuard {
+        fn drop(&mut self) {
+            pegasus_core::inquisitor::flush_reports();
+            pegasus_core::inquisitor::shutdown();
+        }
+    }
+    let _inquisitor_guard = InquisitorGuard;
 
     install_all_title_hooks(HookInstallContext {
         mapped: &mapped,
@@ -962,6 +986,13 @@ fn install_all_title_hooks(ctx: HookInstallContext<'_>) -> Result<()> {
 
     let title_img = TitleImage::new(ctx.mapped.base());
     let image_base = title_img.base();
+    pegasus_core::inquisitor::register_title_image(
+        image_base,
+        ctx.mapped.info().size_of_image as usize,
+        "game_scarlett_master.exe",
+    );
+    pegasus_gpu::inquisitor_bridge::install_autopsy_callback();
+    pegasus_gpu::inquisitor_bridge::refresh_environment_context(None);
     let output = pegasus_hle::settings::requested_resolution();
     apply_custom_resolution_hooks(ctx.build_hash, title_img, ctx.console, output)?;
     title_hooks::gameplay_view(
@@ -1012,7 +1043,10 @@ fn install_all_title_hooks(ctx: HookInstallContext<'_>) -> Result<()> {
     title_hooks::settings(ctx.build_hash, title_img)?;
     title_hooks::hair_tile_shadows(ctx.build_hash, title_img, ctx.console);
     title_hooks::tree_lod_clamp(ctx.build_hash, title_img);
+    title_hooks::lod_scale_persist(ctx.build_hash, title_img);
+    title_hooks::sampler_live_rebuild(ctx.build_hash, title_img);
     title_hooks::csm_quality(ctx.build_hash, title_img);
+    title_hooks::rt_distant_full(ctx.build_hash, title_img);
     title_hooks::gi_ultra_and_sr_control(ctx.build_hash, title_img);
     title_hooks::crash_shields(ctx.build_hash, title_img);
     title_hooks::cpu_turbo(ctx.build_hash, title_img);
@@ -1225,7 +1259,9 @@ fn hook_upscaler_stack(build_hash: &str, mapped: &LoadedImage, img: TitleImage) 
     }
 
     for (sym, hook_addr) in ffx_imports {
-        mapped.hook_import(FFX_DLL, sym, hook_addr)?;
+        if let Some(orig_va) = mapped.hook_import(FFX_DLL, sym, hook_addr)? {
+            hle_dlss::register_native_ffx_import(sym, orig_va);
+        }
         tracing::debug!("upscaler_bridge: hooked {sym}");
     }
     if title_hooks::upscaler_mode(img, &mode_spec) {
@@ -1383,7 +1419,9 @@ mod run_unit_tests {
     use pegasus_game::prompts::{PromptPreference, Style};
     use pegasus_hle::modules::gameinput::mouse::ControlsMode;
 
-    use super::{build_windows_command_line, choose_initial_prompt_style, parse_timed_exit_secs};
+    use super::{
+        build_windows_command_line, choose_initial_prompt_style, parse_timed_exit_secs,
+    };
 
     #[test]
     fn exit_after_s_parses_positive_seconds_and_rejects_zero_or_invalid() {

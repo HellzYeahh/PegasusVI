@@ -42,9 +42,11 @@ const LEAD_CLAMP_DEN: u64 = 4;
 const HYSTERESIS_LOW_PCT: u64 = 110;
 const HYSTERESIS_HIGH_PCT: u64 = 125;
 
-/// Absolute per-tick sleep ceiling (`16 ms`) and relative ceiling (`0.75x` frame interval).
+/// Absolute per-tick sleep ceiling (`10 ms`) and relative ceiling (`0.75x` frame interval).
+/// Kept strictly bounded so pacing can still pull 1.85x lead into `[1.10x, 1.25x]` at 60 FPS
+/// without ever compounding a CPU/streaming hitch into a stutter spiral.
 const MAX_SLEEP_PCT: u64 = 75;
-const MAX_SLEEP_ABS_NS: u64 = 16_000_000;
+const MAX_SLEEP_ABS_NS: u64 = 10_000_000;
 
 /// Sub-100 us pacing targets are skipped to avoid timer wake overhead.
 const MIN_EFFECTIVE_SLEEP_NS: u64 = 100_000;
@@ -64,6 +66,16 @@ pub struct FgLeadTelemetry {
     pub samples: u64,
     pub paced_ticks: u64,
     pub total_paced_us: u64,
+    pub reflex_yielded_ticks: u64,
+}
+
+/// Pure Reflex-yield predicate: whenever NVIDIA Reflex LowLatency2 pre-tick driver
+/// pacing is active and driver-accepted, `fg_lead` yields simulation pacing directly
+/// to Reflex so two independent pacers never stack conflicting sleep sawtooth.
+/// AMD, Intel, and non-Reflex sessions automatically run the clean-room lead pacer.
+#[inline]
+pub(crate) const fn should_yield_to_reflex(reflex_pacing_active: bool) -> bool {
+    reflex_pacing_active
 }
 
 /// Pure, deterministic control step output for unit-testing convergence & stability.
@@ -94,16 +106,10 @@ pub(crate) fn compute_lead_control_step(
         clamped_lead_ns
     } else if clamped_lead_ns > prev_ema_lead_ns {
         // 25% upward EWMA absorbs single-frame GPU hitches cleanly.
-        (prev_ema_lead_ns
-            .saturating_mul(3)
-            .saturating_add(clamped_lead_ns))
-            / 4
+        (prev_ema_lead_ns.saturating_mul(3).saturating_add(clamped_lead_ns)) / 4
     } else {
         // 33% downward EWMA releases sleep quickly when GPU catches up.
-        (prev_ema_lead_ns
-            .saturating_mul(2)
-            .saturating_add(clamped_lead_ns))
-            / 3
+        (prev_ema_lead_ns.saturating_mul(2).saturating_add(clamped_lead_ns)) / 3
     };
 
     let low_band = (interval.saturating_mul(HYSTERESIS_LOW_PCT)) / 100;
@@ -114,10 +120,7 @@ pub(crate) fn compute_lead_control_step(
         let excess = next_ema_lead_ns - high_band;
         // Proportional gain 0.25, slew-limited to <= 12.5% of frame interval per update.
         let step = (excess / 4).min((interval / 8).max(1));
-        (
-            prev_pace_delay_ns.saturating_add(step).min(max_sleep),
-            false,
-        )
+        (prev_pace_delay_ns.saturating_add(step).min(max_sleep), false)
     } else if next_ema_lead_ns < low_band {
         let deficit = low_band - next_ema_lead_ns;
         // Faster release gain 0.50, slew-limited to <= 33% of frame interval per update.
@@ -160,6 +163,7 @@ pub struct FgLatencyLeadPacer {
     samples: AtomicU64,
     paced_ticks: AtomicU64,
     total_paced_us: AtomicU64,
+    reflex_yielded_ticks: AtomicU64,
     submit_ring: [SubmitStampSlot; SUBMIT_RING_LEN],
 }
 
@@ -175,6 +179,7 @@ impl FgLatencyLeadPacer {
             samples: AtomicU64::new(0),
             paced_ticks: AtomicU64::new(0),
             total_paced_us: AtomicU64::new(0),
+            reflex_yielded_ticks: AtomicU64::new(0),
             submit_ring: [const { SubmitStampSlot::empty() }; SUBMIT_RING_LEN],
         }
     }
@@ -204,13 +209,7 @@ impl FgLatencyLeadPacer {
     }
 
     /// Records the monotonic submission timestamp of an FG GPU batch (`eval_fence`).
-    pub fn record_submit_at(
-        &self,
-        fence_value: u64,
-        target_interval_ns: u64,
-        extra_frames: u32,
-        now_ns: u64,
-    ) {
+    pub fn record_submit_at(&self, fence_value: u64, target_interval_ns: u64, extra_frames: u32, now_ns: u64) {
         if fence_value == 0 || extra_frames == 0 {
             return;
         }
@@ -230,12 +229,7 @@ impl FgLatencyLeadPacer {
 
     /// Records GPU completion of `fence_value`, measures actual batch submission-to-completion
     /// lead, and updates the adaptive feedback controller lock-free.
-    pub fn record_complete_at(
-        &self,
-        fence_value: u64,
-        gpu_interval_ns: u64,
-        now_ns: u64,
-    ) -> Option<ControlStepResult> {
+    pub fn record_complete_at(&self, fence_value: u64, gpu_interval_ns: u64, now_ns: u64) -> Option<ControlStepResult> {
         if fence_value == 0 || !self.fg_active.load(Ordering::Acquire) {
             return None;
         }
@@ -254,8 +248,15 @@ impl FgLatencyLeadPacer {
         } else {
             self.target_interval_ns.load(Ordering::Relaxed)
         };
-        self.target_interval_ns
-            .store(interval_ns, Ordering::Relaxed);
+        self.target_interval_ns.store(interval_ns, Ordering::Relaxed);
+
+        // Reject severe CPU/streaming hitch outliers (> 3x native frame interval) and
+        // immediately clear any queued sleep so a hitch never feeds back into sim pacing.
+        if observed_lead_ns > interval_ns.saturating_mul(3) {
+            self.pace_delay_ns.store(0, Ordering::Release);
+            self.last_complete_ns.store(now_ns, Ordering::Release);
+            return None;
+        }
 
         let prev_samples = self.samples.fetch_add(1, Ordering::Relaxed);
         let prev_ema = self.smoothed_lead_ns.load(Ordering::Relaxed);
@@ -268,18 +269,24 @@ impl FgLatencyLeadPacer {
             interval_ns,
             prev_samples > 0,
         );
-        self.smoothed_lead_ns
-            .store(step.next_ema_lead_ns, Ordering::Relaxed);
-        self.pace_delay_ns
-            .store(step.next_pace_delay_ns, Ordering::Release);
+        self.smoothed_lead_ns.store(step.next_ema_lead_ns, Ordering::Relaxed);
+        self.pace_delay_ns.store(step.next_pace_delay_ns, Ordering::Release);
         self.last_complete_ns.store(now_ns, Ordering::Release);
         Some(step)
     }
 
     /// Computes how many nanoseconds the CPU simulation tick should wait right now (`0` when
-    /// FG is off, disabled, or samples are stale).
+    /// FG is off, disabled, yielded to NVIDIA Reflex, or samples are stale).
     #[inline]
-    pub fn recommended_sleep_ns(&self, now_ns: u64, enabled: bool) -> u64 {
+    pub fn recommended_sleep_ns_with_reflex(
+        &self,
+        now_ns: u64,
+        enabled: bool,
+        reflex_pacing_active: bool,
+    ) -> u64 {
+        if should_yield_to_reflex(reflex_pacing_active) {
+            return 0;
+        }
         if !enabled || !self.fg_active.load(Ordering::Acquire) {
             return 0;
         }
@@ -295,6 +302,13 @@ impl FgLatencyLeadPacer {
         }
     }
 
+    /// Computes how many nanoseconds the CPU simulation tick should wait right now when
+    /// Reflex is not owning pacing (AMD/Intel/non-Reflex fallback).
+    #[inline]
+    pub fn recommended_sleep_ns(&self, now_ns: u64, enabled: bool) -> u64 {
+        self.recommended_sleep_ns_with_reflex(now_ns, enabled, false)
+    }
+
     /// Returns a lock-free telemetry snapshot.
     pub fn telemetry(&self) -> FgLeadTelemetry {
         FgLeadTelemetry {
@@ -306,6 +320,7 @@ impl FgLatencyLeadPacer {
             samples: self.samples.load(Ordering::Relaxed),
             paced_ticks: self.paced_ticks.load(Ordering::Relaxed),
             total_paced_us: self.total_paced_us.load(Ordering::Relaxed),
+            reflex_yielded_ticks: self.reflex_yielded_ticks.load(Ordering::Relaxed),
         }
     }
 }
@@ -374,20 +389,42 @@ pub(crate) fn record_gpu_complete(fence_value: u64, gpu_interval: Duration) {
 }
 
 /// Called from `reflex::sim_tick_begin()` at the start of every CPU simulation tick.
-/// Strictly a single-atomic NO-OP when FG is OFF! Returns microseconds slept.
+/// Strictly a single-atomic NO-OP when FG is OFF, and yields immediately when NVIDIA
+/// Reflex LowLatency2 pacing is active so two pacers never stack conflicting sleep sawtooth.
+/// Returns microseconds slept.
 #[inline]
 pub(crate) fn pace_sim_tick() -> u64 {
     if !GLOBAL_PACER.fg_active.load(Ordering::Relaxed) {
         return 0;
     }
-    let sleep_ns = GLOBAL_PACER.recommended_sleep_ns(monotonic_now_ns(), env_enabled());
+    let reflex_active = crate::reflex::pacing_active();
+    if should_yield_to_reflex(reflex_active) {
+        GLOBAL_PACER
+            .reflex_yielded_ticks
+            .fetch_add(1, Ordering::Relaxed);
+        if GLOBAL_PACER.pace_delay_ns.load(Ordering::Relaxed) != 0 {
+            GLOBAL_PACER.pace_delay_ns.store(0, Ordering::Release);
+        }
+        return 0;
+    }
+    if crate::chronos::current_regime() == crate::chronos::ChronosRegime::CpuStarved {
+        return 0;
+    }
+    let sleep_ns =
+        GLOBAL_PACER.recommended_sleep_ns_with_reflex(monotonic_now_ns(), env_enabled(), false);
     if sleep_ns == 0 {
         return 0;
     }
     let _zone = pegasus_tracy::zone!("pegasus FG latency lead pace");
+    let _inq_fg = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::FgLead,
+        "fg_lead::pace_sim_tick",
+        sleep_ns,
+    );
     let t0 = Instant::now();
     crate::frame::sleep_until_precise(t0 + Duration::from_nanos(sleep_ns));
     let actual_us = t0.elapsed().as_micros() as u64;
+    crate::stall_prof::record_us(crate::stall_prof::StallBucket::FgLeadSleep, actual_us);
     GLOBAL_PACER.paced_ticks.fetch_add(1, Ordering::Relaxed);
     GLOBAL_PACER
         .total_paced_us
@@ -474,10 +511,7 @@ mod tests {
         let tail = &deadband_pace_samples[deadband_pace_samples.len().saturating_sub(20)..];
         let min_p = *tail.iter().min().unwrap();
         let max_p = *tail.iter().max().unwrap();
-        assert_eq!(
-            min_p, max_p,
-            "expected zero oscillation in deadband: {tail:?}"
-        );
+        assert_eq!(min_p, max_p, "expected zero oscillation in deadband: {tail:?}");
 
         // Final lead sits strictly inside [1.10x, 1.25x] frame interval.
         let final_lead = raw_unpaced_lead.saturating_sub(pace);
@@ -502,10 +536,7 @@ mod tests {
             t += frame_ns;
         }
         let peak_sleep = pacer.recommended_sleep_ns(t, true);
-        assert!(
-            peak_sleep >= 2 * MS,
-            "expected built-up sleep: {peak_sleep}"
-        );
+        assert!(peak_sleep >= 2 * MS, "expected built-up sleep: {peak_sleep}");
 
         // GPU suddenly finishes fast (lead drops to 0.5x = 10 ms): sleep drains cleanly to 0.
         for f in 11..=30u64 {
@@ -551,5 +582,53 @@ mod tests {
         // Mismatched / evicted fence tag is safely ignored.
         assert!(pacer.record_complete_at(1, frame_ns, 2_000 * MS).is_none());
         assert_eq!(pacer.telemetry().samples, 64);
+    }
+
+    #[test]
+    fn hitch_outlier_clears_pace_delay_and_sleep_cap_stays_at_10ms() {
+        let pacer = FgLatencyLeadPacer::new();
+        let frame_ns = 16 * MS;
+        let mut t = 1_000 * MS;
+
+        // Build up steady pacing sleep up to the 10 ms ceiling.
+        for f in 1..=30u64 {
+            pacer.record_submit_at(f, frame_ns, 1, t);
+            let _ = pacer.record_complete_at(f, frame_ns, t + 30 * MS);
+            t += frame_ns;
+        }
+        let built = pacer.recommended_sleep_ns(t, true);
+        assert!(built > 0 && built <= MAX_SLEEP_ABS_NS, "built={built}");
+
+        // Inject an 80 ms (> 3x 16 ms) hitch outlier: must reject sample & zero out sleep immediately.
+        pacer.record_submit_at(31, frame_ns, 1, t);
+        assert!(pacer.record_complete_at(31, frame_ns, t + 80 * MS).is_none());
+        assert_eq!(pacer.recommended_sleep_ns(t + 85 * MS, true), 0);
+    }
+
+    #[test]
+    fn yields_directly_to_nvidia_reflex_and_preserves_multivendor_fallback() {
+        let pacer = FgLatencyLeadPacer::new();
+        let frame_ns = 16 * MS;
+        let mut t = 500 * MS;
+
+        for f in 1..=12u64 {
+            pacer.record_submit_at(f, frame_ns, 3, t);
+            let _ = pacer.record_complete_at(f, frame_ns, t + 28 * MS);
+            t += frame_ns;
+        }
+        let non_reflex_sleep = pacer.recommended_sleep_ns_with_reflex(t, true, false);
+        assert!(
+            non_reflex_sleep > 0,
+            "AMD/Intel/non-Reflex fallback must still pace excessive lead: {non_reflex_sleep}"
+        );
+        // When NVIDIA Reflex LowLatency2 is active, fg_lead yields immediately (0 ns).
+        assert!(should_yield_to_reflex(true));
+        assert!(!should_yield_to_reflex(false));
+        assert_eq!(pacer.recommended_sleep_ns_with_reflex(t, true, true), 0);
+        // Switching Reflex off restores multi-vendor pacing seamlessly.
+        assert_eq!(
+            pacer.recommended_sleep_ns_with_reflex(t, true, false),
+            non_reflex_sleep
+        );
     }
 }

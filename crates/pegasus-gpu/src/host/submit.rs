@@ -295,7 +295,14 @@ impl Host {
         ours: bool,
         host_queue: usize,
         title_after: [u64; 2],
-    ) -> Option<(MutexGuard<'a, [u64; 2]>, Sent)> {
+    ) -> Option<(
+        MutexGuard<'a, [u64; 2]>,
+        pegasus_core::inquisitor::LockHoldGuard,
+        Sent,
+    )> {
+        crate::inquisitor_bridge::ensure_thread_registered(
+            pegasus_core::inquisitor::ThreadRole::MainRender,
+        );
         let entry = enter_submit_guard();
         // Diagnostics: the fed heap's check names this host queue in its
         // lines (`crate::heapfeed::Reads::check`).
@@ -309,7 +316,23 @@ impl Host {
         let _begun = vmcalls::enter(SubmitPhase::Start);
         // One submission at a time from preparing to copy-back: the
         // snapshots and the ranges shaders write are kept per host copy.
-        let mut held = self.submitted.lock().unwrap_or_else(poisoned_too);
+        let mut held = {
+            let _lock_stall =
+                crate::stall_prof::scope(crate::stall_prof::StallBucket::QueueSubmitLock);
+            let _wait_span = pegasus_core::inquisitor::span(
+                pegasus_core::inquisitor::SpanKind::QueueLockWait,
+                "HOST_SUBMIT_LOCK",
+                runs.len() as u64,
+            );
+            let _lock_wait = pegasus_core::inquisitor::lock_wait_begin("HOST_SUBMIT_LOCK");
+            self.submitted.lock().unwrap_or_else(poisoned_too)
+        };
+        let submit_lock_hold = pegasus_core::inquisitor::lock_acquired("HOST_SUBMIT_LOCK");
+        let _inq_submit = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::QueueSubmit,
+            "Host::submit",
+            runs.len() as u64,
+        );
         #[cfg(feature = "diagnostics")]
         let got_lock = Instant::now();
         zones::to(Place::Plan);
@@ -319,9 +342,11 @@ impl Host {
         zones::to(Place::Begin);
         let under_flights = sent_ahead && flying();
         // Slots that waited for a texture's host copy are made before the
-        // lists that may read them run, and the title's freed view slots
-        // whose lists are done go back to its pool.
+        // lists that may read them run, O(ended) invalidated staged views are
+        // reclaimed immediately, and the title's freed view slots whose lists
+        // are done go back to its pool.
         crate::descriptor::make_waiting();
+        crate::descriptor::stage::sweep_ended();
         slotfree::on_submission();
         let number = entry.advance_started();
         let (title_floor, setup) = self.take_place(&held, runs, host_queue, title_after);
@@ -456,7 +481,7 @@ impl Host {
                 title_floor,
                 setup,
             );
-            return Some(self.send_ahead(
+            let (held_out, sent) = self.send_ahead(
                 held,
                 runs,
                 opened,
@@ -466,9 +491,11 @@ impl Host {
                 queue_order,
                 sends_later,
                 crossing_notes,
-            ));
+            );
+            return Some((held_out, submit_lock_hold, sent));
         }
         self.run_and_wait(held, runs, opened, bundle, card, back, queue_order, notes);
+        drop(submit_lock_hold);
         None
     }
 
@@ -477,6 +504,8 @@ impl Host {
     /// only the flights it cannot run beside, and if it only reads what
     /// they write, only until those have landed. Then the sweep.
     fn clear_the_way(&self, held: &mut [u64; 2], runs: Runs<'_>, sent_ahead: bool) {
+        let _ctw_stall =
+            crate::stall_prof::scope(crate::stall_prof::StallBucket::SubmitClearTheWay);
         // The card-side steps of a submission sent ahead are planned
         // against the flights in the air; any other has none.
         if sent_ahead {
@@ -532,7 +561,11 @@ impl Host {
             }
         }
         if setup && host_queue == MAIN {
-            self.order(MAIN, held[COMPUTE], queues::WHY_SETUP);
+            if queues::narrow_untold_waits_enabled() && held[COMPUTE] <= title_after[COMPUTE] {
+                queues::note_narrowed_wait();
+            } else {
+                self.order(MAIN, held[COMPUTE], queues::WHY_SETUP);
+            }
         }
         (title_floor, setup)
     }
@@ -701,6 +734,12 @@ impl Host {
             merged_cmds: 0,
             merged_streams: 0,
         };
+        let prelude_split_armed = sent_ahead
+            && !ours
+            && host_queue == MAIN
+            && self.signalled[COMPUTE].load(Acquire) > 0
+            && queues::graphics_prelude_split_enabled();
+        let mut prelude_split_done = false;
         let mut in_submit_rt_reads: Vec<crate::pegasus_async::ResourceRange> = Vec::new();
         let mut pending_auto_async_wait_at: Option<usize> = None;
         for (index, run) in runs.iter().enumerate() {
@@ -741,6 +780,13 @@ impl Host {
                 pending_open.flush(bundle);
                 bundle.push_list(Some(prelude), run.allocator_raw(super::PRELUDE_SLOT));
             }
+            // Capture the end of any leading sync/prelude prefix on run 0 so we can split
+            // it into its own initial group before main graphics drawlists execute.
+            let leading_prelude_end = if index == 0 && prelude_split_armed && !prelude_split_done {
+                bundle.lists.len()
+            } else {
+                0
+            };
             if let Some(rec) = async_rec {
                 pending_open.flush(bundle);
                 for &(res, start, end) in &rec.read_ranges {
@@ -764,6 +810,11 @@ impl Host {
                 // (protects both async-RT and non-async-RT hardware when LPT or parallel
                 // workers finish recording lighting/water before phase_78 publishes TLAS N).
                 crate::rt::attach_live_top_keeps(run);
+            }
+            if !rerun.resubmitted && had_async_rec {
+                for addr in run.tlas_builds() {
+                    crate::rt::note_gpu_built_tlas(addr);
+                }
             }
             if crate::pegasus_async::is_active() {
                 let waits_first = rerun.waits_first;
@@ -846,6 +897,18 @@ impl Host {
                     crate::hudless::submitted(run.hudless_taken());
                 }
                 Fate::Runs => {
+                    if reads_rt
+                        && let Some((init_list, init_alloc)) =
+                            self.init_pending_tlases_list(number, host_queue == COMPUTE, run)
+                    {
+                        pending_open.flush(bundle);
+                        bundle.push_list(Some(init_list), init_alloc);
+                    }
+                    if !rerun.resubmitted {
+                        for addr in run.tlas_builds() {
+                            crate::rt::note_gpu_built_tlas(addr);
+                        }
+                    }
                     if coalesce_on
                         && run.records_for_title()
                         && !has_gpu_deferred
@@ -978,6 +1041,22 @@ impl Host {
                     }
                 }
             }
+            // Graphics prelude split: when async compute is active and run 0 emitted
+            // leading sync/prelude list(s) ahead of its own main graphics drawlist,
+            // close group 0 right after the prelude prefix BEFORE `bundle.cuts.placed`
+            // assigns run 0's group (so run 0's bottom-of-pipe writes stay on the
+            // post-drawlist signal while waiting compute overlaps earlier).
+            if should_split_graphics_prelude(
+                prelude_split_armed && !prelude_split_done,
+                leading_prelude_end,
+                bundle.lists.len() + usize::from(pending_open.list.is_some()),
+                !bundle.cuts.ends.is_empty(),
+                !bundle.rt_events.is_empty(),
+            ) {
+                bundle.cuts.ends.push(leading_prelude_end);
+                prelude_split_done = true;
+                queues::note_prelude_split();
+            }
             // A list ending at a bottom-of-pipe write a queue may wait for
             // closes a group: the fence is signalled right behind it.
             let closes_group = sent_ahead && closes_at_write;
@@ -1087,6 +1166,9 @@ impl Host {
         let graphics = opened.host_queue == MAIN;
         let other = if graphics { COMPUTE } else { MAIN };
         let way = crossing(opened.ours, graphics, || {
+            if other == COMPUTE && self.signalled[COMPUTE].load(Acquire) == 0 {
+                return false;
+            }
             self.has_flights(other, title_floor)
         });
         if !way.built_now() {
@@ -1641,5 +1723,55 @@ impl Host {
             self.removal_data(runs),
             last_notes(runs)
         ))
+    }
+}
+
+/// Pure decision predicate for splitting a leading graphics prelude/sync prefix
+/// into its own initial submission group when async compute is active.
+#[inline]
+fn should_split_graphics_prelude(
+    armed: bool,
+    prelude_end: usize,
+    total_lists_after_run: usize,
+    has_existing_cuts: bool,
+    has_rt_events: bool,
+) -> bool {
+    armed
+        && prelude_end > 0
+        && total_lists_after_run > prelude_end
+        && !has_existing_cuts
+        && !has_rt_events
+}
+
+#[cfg(test)]
+mod prelude_split_tests {
+    use super::*;
+
+    #[test]
+    fn graphics_prelude_split_preserves_run_group_write_signals() {
+        // Armed with 1 prelude list + 1 main drawlist -> splits cleanly at 1.
+        assert!(should_split_graphics_prelude(true, 1, 2, false, false));
+        // Prelude-only (no drawlist after) -> no split.
+        assert!(!should_split_graphics_prelude(true, 1, 1, false, false));
+        // Zero prelude lists -> no split.
+        assert!(!should_split_graphics_prelude(true, 0, 3, false, false));
+        // Disabled, existing cuts, or async-RT events -> no split.
+        assert!(!should_split_graphics_prelude(false, 1, 2, false, false));
+        assert!(!should_split_graphics_prelude(true, 1, 2, true, false));
+        assert!(!should_split_graphics_prelude(true, 1, 2, false, true));
+
+        // Verify Cuts group indexing when prelude cut is inserted before run 0's `placed`:
+        // Run 0 has prelude at [0] and main drawlist at [1] (closing at write), Run 1 has [2].
+        let mut cuts = Cuts::for_runs(2);
+        cuts.ends.push(1); // prelude cut before run 0's drawlist
+        cuts.placed(2, true); // run 0 closes at 2 -> group 1
+        cuts.placed(3, false); // run 1 ends at 3 -> group 2
+        cuts.within(3);
+        assert_eq!(cuts.ends, vec![1, 2]);
+        assert_eq!(cuts.groups(), &[1, 2]);
+        // Marks: m0 = after prelude (10), m1 = after run 0 drawlist (11), whole = after run 1 (12).
+        let marks = [10u64, 11u64];
+        assert_eq!(mark_of(&marks, cuts.groups()[0], 12), 11);
+        assert_eq!(mark_of(&marks, cuts.groups()[1], 12), 12);
     }
 }

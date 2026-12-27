@@ -224,11 +224,11 @@ impl State {
             .flatten();
         if !hudless_composite
             && !expand
-            && crate::mega_indirect::opt_fg_mega_indirect()
+            && crate::omnissiah_mega_indirect::opt_fg_mega_indirect()
             && let Some(host) = host_opt
             && !(host.rects && self.fixed.topology() != TOPOLOGY_RECTS)
         {
-            let tail = crate::mega_indirect::MegaDrawTail::DirectDraw {
+            let tail = crate::omnissiah_mega_indirect::MegaDrawTail::DirectDraw {
                 vtx: vertices,
                 inst: instances,
                 start_vtx: first,
@@ -238,8 +238,8 @@ impl State {
                 .capture_mega_draw(
                     list,
                     host,
-                    crate::mega_indirect::MegaDrawKind::Draw,
-                    crate::mega_indirect::MegaSourceMode::DirectCpu,
+                    crate::omnissiah_mega_indirect::MegaDrawKind::Draw,
+                    crate::omnissiah_mega_indirect::MegaSourceMode::DirectCpu,
                     tail,
                 )
                 .is_some()
@@ -324,11 +324,11 @@ impl State {
             .flatten();
         if !hudless_composite
             && !refused
-            && crate::mega_indirect::opt_fg_mega_indirect()
+            && crate::omnissiah_mega_indirect::opt_fg_mega_indirect()
             && let Some(host) = host_opt
             && !(host.rects && self.fixed.topology() != TOPOLOGY_RECTS)
         {
-            let tail = crate::mega_indirect::MegaDrawTail::DirectIndexed {
+            let tail = crate::omnissiah_mega_indirect::MegaDrawTail::DirectIndexed {
                 idx: indices,
                 inst: instances,
                 start_idx: first,
@@ -339,8 +339,8 @@ impl State {
                 .capture_mega_draw(
                     list,
                     host,
-                    crate::mega_indirect::MegaDrawKind::DrawIndexed,
-                    crate::mega_indirect::MegaSourceMode::DirectCpu,
+                    crate::omnissiah_mega_indirect::MegaDrawKind::DrawIndexed,
+                    crate::omnissiah_mega_indirect::MegaSourceMode::DirectCpu,
                     tail,
                 )
                 .is_some()
@@ -424,10 +424,10 @@ impl State {
         let host_opt = (!crate::pipeline::is_skipped(self.pipeline as This))
             .then(|| crate::pipeline::host_pipeline(self.pipeline as This))
             .flatten();
-        if crate::mega_indirect::opt_fg_mega_indirect()
+        if crate::omnissiah_mega_indirect::opt_fg_mega_indirect()
             && let Some(host) = host_opt
         {
-            let tail = crate::mega_indirect::MegaDrawTail::DirectMesh {
+            let tail = crate::omnissiah_mega_indirect::MegaDrawTail::DirectMesh {
                 x: gx,
                 y: gy,
                 z: gz,
@@ -436,8 +436,8 @@ impl State {
                 .capture_mega_draw(
                     list,
                     host,
-                    crate::mega_indirect::MegaDrawKind::DispatchMesh,
-                    crate::mega_indirect::MegaSourceMode::DirectCpu,
+                    crate::omnissiah_mega_indirect::MegaDrawKind::DispatchMesh,
+                    crate::omnissiah_mega_indirect::MegaSourceMode::DirectCpu,
                     tail,
                 )
                 .is_some()
@@ -682,17 +682,20 @@ impl State {
             once!("dispatch: dropped, the bound pipeline is a graphics one");
             return;
         }
-        self.flush_pending_with(list, crate::mega_indirect::FlushReason::ComputeDispatch);
+        self.flush_pending_with(
+            list,
+            crate::omnissiah_mega_indirect::FlushReason::ComputeDispatch,
+        );
         let fast_indirect = crate::perf_flags::opt_fast_indirect();
         let program = host.stages.first().map(|stage| stage.shader.hash.as_str());
         if pegasus_framegraph::has_hooks()
             && (!fast_indirect || host.has_rt_plugin_hook)
             && let Some(hash) = program
         {
-            match crate::rt_plugins::before_compute_dispatch(self, host, hash) {
-                crate::rt_plugins::DispatchHookOutcome::Keep => {}
-                crate::rt_plugins::DispatchHookOutcome::Suppress => return,
-                crate::rt_plugins::DispatchHookOutcome::SwapPipeline(alt) => {
+            match crate::omnissiah_rt_plugins::before_compute_dispatch(self, host, hash) {
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::Keep => {}
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::Suppress => return,
+                crate::omnissiah_rt_plugins::DispatchHookOutcome::SwapPipeline(alt) => {
                     host = alt;
                 }
             }
@@ -939,8 +942,8 @@ mod tests {
 
         // Verify MegaIndirect DirectMesh record packing carries full 3D (x, y, z)
         // into the 12-byte D3D12_DISPATCH_MESH_ARGUMENTS tail without squashing y/z to 1.
-        let plan = crate::mega_indirect::MegaLayoutPlan::from_parts(
-            crate::mega_indirect::MegaDrawKind::DispatchMesh,
+        let plan = crate::omnissiah_mega_indirect::MegaLayoutPlan::from_parts(
+            crate::omnissiah_mega_indirect::MegaDrawKind::DispatchMesh,
             &[],
             &[],
             &[(0, 2)],

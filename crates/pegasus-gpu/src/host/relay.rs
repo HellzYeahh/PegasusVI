@@ -173,7 +173,7 @@ pub(crate) fn settle_now(why: usize) {
         return;
     };
     let lock_zone = within(Kind::Lock);
-    let mut submitted = device.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut submitted = device.lock_submitted();
     drop(lock_zone);
     device.settle(&mut submitted, why);
 }
@@ -294,6 +294,11 @@ pub(super) fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     }
     let was_working = submitter_working(false);
     let landing_zone = within(Kind::Landings);
+    let _inq_relay = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::FenceWait,
+        "Host::relay_wait",
+        why as u64,
+    );
     let since = Instant::now();
     let stalled = doing(Doing::LineWait, why as u64);
     while !done(&held) {
@@ -306,6 +311,7 @@ pub(super) fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     submitter_stood(since);
     submitter_working(was_working);
     let waited_us = since.elapsed().as_micros() as u64;
+    crate::stall_prof::record_us(crate::stall_prof::StallBucket::RelayWait, waited_us);
     LATE_STATS[12].fetch_add(waited_us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(waited_us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(waited_us, Ordering::Relaxed);

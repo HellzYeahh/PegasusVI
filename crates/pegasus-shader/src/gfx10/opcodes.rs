@@ -338,11 +338,7 @@ const fn classify(encoding: Encoding, name: &[u8]) -> u16 {
                 f |= IsaFlags::FP16_PACKED.0;
             }
         }
-        Encoding::Mubuf
-        | Encoding::Mtbuf
-        | Encoding::Flat
-        | Encoding::Global
-        | Encoding::Scratch => {
+        Encoding::Mubuf | Encoding::Mtbuf | Encoding::Flat | Encoding::Global | Encoding::Scratch => {
             f |= IsaFlags::MEMORY.0;
             if bytes_eq(name, b"buffer_gl0_inv") || bytes_eq(name, b"buffer_gl1_inv") {
                 f |= IsaFlags::WAIT_SYNC.0;
@@ -443,17 +439,9 @@ impl CatalogBuilder {
         );
         // SOP2 paired 32/64-bit bitwise & shift ops
         const SOP2_PAIRS: [(u16, &[u8]); 11] = [
-            (0x0E, b"and"),
-            (0x10, b"or"),
-            (0x12, b"xor"),
-            (0x14, b"andn2"),
-            (0x16, b"orn2"),
-            (0x18, b"nand"),
-            (0x1A, b"nor"),
-            (0x1C, b"xnor"),
-            (0x1E, b"lshl"),
-            (0x20, b"lshr"),
-            (0x24, b"bfm"),
+            (0x0E, b"and"), (0x10, b"or"), (0x12, b"xor"), (0x14, b"andn2"),
+            (0x16, b"orn2"), (0x18, b"nand"), (0x1A, b"nor"), (0x1C, b"xnor"),
+            (0x1E, b"lshl"), (0x20, b"lshr"), (0x24, b"bfm"),
         ];
         let mut i = 0;
         while i < SOP2_PAIRS.len() {
@@ -467,22 +455,10 @@ impl CatalogBuilder {
         const CMP_COND: [&[u8]; 6] = [b"eq", b"lg", b"gt", b"ge", b"lt", b"le"];
         let mut c = 0;
         while c < 6 {
-            self.insert_parts(
-                Encoding::Sopk,
-                0x03 + c as u16,
-                &[b"s_cmpk_", CMP_COND[c], b"_i32"],
-            );
-            self.insert_parts(
-                Encoding::Sopk,
-                0x09 + c as u16,
-                &[b"s_cmpk_", CMP_COND[c], b"_u32"],
-            );
+            self.insert_parts(Encoding::Sopk, 0x03 + c as u16, &[b"s_cmpk_", CMP_COND[c], b"_i32"]);
+            self.insert_parts(Encoding::Sopk, 0x09 + c as u16, &[b"s_cmpk_", CMP_COND[c], b"_u32"]);
             self.insert_parts(Encoding::Sopc, c as u16, &[b"s_cmp_", CMP_COND[c], b"_i32"]);
-            self.insert_parts(
-                Encoding::Sopc,
-                0x06 + c as u16,
-                &[b"s_cmp_", CMP_COND[c], b"_u32"],
-            );
+            self.insert_parts(Encoding::Sopc, 0x06 + c as u16, &[b"s_cmp_", CMP_COND[c], b"_u32"]);
             c += 1;
         }
         ops!(self, Sopk =>
@@ -501,19 +477,10 @@ impl CatalogBuilder {
 
         // SOP1 paired 32/64-bit moves, bit queries, mask ops, and saveexec/wrexec
         const SOP1_PAIRS: [(u16, &[u8]); 14] = [
-            (0x03, b"mov"),
-            (0x05, b"cmov"),
-            (0x07, b"not"),
-            (0x09, b"wqm"),
-            (0x0B, b"brev"),
-            (0x0D, b"bcnt0_i32"),
-            (0x0F, b"bcnt1_i32"),
-            (0x11, b"ff0_i32"),
-            (0x13, b"ff1_i32"),
-            (0x15, b"flbit_i32"),
-            (0x1B, b"bitset0"),
-            (0x1D, b"bitset1"),
-            (0x2C, b"quadmask"),
+            (0x03, b"mov"), (0x05, b"cmov"), (0x07, b"not"), (0x09, b"wqm"),
+            (0x0B, b"brev"), (0x0D, b"bcnt0_i32"), (0x0F, b"bcnt1_i32"),
+            (0x11, b"ff0_i32"), (0x13, b"ff1_i32"), (0x15, b"flbit_i32"),
+            (0x1B, b"bitset0"), (0x1D, b"bitset1"), (0x2C, b"quadmask"),
             (0x2E, b"movrels"),
         ];
         let mut p = 0;
@@ -524,15 +491,9 @@ impl CatalogBuilder {
             p += 1;
         }
         const EXEC_LOGIC: [(u16, u16, &[u8]); 10] = [
-            (0x24, 0x3C, b"and"),
-            (0x25, 0x3D, b"or"),
-            (0x26, 0x3E, b"xor"),
-            (0x27, 0x3F, b"andn2"),
-            (0x28, 0x40, b"orn2"),
-            (0x29, 0x41, b"nand"),
-            (0x2A, 0x42, b"nor"),
-            (0x2B, 0x43, b"xnor"),
-            (0x37, 0x44, b"andn1"),
+            (0x24, 0x3C, b"and"), (0x25, 0x3D, b"or"), (0x26, 0x3E, b"xor"),
+            (0x27, 0x3F, b"andn2"), (0x28, 0x40, b"orn2"), (0x29, 0x41, b"nand"),
+            (0x2A, 0x42, b"nor"), (0x2B, 0x43, b"xnor"), (0x37, 0x44, b"andn1"),
             (0x38, 0x45, b"orn1"),
         ];
         let mut e = 0;
@@ -576,32 +537,12 @@ impl CatalogBuilder {
         let mut w = 0;
         while w < 5 {
             self.insert_parts(Encoding::Smem, w as u16, &[b"s_load_dword", WIDTHS5[w]]);
-            self.insert_parts(
-                Encoding::Smem,
-                0x08 + w as u16,
-                &[b"s_buffer_load_dword", WIDTHS5[w]],
-            );
+            self.insert_parts(Encoding::Smem, 0x08 + w as u16, &[b"s_buffer_load_dword", WIDTHS5[w]]);
             if w < 3 {
-                self.insert_parts(
-                    Encoding::Smem,
-                    0x05 + w as u16,
-                    &[b"s_scratch_load_dword", WIDTHS5[w]],
-                );
-                self.insert_parts(
-                    Encoding::Smem,
-                    0x10 + w as u16,
-                    &[b"s_store_dword", WIDTHS5[w]],
-                );
-                self.insert_parts(
-                    Encoding::Smem,
-                    0x15 + w as u16,
-                    &[b"s_scratch_store_dword", WIDTHS5[w]],
-                );
-                self.insert_parts(
-                    Encoding::Smem,
-                    0x18 + w as u16,
-                    &[b"s_buffer_store_dword", WIDTHS5[w]],
-                );
+                self.insert_parts(Encoding::Smem, 0x05 + w as u16, &[b"s_scratch_load_dword", WIDTHS5[w]]);
+                self.insert_parts(Encoding::Smem, 0x10 + w as u16, &[b"s_store_dword", WIDTHS5[w]]);
+                self.insert_parts(Encoding::Smem, 0x15 + w as u16, &[b"s_scratch_store_dword", WIDTHS5[w]]);
+                self.insert_parts(Encoding::Smem, 0x18 + w as u16, &[b"s_buffer_store_dword", WIDTHS5[w]]);
             }
             w += 1;
         }
@@ -613,8 +554,8 @@ impl CatalogBuilder {
             s_get_waveid_in_workgroup = 0x2A,
         );
         const ATOMICS: [&[u8]; 13] = [
-            b"swap", b"cmpswap", b"add", b"sub", b"smin", b"umin", b"smax", b"umax", b"and", b"or",
-            b"xor", b"inc", b"dec",
+            b"swap", b"cmpswap", b"add", b"sub", b"smin", b"umin", b"smax", b"umax",
+            b"and", b"or", b"xor", b"inc", b"dec",
         ];
         const BLOCKS: [(u16, &[u8], &[u8]); 4] = [
             (0x40, b"s_buffer_atomic_", b""),
@@ -651,11 +592,7 @@ impl CatalogBuilder {
                 let (xoff, pfx) = PREFIXES[p];
                 let mut cc = 0;
                 while cc < 16 {
-                    self.insert_parts(
-                        Encoding::Vopc,
-                        base + xoff + cc as u16,
-                        &[pfx, FLT_CC[cc], ty],
-                    );
+                    self.insert_parts(Encoding::Vopc, base + xoff + cc as u16, &[pfx, FLT_CC[cc], ty]);
                     cc += 1;
                 }
                 p += 1;
@@ -664,10 +601,7 @@ impl CatalogBuilder {
         }
 
         const INT_GROUPS: [(u16, &[u8]); 4] = [
-            (0x80, b"_i32"),
-            (0xA0, b"_i64"),
-            (0xC0, b"_u32"),
-            (0xE0, b"_u64"),
+            (0x80, b"_i32"), (0xA0, b"_i64"), (0xC0, b"_u32"), (0xE0, b"_u64"),
         ];
         let mut g = 0;
         while g < INT_GROUPS.len() {
@@ -677,11 +611,7 @@ impl CatalogBuilder {
                 let (xoff, pfx) = PREFIXES[p];
                 let mut cc = 0;
                 while cc < 8 {
-                    self.insert_parts(
-                        Encoding::Vopc,
-                        base + xoff + cc as u16,
-                        &[pfx, INT_CC[cc], ty],
-                    );
+                    self.insert_parts(Encoding::Vopc, base + xoff + cc as u16, &[pfx, INT_CC[cc], ty]);
                     cc += 1;
                 }
                 p += 1;
@@ -697,30 +627,14 @@ impl CatalogBuilder {
             self.insert_parts(Encoding::Vopc, 0xA8 + xoff, &[pfx, b"class_f64"]);
             let mut cc = 1;
             while cc < 7 {
-                self.insert_parts(
-                    Encoding::Vopc,
-                    0x88 + xoff + cc as u16,
-                    &[pfx, INT_CC[cc], b"_i16"],
-                );
-                self.insert_parts(
-                    Encoding::Vopc,
-                    0xA8 + xoff + cc as u16,
-                    &[pfx, INT_CC[cc], b"_u16"],
-                );
+                self.insert_parts(Encoding::Vopc, 0x88 + xoff + cc as u16, &[pfx, INT_CC[cc], b"_i16"]);
+                self.insert_parts(Encoding::Vopc, 0xA8 + xoff + cc as u16, &[pfx, INT_CC[cc], b"_u16"]);
                 cc += 1;
             }
             let mut i = 0;
             while i < 8 {
-                self.insert_parts(
-                    Encoding::Vopc,
-                    0xC8 + xoff + i as u16,
-                    &[pfx, FLT_CC[i], b"_f16"],
-                );
-                self.insert_parts(
-                    Encoding::Vopc,
-                    0xE8 + xoff + i as u16,
-                    &[pfx, FLT_CC[8 + i], b"_f16"],
-                );
+                self.insert_parts(Encoding::Vopc, 0xC8 + xoff + i as u16, &[pfx, FLT_CC[i], b"_f16"]);
+                self.insert_parts(Encoding::Vopc, 0xE8 + xoff + i as u16, &[pfx, FLT_CC[8 + i], b"_f16"]);
                 i += 1;
             }
             p += 1;
@@ -858,16 +772,16 @@ impl CatalogBuilder {
 
     const fn add_ds_family(&mut self) {
         const OPS: [&[u8]; 13] = [
-            b"add", b"sub", b"rsub", b"inc", b"dec", b"min", b"max", b"min", b"max", b"and", b"or",
-            b"xor", b"mskor",
+            b"add", b"sub", b"rsub", b"inc", b"dec", b"min", b"max", b"min", b"max", b"and",
+            b"or", b"xor", b"mskor",
         ];
         const TYS32: [&[u8]; 13] = [
-            b"u32", b"u32", b"u32", b"u32", b"u32", b"i32", b"i32", b"u32", b"u32", b"b32", b"b32",
-            b"b32", b"b32",
+            b"u32", b"u32", b"u32", b"u32", b"u32", b"i32", b"i32", b"u32", b"u32", b"b32",
+            b"b32", b"b32", b"b32",
         ];
         const TYS64: [&[u8]; 13] = [
-            b"u64", b"u64", b"u64", b"u64", b"u64", b"i64", b"i64", b"u64", b"u64", b"b64", b"b64",
-            b"b64", b"b64",
+            b"u64", b"u64", b"u64", b"u64", b"u64", b"i64", b"i64", b"u64", b"u64", b"b64",
+            b"b64", b"b64", b"b64",
         ];
         const GROUPS: [(u16, &[u8], bool, usize); 6] = [
             (0x00, b"", false, 13),
@@ -883,11 +797,7 @@ impl CatalogBuilder {
             let mut i = 0;
             while i < count {
                 let ty = if wide { TYS64[i] } else { TYS32[i] };
-                self.insert_parts(
-                    Encoding::Ds,
-                    base + i as u16,
-                    &[b"ds_", OPS[i], mid, b"_", ty],
-                );
+                self.insert_parts(Encoding::Ds, base + i as u16, &[b"ds_", OPS[i], mid, b"_", ty]);
                 i += 1;
             }
             g += 1;
@@ -935,28 +845,17 @@ impl CatalogBuilder {
         has_csub: bool,
     ) {
         const LDST: [(u16, &[u8]); 22] = [
-            (0x08, b"load_ubyte"),
-            (0x09, b"load_sbyte"),
-            (0x0A, b"load_ushort"),
-            (0x0B, b"load_sshort"),
-            (0x0C, b"load_dword"),
-            (0x0D, b"load_dwordx2"),
-            (0x0E, b"load_dwordx4"),
-            (0x0F, b"load_dwordx3"),
-            (0x18, b"store_byte"),
-            (0x19, b"store_byte_d16_hi"),
-            (0x1A, b"store_short"),
-            (0x1B, b"store_short_d16_hi"),
-            (0x1C, b"store_dword"),
-            (0x1D, b"store_dwordx2"),
-            (0x1E, b"store_dwordx4"),
-            (0x1F, b"store_dwordx3"),
-            (0x20, b"load_ubyte_d16"),
-            (0x21, b"load_ubyte_d16_hi"),
-            (0x22, b"load_sbyte_d16"),
-            (0x23, b"load_sbyte_d16_hi"),
-            (0x24, b"load_short_d16"),
-            (0x25, b"load_short_d16_hi"),
+            (0x08, b"load_ubyte"), (0x09, b"load_sbyte"),
+            (0x0A, b"load_ushort"), (0x0B, b"load_sshort"),
+            (0x0C, b"load_dword"), (0x0D, b"load_dwordx2"),
+            (0x0E, b"load_dwordx4"), (0x0F, b"load_dwordx3"),
+            (0x18, b"store_byte"), (0x19, b"store_byte_d16_hi"),
+            (0x1A, b"store_short"), (0x1B, b"store_short_d16_hi"),
+            (0x1C, b"store_dword"), (0x1D, b"store_dwordx2"),
+            (0x1E, b"store_dwordx4"), (0x1F, b"store_dwordx3"),
+            (0x20, b"load_ubyte_d16"), (0x21, b"load_ubyte_d16_hi"),
+            (0x22, b"load_sbyte_d16"), (0x23, b"load_sbyte_d16_hi"),
+            (0x24, b"load_short_d16"), (0x25, b"load_short_d16_hi"),
         ];
         let mut i = 0;
         while i < LDST.len() {
@@ -968,22 +867,14 @@ impl CatalogBuilder {
         }
 
         const ATOMIC_TAIL: [(u16, &[u8]); 16] = [
-            (0x00, b"atomic_swap"),
-            (0x01, b"atomic_cmpswap"),
-            (0x02, b"atomic_add"),
-            (0x03, b"atomic_sub"),
-            (0x05, b"atomic_smin"),
-            (0x06, b"atomic_umin"),
-            (0x07, b"atomic_smax"),
-            (0x08, b"atomic_umax"),
-            (0x09, b"atomic_and"),
-            (0x0A, b"atomic_or"),
-            (0x0B, b"atomic_xor"),
-            (0x0C, b"atomic_inc"),
-            (0x0D, b"atomic_dec"),
-            (0x0E, b"atomic_fcmpswap"),
-            (0x0F, b"atomic_fmin"),
-            (0x10, b"atomic_fmax"),
+            (0x00, b"atomic_swap"), (0x01, b"atomic_cmpswap"),
+            (0x02, b"atomic_add"), (0x03, b"atomic_sub"),
+            (0x05, b"atomic_smin"), (0x06, b"atomic_umin"),
+            (0x07, b"atomic_smax"), (0x08, b"atomic_umax"),
+            (0x09, b"atomic_and"), (0x0A, b"atomic_or"),
+            (0x0B, b"atomic_xor"), (0x0C, b"atomic_inc"),
+            (0x0D, b"atomic_dec"), (0x0E, b"atomic_fcmpswap"),
+            (0x0F, b"atomic_fmin"), (0x10, b"atomic_fmax"),
         ];
         if has_csub {
             self.insert_parts(enc, 0x34, &[prefix, b"atomic_csub"]);
@@ -1001,46 +892,14 @@ impl CatalogBuilder {
         const CHANS: [&[u8]; 4] = [b"x", b"xy", b"xyz", b"xyzw"];
         let mut c = 0;
         while c < 4 {
-            self.insert_parts(
-                Encoding::Mubuf,
-                c as u16,
-                &[b"buffer_load_format_", CHANS[c]],
-            );
-            self.insert_parts(
-                Encoding::Mubuf,
-                4 + c as u16,
-                &[b"buffer_store_format_", CHANS[c]],
-            );
-            self.insert_parts(
-                Encoding::Mubuf,
-                0x80 + c as u16,
-                &[b"buffer_load_format_d16_", CHANS[c]],
-            );
-            self.insert_parts(
-                Encoding::Mubuf,
-                0x84 + c as u16,
-                &[b"buffer_store_format_d16_", CHANS[c]],
-            );
-            self.insert_parts(
-                Encoding::Mtbuf,
-                c as u16,
-                &[b"tbuffer_load_format_", CHANS[c]],
-            );
-            self.insert_parts(
-                Encoding::Mtbuf,
-                4 + c as u16,
-                &[b"tbuffer_store_format_", CHANS[c]],
-            );
-            self.insert_parts(
-                Encoding::Mtbuf,
-                8 + c as u16,
-                &[b"tbuffer_load_format_d16_", CHANS[c]],
-            );
-            self.insert_parts(
-                Encoding::Mtbuf,
-                12 + c as u16,
-                &[b"tbuffer_store_format_d16_", CHANS[c]],
-            );
+            self.insert_parts(Encoding::Mubuf, c as u16, &[b"buffer_load_format_", CHANS[c]]);
+            self.insert_parts(Encoding::Mubuf, 4 + c as u16, &[b"buffer_store_format_", CHANS[c]]);
+            self.insert_parts(Encoding::Mubuf, 0x80 + c as u16, &[b"buffer_load_format_d16_", CHANS[c]]);
+            self.insert_parts(Encoding::Mubuf, 0x84 + c as u16, &[b"buffer_store_format_d16_", CHANS[c]]);
+            self.insert_parts(Encoding::Mtbuf, c as u16, &[b"tbuffer_load_format_", CHANS[c]]);
+            self.insert_parts(Encoding::Mtbuf, 4 + c as u16, &[b"tbuffer_store_format_", CHANS[c]]);
+            self.insert_parts(Encoding::Mtbuf, 8 + c as u16, &[b"tbuffer_load_format_d16_", CHANS[c]]);
+            self.insert_parts(Encoding::Mtbuf, 12 + c as u16, &[b"tbuffer_store_format_d16_", CHANS[c]]);
             c += 1;
         }
         self.add_vmem_common(Encoding::Mubuf, b"buffer_", true, true);
@@ -1057,8 +916,9 @@ impl CatalogBuilder {
     }
 
     const fn add_mimg_family(&mut self) {
-        const SAMPLE_MODS: [&[u8]; 8] =
-            [b"", b"_cl", b"_d", b"_d_cl", b"_l", b"_b", b"_b_cl", b"_lz"];
+        const SAMPLE_MODS: [&[u8]; 8] = [
+            b"", b"_cl", b"_d", b"_d_cl", b"_l", b"_b", b"_b_cl", b"_lz",
+        ];
         const O_BITS: [(u16, &[u8]); 2] = [(0x00, b""), (0x10, b"_o")];
         const C_BITS: [(u16, &[u8]); 2] = [(0x00, b""), (0x08, b"_c")];
         const CL_BITS: [(u16, &[u8]); 2] = [(0x00, b""), (0x01, b"_cl")];
@@ -1156,10 +1016,7 @@ static CATALOG: PackedCatalog = {
     let mut pool = [0u8; BUILT_POOL_LEN];
     let mut i = 0;
     while i < BUILT_POOL_LEN {
-        assert!(
-            built.pool[i].is_ascii(),
-            "GFX10 mnemonic pool must be ASCII"
-        );
+        assert!(built.pool[i].is_ascii(), "GFX10 mnemonic pool must be ASCII");
         pool[i] = built.pool[i];
         i += 1;
     }

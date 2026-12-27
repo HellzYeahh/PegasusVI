@@ -47,8 +47,14 @@ const RUNTIME_ONLY_KNOBS: &[&str] = &[
     "QUAD_PREWARM",
     "QUAD_VARIANT_WAIT",
     "PIPELINE_WAIT_MS",
+    "PIPELINE_DROP_TIMEOUT_MS",
+    "PREWARM_TIER",
     "PIPELINE_HOLD_PRIORITY",
     "PIPELINE_BLOBS_MEMORY_MB",
+    "REFLEX_MIN_QUEUE",
+    "REFLEX_OOB",
+    "UNFOCUSED_FPS",
+    "FG_MENU_PAUSE",
     "WORKER_STACK_MB",
     "LOG",
     "CARD_TIMES",
@@ -80,6 +86,7 @@ const RUNTIME_ONLY_KNOBS: &[&str] = &[
     "DLSS_NR",
     "FSR_PATH",
     "XESS_PATH",
+    "UPSCALER",
     "PERF_OVERLAY",
     "OVERLAY_STYLE",
     "DISPLAY_MODE",
@@ -117,6 +124,7 @@ const RUNTIME_ONLY_KNOBS: &[&str] = &[
     "FAST_INDIRECT",
     "PRUNE_REDUNDANT_BARRIERS",
     "RDNA2_RT_SAFE",
+    "INTEL_RT_SAFE",
     "CPU_PRIO_FIX",
     "JOB_POOL_TRIM",
     "SUBMIT_HOT_US",
@@ -643,7 +651,13 @@ fn hash_translator_settings() -> [u8; 32] {
     digest.update(&pegasus_shader::emit::loop_limit().to_le_bytes());
     digest.update(&pegasus_shader::emit::view_heap_limit().to_le_bytes());
     digest.update(&pegasus_shader::emit::view_title_limit().to_le_bytes());
-    digest.update(&[u8::from(pegasus_shader::emit::host_uses_wave32())]);
+    digest.update(&[
+        u8::from(pegasus_shader::emit::host_uses_wave32()),
+        pegasus_shader::emit::nv_mesh_ps_cbv_mode_tag(),
+    ]);
+    if pegasus_shader::emit::host_needs_wave32_pin() {
+        digest.update(&pegasus_shader::emit::host_min_wave().to_le_bytes());
+    }
     digest.update(&pegasus_shader::emit::host_float_bits().to_le_bytes());
     digest.update(&pegasus_shader::emit::shader_opt().to_le_bytes());
 
@@ -826,10 +840,7 @@ mod tests {
             );
         }
 
-        for knob in RUNTIME_ONLY_KNOBS
-            .iter()
-            .map(|name| format!("PEGASUS_{name}"))
-        {
+        for knob in RUNTIME_ONLY_KNOBS.iter().map(|name| format!("PEGASUS_{name}")) {
             assert!(
                 !env_key_affects_pso_blobs(OsStr::new(&knob)),
                 "{knob} must not invalidate manifest"
@@ -1171,12 +1182,13 @@ mod tests {
     }
 
     #[test]
-    fn indirect_and_barrier_runtime_knobs_never_invalidate_manifest() {
+    fn pass22_runtime_knobs_never_invalidate_manifest() {
         for var in [
             "PEGASUS_EARLY_KICK",
             "PEGASUS_FAST_INDIRECT",
             "PEGASUS_PRUNE_REDUNDANT_BARRIERS",
             "PEGASUS_RDNA2_RT_SAFE",
+            "PEGASUS_INTEL_RT_SAFE",
         ] {
             assert!(
                 runtime_only(var),
@@ -1188,16 +1200,19 @@ mod tests {
             );
         }
         let base_env = collect_blob_affecting_env(std::iter::empty());
-        let with_rdna2_safe = collect_blob_affecting_env(
-            [("PEGASUS_RDNA2_RT_SAFE", "1")]
-                .into_iter()
-                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        let with_rt_safe = collect_blob_affecting_env(
+            [
+                ("PEGASUS_RDNA2_RT_SAFE", "1"),
+                ("PEGASUS_INTEL_RT_SAFE", "1"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         );
-        assert_eq!(base_env, with_rdna2_safe);
+        assert_eq!(base_env, with_rt_safe);
     }
 
     #[test]
-    fn scheduler_runtime_knobs_never_invalidate_manifest() {
+    fn pass23_runtime_knobs_never_invalidate_manifest() {
         for var in [
             "PEGASUS_CPU_PRIO_FIX",
             "PEGASUS_JOB_POOL_TRIM",
@@ -1236,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn clwb_runtime_knobs_never_invalidate_manifest() {
+    fn pass29c1_runtime_knobs_never_invalidate_manifest() {
         for var in [
             "PEGASUS_CLWB_LEDGER",
             "PEGASUS_CLWB_VERIFY",

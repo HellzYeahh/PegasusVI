@@ -131,6 +131,11 @@ impl RawRequest {
         (self.options & OPT_ZLIB) != 0
     }
 
+    #[inline]
+    fn is_compressed(&self) -> bool {
+        self.uses_zlib() || self.bc_format() != 0
+    }
+
     /// Bytes of staging buffer capacity occupied while this request executes:
     /// file sources stage `source_size`, and two-stage zlib+BCPack requests
     /// additionally hold the `intermediate_size` inflated stream.
@@ -290,7 +295,7 @@ pub(crate) fn module() -> HleModule {
 
 type FactoryPtr = *const Object;
 
-/// Opens a console path read-only via virtual-drive HLE (`G:\`, `T:\`, plus TTDB shadow).
+/// Opens a console path read-only via virtual-drive HLE (`G:\`, `T:\`, plus Pass 14A TTDB shadow).
 #[inline]
 fn open_console_file_ro(wide_path: *const u16) -> (*mut c_void, bool) {
     const ACCESS_READ: u32 = 0x8000_0000;
@@ -526,6 +531,11 @@ extern "system" fn queue_enqueue_status(this: QueuePtr, array: StatusArrayPtr, i
 
 extern "system" fn queue_submit(this: QueuePtr) {
     let _zone = pegasus_tracy::zone!("dstorage: queue submit");
+    let _inq = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::DStorageIo,
+        "dstorage::queue_submit",
+        this as u64,
+    );
     // SAFETY: valid queue object held by the title.
     let queue_id = unsafe { &*this }.inner.queue_id;
     let Some(pool) = worker_pool() else {
@@ -572,12 +582,16 @@ const DEFAULT_STAGING_BYTES: u64 = 32 << 20;
 const HOL_BYPASS_CAP: usize = 4;
 
 /// Maximum combined OS read span when coalescing contiguous/nearby sequential
-/// requests from the same `IDStorageFileX` handle (`256 KiB`).
+/// uncompressed requests from the same `IDStorageFileX` handle (`256 KiB`).
 const COALESCE_MAX_BYTES: u64 = 256 << 10;
 /// Maximum tolerated byte gap between sequential file reads (`4 KiB`, one NVMe LBA/page).
 const COALESCE_MAX_GAP_BYTES: u64 = 4 << 10;
-/// Maximum number of individual requests merged into one coalesced OS read.
+/// Maximum number of uncompressed requests merged into one coalesced OS read.
 const COALESCE_MAX_ITEMS: usize = 32;
+/// Tighter caps for compressed (BCPack/zlib) coalesced items so heavy CPU decodes
+/// fan out across workers instead of serializing 32 decodes on a single thread.
+const COALESCE_MAX_COMPRESSED_BYTES: u64 = 64 << 10;
+const COALESCE_MAX_COMPRESSED_ITEMS: usize = 4;
 
 /// Environment switch (`PEGASUS_DSTORAGE_COALESCE=0|off|false|no` disables coalescing).
 const DSTORAGE_COALESCE_ENV: &str = "PEGASUS_DSTORAGE_COALESCE";
@@ -1038,10 +1052,31 @@ impl IoScheduler {
             return Some(DispatchedWork::Single(lead));
         };
 
+        let lead_compressed = lead.request.is_compressed();
+        let max_items = if lead_compressed {
+            COALESCE_MAX_COMPRESSED_ITEMS
+        } else {
+            COALESCE_MAX_ITEMS
+        };
+        let max_window_bytes = if lead_compressed {
+            COALESCE_MAX_COMPRESSED_BYTES
+        } else {
+            COALESCE_MAX_BYTES
+        };
+        let mut compressed_items = usize::from(lead_compressed);
+        let mut compressed_src_bytes = if lead_compressed {
+            u64::from(lead.request.source_size)
+        } else {
+            0
+        };
+        if win_end.saturating_sub(win_start) > max_window_bytes {
+            return Some(DispatchedWork::Single(lead));
+        }
+
         let mut merged: Option<Vec<WorkItem>> = None;
         loop {
-            let current_len = merged.as_ref().map_or(1, Vec::len);
-            if current_len >= COALESCE_MAX_ITEMS {
+            let current_len = merged.as_ref().map_or(1, |v| 1 + v.len());
+            if current_len >= max_items {
                 break;
             }
             let next_ok = {
@@ -1060,11 +1095,19 @@ impl IoScheduler {
                 {
                     break;
                 }
+                if next.request.is_compressed()
+                    && (compressed_items >= COALESCE_MAX_COMPRESSED_ITEMS
+                        || compressed_src_bytes.saturating_add(u64::from(next.request.source_size))
+                            > COALESCE_MAX_COMPRESSED_BYTES)
+                {
+                    break;
+                }
                 let next_staging = next.request.staging_footprint();
                 if !self.staging_fits(next_staging) {
                     break;
                 }
                 can_coalesce_into_window(lead_source, win_start, win_end, &next.request)
+                    .filter(|&new_end| new_end.saturating_sub(win_start) <= max_window_bytes)
             };
 
             let Some(new_end) = next_ok else {
@@ -1073,6 +1116,11 @@ impl IoScheduler {
             let Some(extra) = self.pop_front_from_queue(qid) else {
                 break;
             };
+            if extra.request.is_compressed() {
+                compressed_items += 1;
+                compressed_src_bytes =
+                    compressed_src_bytes.saturating_add(u64::from(extra.request.source_size));
+            }
             win_end = new_end;
             match merged.as_mut() {
                 Some(vec) => vec.push(extra),
@@ -1095,7 +1143,10 @@ impl IoScheduler {
         COALESCED_BATCHES.fetch_add(1, atomic::Ordering::Relaxed);
         COALESCED_REQUESTS.fetch_add(count, atomic::Ordering::Relaxed);
         COALESCED_SYSCALLS_SAVED.fetch_add(count.saturating_sub(1), atomic::Ordering::Relaxed);
-        COALESCED_BYTES.fetch_add(win_end.saturating_sub(win_start), atomic::Ordering::Relaxed);
+        COALESCED_BYTES.fetch_add(
+            win_end.saturating_sub(win_start),
+            atomic::Ordering::Relaxed,
+        );
 
         Some(DispatchedWork::Coalesced(CoalescedBatch {
             window_start: win_start,
@@ -1202,8 +1253,8 @@ fn resolve_worker_count(ram_gib: Option<u64>, logical_cpus: usize) -> usize {
 ///   Intel hybrid E-cores) saturate that complement domain without touching
 ///   RAGE's V-Cache / P-cores.
 /// - Uniform CPUs with `<= 8` physical cores (e.g. 8C/16T `7800X3D`) cap
-///   background streaming workers to `phys_cores - 2` (clamped `2..=6`) so
-///   burst decompression never preempts RAGE's 8 render workers or thrashes L3.
+///   background streaming workers to half the physical cores (`2..=4`) so
+///   cold BCPack streaming bursts leave headroom for RAGE render, sim, and submit.
 /// - Uniform CPUs with `> 8` physical cores retain the full RAM-tiered ceiling.
 fn resolve_effective_worker_count(
     ram_gib: Option<u64>,
@@ -1217,7 +1268,7 @@ fn resolve_effective_worker_count(
         return base.min(bg_threads).max(1);
     }
     if fast_domain_phys_cores > 0 && fast_domain_phys_cores <= 8 {
-        let uniform_cap = fast_domain_phys_cores.saturating_sub(2).clamp(2, 6);
+        let uniform_cap = (fast_domain_phys_cores / 2).clamp(2, 4);
         return base.min(uniform_cap).max(1);
     }
     base
@@ -1306,6 +1357,9 @@ fn enqueue_command(this: QueuePtr, cmd: PendingCommand) {
             pool.work_ready.notify_all();
             continue;
         }
+        let _wait_stall = pegasus_gpu::stall_prof::scope(
+            pegasus_gpu::stall_prof::StallBucket::DstorageEnqueueWait,
+        );
         sched = pool
             .work_done
             .wait(sched)
@@ -1367,6 +1421,9 @@ fn shutdown_queue(queue_id: u64) {
         .get(&queue_id)
         .is_some_and(|q| !q.active_reads.is_empty())
     {
+        let _wait_stall = pegasus_gpu::stall_prof::scope(
+            pegasus_gpu::stall_prof::StallBucket::DstorageEnqueueWait,
+        );
         sched = pool
             .work_done
             .wait(sched)
@@ -1382,19 +1439,14 @@ fn shutdown_queue(queue_id: u64) {
     }
 }
 
-/// Active title DirectStorage streaming workers feed visible world geometry, bridges, roads,
-/// DirectStorage workers stream textures, foliage, and LOD meshes on demand, so they MUST
-/// run as cooperative peers of render/job workers (`ABOVE_NORMAL` when `PEGASUS_CPU_PRIO_FIX`
-/// elevates render/Pool 0-1 workers to `+1`, or `NORMAL` when disabled), strictly below
-/// `+2` `pegasus-frame-pacer` / XMA audio `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS `"Pro Audio"`.
+/// DirectStorage workers stream textures, foliage, and LOD meshes on demand, so they run
+/// cooperatively at `THREAD_PRIORITY_NORMAL` (same tier as `sim` and `rage-render-main`,
+/// strictly below `+1` `pegasus-submit` / `rage-subrender` and `+2` `pegasus-frame-pacer` /
+/// XMA audio `TIME_CRITICAL`) so cold streaming bursts never preempt frame submission.
 /// Non-critical disk-cache persistence stays `BELOW_NORMAL` in `dstorage/store.rs`.
 #[cfg(windows)]
-const fn dstorage_worker_priority_for(prio_fix_enabled: bool) -> i32 {
-    if prio_fix_enabled {
-        windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL
-    } else {
-        windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
-    }
+const fn dstorage_worker_priority_for(_prio_fix_enabled: bool) -> i32 {
+    windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
 }
 
 #[cfg(windows)]
@@ -1433,15 +1485,35 @@ fn worker_main(pool: &'static WorkerPool) {
 
         match work {
             DispatchedWork::Single(mut item) => {
+                pegasus_gpu::inquisitor_bridge::ensure_thread_registered(
+                    pegasus_core::inquisitor::ThreadRole::IoWorker,
+                );
                 telemetry::record_dispatch(item.submitted_at);
-                let result = execute_request(&item.request, item.target.as_ref());
+                let result = {
+                    let _inq = pegasus_core::inquisitor::span(
+                        pegasus_core::inquisitor::SpanKind::DStorageIo,
+                        "dstorage::execute_request",
+                        u64::from(item.request.destination_size),
+                    );
+                    execute_request(&item.request, item.target.as_ref())
+                };
                 sched = finish_executed_item(pool, &mut item, result);
             }
             DispatchedWork::Coalesced(mut batch) => {
+                pegasus_gpu::inquisitor_bridge::ensure_thread_registered(
+                    pegasus_core::inquisitor::ThreadRole::IoWorker,
+                );
                 for item in &batch.items {
                     telemetry::record_dispatch(item.submitted_at);
                 }
-                let results = execute_coalesced_batch(&batch);
+                let results = {
+                    let _inq = pegasus_core::inquisitor::span(
+                        pegasus_core::inquisitor::SpanKind::DStorageIo,
+                        "dstorage::execute_coalesced_batch",
+                        batch.items.len() as u64,
+                    );
+                    execute_coalesced_batch(&batch)
+                };
                 let mut wake_workers = false;
                 for (item, result) in batch.items.iter_mut().zip(results) {
                     if matches!(item.target, Some(ReadTarget::Buffer(_))) && item.staging_bytes > 0
@@ -1562,6 +1634,9 @@ fn read_file_window_partial(
 /// disk-cache hits, decompression pipelines, and isolated per-request error semantics.
 fn execute_coalesced_batch(batch: &CoalescedBatch) -> Vec<Result<Outcome, HRESULT>> {
     let total_len = (batch.window_end.saturating_sub(batch.window_start)) as usize;
+    let _stall = pegasus_gpu::stall_prof::scope(
+        pegasus_gpu::stall_prof::StallBucket::DstorageCoalesce,
+    );
     let _zone = pegasus_tracy::zone!(
         "dstorage: coalesced batch",
         "{} reqs / {} B",
@@ -1618,11 +1693,7 @@ fn execute_coalesced_batch(batch: &CoalescedBatch) -> Vec<Result<Outcome, HRESUL
                         "coalesced file read reached EOF",
                     ));
                 }
-                execute_request_with_prefetched(
-                    req,
-                    item.target.as_ref(),
-                    &window[rel_start..rel_end],
-                )
+                execute_request_with_prefetched(req, item.target.as_ref(), &window[rel_start..rel_end])
             })
             .collect()
     })
@@ -2251,10 +2322,12 @@ mod unit_tests {
 
     #[test]
     fn effective_worker_count_avoids_8c_oversubscription_and_uses_bg_domain() {
-        // Uniform 8C/16T (7800X3D, 32 GiB): capped at 6 so RAGE's 8 render workers keep L3.
-        assert_eq!(resolve_effective_worker_count(Some(32), 16, 8, None), 6);
-        // Uniform 6C/12T (16 GiB): min(4, 4) = 4.
-        assert_eq!(resolve_effective_worker_count(Some(16), 12, 6, None), 4);
+        // Uniform 8C/16T (7800X3D, 32 GiB): capped at 4 so RAGE render/sim/submit keep 4 cores free.
+        assert_eq!(resolve_effective_worker_count(Some(32), 16, 8, None), 4);
+        // Uniform 6C/12T (16 GiB): capped at 3 (half of 6 cores).
+        assert_eq!(resolve_effective_worker_count(Some(16), 12, 6, None), 3);
+        // Uniform 4C/8T (16 GiB): floor of 2 workers.
+        assert_eq!(resolve_effective_worker_count(Some(16), 8, 4, None), 2);
         // Uniform 12C/24T (32 GiB): retains full 12.
         assert_eq!(resolve_effective_worker_count(Some(32), 24, 12, None), 12);
         // Dual-CCD 7950X3D (32 GiB, CCD1 bg_mask = 16 logical threads): full 12 on CCD1.
@@ -2648,21 +2721,93 @@ mod unit_tests {
 
     #[cfg(windows)]
     #[test]
-    fn dstorage_workers_match_render_tier_and_stay_below_pacer_and_audio() {
+    fn dstorage_workers_stay_cooperative_below_render_submit_pacer_and_audio() {
         use windows_sys::Win32::System::Threading::{
             THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
             THREAD_PRIORITY_TIME_CRITICAL,
         };
         assert_eq!(
             super::dstorage_worker_priority_for(true),
-            THREAD_PRIORITY_ABOVE_NORMAL
+            THREAD_PRIORITY_NORMAL
         );
         assert_eq!(
             super::dstorage_worker_priority_for(false),
             THREAD_PRIORITY_NORMAL
         );
+        assert!(dstorage_worker_priority() < THREAD_PRIORITY_ABOVE_NORMAL);
         assert!(dstorage_worker_priority() < THREAD_PRIORITY_HIGHEST);
         assert!(dstorage_worker_priority() < THREAD_PRIORITY_TIME_CRITICAL);
+    }
+
+    #[test]
+    fn compressed_coalescing_caps_at_4_items_and_64kib_to_preserve_parallel_decode() {
+        use super::{COALESCE_MAX_COMPRESSED_BYTES, COALESCE_MAX_COMPRESSED_ITEMS, DispatchedWork};
+
+        let mut dummy_dst = vec![0u8; 64 << 10];
+        let fake_file = 0x1000usize as *const std::ffi::c_void;
+        let mk_comp = |off: u64, sz: u32, dst: *mut u8| RawRequest {
+            options: OPT_ZLIB | (1 << 1),
+            destination: dst.cast(),
+            page_offset: 0,
+            destination_size: 64 << 10,
+            source: fake_file,
+            offset: off,
+            source_size: sz,
+            intermediate_size: 32 << 10,
+            tag: 0,
+            name: ptr::null(),
+        };
+
+        // Case A: 8 contiguous 8 KiB compressed items -> capped at 4 items per batch!
+        let mut sched = IoScheduler::new(16 << 20);
+        let qid = sched.register_queue(0, 32);
+        {
+            let q = sched.queues.get_mut(&qid).unwrap();
+            for i in 0..8u64 {
+                q.staged_cmds.push(PendingCommand::Read {
+                    request: mk_comp(i * (8 << 10), 8 << 10, dummy_dst.as_mut_ptr()),
+                    target: Some(ReadTarget::TitleMemory),
+                });
+            }
+        }
+        sched.submit_queue(qid);
+
+        let DispatchedWork::Coalesced(b1) = sched.dispatch_next_batch(true).expect("batch 1")
+        else {
+            panic!("expected coalesced batch 1");
+        };
+        assert_eq!(b1.items.len(), COALESCE_MAX_COMPRESSED_ITEMS);
+        assert!(b1.window_end - b1.window_start <= COALESCE_MAX_COMPRESSED_BYTES);
+        let DispatchedWork::Coalesced(b2) = sched.dispatch_next_batch(true).expect("batch 2")
+        else {
+            panic!("expected coalesced batch 2");
+        };
+        assert_eq!(b2.items.len(), COALESCE_MAX_COMPRESSED_ITEMS);
+        for item in b1.items.iter().chain(b2.items.iter()) {
+            sched.complete_work(item, Ok(()));
+        }
+
+        // Case B: 4 contiguous 32 KiB compressed items -> capped at 64 KiB (2 items)!
+        let qid2 = sched.register_queue(0, 32);
+        {
+            let q = sched.queues.get_mut(&qid2).unwrap();
+            for i in 0..4u64 {
+                q.staged_cmds.push(PendingCommand::Read {
+                    request: mk_comp(i * (32 << 10), 32 << 10, dummy_dst.as_mut_ptr()),
+                    target: Some(ReadTarget::TitleMemory),
+                });
+            }
+        }
+        sched.submit_queue(qid2);
+        let DispatchedWork::Coalesced(b3) = sched.dispatch_next_batch(true).expect("batch 3")
+        else {
+            panic!("expected 2-item 64 KiB compressed batch");
+        };
+        assert_eq!(b3.items.len(), 2);
+        assert_eq!(b3.window_end - b3.window_start, COALESCE_MAX_COMPRESSED_BYTES);
+        for item in &b3.items {
+            sched.complete_work(item, Ok(()));
+        }
     }
 
     #[test]
@@ -2876,7 +3021,9 @@ mod unit_tests {
 
     #[test]
     fn coalesced_batch_isolates_partial_eof_and_respects_status_and_staging_barriers() {
-        use super::{DispatchedWork, FILE_VTABLE, OpenFile, Outcome, execute_coalesced_batch};
+        use super::{
+            DispatchedWork, FILE_VTABLE, OpenFile, Outcome, execute_coalesced_batch,
+        };
         use std::io::Write;
 
         let tmp_path = std::env::temp_dir().join(format!(
@@ -2945,9 +3092,7 @@ mod unit_tests {
         }
         sched.submit_queue(qid);
 
-        let work = sched
-            .dispatch_next_batch(true)
-            .expect("coalesced eof batch");
+        let work = sched.dispatch_next_batch(true).expect("coalesced eof batch");
         let DispatchedWork::Coalesced(batch) = work else {
             panic!("expected 2-item coalesced batch stopped at status barrier");
         };

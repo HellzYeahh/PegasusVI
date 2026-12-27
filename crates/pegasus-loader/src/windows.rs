@@ -494,8 +494,9 @@ impl LoadedImage {
         let mut pending_writes: Vec<(u32, usize)> = Vec::new();
         let mut missing_entries: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
 
-        let matches_list =
-            |dll: &str, list: &[&str]| list.iter().any(|item| item.eq_ignore_ascii_case(dll));
+        let matches_list = |dll: &str, list: &[&str]| {
+            list.iter().any(|item| item.eq_ignore_ascii_case(dll))
+        };
 
         for import_mod in self.info.imports.iter().chain(&self.info.delay_imports) {
             let is_xbox = matches_list(&import_mod.dll, xbox_dlls);

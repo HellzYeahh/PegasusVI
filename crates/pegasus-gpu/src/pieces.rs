@@ -110,20 +110,23 @@ use std::time::{Duration, Instant};
 
 use crate::host::{SendKind, UploadCopy, submission_marks};
 use crate::shadow::Shadow;
-use crate::uma_reclaim::{AssetClass, OS_PAGE};
+use crate::uma_reclaim::{AssetClass, FenceVerifiedCandidate, OS_PAGE, ReclaimCandidate};
 use ledger::{Ledger, Record, Retired};
 use tally::{count, warn_once};
 
-/// Minimum static `Kind::Placed` piece size eligible for post-upload DDR5 reclamation.
+/// Minimum static `Kind::Placed` / `Kind::VertexCopy` piece size eligible for post-upload DDR5 reclamation.
 /// Small pieces (< 8 KiB) are left untouched to preserve any tiny rect/header/fill readers.
 const RECLAIM_MIN_BYTES: usize = 2 * OS_PAGE;
+/// Conservative GPU submission settle margin for `Kind::VertexCopy` buffers so any dynamic
+/// vertex copy refilled shortly after creation is caught by `pieces::filled` and disqualified.
+const VERTEX_IMMUTABLE_SETTLE_SUBMISSIONS: u64 = 4;
 /// Maximum per-thread queued piece spans before oldest entries drop (bounds non-placing threads).
 const PLACED_PIECES_LIMIT: usize = 4096;
 
 thread_local! {
-    /// Static read-only `Kind::Placed` pieces created on this placing thread since its last
-    /// `streamed::placed` call: `(piece_address, system_memory, bytes)`.
-    static PLACED_PIECES_HERE: RefCell<Vec<(u64, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// Static read-only `Kind::Placed` / candidate `Kind::VertexCopy` pieces created on this
+    /// placing thread since its last `streamed::placed` call: `(piece_address, system_memory, bytes, kind)`.
+    static PLACED_PIECES_HERE: RefCell<Vec<(u64, usize, usize, Kind)>> = const { RefCell::new(Vec::new()) };
 }
 
 static SAID_RECLAIMED_CPU_READ: Once = Once::new();
@@ -318,6 +321,8 @@ static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
 static COPIES_QUEUED: AtomicBool = AtomicBool::new(false);
 /// The soonest submission count anything in `Ledger::waiting` waits for.
 static SOONEST_WAIT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The soonest GPU upload fence any pending guest page trim waits for.
+static SOONEST_TRIM_FENCE: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Notified when a submission takes the queued upload bytes.
 static TAKEN: Condvar = Condvar::new();
 
@@ -404,6 +409,8 @@ pub fn make(object: usize, class: usize, memory: usize, bytes: usize, bind: u16)
                 kind,
                 gpu_owned: false,
                 ddr5_reclaimed: false,
+                upload_mark: 0,
+                dirty_refilled: false,
                 content_hash,
                 chunks,
                 #[cfg(feature = "diagnostics")]
@@ -419,16 +426,20 @@ pub fn make(object: usize, class: usize, memory: usize, bytes: usize, bind: u16)
     #[cfg(feature = "diagnostics")]
     tally::made_with(bind, kind, class);
     send_up(address, making, memory, bytes, 0);
-    // Eligible static read-only placed geometry (non-UAV, non-CBV, >= 8 KiB) has already been
-    // copied synchronously into GPU upload memory by `send_up` above. Record it for post-place
-    // whole-page DDR5 reclamation in `streamed::placed`.
-    if kind == Kind::Placed && (bind & 0x20) == 0 && (bind & 4) == 0 && bytes >= RECLAIM_MIN_BYTES {
+    // Record eligible static read-only placed geometry & immutable vertex copies (non-UAV,
+    // non-CBV, >= 8 KiB) for GPU-fence-verified DDR5 reclamation in `streamed::placed`.
+    // Pages are NEVER discarded until GPU upload submission completes (`completed_fence >= upload_fence`).
+    if matches!(kind, Kind::Placed | Kind::VertexCopy)
+        && (bind & 0x20) == 0
+        && (bind & 4) == 0
+        && bytes >= RECLAIM_MIN_BYTES
+    {
         PLACED_PIECES_HERE.with(|cell| {
             let mut list = cell.borrow_mut();
             if list.len() >= PLACED_PIECES_LIMIT {
                 list.clear();
             }
-            list.push((address, memory, bytes));
+            list.push((address, memory, bytes, kind));
         });
     }
     count!(made_bytes, bytes);
@@ -557,6 +568,7 @@ fn send_up(address: u64, making: u64, memory: usize, len: usize, at: u64) {
             class: SendKind::Pieces,
         },
     );
+    l.queued_pieces.push((address, making));
     COPIES_QUEUED.store(true, Ordering::Release);
 }
 
@@ -602,8 +614,10 @@ fn unreserve_queue(bytes: u64) {
 /// ahead of its lists). A queued destination retains its route and COM
 /// reference even if its piece ended while waiting for submission.
 pub(crate) fn take() -> Uploads {
+    let (started, done) = submission_marks();
     let idle = !COPIES_QUEUED.load(Ordering::Acquire)
-        && SOONEST_WAIT.load(Ordering::Acquire) > submission_marks().1;
+        && SOONEST_WAIT.load(Ordering::Acquire) > done
+        && SOONEST_TRIM_FENCE.load(Ordering::Acquire) > done;
     if idle {
         return Uploads::default();
     }
@@ -613,9 +627,23 @@ pub(crate) fn take() -> Uploads {
     };
     let retired = l.reclaim();
     let outgoing = std::mem::take(&mut l.queued);
+    let has_uploads = !outgoing.shared.is_empty() || !outgoing.dedicated.is_empty();
+    if has_uploads || !l.queued_pieces.is_empty() {
+        // Conservative fence stamp: `started + 1` guarantees this submission has
+        // fully executed on the GPU once `finished >= upload_fence`, even if
+        // `STARTED` has not yet incremented for the current submission.
+        l.stamp_submitted_uploads(started.saturating_add(1));
+    }
+    let (placed_pages, vertex_pages) = l.drain_verified_trims(done);
     COPIES_QUEUED.store(false, Ordering::Release);
     let had_bytes = std::mem::replace(&mut l.queued_bytes, 0) != 0;
     drop(held);
+    if !placed_pages.is_empty() {
+        crate::uma_reclaim::reclaim_fenced_runs(AssetClass::PlacedGeometry, &placed_pages);
+    }
+    if !vertex_pages.is_empty() {
+        crate::uma_reclaim::reclaim_fenced_runs(AssetClass::StaticVertexBuffer, &vertex_pages);
+    }
     if !retired.is_empty() {
         crate::host::reap_now(0, retired);
     }
@@ -637,9 +665,12 @@ pub(crate) fn filled(memory: usize, bytes: usize) {
     let refills: Vec<(u64, u64, usize, usize, u64)> = {
         let mut held = ledger();
         let Some(l) = held.as_mut() else { return };
+        let _ = l.pending_trim.invalidate_range(low, high);
+        l.publish_trim_wait();
         let overlapped = l.touching(low, high);
         let refill = |address: u64| {
             let p = l.live.get_mut(&address)?;
+            p.dirty_refilled = true;
             #[cfg(feature = "diagnostics")]
             if std::mem::take(&mut p.looked_up) {
                 count!(refilled_after_bind, 1);
@@ -669,6 +700,10 @@ pub(crate) fn released(memory: usize, bytes: usize) {
     }
     let mut held = ledger();
     let Some(l) = held.as_mut() else { return };
+    let _ = l
+        .pending_trim
+        .invalidate_range(memory, memory.saturating_add(bytes.max(1)));
+    l.publish_trim_wait();
     for address in l.touching(memory, memory + bytes.max(1)) {
         l.remove(address);
         count!(released, 1);
@@ -764,66 +799,79 @@ pub(crate) fn reclaimed_remaining(at: u64) -> Option<u64> {
 }
 
 /// Called from `streamed::placed` on the placing thread once all place constructors finish:
-/// drains eligible read-only `Kind::Placed` pieces created during this placement, validates
-/// each lies wholly inside one of `placed_chunks` and the streaming arena, marks pieces whose
-/// interior 4 KiB pages will be discarded, and returns those whole-page runs for reclamation.
-pub(crate) fn placed_pages(placed_chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
+/// drains eligible read-only `Kind::Placed` and static `Kind::VertexCopy` pieces created during
+/// this placement, validates each lies wholly inside `placed_chunks` and the streaming arena,
+/// and stages them into `Ledger::pending_trim` gated strictly on GPU upload completion
+/// (`completed_fence >= upload_fence`, never discarding GPU-unread, dirty, or writable pages).
+pub(crate) fn reclaim_placed(placed_chunks: &[(usize, usize)]) {
     let from_here = PLACED_PIECES_HERE.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     if from_here.is_empty() || !crate::perf_flags::opt_uma_reclaim() {
-        return Vec::new();
+        return;
     }
-    let mut held = ledger();
-    let Some(l) = held.as_mut() else {
-        return Vec::new();
-    };
-    let mut verified: Vec<(u64, usize, usize)> = Vec::with_capacity(from_here.len());
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(from_here.len());
-    for (piece_addr, at, len) in from_here {
-        if !crate::pager::in_arena(at, len.max(1)) {
-            continue;
-        }
-        let Some(end) = at.checked_add(len) else {
-            continue;
+    let (_, done) = submission_marks();
+    let (placed_pages, vertex_pages) = {
+        let mut held = ledger();
+        let Some(l) = held.as_mut() else {
+            return;
         };
-        let in_chunk = placed_chunks.iter().any(|&(start, size)| {
-            start
-                .checked_add(size)
-                .is_some_and(|chunk_end| at >= start && end <= chunk_end)
-        });
-        if !in_chunk {
-            continue;
+        for (piece_addr, at, len, kind) in from_here {
+            if !crate::pager::in_arena(at, len.max(1)) {
+                continue;
+            }
+            let Some(end) = at.checked_add(len) else {
+                continue;
+            };
+            let in_chunk = placed_chunks.iter().any(|&(start, size)| {
+                start
+                    .checked_add(size)
+                    .is_some_and(|chunk_end| at >= start && end <= chunk_end)
+            });
+            if !in_chunk {
+                continue;
+            }
+            let Some((making, upload_mark, dirty_refilled, gpu_owned, bind)) =
+                l.live.get(&piece_addr).and_then(|p| {
+                    (p.source == at && p.source_len == len && p.kind == kind)
+                        .then_some((p.making, p.upload_mark, p.dirty_refilled, p.gpu_owned, p.bind))
+                })
+            else {
+                continue;
+            };
+            let (class, settle_submissions) = match kind {
+                Kind::Placed => (AssetClass::PlacedGeometry, 0),
+                Kind::VertexCopy => (
+                    AssetClass::StaticVertexBuffer,
+                    VERTEX_IMMUTABLE_SETTLE_SUBMISSIONS,
+                ),
+                Kind::Other => continue,
+            };
+            let candidate = FenceVerifiedCandidate {
+                candidate: ReclaimCandidate {
+                    base: at,
+                    len,
+                    class,
+                    writable: gpu_owned || (bind & 0x20) != 0,
+                    shadow_fed: false,
+                    cpu_read_needed: (bind & 4) != 0,
+                    window_evictable: false,
+                },
+                upload_fence: upload_mark,
+                settle_submissions,
+                dirty: dirty_refilled,
+                dynamic: false,
+                readback: false,
+            };
+            let _ = l.pending_trim.enqueue(piece_addr, making, candidate);
         }
-        let eligible = l.live.get(&piece_addr).is_some_and(|p| {
-            p.source == at
-                && p.source_len == len
-                && p.kind == Kind::Placed
-                && !p.gpu_owned
-                && (p.bind & 0x20) == 0
-                && (p.bind & 4) == 0
-        });
-        if !eligible {
-            continue;
-        }
-        verified.push((piece_addr, at, end));
-        spans.push((at, end));
+        l.publish_trim_wait();
+        l.drain_verified_trims(done)
+    };
+    if !placed_pages.is_empty() {
+        crate::uma_reclaim::reclaim_fenced_runs(AssetClass::PlacedGeometry, &placed_pages);
     }
-    let pages = crate::uma_reclaim::whole_page_runs(spans);
-    if pages.is_empty() {
-        return pages;
+    if !vertex_pages.is_empty() {
+        crate::uma_reclaim::reclaim_fenced_runs(AssetClass::StaticVertexBuffer, &vertex_pages);
     }
-    for (piece_addr, at, end) in verified {
-        let touches_reclaimed = pages.iter().any(|&(pf, pl)| at < pl && end > pf);
-        if touches_reclaimed && let Some(p) = l.live.get_mut(&piece_addr) {
-            p.ddr5_reclaimed = true;
-        }
-    }
-    pages
-}
-
-/// Reclaims static placed geometry pages discovered during `streamed::placed`.
-pub(crate) fn reclaim_placed(placed_chunks: &[(usize, usize)]) {
-    let pages = placed_pages(placed_chunks);
-    crate::uma_reclaim::reclaim_runs(AssetClass::PlacedGeometry, &pages);
 }
 
 /// Which of our reads asks [`readable`].
@@ -918,11 +966,14 @@ pub(crate) fn gpu_written(start_address: u64, bytes: u64) {
     };
     p.gpu_owned = true;
     #[cfg(feature = "diagnostics")]
+    let (piece_kind, flags) = (p.kind, p.bind);
+    let _ = l.pending_trim.invalidate_id(start);
+    l.publish_trim_wait();
+    #[cfg(feature = "diagnostics")]
     {
         tally::WRITERS.note(std::panic::Location::caller(), 1);
-        count!(writes[p.kind as usize], 1);
+        count!(writes[piece_kind as usize], 1);
         count!(write_bytes, bytes);
-        let flags = p.bind;
         drop(held);
         let mut binds = tally::WRITTEN_BINDS
             .lock()
@@ -1053,3 +1104,133 @@ pub(crate) fn report(frame_count: f64) {
 
 #[cfg(test)]
 mod pins;
+
+#[cfg(test)]
+mod fence_trim_tests {
+    use super::*;
+
+    fn make_test_record(
+        making: u64,
+        source: usize,
+        source_len: usize,
+        kind: Kind,
+        bind: u16,
+    ) -> Record {
+        Record {
+            making,
+            slot: 0,
+            offset: 0,
+            size: (source_len as u64).next_multiple_of(UNIT),
+            source,
+            source_len,
+            owner: 0x1000 + making as usize,
+            bind,
+            kind,
+            gpu_owned: false,
+            ddr5_reclaimed: false,
+            upload_mark: 0,
+            dirty_refilled: false,
+            content_hash: 0,
+            chunks: None,
+            #[cfg(feature = "diagnostics")]
+            looked_up: false,
+        }
+    }
+
+    #[test]
+    fn ledger_fence_verified_trim_blocks_premature_reclaim_and_invalidates_dirty_buffers() {
+        let mut ledger = Ledger::default();
+        let placed_va = 0x5000_0000usize;
+        let vertex_va = 0x5004_0000usize;
+        let dirty_vb_va = 0x5008_0000usize;
+        let len = 4 * OS_PAGE;
+
+        ledger.insert(
+            0x40_0000_0000,
+            make_test_record(1, placed_va, len, Kind::Placed, 0),
+        );
+        ledger.insert(
+            0x40_0001_0000,
+            make_test_record(2, vertex_va, len, Kind::VertexCopy, 0),
+        );
+        ledger.insert(
+            0x40_0002_0000,
+            make_test_record(3, dirty_vb_va, len, Kind::VertexCopy, 0),
+        );
+        ledger.queued_pieces.push((0x40_0000_0000, 1));
+        ledger.queued_pieces.push((0x40_0001_0000, 2));
+        ledger.queued_pieces.push((0x40_0002_0000, 3));
+
+        for (id, making, base, class, settle) in [
+            (0x40_0000_0000u64, 1u64, placed_va, AssetClass::PlacedGeometry, 0u64),
+            (
+                0x40_0001_0000,
+                2,
+                vertex_va,
+                AssetClass::StaticVertexBuffer,
+                VERTEX_IMMUTABLE_SETTLE_SUBMISSIONS,
+            ),
+            (
+                0x40_0002_0000,
+                3,
+                dirty_vb_va,
+                AssetClass::StaticVertexBuffer,
+                VERTEX_IMMUTABLE_SETTLE_SUBMISSIONS,
+            ),
+        ] {
+            let cand = FenceVerifiedCandidate {
+                candidate: ReclaimCandidate {
+                    base,
+                    len,
+                    class,
+                    writable: false,
+                    shadow_fed: false,
+                    cpu_read_needed: false,
+                    window_evictable: false,
+                },
+                upload_fence: 0,
+                settle_submissions: settle,
+                dirty: false,
+                dynamic: false,
+                readback: false,
+            };
+            assert!(ledger.pending_trim.enqueue(id, making, cand));
+        }
+
+        // Before GPU upload submission (upload_fence == 0): ZERO pages reclaimed!
+        assert_eq!(ledger.drain_verified_trims(500), (vec![], vec![]));
+        assert!(!ledger.live[&0x40_0000_0000].ddr5_reclaimed);
+
+        // Submission #20 takes the upload batch.
+        ledger.stamp_submitted_uploads(20);
+        assert_eq!(ledger.live[&0x40_0000_0000].upload_mark, 20);
+        assert_eq!(ledger.live[&0x40_0001_0000].upload_mark, 20);
+
+        // Before fence 20 completes (done = 19): STILL zero pages reclaimed!
+        assert_eq!(ledger.drain_verified_trims(19), (vec![], vec![]));
+
+        // Simulate `pieces::filled` marking `dirty_vb_va` dirty before settle fence 24.
+        ledger.live.get_mut(&0x40_0002_0000).unwrap().dirty_refilled = true;
+        let _ = ledger
+            .pending_trim
+            .invalidate_range(dirty_vb_va, dirty_vb_va + len);
+
+        // At fence 20: ONLY the static placed buffer drains; static vertex waits for 20 + 4 = 24.
+        let (placed_20, vertex_20) = ledger.drain_verified_trims(20);
+        assert_eq!(placed_20, vec![(placed_va, placed_va + len)]);
+        assert!(vertex_20.is_empty());
+        assert!(ledger.live[&0x40_0000_0000].ddr5_reclaimed);
+        assert!(!ledger.live[&0x40_0001_0000].ddr5_reclaimed);
+        assert!(!ledger.live[&0x40_0002_0000].ddr5_reclaimed);
+
+        // At fence 23: static vertex still parked.
+        assert_eq!(ledger.drain_verified_trims(23), (vec![], vec![]));
+
+        // At fence 24: immutable static vertex buffer drains; dirty refilled vertex NEVER trims!
+        let (placed_24, vertex_24) = ledger.drain_verified_trims(24);
+        assert!(placed_24.is_empty());
+        assert_eq!(vertex_24, vec![(vertex_va, vertex_va + len)]);
+        assert!(ledger.live[&0x40_0001_0000].ddr5_reclaimed);
+        assert!(!ledger.live[&0x40_0002_0000].ddr5_reclaimed);
+    }
+}

@@ -131,7 +131,7 @@ pub(super) fn create() -> windows::core::Result<Host> {
     super::adapter::init_gpu_family(adapter_desc.as_ref());
     pegasus_shader::emit::set_host_nvidia(nvidia);
     pegasus_framegraph::set_host_nvidia(nvidia);
-    crate::rt_plugins::init_from_env();
+    crate::omnissiah_rt_plugins::init_from_env();
     if nvidia {
         let float_bits = pegasus_shader::emit::host_float_bits();
         if float_bits != 0 {
@@ -258,6 +258,9 @@ fn tell_shader_model(device: &ID3D12Device) {
             max = waves.WaveLaneCountMax,
             "host device: lanes per wave"
         );
+        if waves.WaveLaneCountMin != 0 {
+            pegasus_shader::emit::set_host_min_wave(waves.WaveLaneCountMin);
+        }
         pegasus_shader::emit::set_host_max_wave(waves.WaveLaneCountMax);
     }
     let mut halves = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();

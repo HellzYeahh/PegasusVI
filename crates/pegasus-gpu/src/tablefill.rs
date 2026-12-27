@@ -172,8 +172,8 @@ impl Parsed {
     }
 }
 
-/// Size of each thread's direct-mapped cache of parsed layouts.
-const CACHED_LAYOUTS: usize = 64;
+/// Size of each thread's direct-mapped cache of parsed layouts (power of two).
+const CACHED_LAYOUTS: usize = 256;
 
 thread_local! {
     /// Parsed layouts. Layouts are immutable shader-effect data of the
@@ -184,9 +184,10 @@ thread_local! {
 }
 
 /// The cache slot of a layout, apart for its persistent reading.
+#[inline(always)]
 fn cache_slot(address: u64, as_persistent: bool) -> usize {
-    let mixed = (address >> 4) ^ (address >> 11);
-    (mixed as usize ^ usize::from(as_persistent)) % CACHED_LAYOUTS
+    let mixed = (address >> 4) ^ (address >> 11) ^ (address >> 19);
+    (mixed as usize ^ usize::from(as_persistent)) & (CACHED_LAYOUTS - 1)
 }
 
 /// Appends to `into` the entries of the table `of` describes, each its

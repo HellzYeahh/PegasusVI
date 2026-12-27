@@ -161,6 +161,181 @@ impl HostHeap {
         self.make_from(slot, record, by, false)
     }
 
+    /// Mirrors a contiguous `CopyDescriptorsSimple` destination range
+    /// `[first_slot .. first_slot + count)` in canonical ascending stripe-lock
+    /// chunks, coalescing consecutive null/deferred-buffer descriptor writes into
+    /// batched `ID3D12Device::CopyDescriptorsSimple` transfers from CPU-only
+    /// `NullBlocks`.
+    pub(crate) fn mirror_copy_batch(
+        &self,
+        first_slot: u32,
+        first_record: u64,
+        count: u32,
+        step: u64,
+    ) {
+        if count == 0 {
+            return;
+        }
+        if count == 1 || self.sampler {
+            for k in 0..count {
+                self.make_from(
+                    first_slot + k,
+                    first_record + u64::from(k) * step,
+                    MirrorCause::Write,
+                    false,
+                );
+            }
+            return;
+        }
+
+        const CHUNK: usize = 32;
+        let mut offset = 0u32;
+        while offset < count {
+            let chunk_len = ((count - offset) as usize).min(CHUNK);
+            let base_slot = first_slot + offset;
+            // Slots past the capped host heap are still handled one-by-one for the warn-once path.
+            if base_slot + (chunk_len as u32) > self.count {
+                for k in 0..chunk_len as u32 {
+                    self.make_from(
+                        base_slot + k,
+                        first_record + u64::from(offset + k) * step,
+                        MirrorCause::Write,
+                        false,
+                    );
+                }
+                offset += chunk_len as u32;
+                continue;
+            }
+
+            // Acquire all stripes for this chunk in strictly ascending stripe index order
+            // so concurrent batch or single-slot lockers can never deadlock.
+            let mut stripe_ids = [0usize; CHUNK];
+            let stripe_count =
+                unique_sorted_stripes(base_slot, chunk_len, super::STRIPES, &mut stripe_ids);
+            let mut guards = Vec::with_capacity(stripe_count);
+            for &sid in &stripe_ids[..stripe_count] {
+                guards.push(
+                    self.records.stripes[sid]
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                );
+            }
+
+            let mut pending_nulls = [(0u32, 0u8); CHUNK];
+            let mut pending_len = 0usize;
+            for k in 0..chunk_len as u32 {
+                let slot = base_slot + k;
+                let record = first_record + u64::from(offset + k) * step;
+                if let Some(null_kind) = self.make_write_locked_batch(slot, record) {
+                    pending_nulls[pending_len] = (slot, null_kind);
+                    pending_len += 1;
+                }
+            }
+
+            // Flush all coalesced null/deferred-buffer runs via batched `CopyDescriptorsSimple`
+            // while still holding the canonical ascending stripe locks.
+            if pending_len > 0 {
+                let mut runs = [(0u32, 0u32, 0u8); CHUNK];
+                let run_count = coalesce_null_runs(&pending_nulls[..pending_len], &mut runs);
+                for &(run_start, run_len, kind_code) in &runs[..run_count] {
+                    if !nulls::copy_null_run(kind_code, self.cpu(run_start), run_len, self.place.step)
+                    {
+                        for s in run_start..run_start + run_len {
+                            self.make_null(s);
+                        }
+                    }
+                }
+            }
+
+            drop(guards);
+            offset += chunk_len as u32;
+        }
+    }
+
+    /// Processes one `MirrorCause::Write` slot inside `mirror_copy_batch` with
+    /// its stripe lock already held. Returns `Some(null_kind)` when the actual
+    /// D3D12 null descriptor write can be deferred into the chunk's batched
+    /// `CopyDescriptorsSimple` flush.
+    fn make_write_locked_batch(&self, slot: u32, record: u64) -> Option<u8> {
+        #[cfg(feature = "diagnostics")]
+        {
+            let [highest, past] = &super::DEVICE_WRITES;
+            highest.fetch_max(u64::from(slot) + 1, Relaxed);
+            if slot >= self.count {
+                past.fetch_add(1, Relaxed);
+            }
+        }
+        let made = &self.records.made[slot as usize];
+        let before = made.load(Relaxed);
+        let (key, named) = read_title(record);
+        let would_be = if named.is_some() { key } else { 0 };
+        let changes = before != would_be;
+        if changes && crate::texevents::freed_held(record, named.as_ref(), false) {
+            return None;
+        }
+        let Some(live) = named else {
+            if before == 0 {
+                crate::texevents::not_held(record);
+                return None;
+            }
+            #[cfg(feature = "diagnostics")]
+            self.say_let_go(slot, record, MirrorCause::Write, false, before);
+            made.store(0, Release);
+            self.records.null[slot as usize].store(kind::PLAIN, Relaxed);
+            self.set_shift(slot, 0);
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(slot, 0);
+            self.keep(slot, None);
+            self.note_buffer(slot, None);
+            crate::texevents::not_shown(record);
+            return Some(kind::PLAIN);
+        };
+        if before == key {
+            crate::texevents::record_as_made(record);
+            return None;
+        }
+
+        // Fast batch deferral path: non-registry views that are deferred at `Write`
+        // (`views_buffer()` or waiting texture) need only a typed null descriptor.
+        if !crate::texevents::takes(&live) {
+            let waiting = self.texture_to_wait_for(&live, record, MirrorCause::Write);
+            let later = live.views_buffer() || waiting.is_some();
+            if later {
+                if live.views_buffer() && before == 0 {
+                    crate::texevents::not_held(record);
+                } else {
+                    crate::texevents::not_shown(record);
+                }
+                self.note_buffer(slot, Some(&live));
+                made.store(0, Release);
+                let wanted = nulls::kind_for(&live);
+                let null_now = &self.records.null[slot as usize];
+                let same_null = crate::perf_flags::opt_view_mirror()
+                    && before == 0
+                    && wanted != kind::NOT_NULL
+                    && null_now.load(Relaxed) == wanted;
+                self.set_shift(slot, 0);
+                #[cfg(feature = "diagnostics")]
+                self.set_null_why(slot, 0);
+                if same_null {
+                    return None;
+                }
+                self.keep(slot, None);
+                if wanted != kind::NOT_NULL {
+                    null_now.store(wanted, Relaxed);
+                    return Some(wanted);
+                }
+                null_for(&live, self.cpu(slot));
+                null_now.store(kind::NOT_NULL, Relaxed);
+                return None;
+            }
+        }
+
+        self.make_changed(slot, record, MirrorCause::Write, false, before, key, &live);
+        None
+    }
+
     /// The work behind [`HostHeap::mirror_by`]. With `again` the record is
     /// treated as changed whatever it holds ([`HostHeap::remake`]).
     ///
@@ -517,12 +692,7 @@ impl HostHeap {
 #[cfg(feature = "diagnostics")]
 impl HostHeap {
     fn say_let_go(&self, slot: u32, record: u64, by: MirrorCause, again: bool, was: u64) {
-        let of_buffer = self
-            .buffers
-            .set
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&slot);
+        let of_buffer = self.buffer_set_contains(slot);
         let kept_now = || {
             self.kept.get(slot as usize).and_then(|cell| {
                 cell.lock()
@@ -792,5 +962,95 @@ impl HostHeap {
             let _ = write!(line, "; registry texture: {state}");
         }
         line
+    }
+}
+
+/// Computes the strictly ascending, deduplicated list of stripe indices guarding
+/// `[first_slot .. first_slot + len)` into `out`, returning the unique count.
+fn unique_sorted_stripes(
+    first_slot: u32,
+    len: usize,
+    stripe_count: usize,
+    out: &mut [usize],
+) -> usize {
+    debug_assert!(len <= out.len());
+    for i in 0..len {
+        out[i] = crate::pegasus_record::made_stripe_index(first_slot + i as u32, stripe_count);
+    }
+    let slice = &mut out[..len];
+    slice.sort_unstable();
+    let mut write = 0usize;
+    for read in 0..len {
+        if write == 0 || slice[read] != slice[write - 1] {
+            slice[write] = slice[read];
+            write += 1;
+        }
+    }
+    write
+}
+
+/// Coalesces ascending `(slot, kind_code)` null writes into contiguous
+/// `(run_start, run_len, kind_code)` runs suitable for batched `CopyDescriptorsSimple`.
+fn coalesce_null_runs(pending: &[(u32, u8)], out: &mut [(u32, u32, u8)]) -> usize {
+    if pending.is_empty() {
+        return 0;
+    }
+    let mut runs = 0usize;
+    let (mut cur_start, mut cur_kind) = pending[0];
+    let mut cur_len = 1u32;
+    for &(slot, kind_code) in &pending[1..] {
+        if kind_code == cur_kind && slot == cur_start + cur_len {
+            cur_len += 1;
+        } else {
+            out[runs] = (cur_start, cur_len, cur_kind);
+            runs += 1;
+            cur_start = slot;
+            cur_kind = kind_code;
+            cur_len = 1;
+        }
+    }
+    out[runs] = (cur_start, cur_len, cur_kind);
+    runs + 1
+}
+
+#[cfg(test)]
+mod batch_mirror_tests {
+    use super::*;
+
+    #[test]
+    fn unique_sorted_stripes_is_strictly_ascending_and_deduplicated() {
+        let mut buf = [0usize; 32];
+        // Across a small stripe count (8), 32 contiguous slots must deduplicate cleanly to 0..8.
+        let n = unique_sorted_stripes(5, 32, 8, &mut buf);
+        assert_eq!(n, 8);
+        assert_eq!(&buf[..n], &[0, 1, 2, 3, 4, 5, 6, 7]);
+        // Across full STRIPES (512), 32 contiguous slots wrapping past 512 stay sorted & unique.
+        let n2 = unique_sorted_stripes(500, 32, super::super::STRIPES, &mut buf);
+        assert_eq!(n2, 32);
+        assert!(buf[..n2].windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn coalesce_null_runs_groups_contiguous_same_kind_slots() {
+        let pending = [
+            (10, kind::BUFFER_READ),
+            (11, kind::BUFFER_READ),
+            (12, kind::BUFFER_READ),
+            (13, kind::PLAIN),
+            (15, kind::PLAIN),
+            (16, kind::PLAIN),
+            (17, kind::CONSTANTS),
+        ];
+        let mut runs = [(0u32, 0u32, 0u8); 8];
+        let count = coalesce_null_runs(&pending, &mut runs);
+        assert_eq!(
+            &runs[..count],
+            &[
+                (10, 3, kind::BUFFER_READ),
+                (13, 1, kind::PLAIN),
+                (15, 2, kind::PLAIN),
+                (17, 1, kind::CONSTANTS),
+            ]
+        );
     }
 }

@@ -79,6 +79,46 @@ fn switch_on(name: &str) -> bool {
     pegasus_core::env::var_os(name).is_some_and(|value| value == "1")
 }
 
+/// Whether an environment switch is enabled by default (`0`/`off`/`false` disables).
+fn switch_default_on(name: &str) -> bool {
+    match pegasus_core::env::var_os(name) {
+        None => true,
+        Some(value) => {
+            let s = value.to_string_lossy();
+            let t = s.trim();
+            !(t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false"))
+        }
+    }
+}
+
+/// `PEGASUS_NARROW_UNTOLD_WAITS` (default ON): narrows redundant cross-queue
+/// waits when the target queue has already completed or satisfied the fence.
+pub(crate) fn narrow_untold_waits_enabled() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| switch_default_on("PEGASUS_NARROW_UNTOLD_WAITS"))
+}
+
+/// `PEGASUS_GRAPHICS_PRELUDE_SPLIT` (default ON): cuts leading prelude/sync
+/// lists into their own initial graphics submission group when async compute is
+/// active so compute work overlaps earlier with graphics drawlists.
+pub(crate) fn graphics_prelude_split_enabled() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| switch_default_on("PEGASUS_GRAPHICS_PRELUDE_SPLIT"))
+}
+
+static PRELUDE_SPLITS: AtomicU64 = AtomicU64::new(0);
+static NARROWED_WAITS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_prelude_split() {
+    PRELUDE_SPLITS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_narrowed_wait() {
+    NARROWED_WAITS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// `PEGASUS_ASYNC_COMPUTE_DIRECT=1`: host queue [`COMPUTE`] runs on a second
 /// direct engine rather than a hardware compute engine, to compare the two.
 fn compute_on_direct() -> bool {
@@ -667,5 +707,11 @@ mod tests {
         }
         met_at(true);
         met_at(false);
+        assert!(narrow_untold_waits_enabled());
+        assert!(graphics_prelude_split_enabled());
+        note_prelude_split();
+        note_narrowed_wait();
+        assert!(PRELUDE_SPLITS.load(Ordering::Relaxed) >= 1);
+        assert!(NARROWED_WAITS.load(Ordering::Relaxed) >= 1);
     }
 }

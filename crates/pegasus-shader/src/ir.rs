@@ -482,12 +482,68 @@ fn unspill(
         }));
         parks.push(park);
     }
+    // A VGPR that is otherwise used as ordinary vector storage can still be
+    // safely unspilled if every parked save/restore of that VGPR lives inside a
+    // single basic block, no ordinary instruction touches that VGPR anywhere
+    // within `[first_park..=last_park]`, and every restore of `(v, lane)` is
+    // preceded by a save of `(v, lane)` in that span.
+    let mut local_spill_ok = [false; 256];
+    for v in 0..256usize {
+        if !ordinary[v] {
+            continue;
+        }
+        let mut first_idx: Option<usize> = None;
+        let mut last_idx = 0usize;
+        for (idx, entry) in parks.iter().enumerate() {
+            if entry.is_some_and(|(_, reg, _, _)| usize::from(reg) == v) {
+                first_idx.get_or_insert(idx);
+                last_idx = idx;
+            }
+        }
+        let Some(start) = first_idx else {
+            continue;
+        };
+        let crosses_leader = ((start + 1)..=last_idx)
+            .any(|idx| leaders.binary_search(&list[idx].offset).is_ok());
+        if crosses_leader {
+            continue;
+        }
+        let mut clean = true;
+        let mut saved_lanes = 0u64;
+        for idx in start..=last_idx {
+            if let Some((save, reg, _, lane)) = parks[idx]
+                && usize::from(reg) == v
+            {
+                let bit = 1u64 << (lane & 63);
+                if save {
+                    saved_lanes |= bit;
+                } else if (saved_lanes & bit) == 0 {
+                    clean = false;
+                    break;
+                }
+                continue;
+            }
+            if let Ok((name, fields)) = checked_fields(&list[idx], wave64)
+                && let Ok(Some((r, w))) = effects(&list[idx], &fields, name, lanes, vgprs)
+                && r.iter()
+                    .chain(w.iter())
+                    .any(|&reg| reg == Reg::V(v as u8))
+            {
+                clean = false;
+                break;
+            }
+        }
+        if clean {
+            local_spill_ok[v] = true;
+        }
+    }
+
     let slots = ordered_keys(
         parks
             .iter_mut()
             .filter_map(|entry| {
                 let (_, v, _, lane) = (*entry)?;
-                if ordinary[usize::from(v)] {
+                if ordinary[usize::from(v)] && !local_spill_ok[usize::from(v)] {
                     *entry = None;
                     return None;
                 }
@@ -2011,6 +2067,11 @@ fn register_effects(
             match name {
                 "v_swap_b32" | "v_swaprel_b32" => {
                     write.valu(&v.src[0], src_rel)?;
+                    if let Some(dst) = &v.dst {
+                        read.valu(dst, dst_rel)?;
+                    }
+                }
+                "v_pk_fmac_f16" | "v_dot4c_i32_i8" => {
                     if let Some(dst) = &v.dst {
                         read.valu(dst, dst_rel)?;
                     }

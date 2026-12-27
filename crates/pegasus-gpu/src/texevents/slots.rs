@@ -9,7 +9,7 @@
 //! then the freed slots. The queue is only taken inside the registry's lock.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::View;
@@ -80,7 +80,7 @@ impl<T> Gated<T> {
     }
 
     fn occupied(&self) -> bool {
-        self.len.load(Relaxed) != 0
+        self.len.load(Acquire) != 0
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<u64, T>> {
@@ -95,14 +95,14 @@ impl<T> Gated<T> {
     fn take_in(&self, map: &mut BTreeMap<u64, T>, slot: u64) -> Option<T> {
         let taken = map.remove(&slot);
         if taken.is_some() {
-            self.len.fetch_sub(1, Relaxed);
+            self.len.fetch_sub(1, Release);
         }
         taken
     }
 
     fn put_in(&self, map: &mut BTreeMap<u64, T>, slot: u64, value: T) {
         if map.insert(slot, value).is_none() {
-            self.len.fetch_add(1, Relaxed);
+            self.len.fetch_add(1, Release);
         }
     }
 
@@ -775,7 +775,7 @@ pub(crate) fn linger(slot: u64, texture: Arc<RegistryTexture>, submission: u64) 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(started);
-    LINGER_COUNT.fetch_add(1, Relaxed);
+    LINGER_COUNT.fetch_add(1, Release);
 }
 
 /// The lingering slots whose time is up (`finished`: the last submission
@@ -784,7 +784,7 @@ pub(crate) fn linger(slot: u64, texture: Arc<RegistryTexture>, submission: u64) 
 /// record stay until the hold ends, and so do slots held as freed until
 /// `crate::slotfree` returns them; slots remade since are left out.
 pub(crate) fn lingers_expired(finished: u64) -> Vec<(u64, Arc<RegistryTexture>)> {
-    if LINGER_COUNT.load(Relaxed) == 0 {
+    if LINGER_COUNT.load(Acquire) == 0 {
         return Vec::new();
     }
     let this_frame = crate::frame::frame_index();

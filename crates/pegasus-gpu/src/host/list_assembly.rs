@@ -62,6 +62,8 @@ impl HostList {
             recorded_draws: AtomicU64::new(0),
             recorded_dispatches: AtomicU64::new(0),
             async_rt: Default::default(),
+            tlas_builds: Default::default(),
+            pending_tlas_reads: Default::default(),
             deferred: Default::default(),
             scratch: Default::default(),
             named: Default::default(),

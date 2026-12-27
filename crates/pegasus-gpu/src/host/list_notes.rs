@@ -319,6 +319,66 @@ impl HostList {
         self.async_rt.note_gpu_write(res_raw, start, end);
     }
 
+    /// Records that this list builds a top-level acceleration structure at card address `gpu`.
+    pub(crate) fn note_tlas_build(&self, gpu: u64) {
+        if gpu == 0 {
+            return;
+        }
+        let mut builds = locked(&self.tlas_builds);
+        if !builds.contains(&gpu) {
+            builds.push(gpu);
+        }
+    }
+
+    /// Returns `true` if this list has already recorded a TLAS build targeting `gpu`.
+    pub(crate) fn has_tlas_build(&self, gpu: u64) -> bool {
+        gpu != 0 && locked(&self.tlas_builds).contains(&gpu)
+    }
+
+    /// Returns all TLAS GPU addresses built on this list.
+    pub(super) fn tlas_builds(&self) -> Vec<u64> {
+        let builds = locked(&self.tlas_builds);
+        if builds.is_empty() {
+            Vec::new()
+        } else {
+            builds.clone()
+        }
+    }
+
+    /// Records that this list reads a live title TLAS at `gpu` that was not yet confirmed
+    /// GPU-built at record time, keeping its backing buffer and sparse hold alive for init.
+    pub(crate) fn note_pending_tlas_read(
+        &self,
+        gpu: u64,
+        buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        mapping: Option<Arc<crate::sparse::ChunkHold>>,
+    ) {
+        if gpu == 0 {
+            return;
+        }
+        let mut reads = locked(&self.pending_tlas_reads);
+        if !reads.iter().any(|(addr, _, _)| *addr == gpu) {
+            reads.push((gpu, buffer, mapping));
+        }
+    }
+
+    /// Returns all pending live title TLAS reads recorded on this list.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn pending_tlas_reads(
+        &self,
+    ) -> Vec<(
+        u64,
+        windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        Option<Arc<crate::sparse::ChunkHold>>,
+    )> {
+        let reads = locked(&self.pending_tlas_reads);
+        if reads.is_empty() {
+            Vec::new()
+        } else {
+            reads.clone()
+        }
+    }
+
     /// True when zero direct GPU commands (draws, dispatches, barriers, copies,
     /// clears, resolves, queries, twins, hudless) have been recorded onto
     /// `self.list` — ignoring pure lifetime holds (`keep`/`hold`/`copies_held`)

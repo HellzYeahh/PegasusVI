@@ -244,13 +244,13 @@ pub fn clear_crash_history(runtime_root: &Path) -> Result<ClearCrashResult> {
         if missing {
             continue;
         }
-        let meta =
-            fs::symlink_metadata(&cur).with_context(|| format!("inspecting {}", cur.display()))?;
+        let meta = fs::symlink_metadata(&cur)
+            .with_context(|| format!("inspecting {}", cur.display()))?;
         if !meta.file_type().is_file() {
             bail!("refusing to clear non-regular file at {label}");
         }
-        let canon_target =
-            fs::canonicalize(&cur).with_context(|| format!("canonicalizing {}", cur.display()))?;
+        let canon_target = fs::canonicalize(&cur)
+            .with_context(|| format!("canonicalizing {}", cur.display()))?;
         if !canon_target.starts_with(&canon_root) {
             bail!("refusing to clear path outside install root: {label}");
         }
@@ -288,7 +288,16 @@ fn resolve_vendor(gpu_vendor: Option<GpuVendor>, latest_lower: &str) -> Effectiv
                 EffectiveVendor::Amd
             } else if latest_lower.contains("intel")
                 || latest_lower.contains("arc ")
+                || latest_lower.contains("arc(")
+                || latest_lower.contains("0x8086")
+                || latest_lower.contains("gpu_family=intel")
                 || latest_lower.contains("igd12")
+                || latest_lower.contains("igd10")
+                || latest_lower.contains("igc64")
+                || latest_lower.contains("b580")
+                || latest_lower.contains("b570")
+                || latest_lower.contains("a770")
+                || latest_lower.contains("a750")
             {
                 EffectiveVendor::Intel
             } else {
@@ -411,26 +420,32 @@ pub fn diagnose_log_text_for_vendor(
                     "Windows reset your AMD GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe cleanly without a CPU exception. Common causes are stale pipeline caches, VRAM pressure, or unstable GPU clocks/undervolts."
                         .to_owned()
                 } else if is_intel_context {
-                    "Windows reset your Intel GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe. Common causes are stale shader caches, VRAM pressure, or outdated Intel Graphics drivers."
+                    "Windows reset your Intel Arc GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe. Common causes are outdated Intel Graphics drivers, stale shader caches, or VRAM/RT build pressure."
+                        .to_owned()
+                } else if is_nvidia_context {
+                    "Windows reset your NVIDIA GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe. Common causes are NVIDIA's default 512 MiB shader heap limit, VRAM pressure, or unstable GPU overclocks/undervolts."
                         .to_owned()
                 } else {
-                    "Windows reset your NVIDIA GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe. Common causes are NVIDIA's default 512 MiB shader heap limit, VRAM pressure, or unstable GPU overclocks/undervolts."
+                    "Windows reset your GPU driver (DXGI_ERROR_DEVICE_REMOVED) and closed pegasus.exe. Common causes are stale shader caches, VRAM pressure, outdated GPU drivers, or unstable GPU clocks/undervolts."
                         .to_owned()
                 },
                 if is_amd_context {
                     "Clear the shader cache, revert any AMD Adrenalin undervolt/OC to stock, update AMD drivers, and lower Ray Tracing or Texture quality if VRAM is tight."
                         .to_owned()
                 } else if is_intel_context {
-                    "Clear the shader cache, update Intel Arc Graphics drivers, and lower Ray Tracing or Texture quality if VRAM is tight."
+                    "Update Intel Arc Graphics drivers to the latest WHQL release, clear the shader cache, keep PEGASUS_INTEL_RT_SAFE enabled (do not set to 0), try Intel XeSS or Native TAA2, and capture once with PEGASUS_D3D12_DEBUG=1 if filing a report."
                         .to_owned()
-                } else {
+                } else if is_nvidia_context {
                     "Click 'Fix: Set 2048 MiB Heap' once (Admin UAC), revert NVIDIA GPU overclocks/undervolts, update NVIDIA Game Ready drivers, or clear the shader cache."
                         .to_owned()
-                },
-                Some(if is_amd_context || is_intel_context {
-                    DoctorAction::ClearShaderCache
                 } else {
+                    "Clear the shader cache, update your GPU drivers, revert any GPU overclock/undervolt to stock, and lower Ray Tracing or Texture quality if VRAM is tight."
+                        .to_owned()
+                },
+                Some(if is_nvidia_context {
                     DoctorAction::ApplyNvShaderHeap
+                } else {
+                    DoctorAction::ClearShaderCache
                 }),
             )
         } else if latest_lower.contains("0x887a0006")
@@ -450,7 +465,7 @@ pub fn diagnose_log_text_for_vendor(
                     "Revert any AMD Adrenalin undervolt/OC to stock, update AMD Adrenalin drivers, clear the shader cache, and check Ray Tracing settings."
                         .to_owned()
                 } else if is_intel_context {
-                    "Update Intel Arc Graphics drivers, revert GPU tuning to stock, clear the shader cache, and check Ray Tracing settings."
+                    "Update Intel Arc Graphics drivers to the latest WHQL release, clear the shader cache, keep PEGASUS_INTEL_RT_SAFE enabled, try Intel XeSS or Native TAA2, and run once with PEGASUS_D3D12_DEBUG=1 if capturing a bug report."
                         .to_owned()
                 } else {
                     "Clear the shader cache, reset GPU clocks/undervolts to stock, and update GPU drivers."
@@ -535,7 +550,7 @@ pub fn diagnose_log_text_for_vendor(
             severity: DiagnosisSeverity::Critical,
             code_tag: "AMD PSO CRASH (0xC0000005)".to_owned(),
             title: "AMD Driver Pipeline Compiler Crash (amdxc64.dll)".to_owned(),
-            plain_english: "The AMD D3D12 shader compiler crashed while building a graphics pipeline. PegasusVI includes an automatic SEH PSO guard for this."
+            plain_english: "The AMD D3D12 shader compiler crashed while building a graphics pipeline. PegasusVI Pass 9 includes an automatic SEH PSO guard for this."
                 .to_owned(),
             recommendation: "Update AMD Adrenalin drivers, clear the shader cache, and verify PEGASUS_PSO_SEH_GUARD is not disabled."
                 .to_owned(),
@@ -570,28 +585,34 @@ pub fn diagnose_log_text_for_vendor(
                 "Windows reset your AMD GPU driver mid-session (DXGI_ERROR_DEVICE_REMOVED). Common causes are stale pipeline caches, VRAM exhaustion, or an unstable GPU undervolt/overclock."
                     .to_owned()
             } else if is_intel_context {
-                "Windows reset your Intel GPU driver mid-session (DXGI_ERROR_DEVICE_REMOVED). Common causes are stale shader caches, VRAM exhaustion, or outdated Intel Graphics drivers."
+                "Windows reset your Intel Arc GPU driver mid-session (DXGI_ERROR_DEVICE_REMOVED). Common causes are outdated Intel Graphics drivers, stale shader caches, or VRAM/RT build pressure."
+                    .to_owned()
+            } else if is_nvidia_context {
+                "Windows reset your NVIDIA GPU driver mid-session. On NVIDIA GPUs, this is most commonly triggered by the default 512 MiB driver shader heap filling up or an unstable GPU overclock/undervolt."
                     .to_owned()
             } else {
-                "Windows reset your NVIDIA GPU driver mid-session. On NVIDIA GPUs, this is most commonly triggered by the default 512 MiB driver shader heap filling up or an unstable GPU overclock/undervolt."
+                "Windows reset your GPU driver mid-session (DXGI_ERROR_DEVICE_REMOVED). Common causes are stale shader caches, VRAM exhaustion, outdated GPU drivers, or an unstable overclock/undervolt."
                     .to_owned()
             },
             recommendation: if is_amd_context {
                 "Clear the shader cache, revert AMD Adrenalin undervolt/OC to stock, update AMD drivers, or lower Ray Tracing quality."
                     .to_owned()
             } else if is_intel_context {
-                "Clear the shader cache, update Intel Arc Graphics drivers, or lower Ray Tracing quality."
+                "Update Intel Arc Graphics drivers to the latest WHQL release, clear the shader cache, keep PEGASUS_INTEL_RT_SAFE enabled, try Intel XeSS or Native TAA2, or run once with PEGASUS_D3D12_DEBUG=1 for diagnostics."
+                    .to_owned()
+            } else if is_nvidia_context {
+                "Click 'Set 2048 MiB Heap' once (Admin UAC), revert NVIDIA GPU overclocks/undervolts, update NVIDIA Game Ready drivers, or lower Ray Tracing settings."
                     .to_owned()
             } else {
-                "Click 'Set 2048 MiB Heap' once (Admin UAC), revert NVIDIA GPU overclocks/undervolts, update NVIDIA Game Ready drivers, or lower Ray Tracing settings."
+                "Clear the shader cache, update GPU drivers, revert any GPU overclock/undervolt to stock, or lower Ray Tracing quality."
                     .to_owned()
             },
             evidence: format_unix_timestamps_in_text(&ev),
             source_file: source_name.to_owned(),
-            action: Some(if is_amd_context || is_intel_context {
-                DoctorAction::ClearShaderCache
-            } else {
+            action: Some(if is_nvidia_context {
                 DoctorAction::ApplyNvShaderHeap
+            } else {
+                DoctorAction::ClearShaderCache
             }),
         });
     }
@@ -615,7 +636,7 @@ pub fn diagnose_log_text_for_vendor(
                 "Revert AMD Adrenalin undervolt/OC to stock, update AMD Adrenalin drivers, clear the shader cache, or lower shadow/RT settings."
                     .to_owned()
             } else if is_intel_context {
-                "Update Intel Arc Graphics drivers, revert GPU tuning to stock, clear the shader cache, or lower shadow/RT settings."
+                "Update Intel Arc Graphics drivers to the latest WHQL release, clear the shader cache, keep PEGASUS_INTEL_RT_SAFE enabled, try Intel XeSS or Native TAA2, or run once with PEGASUS_D3D12_DEBUG=1 if filing a bug report."
                     .to_owned()
             } else {
                 "Revert GPU overclocks to stock, clear shader cache, or lower shadow/RT settings."
@@ -655,7 +676,7 @@ pub fn diagnose_log_text_for_vendor(
             title: "CPU Instruction Not Supported (CLZERO / AVX)".to_owned(),
             plain_english: "The Xbox Series binary executed an AMD Zen-specific `CLZERO` instruction on a CPU without hardware support."
                 .to_owned(),
-            recommendation: "Ensure PEGASUS_PATCH_CLZERO is NOT set to 'off' (PegasusVI auto-patches CLZERO on Intel CPUs)."
+            recommendation: "Ensure PEGASUS_PATCH_CLZERO is NOT set to 'off' (Pass 9 auto-patches CLZERO on Intel CPUs)."
                 .to_owned(),
             evidence: snippet_matching("c000001d"),
             source_file: source_name.to_owned(),
@@ -731,8 +752,11 @@ pub fn diagnose_log_text_for_vendor(
         });
     }
 
-    // 9. NVIDIA 512 MiB shader heap advisor warning
-    if lower.contains("nvidia shader heap is at default 512 mib") {
+    // 9. NVIDIA 512 MiB shader heap advisor warning (never shown on AMD or Intel GPUs)
+    if !is_amd_context
+        && !is_intel_context
+        && lower.contains("nvidia shader heap is at default 512 mib")
+    {
         found.push(CrashDiagnosis {
             severity: DiagnosisSeverity::Warning,
             code_tag: "NVIDIA 512 MiB HEAP".to_owned(),
@@ -926,8 +950,7 @@ pub fn analyze_runtime_logs_for_vendor(
 
         let is_crash_log = label.ends_with("crashes.log");
         if is_crash_log {
-            if let Some(ts) =
-                extract_latest_unix_time(&content).or_else(|| file_mtime_unix_secs(path))
+            if let Some(ts) = extract_latest_unix_time(&content).or_else(|| file_mtime_unix_secs(path))
             {
                 crash_timestamps.push(((*label).to_owned(), ts));
             }
@@ -936,8 +959,7 @@ pub fn analyze_runtime_logs_for_vendor(
                 .iter()
                 .any(|d| d.severity == DiagnosisSeverity::Critical);
             if !play_has_critical
-                && let Some(ts) =
-                    extract_latest_unix_time(&content).or_else(|| file_mtime_unix_secs(path))
+                && let Some(ts) = extract_latest_unix_time(&content).or_else(|| file_mtime_unix_secs(path))
             {
                 latest_clean_play_ts = Some(ts);
             }
@@ -1366,8 +1388,7 @@ mod tests {
              [SILENT_EXIT] pegasus.exe exited unexpectedly with code 0x887a0006 (DXGI_ERROR_DEVICE_HUNG — TDR)\n\
              DXGI_ERROR_DEVICE_REMOVED (0x887A0005)\n";
 
-        let nv =
-            diagnose_log_text_for_vendor("logs\\crashes.log", tdr_log, Some(GpuVendor::Nvidia));
+        let nv = diagnose_log_text_for_vendor("logs\\crashes.log", tdr_log, Some(GpuVendor::Nvidia));
         assert!(!nv.is_empty());
         for d in &nv {
             let combined = format!("{} {}", d.plain_english, d.recommendation).to_ascii_lowercase();
@@ -1404,9 +1425,7 @@ mod tests {
             "raw unix time must be converted: {formatted}"
         );
         assert!(
-            formatted.len() >= 16
-                && formatted.as_bytes()[4] == b'-'
-                && formatted.as_bytes()[7] == b'-',
+            formatted.len() >= 16 && formatted.as_bytes()[4] == b'-' && formatted.as_bytes()[7] == b'-',
             "expected YYYY-MM-DD HH:MM prefix: {formatted}"
         );
 
@@ -1430,7 +1449,8 @@ mod tests {
         )
         .unwrap();
 
-        let report = analyze_runtime_logs_for_vendor(&base, None, Some(GpuVendor::Nvidia));
+        let report =
+            analyze_runtime_logs_for_vendor(&base, None, Some(GpuVendor::Nvidia));
         assert_eq!(report.primary.severity, DiagnosisSeverity::Historical);
         assert_eq!(
             report.primary.severity.label(),
@@ -1461,13 +1481,7 @@ mod tests {
         let cleared = clear_crash_history(&base).expect("clear regular crash logs");
         assert_eq!(cleared.cleared_files.len(), 2);
         assert!(!base.join("logs").join("crashes.log").exists());
-        assert!(
-            !base
-                .join("data")
-                .join("7952987A")
-                .join("crashes.log")
-                .exists()
-        );
+        assert!(!base.join("data").join("7952987A").join("crashes.log").exists());
 
         let report = analyze_runtime_logs_for_vendor(&base, None, Some(GpuVendor::Nvidia));
         assert_eq!(report.primary.severity, DiagnosisSeverity::Healthy);
@@ -1494,8 +1508,8 @@ mod tests {
                 ])
                 .output();
             if status.is_ok_and(|o| o.status.success()) {
-                let err =
-                    clear_crash_history(&base).expect_err("junction in logs\\ must be refused");
+                let err = clear_crash_history(&base)
+                    .expect_err("junction in logs\\ must be refused");
                 assert!(
                     err.to_string().contains("reparse") || err.to_string().contains("symlink"),
                     "unexpected error: {err}"
@@ -1520,7 +1534,8 @@ pegasus: host GPU failure: host command list failed to reset (0x887A0005); devic
   title said: FFX FSR4 ACO: DeserializeComputePipelineStateX FAILED hr=0x80004001 for 'FFX_FSR4_PASS_21' -- falling back to NewBE
   title said: FFX FSR4 ACO: DeserializeComputePipelineStateX FAILED hr=0x80004001 for 'FFX_FSR4_RCAS_PASS' -- falling back to NewBE
 ";
-        let diags = diagnose_log_text_for_vendor("logs\\crashes.log", log, Some(GpuVendor::Amd));
+        let diags =
+            diagnose_log_text_for_vendor("logs\\crashes.log", log, Some(GpuVendor::Amd));
         assert!(
             diags
                 .iter()
@@ -1534,5 +1549,59 @@ pegasus: host GPU failure: host command list failed to reset (0x887A0005); devic
                     && d.action == Some(DoctorAction::OpenHealthTab)),
             "missing host FSR pack under Series S fallback must be flagged: {diags:?}"
         );
+    }
+
+    #[test]
+    fn issue5_intel_arc_b580_and_generic_vendor_never_show_nvidia_512_mib_advice() {
+        let arc_log = "\
+unix time 1798000100, process 8192
+host device: high-performance adapter chosen adapter=\"Intel(R) Arc(TM) B580 Graphics\" vendor=\"0x8086\" vram_mb=12288
+pegasus: host GPU failure: host GPU device removed while waiting for pipeline build (0x887A0006)
+pegasus: host GPU failure: host command list failed to reset (0x887A0005); device removed: 0x887A0006
+";
+        // 1. Explicit Intel vendor (0x8086) AND log-inferred vendor (None) must both give Intel Arc guidance
+        //    and NEVER suggest NVIDIA 512 MiB shader heap or ApplyNvShaderHeap!
+        for vendor in [Some(GpuVendor::Intel), None] {
+            let diags = diagnose_log_text_for_vendor("logs\\play.log", arc_log, vendor);
+            assert!(
+                diags.iter().any(|d| d.code_tag.contains("0x887A0006")),
+                "expected 0x887A0006 diagnosis for vendor={vendor:?}"
+            );
+            for d in &diags {
+                let text = format!("{} {}", d.plain_english, d.recommendation).to_ascii_lowercase();
+                assert_ne!(
+                    d.action,
+                    Some(DoctorAction::ApplyNvShaderHeap),
+                    "Intel Arc must never suggest ApplyNvShaderHeap: {d:?}"
+                );
+                assert!(
+                    !text.contains("512 mib") && !text.contains("nvidia"),
+                    "Intel Arc must never receive NVIDIA 512 MiB advice: {text}"
+                );
+                assert!(
+                    text.contains("intel") && text.contains("pegasus_intel_rt_safe"),
+                    "Intel Arc must receive Intel-specific RT-safe guidance: {text}"
+                );
+            }
+        }
+
+        // 2. Generic unknown vendor (`None` + vendor-free log) must NEVER fall through to NVIDIA 512 MiB advice!
+        let generic_log = "\
+pegasus: host GPU failure: host command list failed to reset (0x887A0005); device removed: 0x887A0006
+";
+        let generic_diags = diagnose_log_text_for_vendor("logs\\play.log", generic_log, None);
+        assert!(
+            generic_diags
+                .iter()
+                .any(|d| d.code_tag.contains("0x887A0005"))
+        );
+        for d in &generic_diags {
+            let text = format!("{} {}", d.plain_english, d.recommendation).to_ascii_lowercase();
+            assert_ne!(d.action, Some(DoctorAction::ApplyNvShaderHeap));
+            assert!(
+                !text.contains("512 mib") && !text.contains("nvidia"),
+                "unknown vendor must never fall through to NVIDIA 512 MiB text: {text}"
+            );
+        }
     }
 }

@@ -9,9 +9,26 @@
 //! and `2M` AMD (`heap-2097152`) view heaps.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use super::HostHeap;
+
+/// Number of non-overlapping dynamic-slot stripes in [`SlotRing`].
+/// Four stripes divide `SINGLES = 131,072` into `32,768`-slot shards (each with
+/// a single-cache-line 64-byte L2 bitmap), eliminating cross-thread contention
+/// across recording workers while preserving exact 1M NVIDIA and 2M AMD layout.
+pub(super) const RING_STRIPES: usize = 4;
+
+static NEXT_RING_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static PREFERRED_STRIPE: usize = NEXT_RING_STRIPE.fetch_add(1, Relaxed) % RING_STRIPES;
+}
+
+#[inline]
+fn preferred_stripe() -> usize {
+    PREFERRED_STRIPE.with(|&idx| idx)
+}
 
 /// Which dynamic slots are taken, and where the next search begins.
 ///
@@ -40,9 +57,7 @@ impl Taken {
 
         // Mark padding tail bits >= len permanently taken so scans stay in bounds.
         let tail_bits = len & 63;
-        if tail_bits != 0
-            && let Some(last) = words.last_mut()
-        {
+        if tail_bits != 0 && let Some(last) = words.last_mut() {
             *last = !((1u64 << tail_bits) - 1);
         }
 
@@ -284,35 +299,202 @@ impl Taken {
     }
 }
 
-pub(super) struct SlotRing {
-    /// The heap index of the first dynamic slot.
-    pub(super) base: u32,
-    /// How many dynamic slots there are (none in a sampler heap).
+/// One cache-line-isolated dynamic slot stripe owning `[offset .. offset + len)`.
+#[repr(align(64))]
+pub(super) struct RingStripe {
+    /// Offset from `SlotRing::base`.
+    pub(super) offset: u32,
+    /// Number of dynamic slots in this stripe.
     pub(super) len: u32,
     pub(super) taken: Mutex<Taken>,
-    /// How many slots are free, changed under `taken`'s lock: a taker that
-    /// needs more is refused without a search.
+    /// Free slots remaining in this stripe (updated under `taken`).
     free: AtomicU32,
-    /// The shortest run no search found since slots were last given back
-    /// (`u32::MAX`: none), changed under `taken`'s lock. Until something is
-    /// given back free runs only shrink, so a run that long or longer is
-    /// refused without the search, which walks the whole ring under the
-    /// lock every taker needs. (A free run across the place a search starts
-    /// from is seen by neither.)
+    /// Shortest run not found since the last release in this stripe (`u32::MAX` = none).
     too_long: AtomicU32,
 }
 
-impl SlotRing {
-    /// `len` dynamic slots from heap index `base`, the first `reserved` of
-    /// them never handed out.
-    pub(super) fn new(base: u32, len: u32, reserved: u32) -> Self {
-        SlotRing {
-            base,
+impl RingStripe {
+    fn new(offset: u32, len: u32, reserved: u32) -> Self {
+        Self {
+            offset,
             len,
             taken: Mutex::new(Taken::new(len as usize, reserved as usize)),
             free: AtomicU32::new(len.saturating_sub(reserved)),
             too_long: AtomicU32::new(u32::MAX),
         }
+    }
+
+    #[inline]
+    fn may_fit(&self, n: u32) -> bool {
+        n <= self.len && n <= self.free.load(Relaxed) && n < self.too_long.load(Relaxed)
+    }
+
+    fn claim_locked(&self, state: &mut Taken, n: u32) -> Option<u32> {
+        let worth_it = self.may_fit(n);
+        let want = n as usize;
+        let Some(first) = state.find_free_run(state.cursor as usize, want, worth_it) else {
+            if worth_it {
+                self.too_long.fetch_min(n, Relaxed);
+            }
+            return None;
+        };
+        state.mark_taken_range(first, want);
+        self.free.fetch_sub(n, Relaxed);
+        state.cursor = ((first + want) % self.len as usize) as u32;
+        Some(self.offset + first as u32)
+    }
+}
+
+pub(super) struct SlotRing {
+    /// The heap index of the first dynamic slot.
+    pub(super) base: u32,
+    /// How many dynamic slots there are (none in a sampler heap).
+    pub(super) len: u32,
+    /// Width of stripes `0 .. RING_STRIPES - 1` (last stripe takes any remainder).
+    stripe_width: u32,
+    /// Non-overlapping dynamic-slot stripes; stripe 0 holds `0..reserved`.
+    pub(super) stripes: [RingStripe; RING_STRIPES],
+    /// Aggregate free slots across all stripes for O(1) [`HostHeap::dynamic_free`].
+    total_free: AtomicU32,
+}
+
+impl SlotRing {
+    /// `len` dynamic slots from heap index `base`, the first `reserved` of
+    /// them (at the start of stripe 0) never handed out.
+    pub(super) fn new(base: u32, len: u32, reserved: u32) -> Self {
+        let width = if len == 0 {
+            0
+        } else {
+            len.div_ceil(RING_STRIPES as u32)
+        };
+        let mut offset = 0u32;
+        let mut remaining_reserved = reserved.min(len);
+        let stripes = std::array::from_fn(|idx| {
+            let stripe_len = if idx + 1 == RING_STRIPES {
+                len.saturating_sub(offset)
+            } else {
+                width.min(len.saturating_sub(offset))
+            };
+            let take_reserved = remaining_reserved.min(stripe_len);
+            remaining_reserved -= take_reserved;
+            let stripe = RingStripe::new(offset, stripe_len, take_reserved);
+            offset = offset.saturating_add(stripe_len);
+            stripe
+        });
+        SlotRing {
+            base,
+            len,
+            stripe_width: width.max(1),
+            stripes,
+            total_free: AtomicU32::new(len.saturating_sub(reserved)),
+        }
+    }
+
+    /// Claims `n` contiguous dynamic slots from a non-contended stripe,
+    /// returning the heap index of the first slot.
+    pub(super) fn claim(&self, n: u32) -> Option<u32> {
+        if n == 0 || n > self.len || n > self.total_free.load(Relaxed) {
+            return None;
+        }
+        let start = preferred_stripe();
+        let mut contended_mask = 0u8;
+
+        // Pass 1: try-lock preferred stripe first, then spill over to uncontended stripes.
+        for step in 0..RING_STRIPES {
+            let idx = (start + step) % RING_STRIPES;
+            let stripe = &self.stripes[idx];
+            if !stripe.may_fit(n) {
+                continue;
+            }
+            match stripe.taken.try_lock() {
+                Ok(mut guard) => {
+                    if let Some(pos) = stripe.claim_locked(&mut guard, n) {
+                        self.total_free.fetch_sub(n, Relaxed);
+                        return Some(self.base + pos);
+                    }
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    let mut guard = poisoned.into_inner();
+                    if let Some(pos) = stripe.claim_locked(&mut guard, n) {
+                        self.total_free.fetch_sub(n, Relaxed);
+                        return Some(self.base + pos);
+                    }
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    contended_mask |= 1u8 << idx;
+                }
+            }
+        }
+
+        // Pass 2: block only on stripes that were contended and still look viable.
+        if contended_mask != 0 {
+            for step in 0..RING_STRIPES {
+                let idx = (start + step) % RING_STRIPES;
+                if contended_mask & (1u8 << idx) == 0 {
+                    continue;
+                }
+                let stripe = &self.stripes[idx];
+                if !stripe.may_fit(n) {
+                    continue;
+                }
+                let mut guard = stripe
+                    .taken
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(pos) = stripe.claim_locked(&mut guard, n) {
+                    self.total_free.fetch_sub(n, Relaxed);
+                    return Some(self.base + pos);
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Gives back `[from .. from + n)` relative to `self.base`, returning any
+    /// resources held in `cells` for the freed slots.
+    pub(super) fn release_slots<Held>(
+        &self,
+        cells: &[Mutex<Option<Held>>],
+        from: u32,
+        n: u32,
+    ) -> Vec<Held> {
+        if n == 0 || from >= self.len {
+            return Vec::new();
+        }
+        let end = from.saturating_add(n).min(self.len);
+        let first_stripe = ((from / self.stripe_width) as usize).min(RING_STRIPES - 1);
+        let mut retired = Vec::new();
+        for stripe in &self.stripes[first_stripe..] {
+            let s_start = stripe.offset;
+            let s_end = s_start.saturating_add(stripe.len);
+            if s_start >= end {
+                break;
+            }
+            if s_end <= from || stripe.len == 0 {
+                continue;
+            }
+            let local_from = from.saturating_sub(s_start);
+            let local_end = end.min(s_end) - s_start;
+            let local_n = local_end - local_from;
+            let mut freed_here = give_back(
+                &stripe.taken,
+                cells,
+                self.base + s_start,
+                stripe.len,
+                local_from,
+                local_n,
+                |freed| {
+                    if freed != 0 {
+                        stripe.free.fetch_add(freed, Relaxed);
+                        stripe.too_long.store(u32::MAX, Relaxed);
+                        self.total_free.fetch_add(freed, Relaxed);
+                    }
+                },
+            );
+            retired.append(&mut freed_here);
+        }
+        retired
     }
 }
 
@@ -398,7 +580,7 @@ impl HostHeap {
     /// Approximate number of free slots remaining in the dynamic descriptor ring.
     #[inline]
     pub(crate) fn dynamic_free(&self) -> u32 {
-        self.ring.free.load(Relaxed)
+        self.ring.total_free.load(Relaxed)
     }
 
     /// Takes `n` free dynamic slots in a row (view heaps only) until
@@ -413,16 +595,7 @@ impl HostHeap {
         let asked_at = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut state = ring
-            .taken
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let worth_it = n <= ring.free.load(Relaxed) && n < ring.too_long.load(Relaxed);
-        let want = n as usize;
-        let Some(first) = state.find_free_run(state.cursor as usize, want, worth_it) else {
-            if worth_it {
-                ring.too_long.fetch_min(n, Relaxed);
-            }
+        let Some(first_heap_slot) = ring.claim(n) else {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 tracing::warn!(
@@ -439,16 +612,14 @@ impl HostHeap {
             return None;
         };
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(
-            crate::copystat::C::DynamicNs,
-            asked_at.elapsed().as_nanos() as u64,
-        );
-        state.mark_taken_range(first, want);
-        ring.free.fetch_sub(n, Relaxed);
-        #[cfg(feature = "diagnostics")]
-        super::drawstat::free_left(ring.free.load(Relaxed));
-        state.cursor = ((first + want) % ring.len as usize) as u32;
-        Some(ring.base + first as u32)
+        {
+            crate::copystat::add(
+                crate::copystat::C::DynamicNs,
+                asked_at.elapsed().as_nanos() as u64,
+            );
+            super::drawstat::free_left(ring.total_free.load(Relaxed));
+        }
+        Some(first_heap_slot)
     }
 
     /// Gives back the `n` dynamic slots from `first` (an index
@@ -458,18 +629,7 @@ impl HostHeap {
         let Some(from) = first.checked_sub(ring.base) else {
             return;
         };
-        let retired = give_back(
-            &ring.taken,
-            &self.kept,
-            ring.base,
-            ring.len,
-            from,
-            n,
-            |freed| {
-                ring.free.fetch_add(freed, Relaxed);
-                ring.too_long.store(u32::MAX, Relaxed);
-            },
-        );
+        let retired = ring.release_slots(&self.kept, from, n);
         retired.into_iter().for_each(crate::host::retire);
     }
 }
@@ -519,58 +679,123 @@ mod tests {
         assert_eq!(held_slots, 2_097_151);
 
         let ring = SlotRing::new(ring_base, SINGLES, 1);
-        let mut guard = ring.taken.lock().unwrap();
-        assert!(guard.is_taken(0), "slot 0 reserved for heap_view");
-        assert!(!guard.is_taken(1));
-        assert!(!guard.is_taken((SINGLES - 1) as usize));
+        assert_eq!(ring.total_free.load(Relaxed), SINGLES - 1);
+        {
+            let guard0 = ring.stripes[0].taken.lock().unwrap();
+            assert!(guard0.is_taken(0), "slot 0 reserved for heap_view");
+            assert!(!guard0.is_taken(1));
+        }
 
-        let low_pos = guard.find_free_run(0, 16, true).expect("low run");
-        assert_eq!(low_pos, 1);
-        guard.mark_taken_range(low_pos, 16);
-
-        let high_start = (SINGLES - 32) as usize;
-        let high_pos = guard.find_free_run(high_start, 32, true).expect("tail run");
-        assert_eq!(high_pos, high_start);
-        guard.mark_taken_range(high_pos, 32);
-        drop(guard);
+        let low_slot = ring.claim(16).expect("low run");
+        assert!(low_slot > ring_base && low_slot + 16 <= ring_base + SINGLES);
+        let high_slot = ring.claim(32).expect("second run");
+        assert!(high_slot > ring_base && high_slot + 32 <= ring_base + SINGLES);
+        assert_eq!(ring.total_free.load(Relaxed), SINGLES - 1 - 16 - 32);
 
         let cells: Vec<Mutex<Option<u32>>> = (0..held_slots).map(|_| Mutex::new(None)).collect();
-        let low_slot = (ring_base as usize) + low_pos;
-        let high_slot = (ring_base as usize) + high_pos;
         let staged_tail = held_slots - 1;
-        *cells[low_slot].lock().unwrap() = Some(low_slot as u32);
-        *cells[high_slot].lock().unwrap() = Some(high_slot as u32);
+        *cells[low_slot as usize].lock().unwrap() = Some(low_slot);
+        *cells[high_slot as usize].lock().unwrap() = Some(high_slot);
         *cells[staged_tail].lock().unwrap() = Some(staged_tail as u32);
 
-        let mut freed_low = 0u32;
-        let drained_low = give_back(
-            &ring.taken,
-            &cells,
-            ring_base,
-            SINGLES,
-            low_pos as u32,
-            16,
-            |n| freed_low = n,
-        );
-        assert_eq!(freed_low, 16);
-        assert_eq!(drained_low, vec![low_slot as u32]);
+        let drained_low = ring.release_slots(&cells, low_slot - ring_base, 16);
+        assert_eq!(drained_low, vec![low_slot]);
 
-        let mut freed_high = 0u32;
-        let drained_high = give_back(
-            &ring.taken,
-            &cells,
-            ring_base,
-            SINGLES,
-            high_pos as u32,
-            32,
-            |n| freed_high = n,
-        );
-        assert_eq!(freed_high, 32);
-        assert_eq!(drained_high, vec![high_slot as u32]);
+        let drained_high = ring.release_slots(&cells, high_slot - ring_base, 32);
+        assert_eq!(drained_high, vec![high_slot]);
+        assert_eq!(ring.total_free.load(Relaxed), SINGLES - 1);
         assert_eq!(
             *cells[staged_tail].lock().unwrap(),
             Some(staged_tail as u32)
         );
+    }
+
+    #[test]
+    fn striped_slot_ring_concurrent_contention_and_spillover_has_no_overlap() {
+        use std::sync::{Arc, Barrier};
+
+        const BASE: u32 = 10_000;
+        const TOTAL: u32 = 1024;
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 400;
+
+        let ring = Arc::new(SlotRing::new(BASE, TOTAL, 2));
+        // Track live ownership per dynamic slot; a double-claim panics immediately.
+        let owners: Arc<Vec<AtomicU32>> =
+            Arc::new((0..TOTAL).map(|_| AtomicU32::new(0)).collect());
+        let empty_cells: Arc<Vec<Mutex<Option<u8>>>> = Arc::new(Vec::new());
+        let gate = Arc::new(Barrier::new(THREADS));
+
+        std::thread::scope(|s| {
+            for tid in 1..=(THREADS as u32) {
+                let (ring, owners, cells, gate) = (
+                    Arc::clone(&ring),
+                    Arc::clone(&owners),
+                    Arc::clone(&empty_cells),
+                    Arc::clone(&gate),
+                );
+                s.spawn(move || {
+                    gate.wait();
+                    let mut held: Vec<(u32, u32)> = Vec::new();
+                    for round in 0..ROUNDS {
+                        let want = ((round as u32 + tid) % 16) + 1;
+                        if let Some(first) = ring.claim(want) {
+                            assert!(first >= BASE + 2, "reserved slots must never be handed out");
+                            let rel = (first - BASE) as usize;
+                            for slot in rel..rel + want as usize {
+                                let prev = owners[slot].swap(tid, std::sync::atomic::Ordering::AcqRel);
+                                assert_eq!(prev, 0, "double allocation of slot {slot}");
+                            }
+                            held.push((first, want));
+                        }
+                        if held.len() >= 4 {
+                            let (first, n) = held.remove(0);
+                            let rel = (first - BASE) as usize;
+                            for slot in rel..rel + n as usize {
+                                let prev = owners[slot].swap(0, std::sync::atomic::Ordering::AcqRel);
+                                assert_eq!(prev, tid, "slot {slot} corrupted before release");
+                            }
+                            let _ = ring.release_slots(&cells, first - BASE, n);
+                        }
+                    }
+                    for (first, n) in held {
+                        let rel = (first - BASE) as usize;
+                        for slot in rel..rel + n as usize {
+                            let prev = owners[slot].swap(0, std::sync::atomic::Ordering::AcqRel);
+                            assert_eq!(prev, tid);
+                        }
+                        let _ = ring.release_slots(&cells, first - BASE, n);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(ring.total_free.load(Relaxed), TOTAL - 2);
+        // Verify spillover across all 4 stripes even after arbitrary cursor movement
+        // (each 256-slot stripe yields at least 15 non-wrapping runs of 16 -> >= 60,
+        // far exceeding any single 256-slot stripe's 16-run capacity).
+        let mut drained = Vec::new();
+        while let Some(first) = ring.claim(16) {
+            drained.push(first);
+        }
+        assert!(
+            drained.len() >= 15 * 4 && drained.len() <= 15 + 16 * 3,
+            "unexpected drained count: {}",
+            drained.len()
+        );
+        for first in drained {
+            let _ = ring.release_slots(&empty_cells, first - BASE, 16);
+        }
+        assert_eq!(ring.total_free.load(Relaxed), TOTAL - 2);
+
+        // On a fresh ring (cursor aligned at 0), stripe 0 has 2 reserved -> 15 runs of 16,
+        // and stripes 1..3 yield 16 runs each -> exact 63 runs via cross-stripe spillover.
+        let fresh = SlotRing::new(BASE, TOTAL, 2);
+        let mut fresh_drained = Vec::new();
+        while let Some(first) = fresh.claim(16) {
+            fresh_drained.push(first);
+        }
+        assert_eq!(fresh_drained.len(), 15 + 16 * 3);
     }
 
     #[test]
@@ -639,8 +864,9 @@ mod tests {
         for i in 0..ITERS {
             let start = (i * 17) % 60_000;
             let want = if i & 1 == 0 { 1 } else { 16 };
-            acc_oracle = acc_oracle
-                .wrapping_add(oracle_find_free_run(&oracle, start, len, want, true).unwrap_or(0));
+            acc_oracle = acc_oracle.wrapping_add(
+                oracle_find_free_run(&oracle, start, len, want, true).unwrap_or(0),
+            );
         }
         let oracle_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
 
@@ -649,8 +875,8 @@ mod tests {
         for i in 0..ITERS {
             let start = (i * 17) % 60_000;
             let want = if i & 1 == 0 { 1 } else { 16 };
-            acc_bitset =
-                acc_bitset.wrapping_add(bitset.find_free_run(start, want, true).unwrap_or(0));
+            acc_bitset = acc_bitset
+                .wrapping_add(bitset.find_free_run(start, want, true).unwrap_or(0));
         }
         let bitset_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
 

@@ -27,9 +27,30 @@
 //! - **Atomic byte-verified installation:** All four 5-byte `call rel32` sites are
 //!   verified against expected retail bytes before any patch is written; any mismatch
 //!   leaves the image untouched and falls back cleanly to stock FIFO.
+//! - **Unlock-before-wake (`0x043C_461C -> 0x04DE_B5A0`):** Disassembly of `exec_slot`
+//!   (`0x1443C4370`) and `budget_redistribute` (`0x144DEB5A0`) verified that retail RAGE
+//!   acquires `budget_mutex` (`0x149C3D7B0` at `0x144DEB5B1`), wakes sleeping workers via
+//!   `0x144DEB640 -> wake_worker (0x140019CE0)` while STILL holding `budget_mutex`, and
+//!   only unlocks `0x149C3D7B0` at `0x144DEB63B` (`jmp 0x144D9DAB0`). Wrapping the
+//!   `0x043C_461C` call site buffers semaphore wakes into a zero-alloc TLS queue inside
+//!   `hook_wake_worker_atomic` and releases them strictly AFTER `budget_redistribute`
+//!   unlocks `budget_mutex`, eliminating immediate wake-and-reblock thundering herds.
+//!   (RAGE's ring push sites `0x1443C3B96`/`0x1443C3CC8` already unlock `ring_mutex`
+//!   `0x149C3BE30` before `sem_post`.)
+//! - **Byte-verified `lighting` (`type_id = 1`) split audit (`0x1415B4AA0 -> 0x1415B4AB0`):**
+//!   Disassembly of `0x1415B4AA0..0x1415B5160` confirmed `lighting` is a stateful
+//!   sequential deferred-lighting pipeline executing sub-stages `0x3E..0x46+` (`0x140369A50`)
+//!   against a single TLS drawlist context (`tls[+0x12A8]`), interleaved with explicit GPU
+//!   resource barriers (`0x144DBCE00` mutating `ctx+0x121A4 = 1`), RT rebinds (`0x144FA7AB0`,
+//!   `0x1452D22E0`), shared globals (`0x148D422D8`, `0x1450CCAF0`), `tls[+0x973]`, and
+//!   cross-stage register flags (`r14b`, `sil`, `dil`, `bpl` at `0x1415B4E75..0x1415B4ECC`).
+//!   Because mid-function splitting across threads would corrupt TLS/RT/barrier ordering,
+//!   PegasusVI keeps `lighting` atomic and maximizes parallel throughput via
+//!   unlock-before-wake + LPT + lock-free GPU/CPU paths.
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use pegasus_game::subrender::SubrenderSchedSpec;
@@ -55,11 +76,48 @@ const READY_AT_LOOKAHEAD_US: u64 = 250;
 const MAX_READY_AT_US: u64 = 12_000;
 /// Minimum stall gap (`elapsed - min_active`, µs) indicating a phase waited on visibility.
 const READY_WAIT_DETECT_US: u64 = 500;
+/// Maximum single-frame EWMA sample (µs) for first-sample seeding so transient stalls
+/// cannot inflate a short phase ahead of `lighting` / `phase_78`.
+const MAX_EWMA_SAMPLE_US: u64 = 20_000;
+/// Maximum valid execution sample (µs) fed into both `PHASE_EWMA` (once measured) and the
+/// `ready_at` visibility model; outliers above 35 ms indicate external CPU/streaming/GPU
+/// stalls rather than intrinsic recording cost and must not poison future scheduling.
+const MAX_READINESS_SAMPLE_US: u64 = 35_000;
 /// Retail `type_id` for the critical-path `lighting` subrender phase.
 const LIGHTING_PHASE_TYPE_ID: u32 = 1;
-/// EWMA duration threshold (µs) above which a critical-path subrender phase receives
-/// a scoped `THREAD_PRIORITY_HIGHEST` boost to prevent preemption by background job workers.
+/// EWMA duration threshold (µs) used when opt-in cooperative priority boost is enabled.
 const CRITICAL_PHASE_BOOST_US: u64 = 8_000;
+/// Retail RAGE subrender drawlist `type_id` range (`0x0C..=0x0F`, sitting immediately after
+/// `0x0B "scene, water"` up through `0x0F "scene, post effects"` in `0x14355B800`).
+/// These late scene-sink phases depend on upstream scene/lighting/water producers and
+/// chunk budgets; LPT must never promote them ahead of earlier slots at `t = 0 ms`.
+const LATE_SINK_TYPE_ID_LO: u32 = 0x0C;
+const LATE_SINK_TYPE_ID_HI: u32 = 0x0F;
+/// Maximum worker semaphore entries addressed by the 4-bit tag `[31:28]` in `slot->budget_word`
+/// (`1..=15` -> semaphore index `0..=14`).
+const MAX_WAKE_WORKER_TAG: usize = 15;
+
+/// Returns `true` for late scene-sink phases (`0x0C..=0x0F`) that must stay in FIFO tail
+/// order rather than being promoted to the front of the parallel worker ring at `t = 0 ms`.
+#[inline]
+pub(crate) const fn is_late_sink_phase(type_id: u32) -> bool {
+    type_id >= LATE_SINK_TYPE_ID_LO && type_id <= LATE_SINK_TYPE_ID_HI
+}
+
+/// Atomically clears the 4-bit sleeping-worker tag (`[31:28]`) in `slot->budget_word`
+/// without clobbering concurrent `lock xadd 0x0200_0000` (`DL_END_DRAW` bit 25 at
+/// `0x1455ACF16`) or `lock cmpxchg` chunk-budget updates (`0x144DEB6BF`), returning the
+/// 0-based worker semaphore index to wake (`None` if another thread already claimed it).
+#[inline]
+pub(crate) fn wake_worker_extract_index(budget_word: &AtomicU32) -> Option<usize> {
+    let prev = budget_word.fetch_and(0x0FFF_FFFF, Ordering::AcqRel);
+    let tag = (prev >> 28) as usize;
+    if (1..=MAX_WAKE_WORKER_TAG).contains(&tag) {
+        Some(tag - 1)
+    } else {
+        None
+    }
+}
 
 /// Frame-1 initial priority priors (microseconds) derived from live Scene B + PS5 Pro
 /// traces so heavy late phases are promoted on the very first frame before live EWMA
@@ -93,10 +151,128 @@ struct LiveSched {
     orig_exec_slot: usize,
 }
 
+struct LiveWakeWorker {
+    worker_sem_table: usize,
+    release_sem_fn: usize,
+}
+
+/// Retail RVA of `call budget_redistribute` inside `exec_slot` (`0x1443C4370`).
+const BUDGET_REDISTRIBUTE_CALL_RVA: usize = 0x043C_461C;
+/// Expected retail 5-byte `call rel32` encoding (`call 0x144DEB5A0`).
+const BUDGET_REDISTRIBUTE_CALL_BYTES: [u8; 5] = [0xE8, 0x7F, 0x6F, 0xA2, 0x00];
+/// Expected retail 7-byte prologue of `budget_redistribute` (`0x144DEB5A0`).
+const BUDGET_REDISTRIBUTE_TARGET_RVA: usize = 0x04DE_B5A0;
+const BUDGET_REDISTRIBUTE_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30];
+/// Expected retail `wake_worker` RVA gating the verified build for unlock-before-wake.
+const RETAIL_WAKE_WORKER_RVA: usize = 0x0001_9CE0;
+/// Capacity of the zero-alloc TLS deferred-wake queue (`MAX_WAKE_WORKER_TAG = 15`).
+const DEFERRED_WAKE_CAP: usize = 16;
+
+struct DeferredWakes {
+    depth: u32,
+    len: usize,
+    sems: [usize; DEFERRED_WAKE_CAP],
+}
+
+impl DeferredWakes {
+    const fn new() -> Self {
+        Self {
+            depth: 0,
+            len: 0,
+            sems: [0; DEFERRED_WAKE_CAP],
+        }
+    }
+}
+
+thread_local! {
+    static DEFERRED_WAKES: RefCell<DeferredWakes> = const { RefCell::new(DeferredWakes::new()) };
+}
+
+/// Buffers `sem` when currently inside a `DeferredWakeGuard` (i.e. while RAGE holds
+/// `budget_mutex`), returning `true` if deferred for post-unlock release or `false`
+/// if the caller should release `sem` immediately.
+#[inline]
+fn defer_wake_if_active(sem: usize) -> bool {
+    DEFERRED_WAKES.with_borrow_mut(|buf| {
+        if buf.depth == 0 || buf.len >= DEFERRED_WAKE_CAP {
+            return false;
+        }
+        buf.sems[buf.len] = sem;
+        buf.len += 1;
+        true
+    })
+}
+
+/// Unwind-safe RAII scope that defers semaphore wakes issued inside a locked critical
+/// section (`budget_redistribute`) and flushes them strictly after the lock is dropped.
+struct DeferredWakeGuard<F: FnMut(usize)> {
+    flush_fn: F,
+}
+
+impl<F: FnMut(usize)> DeferredWakeGuard<F> {
+    #[inline]
+    fn enter(flush_fn: F) -> Self {
+        DEFERRED_WAKES.with_borrow_mut(|buf| {
+            buf.depth = buf.depth.saturating_add(1);
+        });
+        Self { flush_fn }
+    }
+}
+
+impl<F: FnMut(usize)> Drop for DeferredWakeGuard<F> {
+    #[inline]
+    fn drop(&mut self) {
+        let mut to_flush = [0usize; DEFERRED_WAKE_CAP];
+        let count = DEFERRED_WAKES.with_borrow_mut(|buf| {
+            buf.depth = buf.depth.saturating_sub(1);
+            if buf.depth != 0 || buf.len == 0 {
+                return 0;
+            }
+            let n = buf.len;
+            to_flush[..n].copy_from_slice(&buf.sems[..n]);
+            buf.len = 0;
+            n
+        });
+        if count > 0 {
+            STAT_UNLOCK_BEFORE_WAKE.fetch_add(count as u64, Ordering::Relaxed);
+            for &sem in &to_flush[..count] {
+                (self.flush_fn)(sem);
+            }
+        }
+    }
+}
+
 static SCHED: OnceLock<LiveSched> = OnceLock::new();
+static WAKE_WORKER: OnceLock<LiveWakeWorker> = OnceLock::new();
+static BUDGET_REDISTRIBUTE_ORIG: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_SUBRENDER_WORKERS: AtomicU32 = AtomicU32::new(0);
 static CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
 static BATCH_PUSHING: AtomicBool = AtomicBool::new(false);
 static BATCH_START_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of subrender workers currently executing drawlist phases inside `exec_slot`.
+/// Queried lock-free by `cpu_turbo` for phase-aware `SysDependency` spin budgeting.
+#[inline]
+pub(crate) fn active_subrender_workers() -> u32 {
+    ACTIVE_SUBRENDER_WORKERS.load(Ordering::Acquire)
+}
+
+struct ActiveWorkerGuard;
+
+impl ActiveWorkerGuard {
+    #[inline]
+    fn enter() -> Self {
+        ACTIVE_SUBRENDER_WORKERS.fetch_add(1, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for ActiveWorkerGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_SUBRENDER_WORKERS.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Per-`type_id` EWMA duration in microseconds (bit 63 = live measured).
 static PHASE_EWMA: [AtomicU64; MAX_PHASE_TYPES] = [const { AtomicU64::new(0) }; MAX_PHASE_TYPES];
@@ -116,8 +292,13 @@ static STAT_READY_DEFERRED: AtomicU64 = AtomicU64::new(0);
 static STAT_PRIORITY_BOOSTS: AtomicU64 = AtomicU64::new(0);
 static STAT_BATCH_WAITS: AtomicU64 = AtomicU64::new(0);
 static STAT_BATCH_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static STAT_UNLOCK_BEFORE_WAKE: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_INSTALL_BASE: AtomicUsize = AtomicUsize::new(0);
-static PRIORITY_BOOST_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Cooperative priority boost defaults OFF so subrender workers stay at `placement.rs`'s
+/// `+1` tier and never invert priority against `sim (0)`, `rage-render-main (0)`,
+/// `pegasus-submit (+1)`, or `pegasus-frame-pacer (+2)`.
+static PRIORITY_BOOST_ENABLED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_BOOST_WORKERS: AtomicU32 = AtomicU32::new(0);
 
 /// Parses `PEGASUS_LPT_DISPATCH` (`1`/unset = ON, `0`/`off`/`false` = OFF).
 #[must_use]
@@ -134,6 +315,19 @@ fn parse_lpt_env(raw: Option<&std::ffi::OsStr>) -> bool {
             !(t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false"))
         }
     }
+}
+
+/// Parses `PEGASUS_LPT_PRIORITY_BOOST` (default OFF; opt-in via `1`/`on`/`true`/`yes`).
+fn parse_lpt_boost_env(raw: Option<&std::ffi::OsStr>) -> bool {
+    let Some(v) = raw else {
+        return false;
+    };
+    let s = v.to_string_lossy();
+    let t = s.trim();
+    t == "1"
+        || t.eq_ignore_ascii_case("on")
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("yes")
 }
 
 #[inline]
@@ -167,15 +361,21 @@ fn phase_priority_us(table: &[AtomicU64; MAX_PHASE_TYPES], type_id: u32) -> u64 
 }
 
 /// Updates the lock-free EWMA table (`3/4 old + 1/4 sample`, snapping on first live sample).
+/// External stall outliers (`> MAX_READINESS_SAMPLE_US`, 35 ms) are rejected completely once a
+/// phase has a measured baseline so a single transient 274–866 ms streaming or GPU stall can
+/// never inflate a short phase's EWMA above critical producers on subsequent frames.
 #[inline]
 fn update_phase_ewma(table: &[AtomicU64; MAX_PHASE_TYPES], type_id: u32, sample_us: u64) {
     let idx = type_id as usize;
     if idx >= MAX_PHASE_TYPES {
         return;
     }
-    let clamped = sample_us.min(DURATION_MASK);
     let slot = &table[idx];
     let mut prev = slot.load(Ordering::Relaxed);
+    if sample_us > MAX_READINESS_SAMPLE_US && (prev & MEASURED_BIT) != 0 {
+        return;
+    }
+    let clamped = sample_us.min(MAX_EWMA_SAMPLE_US).min(DURATION_MASK);
     for _ in 0..4 {
         let next_us = if (prev & MEASURED_BIT) == 0 {
             clamped
@@ -186,7 +386,12 @@ fn update_phase_ewma(table: &[AtomicU64; MAX_PHASE_TYPES], type_id: u32, sample_
         let next = (next_us & DURATION_MASK) | MEASURED_BIT;
         match slot.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return,
-            Err(observed) => prev = observed,
+            Err(observed) => {
+                if sample_us > MAX_READINESS_SAMPLE_US && (observed & MEASURED_BIT) != 0 {
+                    return;
+                }
+                prev = observed;
+            }
         }
     }
 }
@@ -222,7 +427,11 @@ fn update_phase_readiness(
     elapsed_us: u64,
 ) {
     let idx = type_id as usize;
-    if idx >= MAX_PHASE_TYPES || elapsed_us == 0 {
+    if idx >= MAX_PHASE_TYPES
+        || elapsed_us == 0
+        || elapsed_us > MAX_READINESS_SAMPLE_US
+        || start_offset_us > MAX_READINESS_SAMPLE_US
+    {
         return;
     }
     let prev_min = min_active_tbl[idx].load(Ordering::Relaxed);
@@ -238,7 +447,9 @@ fn update_phase_readiness(
     let next_ready = if elapsed_us > next_min.saturating_add(READY_WAIT_DETECT_US) {
         // Phase waited on upstream visibility; estimate actual release time as `end - active`.
         let wait_us = elapsed_us - next_min;
-        let implied_ready = start_offset_us.saturating_add(wait_us).min(MAX_READY_AT_US);
+        let implied_ready = start_offset_us
+            .saturating_add(wait_us)
+            .min(MAX_READY_AT_US);
         if prev_ready == 0 {
             implied_ready
         } else {
@@ -253,18 +464,22 @@ fn update_phase_readiness(
     ready_at_tbl[idx].store(next_ready, Ordering::Relaxed);
 }
 
-/// Returns `true` when `type_id` is the critical-path `lighting` phase or has an EWMA
-/// duration warranting a scoped thread-priority boost over background RAGE job workers.
+/// Returns `true` when `type_id` is the single critical-path `lighting` phase eligible for
+/// optional cooperative `ABOVE_NORMAL` elevation (`PEGASUS_LPT_PRIORITY_BOOST=1`, default OFF).
 #[inline]
 pub(crate) const fn should_boost_phase_priority(type_id: u32, ewma_us: u64) -> bool {
-    type_id == LIGHTING_PHASE_TYPE_ID || ewma_us >= CRITICAL_PHASE_BOOST_US
+    type_id == LIGHTING_PHASE_TYPE_ID && ewma_us >= CRITICAL_PHASE_BOOST_US
 }
 
-/// Unwind-safe RAII guard temporarily elevating the active subrender worker thread to
-/// `THREAD_PRIORITY_HIGHEST` while executing `lighting` or critical-path heavy phases.
+/// Unwind-safe RAII guard that (when `PEGASUS_LPT_PRIORITY_BOOST=1` is explicitly opted in)
+/// ensures at most one `lighting` subrender worker runs at `THREAD_PRIORITY_ABOVE_NORMAL`
+/// (+1), strictly never using `THREAD_PRIORITY_HIGHEST` (+2) so `pegasus-submit` (+1),
+/// `pegasus-frame-pacer` (+2), and `sim` / `rage-render-main` are never starved.
 struct ThreadPriorityBoostGuard {
     #[cfg(windows)]
     prev_priority: Option<i32>,
+    #[cfg(windows)]
+    claimed_slot: bool,
 }
 
 impl ThreadPriorityBoostGuard {
@@ -275,10 +490,21 @@ impl ThreadPriorityBoostGuard {
             if !boost || !PRIORITY_BOOST_ENABLED.load(Ordering::Relaxed) {
                 return Self {
                     prev_priority: None,
+                    claimed_slot: false,
+                };
+            }
+            if ACTIVE_BOOST_WORKERS
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return Self {
+                    prev_priority: None,
+                    claimed_slot: false,
                 };
             }
             use windows_sys::Win32::System::Threading::{
-                GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                GetCurrentThread, GetThreadPriority, SetThreadPriority,
+                THREAD_PRIORITY_ABOVE_NORMAL,
             };
             // Win32 `THREAD_PRIORITY_ERROR_RETURN == MAXLONG (0x7FFF_FFFF)`.
             const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
@@ -287,8 +513,8 @@ impl ThreadPriorityBoostGuard {
                 let h = GetCurrentThread();
                 let cur = GetThreadPriority(h);
                 if cur != THREAD_PRIORITY_ERROR_RETURN
-                    && cur < THREAD_PRIORITY_HIGHEST
-                    && SetThreadPriority(h, THREAD_PRIORITY_HIGHEST) != 0
+                    && cur < THREAD_PRIORITY_ABOVE_NORMAL
+                    && SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL) != 0
                 {
                     STAT_PRIORITY_BOOSTS.fetch_add(1, Ordering::Relaxed);
                     Some(cur)
@@ -298,6 +524,7 @@ impl ThreadPriorityBoostGuard {
             };
             Self {
                 prev_priority: prev,
+                claimed_slot: true,
             }
         }
         #[cfg(not(windows))]
@@ -312,11 +539,16 @@ impl Drop for ThreadPriorityBoostGuard {
     #[inline]
     fn drop(&mut self) {
         #[cfg(windows)]
-        if let Some(prev) = self.prev_priority {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-            // SAFETY: Restores the exact thread priority recorded on `enter`.
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), prev);
+        {
+            if let Some(prev) = self.prev_priority {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                // SAFETY: Restores the exact thread priority recorded on `enter`.
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), prev);
+                }
+            }
+            if self.claimed_slot {
+                ACTIVE_BOOST_WORKERS.store(0, Ordering::Release);
             }
         }
     }
@@ -372,8 +604,14 @@ where
             }
         } else {
             let (ready, prio) = type_id_of(ptr).map_or((true, 0), |tid| {
-                let is_ready = phase_ready_at_us(ready_at, tid) <= ready_horizon_us;
-                (is_ready, phase_priority_us(ewma, tid))
+                if is_late_sink_phase(tid) {
+                    // Never promote late post-water/post-fx sink phases (`0x0C..=0x0F`) ahead
+                    // of earlier slots; let them drain in natural FIFO tail order.
+                    (false, 0)
+                } else {
+                    let is_ready = phase_ready_at_us(ready_at, tid) <= ready_horizon_us;
+                    (is_ready, phase_priority_us(ewma, tid))
+                }
             });
             let better = match best_ring_idx {
                 None => true,
@@ -436,6 +674,12 @@ extern "system" fn hook_sentinel_lock(mutex: usize) -> u64 {
     let Some(sched) = SCHED.get() else {
         return 0;
     };
+    let _inq_sched = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::SubrenderSched,
+        "subrender_sched::sentinel_lock",
+        mutex as u64,
+    );
+    let _lock_wait = pegasus_core::inquisitor::lock_wait_begin("RAGE_SUBRENDER_RING_LOCK");
     // SAFETY: Matches verified 1-arg `0x144e9b640` mutex lock ABI.
     let orig: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(sched.orig_ring_lock) };
@@ -446,11 +690,17 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
     let Some(sched) = SCHED.get() else {
         return 0;
     };
+    let _inq_sched = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::SubrenderSched,
+        "subrender_sched::worker_pop_lock",
+        mutex as u64,
+    );
     let sweeper = is_worker_zero(sched.tls_worker_index_offset);
     if !sweeper && BATCH_PUSHING.load(Ordering::Acquire) {
         STAT_BATCH_WAITS.fetch_add(1, Ordering::Relaxed);
         let timeout_ns = BATCH_HOLD_TIMEOUT_US * 1_000;
         let start_ns = BATCH_START_NS.load(Ordering::Relaxed);
+        let wait_enter_ns = now_ns();
         while BATCH_PUSHING.load(Ordering::Acquire) {
             // SAFETY: `ring_count` is a mapped aligned u32 global in title `.bss`.
             let cur_count = unsafe { TitleImage::read_volatile::<u32>(sched.ring_count) };
@@ -465,12 +715,22 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
             }
             std::hint::spin_loop();
         }
+        let waited_us = now_ns().saturating_sub(wait_enter_ns) / 1_000;
+        if waited_us > 0 {
+            pegasus_hle::stall_prof::record_us(
+                pegasus_hle::stall_prof::StallBucket::SubrenderSchedHold,
+                waited_us,
+            );
+        }
     }
 
     // SAFETY: Acquires RAGE's native ring mutex (`0x149c3be30`) before inspecting/reordering.
     let orig: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(sched.orig_ring_lock) };
-    let ret = orig(mutex);
+    let ret = {
+        let _lock_wait = pegasus_core::inquisitor::lock_wait_begin("RAGE_SUBRENDER_RING_LOCK");
+        orig(mutex)
+    };
 
     // SAFETY: Holding RAGE's exclusive ring mutex; `ring_read_idx`, `ring_count`, and
     // `ring_entries[0..ring_capacity]` are exclusively owned by this critical section.
@@ -486,8 +746,8 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
             STAT_LPT_POPS.fetch_add(1, Ordering::Relaxed);
         }
         if count > 1 {
-            let batch_elapsed_us =
-                now_ns().saturating_sub(BATCH_START_NS.load(Ordering::Relaxed)) / 1_000;
+            let batch_elapsed_us = now_ns().saturating_sub(BATCH_START_NS.load(Ordering::Relaxed))
+                / 1_000;
             let best_idx = select_ring_entry(
                 ring,
                 read_idx,
@@ -507,9 +767,12 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
                 &PHASE_READY_AT,
             );
             if best_idx != head {
-                if !sweeper && ring[head] >= sched.slot_table_lo && ring[head] < sched.slot_table_hi
+                if !sweeper
+                    && ring[head] >= sched.slot_table_lo
+                    && ring[head] < sched.slot_table_hi
                 {
-                    let head_tid = TitleImage::read::<u32>(ring[head] + sched.slot_type_id_offset);
+                    let head_tid =
+                        TitleImage::read::<u32>(ring[head] + sched.slot_type_id_offset);
                     if phase_ready_at_us(&PHASE_READY_AT, head_tid)
                         > batch_elapsed_us.saturating_add(READY_AT_LOOKAHEAD_US)
                     {
@@ -529,15 +792,22 @@ extern "system" fn hook_worker_exec_slot(slot: usize, worker_ctx: usize, async_c
     let Some(sched) = SCHED.get() else {
         return 0;
     };
+    let _active_worker = ActiveWorkerGuard::enter();
     let type_id = if slot >= sched.slot_table_lo && slot < sched.slot_table_hi {
         // SAFETY: Validated slot pointer inside mapped title slot table (`0x149c3be60`).
         Some(unsafe { TitleImage::read::<u32>(slot + sched.slot_type_id_offset) })
     } else {
         None
     };
-    let boost = type_id
-        .is_some_and(|tid| should_boost_phase_priority(tid, phase_priority_us(&PHASE_EWMA, tid)));
+    let boost = type_id.is_some_and(|tid| {
+        should_boost_phase_priority(tid, phase_priority_us(&PHASE_EWMA, tid))
+    });
     let _prio_guard = ThreadPriorityBoostGuard::enter(boost);
+    let _inq_exec = pegasus_core::inquisitor::span(
+        pegasus_core::inquisitor::SpanKind::SubrenderSched,
+        "subrender_sched::worker_exec_slot",
+        u64::from(type_id.unwrap_or(0)),
+    );
     let t0 = now_ns();
     let start_offset_us = t0.saturating_sub(BATCH_START_NS.load(Ordering::Relaxed)) / 1_000;
     // SAFETY: Matches verified 3-arg `0x1443c4370` execution ABI.
@@ -546,14 +816,14 @@ extern "system" fn hook_worker_exec_slot(slot: usize, worker_ctx: usize, async_c
     let ret = orig(slot, worker_ctx, async_ctx);
     if let Some(tid) = type_id {
         let elapsed_us = now_ns().saturating_sub(t0) / 1_000;
+        if elapsed_us >= 15_000 {
+            pegasus_hle::stall_prof::record_us(
+                pegasus_hle::stall_prof::StallBucket::SubrenderSchedExec,
+                elapsed_us,
+            );
+        }
         update_phase_ewma(&PHASE_EWMA, tid, elapsed_us);
-        update_phase_readiness(
-            &PHASE_MIN_ACTIVE,
-            &PHASE_READY_AT,
-            tid,
-            start_offset_us,
-            elapsed_us,
-        );
+        update_phase_readiness(&PHASE_MIN_ACTIVE, &PHASE_READY_AT, tid, start_offset_us, elapsed_us);
     }
     ret
 }
@@ -578,9 +848,168 @@ fn verify_all_sites(
     Ok(())
 }
 
+/// Atomic replacement for RAGE's `wake_worker` (`0x140019CE0`), fixing the retail
+/// non-atomic `and dword ptr [rcx], 0x0fffffff` race against `DL_END_DRAW` `lock xadd`
+/// (`0x1455ACF16`) and `budget_redistribute` `lock cmpxchg` (`0x144DEB6BF`), as well as the
+/// concurrent double-wake underflow (`worker_tag == 0 -> dec eax = 0xFFFFFFFF`).
+extern "system" fn hook_wake_worker_atomic(budget_word: *const AtomicU32) {
+    if budget_word.is_null() {
+        return;
+    }
+    let Some(wake) = WAKE_WORKER.get() else {
+        return;
+    };
+    // SAFETY: `budget_word` is a 4-byte aligned `slot->budget_word` in the title's slot table.
+    let Some(sem_idx) = (unsafe { wake_worker_extract_index(&*budget_word) }) else {
+        return;
+    };
+    // SAFETY: `worker_sem_table` is the verified live semaphore pointer array (`0x1475DEFC0`
+    // or its `worker_scaling` relocated copy) indexed by `0..=14`.
+    let sem = unsafe { TitleImage::read::<usize>(wake.worker_sem_table + sem_idx * 8) };
+    if sem != 0 {
+        if defer_wake_if_active(sem) {
+            return;
+        }
+        // SAFETY: Matches verified 2-arg `0x144DAA220(HANDLE sem, u32 count)` ABI.
+        let release: extern "system" fn(usize, u32) =
+            unsafe { std::mem::transmute(wake.release_sem_fn) };
+        release(sem, 1);
+    }
+}
+
+/// Unlock-before-wake wrapper around `budget_redistribute` (`0x144DEB5A0`).
+/// Defers any `ReleaseSemaphore` calls made inside `0x144DEB5A0` while it holds
+/// `budget_mutex` (`0x149C3D7B0`) and flushes them strictly after `0x144DEB5A0`
+/// releases the mutex and returns.
+extern "system" fn hook_budget_redistribute(slot: usize) -> u64 {
+    let orig_addr = BUDGET_REDISTRIBUTE_ORIG.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return 0;
+    }
+    let release_fn = WAKE_WORKER.get().map_or(0, |w| w.release_sem_fn);
+    let _defer_guard = DeferredWakeGuard::enter(|sem| {
+        if release_fn != 0 && sem != 0 {
+            // SAFETY: Matches verified 2-arg `0x144DAA220(HANDLE sem, u32 count)` ABI.
+            let release: extern "system" fn(usize, u32) = unsafe { std::mem::transmute(release_fn) };
+            release(sem, 1);
+        }
+    });
+    // SAFETY: Matches verified 1-arg `0x144DEB5A0(slot)` ABI.
+    let orig: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(orig_addr) };
+    orig(slot)
+}
+
+/// Installs the byte-verified unlock-before-wake wrapper on `exec_slot`'s call to
+/// `budget_redistribute` (`0x043C_461C -> 0x04DE_B5A0`) once `hook_wake_worker_atomic`
+/// is installed.
+fn install_unlock_before_wake(spec: &SubrenderSchedSpec, img: TitleImage) {
+    if spec.wake_worker_rva != RETAIL_WAKE_WORKER_RVA || WAKE_WORKER.get().is_none() {
+        return;
+    }
+    let site = pegasus_game::hooks::CallSite {
+        rva: BUDGET_REDISTRIBUTE_CALL_RVA,
+        bytes: BUDGET_REDISTRIBUTE_CALL_BYTES,
+    };
+    // SAFETY: `img` is mapped and readable across `.text` before title startup.
+    let verified = unsafe {
+        verify_call_site(img, &site)
+            && img.code_slice(
+                BUDGET_REDISTRIBUTE_TARGET_RVA,
+                BUDGET_REDISTRIBUTE_PROLOGUE.len(),
+            ) == BUDGET_REDISTRIBUTE_PROLOGUE
+    };
+    if !verified {
+        tracing::warn!(
+            call_rva = format_args!("{BUDGET_REDISTRIBUTE_CALL_RVA:#x}"),
+            target_rva = format_args!("{BUDGET_REDISTRIBUTE_TARGET_RVA:#x}"),
+            "subrender_sched: budget_redistribute signature mismatch; skipping unlock-before-wake hook"
+        );
+        return;
+    }
+    let orig_target = rel32_call_target(img.rva(site.rva), &site.bytes);
+    BUDGET_REDISTRIBUTE_ORIG.store(orig_target, Ordering::Release);
+    // SAFETY: Verified 5-byte `call rel32` site before title threads have started.
+    if let Err(err) = unsafe {
+        img.install_call_site(&site, hook_budget_redistribute as *const () as usize)
+    } {
+        BUDGET_REDISTRIBUTE_ORIG.store(0, Ordering::Release);
+        tracing::warn!(
+            rva = format_args!("{:#x}", site.rva),
+            "subrender_sched: unlock-before-wake call-site patch failed ({err})"
+        );
+        return;
+    }
+    tracing::info!(
+        call_rva = format_args!("{:#x}", site.rva),
+        target_rva = format_args!("{BUDGET_REDISTRIBUTE_TARGET_RVA:#x}"),
+        "subrender_sched: installed unlock-before-wake wrapper on budget_redistribute"
+    );
+}
+
+/// Verifies `0x140019CE0` (`wake_worker`) head, `lea rcx, [rip + disp32]` semaphore-table load
+/// (which `worker_scaling` may already have relocated), and tail bytes, then installs the
+/// atomic replacement. Runs even when `PEGASUS_LPT_DISPATCH=0` because the non-atomic RMW race
+/// exists in stock RAGE scheduling too.
+fn install_atomic_wake_worker(spec: &SubrenderSchedSpec, img: TitleImage) {
+    // SAFETY: `img` is mapped and readable across `.text` before title startup.
+    let (head_ok, lea_ok, tail_ok, live_sem_table) = unsafe {
+        let head = img.code_slice(spec.wake_worker_rva, spec.wake_worker_head.len());
+        let lea = img.code_slice(spec.wake_worker_rva + 8, 7);
+        let tail = img.code_slice(spec.wake_worker_rva + 15, spec.wake_worker_tail.len());
+        let lea_matches = lea[0..3] == [0x48, 0x8D, 0x0D];
+        let disp = i32::from_le_bytes([lea[3], lea[4], lea[5], lea[6]]) as isize;
+        let target = img
+            .rva(spec.wake_worker_rva + 15)
+            .wrapping_add_signed(disp);
+        (
+            head == spec.wake_worker_head,
+            lea_matches,
+            tail == spec.wake_worker_tail,
+            target,
+        )
+    };
+    if !(head_ok && lea_ok && tail_ok) {
+        tracing::warn!(
+            rva = format_args!("{:#x}", spec.wake_worker_rva),
+            head_ok,
+            lea_ok,
+            tail_ok,
+            "subrender_sched: wake_worker signature mismatch; skipping atomic wake replacement"
+        );
+        return;
+    }
+    let _ = WAKE_WORKER.set(LiveWakeWorker {
+        worker_sem_table: live_sem_table,
+        release_sem_fn: img.rva(spec.release_sem_rva),
+    });
+    // SAFETY: Verified 34-byte function entry with exact 8-byte prefix before title threads start.
+    if let Err(err) = unsafe {
+        pegasus_loader::replace(
+            img.rva(spec.wake_worker_rva),
+            &spec.wake_worker_head,
+            hook_wake_worker_atomic as *const () as usize,
+        )
+    } {
+        tracing::warn!(
+            rva = format_args!("{:#x}", spec.wake_worker_rva),
+            "subrender_sched: atomic wake_worker replace failed ({err})"
+        );
+        return;
+    }
+    tracing::info!(
+        rva = format_args!("{:#x}", spec.wake_worker_rva),
+        sem_table = format_args!("{live_sem_table:#x}"),
+        "subrender_sched: installed atomic wake_worker replacement (fixes non-atomic budget_word RMW race)"
+    );
+}
+
 /// Installs the deadlock-free LPT Subrender Phase Scheduler if `PEGASUS_LPT_DISPATCH` is
 /// enabled and all four title call sites match their verified byte signatures.
 pub fn install(build_hash: &str, img: TitleImage) {
+    if let Some(spec) = pegasus_game::subrender::subrender_sched(build_hash) {
+        install_atomic_wake_worker(spec, img);
+        install_unlock_before_wake(spec, img);
+    }
     if !lpt_dispatch_enabled() {
         tracing::info!(
             "subrender_sched: disabled via PEGASUS_LPT_DISPATCH=0; using stock FIFO ring order"
@@ -633,10 +1062,9 @@ pub fn install(build_hash: &str, img: TitleImage) {
     }
 
     let _ = CLOCK_EPOCH.get_or_init(Instant::now);
-    PRIORITY_BOOST_ENABLED.store(
-        parse_lpt_env(pegasus_core::env::var_os("PEGASUS_LPT_PRIORITY_BOOST").as_deref()),
-        Ordering::Release,
-    );
+    let boost_enabled =
+        parse_lpt_boost_env(pegasus_core::env::var_os("PEGASUS_LPT_PRIORITY_BOOST").as_deref());
+    PRIORITY_BOOST_ENABLED.store(boost_enabled, Ordering::Release);
     seed_initial_priors();
     let slot_table_lo = img.rva(spec.slot_table_rva);
     let slot_table_hi = slot_table_lo + spec.ring_capacity * spec.slot_stride;
@@ -694,6 +1122,7 @@ pub fn install(build_hash: &str, img: TitleImage) {
         ring_cap = spec.ring_capacity,
         batch_hold_timeout_us = BATCH_HOLD_TIMEOUT_US,
         seeded_priors = INITIAL_PHASE_PRIORS_US.len(),
+        priority_boost = boost_enabled,
         "subrender_sched: installed deadlock-free LPT scheduler (Worker 0 FIFO sweeper + Workers 1..N EWMA LPT)"
     );
 }
@@ -855,11 +1284,104 @@ mod tests {
     }
 
     #[test]
-    fn critical_path_priority_boost_targets_lighting_and_heavy_phases() {
-        assert!(should_boost_phase_priority(LIGHTING_PHASE_TYPE_ID, 1_000));
-        assert!(should_boost_phase_priority(78, 12_000));
-        assert!(should_boost_phase_priority(69, CRITICAL_PHASE_BOOST_US));
+    fn critical_path_priority_boost_defaults_off_and_targets_lighting_only() {
+        assert!(!parse_lpt_boost_env(None));
+        assert!(!parse_lpt_boost_env(Some(OsStr::new("0"))));
+        assert!(!parse_lpt_boost_env(Some(OsStr::new("off"))));
+        assert!(parse_lpt_boost_env(Some(OsStr::new("1"))));
+        assert!(parse_lpt_boost_env(Some(OsStr::new("true"))));
+
+        assert!(should_boost_phase_priority(
+            LIGHTING_PHASE_TYPE_ID,
+            CRITICAL_PHASE_BOOST_US
+        ));
+        assert!(!should_boost_phase_priority(LIGHTING_PHASE_TYPE_ID, 1_000));
+        assert!(!should_boost_phase_priority(78, 12_000));
+        assert!(!should_boost_phase_priority(69, CRITICAL_PHASE_BOOST_US));
         assert!(!should_boost_phase_priority(20, 1_500));
+    }
+
+    #[test]
+    fn ewma_and_readiness_reject_stall_outliers() {
+        let ewma = fresh_ewma();
+        let ready = fresh_ready_at();
+        let min_active = fresh_ready_at();
+        // Establish healthy baseline for phase 78 (6 ms).
+        update_phase_ewma(&ewma, 78, 6_000);
+        update_phase_readiness(&min_active, &ready, 78, 500, 6_000);
+        assert_eq!(phase_priority_us(&ewma, 78), 6_000);
+        assert_eq!(phase_ready_at_us(&ready, 78), 0);
+
+        // Inject an 850 ms streaming stall outlier: once measured, EWMA rejects samples > 35 ms
+        // completely (so 6 ms baseline stays clean at 6 ms), and readiness also stays clean at 0.
+        update_phase_ewma(&ewma, 78, 850_000);
+        update_phase_readiness(&min_active, &ready, 78, 500, 850_000);
+        assert_eq!(phase_priority_us(&ewma, 78), 6_000);
+        assert_eq!(phase_ready_at_us(&ready, 78), 0);
+
+        // First-ever sample on an unmeasured type_id clamps to MAX_EWMA_SAMPLE_US (20 ms).
+        update_phase_ewma(&ewma, 99, 850_000);
+        assert_eq!(phase_priority_us(&ewma, 99), MAX_EWMA_SAMPLE_US);
+    }
+
+    #[test]
+    fn late_sink_phases_are_never_promoted_ahead_of_earlier_slots() {
+        let ewma = fresh_ewma();
+        let ready = fresh_ready_at();
+        // Even if late sink phases (0xD, 0xE, 0xF) had huge EWMA values, LPT must NOT
+        // promote them ahead of earlier normal slots at t = 0 ms.
+        for tid in [0x0Cu32, 0x0D, 0x0E, 0x0F] {
+            assert!(is_late_sink_phase(tid));
+            ewma[tid as usize].store(25_000 | MEASURED_BIT, Ordering::Relaxed);
+        }
+        assert!(!is_late_sink_phase(0x0B));
+        assert!(!is_late_sink_phase(0x10));
+
+        let mut ring = [0usize; 128];
+        let s_early = 0x3000usize;
+        let s_d = 0x3030usize;
+        let s_e = 0x3060usize;
+        let s_f = 0x3090usize;
+        let types: HashMap<usize, u32> =
+            [(s_early, 20), (s_d, 0x0D), (s_e, 0x0E), (s_f, 0x0F)].into();
+        ring[0] = s_d;
+        ring[1] = s_e;
+        ring[2] = s_f;
+        ring[3] = s_early;
+
+        let pick = select_ring_entry(&ring, 127, 4, false, 0, |p| types.get(&p).copied(), &ewma, &ready);
+        assert_eq!(ring[pick], s_early);
+
+        // Once only late sink phases remain, LPT pops lowest slot address (strict FIFO tail order).
+        let mut tail_ring = [0usize; 128];
+        tail_ring[0] = s_f;
+        tail_ring[1] = s_d;
+        tail_ring[2] = s_e;
+        let tail_pick = select_ring_entry(
+            &tail_ring,
+            127,
+            3,
+            false,
+            0,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(tail_ring[tail_pick], s_d);
+    }
+
+    #[test]
+    fn atomic_wake_worker_preserves_bit25_and_budget_and_handles_double_wake() {
+        // Worker tag 3 in bits [31:28], DL_END_DRAW bit 25 (0x0200_0000), budget=12 used=4.
+        let initial: u32 = (3u32 << 28) | 0x0200_0000 | (4u32 << 8) | 12u32;
+        let word = AtomicU32::new(initial);
+
+        assert_eq!(wake_worker_extract_index(&word), Some(2));
+        // Lower 28 bits (bit 25 + budget/used) are completely preserved; tag [31:28] cleared.
+        assert_eq!(word.load(Ordering::Acquire), initial & 0x0FFF_FFFF);
+        // Concurrent second caller sees tag == 0 and returns None cleanly (no underflow!).
+        assert_eq!(wake_worker_extract_index(&word), None);
+        assert_eq!(word.load(Ordering::Acquire), initial & 0x0FFF_FFFF);
     }
 
     #[test]
@@ -991,6 +1513,10 @@ mod tests {
             slot_stride: 0x30,
             slot_type_id_offset: 0x08,
             tls_worker_index_offset: 0x1294,
+            wake_worker_rva: 0,
+            wake_worker_head: [0; 8],
+            wake_worker_tail: [0; 19],
+            release_sem_rva: 0,
         };
         let img = TitleImage::new(backing.as_ptr() as usize);
         assert_eq!(verify_all_sites(&spec, img), Err(("slot_init_call", 0)));
@@ -1009,5 +1535,43 @@ mod tests {
             verify_all_sites(&spec, img),
             Err(("worker_pop_lock_call", 16))
         );
+    }
+
+    #[test]
+    fn unlock_before_wake_defers_semaphore_releases_until_after_mutex_unlock() {
+        let log = std::sync::Mutex::new(Vec::<&'static str>::new());
+        {
+            let _guard = DeferredWakeGuard::enter(|sem| {
+                log.lock().unwrap().push(match sem {
+                    0x11 => "wake_1",
+                    0x22 => "wake_2",
+                    _ => "wake_other",
+                });
+            });
+            log.lock().unwrap().push("lock_acquired");
+            assert!(defer_wake_if_active(0x11));
+            assert!(defer_wake_if_active(0x22));
+            // Wakes must NOT have fired while the mutex critical section is still active.
+            assert_eq!(*log.lock().unwrap(), vec!["lock_acquired"]);
+            log.lock().unwrap().push("lock_released");
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["lock_acquired", "lock_released", "wake_1", "wake_2"]
+        );
+
+        // Outside any guard, `defer_wake_if_active` returns false for immediate release.
+        assert!(!defer_wake_if_active(0x33));
+
+        // Overflow past DEFERRED_WAKE_CAP returns false so no wake is ever dropped.
+        let mut flushed = Vec::new();
+        {
+            let _guard = DeferredWakeGuard::enter(|sem| flushed.push(sem));
+            for i in 1..=DEFERRED_WAKE_CAP {
+                assert!(defer_wake_if_active(i));
+            }
+            assert!(!defer_wake_if_active(999));
+        }
+        assert_eq!(flushed.len(), DEFERRED_WAKE_CAP);
     }
 }

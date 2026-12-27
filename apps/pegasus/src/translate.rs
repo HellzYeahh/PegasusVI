@@ -282,6 +282,13 @@ struct BatchOptions {
 }
 
 fn configure_translation_target_from_env() {
+    if let Some(wave_min) = pegasus_core::env::var("PEGASUS_HOST_MIN_WAVE")
+        .ok()
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .filter(|&w| w > 0)
+    {
+        pegasus_shader::emit::set_host_min_wave(wave_min);
+    }
     if let Some(wave_cap) = pegasus_core::env::var("PEGASUS_HOST_MAX_WAVE")
         .ok()
         .and_then(|raw| raw.parse::<u32>().ok())

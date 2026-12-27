@@ -115,6 +115,8 @@ pub(crate) struct Lowered {
     pub lds_meetings: MeetingCounters,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
+    /// Direct `RTS0` static sampler overrides `(slot, StaticSampler)` for `ImmediateSampler`s.
+    pub direct_samplers: Vec<(usize, super::StaticSampler)>,
     /// Required host wave size, when wave-sensitive ops are lowered.
     pub wave_size: Option<u32>,
     /// Compiler 3.0 promoted `space2` bindings emitted in DXIL/PSV0.
@@ -138,6 +140,15 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Static samplers parsed from the container's `RTS0` chunk (`(shader_register, desc)`).
+    pub rts_samplers: Vec<(u32, super::StaticSampler)>,
+}
+
+/// Immediate sampler backing entry in [`Lower::samplers`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LowerSampler {
+    Words([u32; 4]),
+    Direct(super::StaticSampler),
 }
 
 /// Stripped-branch site upgrades requested for the next lowering retry.
@@ -971,7 +982,7 @@ struct Lower<'a> {
     slot_entries: BTreeSet<TableSlot>,
     /// Table slots pre-classified as exclusively 16-bit half consumers.
     halves_only: BTreeSet<TableSlot>,
-    samplers: Vec<[u32; 4]>,
+    samplers: Vec<LowerSampler>,
     descriptors: &'a DescSourceMap<'a>,
     scalar: &'a SiteAddrMap,
     exports: &'a SiteExportMap<'a>,
@@ -3292,6 +3303,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Maximum wave width reported by the host D3D12 device (`0` = unknown).
 static HOST_MAX_WAVE: AtomicU32 = AtomicU32::new(0);
+/// Minimum wave width reported by the host D3D12 device (`32` = default for NVIDIA/AMD/tests).
+static HOST_MIN_WAVE: AtomicU32 = AtomicU32::new(32);
 static HOST_IS_NVIDIA: AtomicBool = AtomicBool::new(false);
 static HOST_SM62_16BIT: AtomicBool = AtomicBool::new(true);
 static HOST_AMD_RDNA2: AtomicBool = AtomicBool::new(false);
@@ -3353,23 +3366,38 @@ fn parse_nv_mesh_ps_cbv_mode(raw: Option<&str>) -> Option<NvMeshPsCbvMode> {
     }
 }
 
+fn nv_mesh_ps_cbv_env_mode() -> Option<NvMeshPsCbvMode> {
+    static ENV_MODE: std::sync::OnceLock<Option<NvMeshPsCbvMode>> = std::sync::OnceLock::new();
+    *ENV_MODE.get_or_init(|| {
+        parse_nv_mesh_ps_cbv_mode(crate::env_var("PEGASUS_NV_MESH_PS_CBV_FIX").ok().as_deref())
+    })
+}
+
+/// Returns the active NVIDIA mesh-PS CBV fix mode tag for shader cache keys and
+/// variant selection: `0` = Off, `1` = MeshOnly (default on NVIDIA), `2` = All.
+#[inline]
+pub fn nv_mesh_ps_cbv_mode_tag() -> u8 {
+    match nv_mesh_ps_cbv_env_mode() {
+        Some(NvMeshPsCbvMode::Off) => 0,
+        Some(NvMeshPsCbvMode::All) => 2,
+        Some(NvMeshPsCbvMode::MeshOnly) | None => u8::from(host_is_nvidia()),
+    }
+}
+
 /// Returns whether the NVIDIA mesh-pipeline pixel-shader CBV row-offset guard (`USER_ZERO`)
-/// is active for the current translation (`PEGASUS_NV_MESH_PS_CBV_FIX=0|1|mesh`).
+/// is active for the current translation (`PEGASUS_NV_MESH_PS_CBV_FIX=0|1|mesh|all`).
+/// Defaults to `MeshOnly` on NVIDIA (instrumenting only pixel shaders paired with mesh
+/// shaders) and `Off` on non-NVIDIA hosts.
 #[inline]
 pub fn nv_mesh_ps_cbv_fix() -> bool {
     #[cfg(test)]
     if let Some(forced) = TEST_NV_MESH_PS_CBV_FIX.get() {
         return forced;
     }
-    static ENV_MODE: std::sync::OnceLock<Option<NvMeshPsCbvMode>> = std::sync::OnceLock::new();
-    let mode = *ENV_MODE.get_or_init(|| {
-        parse_nv_mesh_ps_cbv_mode(crate::env_var("PEGASUS_NV_MESH_PS_CBV_FIX").ok().as_deref())
-    });
-    match mode {
+    match nv_mesh_ps_cbv_env_mode() {
         Some(NvMeshPsCbvMode::Off) => false,
         Some(NvMeshPsCbvMode::All) => true,
-        Some(NvMeshPsCbvMode::MeshOnly) => host_is_nvidia() && MESH_PS_PAIRED.get(),
-        None => host_is_nvidia(),
+        Some(NvMeshPsCbvMode::MeshOnly) | None => host_is_nvidia() && MESH_PS_PAIRED.get(),
     }
 }
 
@@ -3559,6 +3587,27 @@ pub fn host_float_bits() -> u32 {
 /// Records the host adapter's `WaveLaneCountMax` (`32` activates wave32 lowering paths).
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, Ordering::Relaxed);
+}
+
+/// Records the host adapter's `WaveLaneCountMin` (`< 32` on Intel Arc Alchemist/Battlemage,
+/// where the driver may choose `SIMD8`/`SIMD16` unless DXIL declares `WaveSize(32)`).
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, Ordering::Relaxed);
+}
+
+/// Returns the host adapter's `WaveLaneCountMin` (defaults to `32`).
+#[inline]
+pub fn host_min_wave() -> u32 {
+    HOST_MIN_WAVE.load(Ordering::Relaxed)
+}
+
+/// Returns `true` strictly when translation targets Wave32 (`host_uses_wave32()`) AND the host
+/// adapter advertises sub-32 wave execution (`0 < WaveLaneCountMin < 32`, i.e. Intel Arc
+/// Alchemist `8..32` and Battlemage `16..32`). Always `false` on NVIDIA (`32..32`) and AMD (`32..64`).
+#[inline]
+pub fn host_needs_wave32_pin() -> bool {
+    let min = host_min_wave();
+    host_uses_wave32() && min > 0 && min < 32
 }
 
 thread_local! {
@@ -4320,6 +4369,7 @@ mod lowering_contract_tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            rts_samplers: vec![],
         };
         let shared = SharedAnalysis::build(&x);
         let (bad, pending) = (HashMap::new(), HashSet::new());
@@ -4787,6 +4837,16 @@ impl<'a> Lower<'a> {
                 s.lds_dwords = s.lds_dwords.saturating_add(group.div_ceil(32));
             }
             s.wave_size = needs_width(s.lds_dwords).then_some(wave);
+            // Intel Arc Alchemist/Battlemage (`WaveLaneCountMin < 32`, `WaveLaneCountMax == 32`):
+            // when `s.wave_size` is left `None`, IGC compiles `cs_6_6` at SIMD16 (or SIMD8 on
+            // Alchemist), causing `stripped_lds_base` (`flat_id >> 5`), `console_thread()`
+            // (`first & !31`), `split_lds`, and wave-scoped lowering/optimizer passes to collide
+            // across sub-32 waves and deadlock (`0x887A0006`). Pin `WaveSize(32)` up front
+            // (before `flat_group()` / `thread_id()` lowering) strictly when `host_needs_wave32_pin()`
+            // is active — 100% no-op on NVIDIA (`32..32`) and AMD (`32..64`).
+            if s.wave_size.is_none() && host_needs_wave32_pin() {
+                s.wave_size = Some(32);
+            }
         }
         // Linux/Proton RADV & AMD deformed-faces fix (`0aa7934094794dbf`): reserve a clean-room
         // 4,096-dword (16 KiB) `groupshared` intermediate cache across multi-round animation-graph
@@ -5851,11 +5911,23 @@ impl<'a> Lower<'a> {
         let mut promoted: Vec<super::promote::PromotedBinding> =
             self.promoted_emitted.into_values().collect();
         promoted.sort_by_key(|b| (b.kind, b.register));
+        let mut raw_samplers = Vec::with_capacity(self.samplers.len());
+        let mut direct_samplers = Vec::new();
+        for (slot, entry) in self.samplers.into_iter().enumerate() {
+            match entry {
+                LowerSampler::Words(words) => raw_samplers.push(words),
+                LowerSampler::Direct(desc) => {
+                    raw_samplers.push([0; 4]);
+                    direct_samplers.push((slot, desc));
+                }
+            }
+        }
         Ok(Lowered {
             dxil: dxil_bytes,
             wave_size,
             user_data,
-            samplers: self.samplers,
+            samplers: raw_samplers,
+            direct_samplers,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -6896,6 +6968,11 @@ impl<'a> Lower<'a> {
             Operand::Scalar { code: NULL, .. } => 0,
             Operand::Scalar { code, .. } => return register(self, Reg::S(code)),
             Operand::Vector { reg, .. } => return register(self, Reg::V(reg)),
+            Operand::Const(253) => {
+                let bit = self.scc_in(inst)?;
+                let word = self.s.m.cast(self.cur, Cast::ZExt, bit, self.s.t.i32);
+                return Ok(if float { self.as_float(word) } else { word });
+            }
             Operand::Const(code) => crate::resource::inline(code)
                 .ok_or("a special operand (vccz, execz, scc, lds_direct)")?,
             Operand::Literal(bits) => bits,
@@ -10571,10 +10648,12 @@ impl<'a> Lower<'a> {
     }
 
     fn scc_value(&mut self, flag: Value) -> Result<V, Why> {
-        let Val::Bit(bit) = self.get(flag)? else {
-            return Err("SCC without a value");
-        };
-        Ok(bit)
+        match self.get(flag) {
+            Ok(Val::Bit(bit)) => Ok(bit),
+            Ok(_) => Err("SCC without a value"),
+            Err(_) if self.x.st.scc_some.contains_key(&flag) => self.scc_some(flag),
+            Err(why) => Err(why),
+        }
     }
 
     fn scalar_load_width(suffix: &str) -> Option<u32> {
@@ -11715,7 +11794,7 @@ impl<'a> Lower<'a> {
                 .layout
                 .get(address.param)
                 .is_none_or(|p| !matches!(p.root, RootType::Table | RootType::Descriptor)),
-            Source::Constant(_) => false,
+            Source::Constant(_) | Source::ImmediateSampler { .. } => false,
             _ => true,
         });
         if has_heap_leaf {
@@ -11791,6 +11870,20 @@ impl<'a> Lower<'a> {
                 let slot = self.sampler_slot(*descriptor, props.0 & 0x8000 != 0)?;
                 Ok(self.s.sampler_handle(self.cur, slot))
             }
+            Source::ImmediateSampler { base_register, .. } => {
+                if !sampler {
+                    return Err("an immediate sampler used as a resource");
+                }
+                let desc = self
+                    .x
+                    .rts_samplers
+                    .iter()
+                    .find(|&&(reg, _)| reg == *base_register)
+                    .map(|&(_, desc)| desc)
+                    .ok_or("an immediate sampler missing from RTS0")?;
+                let slot = self.sampler_slot_entry(LowerSampler::Direct(desc), props.0 & 0x8000 != 0)?;
+                Ok(self.s.sampler_handle(self.cur, slot))
+            }
             Source::Built { address, .. } => {
                 const TYPED: Why = "a typed root view";
                 let Some(root) = self.x.native.layout.get(address.param) else {
@@ -11823,8 +11916,12 @@ impl<'a> Lower<'a> {
 
     /// The same four sampler words can back both a regular and a comparison sampler.
     fn sampler_slot(&mut self, words: [u32; 4], comparison: bool) -> Result<u32, Why> {
+        self.sampler_slot_entry(LowerSampler::Words(words), comparison)
+    }
+
+    fn sampler_slot_entry(&mut self, entry: LowerSampler, comparison: bool) -> Result<u32, Why> {
         for (slot, existing) in self.samplers.iter().enumerate() {
-            if *existing == words && (self.s.cmp_samplers & (1u64 << slot) != 0) == comparison {
+            if *existing == entry && (self.s.cmp_samplers & (1u64 << slot) != 0) == comparison {
                 return Ok(slot as u32);
             }
         }
@@ -11832,7 +11929,7 @@ impl<'a> Lower<'a> {
         if slot >= u64::BITS as usize {
             return Err("immediate samplers past the 64 a shader may bind");
         }
-        self.samplers.push(words);
+        self.samplers.push(entry);
         if comparison {
             self.s.cmp_samplers |= 1u64 << slot;
         }
@@ -11886,7 +11983,10 @@ impl<'a> Lower<'a> {
                 Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                     found.per_lane_leaf = true;
                 }
-                Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => {}
+                Source::Loaded { .. }
+                | Source::Built { .. }
+                | Source::Constant(_)
+                | Source::ImmediateSampler { .. } => {}
             }
         }
         found
@@ -12182,7 +12282,10 @@ impl<'a> Lower<'a> {
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 (self.lane_heap_index(src, sampler)?, true)
             }
-            Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => return Ok(None),
+            Source::Loaded { .. }
+            | Source::Built { .. }
+            | Source::Constant(_)
+            | Source::ImmediateSampler { .. } => return Ok(None),
         };
         Ok(Some(merged))
     }
@@ -12301,7 +12404,10 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
     ) -> Result<Option<SamplerChoice>, Why> {
         const BY_FLOW: Why = "a descriptor chosen by control flow";
-        let immediate = |arg: &Source| matches!(arg, Source::Constant(words) if words.len() >= 4);
+        let immediate = |arg: &Source| {
+            matches!(arg, Source::Constant(words) if words.len() >= 4)
+                || matches!(arg, Source::ImmediateSampler { .. })
+        };
         let (join, args) = match src {
             Source::Phi { block, args }
                 if super::by_hash::current_lowering().chosen_samplers
@@ -13104,6 +13210,58 @@ impl<'a> Lower<'a> {
             "v_cvt_f32_ubyte1" => convert(self, Cast::UiToFp, Some(8)),
             "v_cvt_f32_ubyte2" => convert(self, Cast::UiToFp, Some(16)),
             "v_cvt_f32_ubyte3" => convert(self, Cast::UiToFp, Some(24)),
+            "v_dot4_i32_i8" | "v_dot4c_i32_i8" | "v_dot4_u32_u8" => {
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let acc = if name == "v_dot4c_i32_i8" {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?
+                } else {
+                    s(self, 2)?
+                };
+                let signed = name != "v_dot4_u32_u8";
+                let opcode = if signed { 163u32 } else { 164u32 };
+                let result = if !v.clamp {
+                    self.s.op(
+                        c,
+                        "dot4AddPacked.i32",
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        opcode,
+                        &[acc, a, b],
+                    )
+                } else {
+                    let zero = self.s.m.i32(0);
+                    let dot = self.s.op(
+                        c,
+                        "dot4AddPacked.i32",
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        opcode,
+                        &[zero, a, b],
+                    );
+                    let sum = self.s.m.bin(c, Bin::Add, acc, dot);
+                    if signed {
+                        // Signed overflow iff `acc` and `dot` share sign bit and `sum` flips it.
+                        let x_acc_dot = self.s.m.bin(c, Bin::Xor, acc, dot);
+                        let x_acc_sum = self.s.m.bin(c, Bin::Xor, acc, sum);
+                        let same_sign = self.s.m.cmp(c, pred::SGE, x_acc_dot, zero);
+                        let flipped = self.s.m.cmp(c, pred::SLT, x_acc_sum, zero);
+                        let overflow = self.s.m.bin(c, Bin::And, same_sign, flipped);
+                        let acc_neg = self.s.m.cmp(c, pred::SLT, acc, zero);
+                        let min_v = self.s.m.i32(i32::MIN as u32);
+                        let max_v = self.s.m.i32(i32::MAX as u32);
+                        let sat = self.s.m.select(c, acc_neg, min_v, max_v);
+                        self.s.m.select(c, overflow, sat, sum)
+                    } else {
+                        let wrapped = self.s.m.cmp(c, pred::IULT, sum, acc);
+                        let umax_v = self.s.m.i32(u32::MAX);
+                        self.s.m.select(c, wrapped, umax_v, sum)
+                    }
+                };
+                int(self, result)
+            }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
                 // f16 half; neg_hi is the absolute value here.
@@ -14414,29 +14572,45 @@ impl<'a> Lower<'a> {
         Ok(self.mask_half(result))
     }
 
-    /// VOP3P uses independent source selectors and sign modifiers for each output word.
+    /// VOP3P (and VOP2/VOP3 `v_pk_fmac_f16`) packed 16-bit lane lowering.
     fn packed16(&mut self, inst: &Inst, op: &str, guard: Option<V>) -> Result<(), Why> {
         let v = Self::valu_fields(&inst.fields);
         let (float, ternary) = packed_operands(op, v)?;
+        let is_fmac = op == "fmac_f16";
+        let reg = vector_register(v.dst, "a packed result outside a VGPR")?;
+        let acc_val = if is_fmac {
+            Some(self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?)
+        } else {
+            None
+        };
         let c = self.cur;
         let native = float && host_float_bits() & 0x200 != 0 && self.mode16 != Some(3);
         let mut lane = |select: u8, negate: u8| -> Result<V, Why> {
             let mut source = |k: usize| -> Result<V, Why> {
-                let op = v.src.get(k).ok_or("a missing operand")?;
-                // Packed integer operations use the f32 bits of inline floats.
-                let raw = if float {
-                    self.f16_operand(inst, op)?
+                let raw = if is_fmac && k == 2 {
+                    acc_val.ok_or("an accumulator")?
                 } else {
-                    self.operand(inst, op)?
+                    let op = v.src.get(k).ok_or("a missing operand")?;
+                    // Packed integer operations use the f32 bits of inline floats.
+                    if float {
+                        self.f16_operand(inst, op)?
+                    } else {
+                        self.operand(inst, op)?
+                    }
                 };
                 let aligned = self.align_half(raw, select >> k & 1 != 0);
                 let bits = self.mask_half(aligned);
-                let neg = negate >> k & 1 != 0;
+                let abs = is_fmac && k < 2 && (v.abs >> k & 1 != 0);
+                let neg = if is_fmac && k == 2 {
+                    false
+                } else {
+                    negate >> k & 1 != 0
+                };
                 Ok(if native {
-                    super::pegasus_lower::half_from_i32(&mut self.s, c, bits, false, neg)
+                    super::pegasus_lower::half_from_i32(&mut self.s, c, bits, abs, neg)
                 } else if float {
                     let x = self.widen_half(bits);
-                    self.float_modifiers(x, false, neg)
+                    self.float_modifiers(x, abs, neg)
                 } else {
                     bits
                 })
@@ -14455,10 +14629,14 @@ impl<'a> Lower<'a> {
             };
             Ok(self.mask_half(bits))
         };
-        let lo = lane(v.opsel, v.neg)?;
-        let hi = lane(v.opsel_hi, v.neg_hi)?;
+        let (opsel_lo, opsel_hi, neg_lo, neg_hi) = if is_fmac {
+            (0u8, 0b111u8, v.neg, v.neg)
+        } else {
+            (v.opsel, v.opsel_hi, v.neg, v.neg_hi)
+        };
+        let lo = lane(opsel_lo, neg_lo)?;
+        let hi = lane(opsel_hi, neg_hi)?;
         let r = self.join_halves(lo, hi);
-        let reg = vector_register(v.dst, "a packed result outside a VGPR")?;
         self.write(inst, Reg::V(reg), r, guard);
         Ok(())
     }
@@ -15319,7 +15497,7 @@ fn quad_control(pattern: Dpp) -> Option<u8> {
 /// Select the arithmetic domain and arity before examining any operands.
 fn packed_operands(op: &str, fields: &crate::gfx10::Valu) -> Result<(bool, bool), Why> {
     let (float, ternary) = match op {
-        "fma_f16" => (true, true),
+        "fma_f16" | "fmac_f16" => (true, true),
         "add_f16" | "mul_f16" | "min_f16" | "max_f16" => (true, false),
         "mad_u16" | "mad_i16" => (false, true),
         "add_u16" | "sub_u16" | "add_i16" | "sub_i16" | "mul_lo_u16" | "lshlrev_b16"
@@ -15656,7 +15834,7 @@ impl<'a> Lower<'a> {
         let subtract = suffix == "sub";
         let code =
             atomic_opcode(if subtract { "add" } else { suffix }).ok_or(access.inst.name())?;
-        if access.d16 || access.a16 {
+        if access.d16 {
             return Err("a 16-bit image atomic");
         }
         let exchange = code == u32::MAX;
@@ -15731,26 +15909,32 @@ impl<'a> Lower<'a> {
         if access.inst.name() != "image_store" {
             return Err("an image store to a mip level");
         }
-        if access.mask != 15 {
+        if access.mask == 0 {
             return Err("an image store of some channels");
         }
         let undef = self.s.m.undef(self.s.t.i32);
+        let zero_f = self.s.m.f32(0);
         let [x, y, z] = access.location(self, undef)?;
         let reg = access.data_reg("image store data")?;
-        let mut channels = [undef; 4];
+        let mut channels = [zero_f; 4];
+        let mut data_pos = 0usize;
         for (ch, slot) in channels.iter_mut().enumerate() {
-            let index = if access.d16 { ch / 2 } else { ch };
+            if access.mask & (1 << ch) == 0 {
+                continue;
+            }
+            let index = if access.d16 { data_pos / 2 } else { data_pos };
             let value = access
                 .inst
                 .read(Reg::V(reg + index as u8))
                 .ok_or("image store data")?;
             *slot = if access.d16 {
                 let word = self.i32_of(value)?;
-                let half = self.store_half_word(self.cur, word, ch & 1 != 0);
+                let half = self.store_half_word(self.cur, word, data_pos & 1 != 0);
                 self.widen_half_at(self.cur, half)
             } else {
                 self.float_of(value)?
             };
+            data_pos += 1;
         }
         let h = access.handle(self, 0x409)?;
         let at = self.begin_guarded(access.guard);
@@ -18307,11 +18491,12 @@ mod lowering_probe_tests {
     }
 
     /// Serializes tests that mutate or observe process-global emit host state
-    /// (`HOST_IS_NVIDIA`, `HOST_MAX_WAVE`, `HOST_AMD_RDNA2`, `HOST_RADV`, `VIEW_LIMIT`)
+    /// (`HOST_IS_NVIDIA`, `HOST_MIN_WAVE`, `HOST_MAX_WAVE`, `HOST_AMD_RDNA2`, `HOST_RADV`, `VIEW_LIMIT`)
     /// and restores prior values on drop.
     struct EmitHostTestGuard {
         _guard: std::sync::MutexGuard<'static, ()>,
         prev_nvidia: bool,
+        prev_min_wave: u32,
         prev_max_wave: u32,
         prev_amd_rdna2: bool,
         prev_radv: bool,
@@ -18327,6 +18512,7 @@ mod lowering_probe_tests {
             Self {
                 _guard: guard,
                 prev_nvidia: super::HOST_IS_NVIDIA.load(super::Ordering::Relaxed),
+                prev_min_wave: super::HOST_MIN_WAVE.load(super::Ordering::Relaxed),
                 prev_max_wave: super::HOST_MAX_WAVE.load(super::Ordering::Relaxed),
                 prev_amd_rdna2: super::HOST_AMD_RDNA2.load(super::Ordering::Relaxed),
                 prev_radv: super::HOST_RADV.load(super::Ordering::Relaxed),
@@ -18338,6 +18524,7 @@ mod lowering_probe_tests {
     impl Drop for EmitHostTestGuard {
         fn drop(&mut self) {
             crate::emit::set_host_nvidia(self.prev_nvidia);
+            crate::emit::set_host_min_wave(self.prev_min_wave);
             crate::emit::set_host_max_wave(self.prev_max_wave);
             crate::emit::set_host_amd_rdna2(self.prev_amd_rdna2);
             crate::emit::set_host_radv(self.prev_radv);
@@ -18711,6 +18898,7 @@ mod lowering_probe_tests {
             outputs,
             prims: vec![],
             mesh_stride: 0u32,
+            rts_samplers: vec![],
         };
         super::lower(&parts).expect("lower")
     }
@@ -20588,6 +20776,7 @@ mod lowering_probe_tests {
                 outputs: vec![],
                 prims: vec![],
                 mesh_stride: 0,
+                rts_samplers: vec![],
             };
             let lowered = super::lower(&parts).expect("lower W32 LDS shader");
             assert!(
@@ -20656,24 +20845,38 @@ mod lowering_probe_tests {
         };
         let prog = shader_ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
 
-        // 1. NVIDIA: pixel shader root CBV row MUST pull `USER_ZERO` into `user_data` and validate.
+        // 1. NVIDIA plain (non-mesh) PS: default MeshOnly mode must NOT emit `USER_ZERO`.
         crate::emit::set_host_nvidia(true);
         crate::emit::set_host_max_wave(32);
-        let mut nv_out = run_lower_with(&native, &prog, vec![target0.clone()]);
+        let mut nv_plain = run_lower_with(&native, &prog, vec![target0.clone()]);
         assert!(
-            nv_out
+            !nv_plain
                 .user_data
                 .iter()
                 .any(|u| u.root == RootType::Other(crate::emit::USER_ZERO)),
-            "NVIDIA pixel shader with root CBV must request USER_ZERO, got {:?}",
-            nv_out.user_data
+            "NVIDIA non-mesh pixel shader must not emit USER_ZERO under default MeshOnly, got {:?}",
+            nv_plain.user_data
         );
-        validate_if_possible(&mut nv_out.dxil, "NVIDIA PS USER_ZERO DXIL must validate");
+        validate_if_possible(&mut nv_plain.dxil, "NVIDIA plain PS DXIL must validate");
 
-        // 2. AMD/non-NVIDIA: must NOT emit `USER_ZERO`, and still validate cleanly.
+        // 2. NVIDIA mesh-paired PS: MUST pull `USER_ZERO` into `user_data` and validate.
+        let mut nv_mesh =
+            super::with_mesh_ps_paired(|| run_lower_with(&native, &prog, vec![target0.clone()]));
+        assert!(
+            nv_mesh
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(crate::emit::USER_ZERO)),
+            "NVIDIA mesh-paired pixel shader with root CBV must request USER_ZERO, got {:?}",
+            nv_mesh.user_data
+        );
+        validate_if_possible(&mut nv_mesh.dxil, "NVIDIA mesh PS USER_ZERO DXIL must validate");
+
+        // 3. AMD/non-NVIDIA (even mesh-paired): must NOT emit `USER_ZERO`, and still validate.
         crate::emit::set_host_nvidia(false);
         crate::emit::set_host_max_wave(64);
-        let mut amd_out = run_lower_with(&native, &prog, vec![target0]);
+        let mut amd_out =
+            super::with_mesh_ps_paired(|| run_lower_with(&native, &prog, vec![target0]));
         assert!(
             !amd_out
                 .user_data
@@ -20972,6 +21175,157 @@ mod lowering_probe_tests {
             "AMD trimmed mesh must also drop unused TEXCOORD0/1"
         );
         validate_if_possible(&mut amd_mesh.dxil, "AMD Wave64 trimmed mesh DXIL");
+    }
+
+    #[test]
+    fn intel_arc_sub32_wave_pins_compute_wave32_skips_mesh_fold_and_validates_1m_and_2m() {
+        let _host_lock = EmitHostTestGuard::lock();
+        let read_psv_waves_and_threads = |dxil: &[u8]| -> ((u32, u32), [u32; 3]) {
+            let container = crate::dxbc::Container::parse(dxil).expect("valid DXBC");
+            let psv = container.part(crate::dxbc::FourCC::PSV0).expect("PSV0").data;
+            let min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
+            let max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
+            let tx = u32::from_le_bytes(psv[40..44].try_into().unwrap());
+            let ty = u32::from_le_bytes(psv[44..48].try_into().unwrap());
+            let tz = u32::from_le_bytes(psv[48..52].try_into().unwrap());
+            ((min, max), [tx, ty, tz])
+        };
+
+        // 1. Minimal 2D `[8, 8, 1]` and 1D `[64, 1, 1]` compute shaders with `needs_width == false`
+        //    (no console cross-lane ops, no LDS): NVIDIA (`32..32`) and AMD (`32..64`) keep
+        //    `wave_size == None`, while Intel Arc Battlemage (`16..32`) and Alchemist (`8..32`)
+        //    pin `WaveSize(32)` and pass real `dxil.dll` validation on both 1M & 2M view heaps!
+        for threads in [[64, 1, 1], [8, 8, 1]] {
+            let mut cs_code = Gfx10::default();
+            cs_code
+                .vop1(0x001, 2, VGPR) // v_mov_b32 v2, v0 (reads threadId.x)
+                .s_endpgm();
+            let cs_native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 4,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads }),
+                code: cs_code.bytes(),
+            };
+            let cs_prog =
+                shader_ir::build(&cs_native.code, cs_native.wave64, cs_native.vgprs).unwrap();
+
+            // NVIDIA (min=32, max=32): no-op, wave_size stays None.
+            crate::emit::set_host_nvidia(true);
+            crate::emit::set_host_min_wave(32);
+            crate::emit::set_host_max_wave(32);
+            assert!(!crate::emit::host_needs_wave32_pin());
+            let mut nv_cs = run_lower_with(&cs_native, &cs_prog, Vec::new());
+            assert_eq!(nv_cs.wave_size, None, "NVIDIA must leave wave_size None");
+            assert_eq!(read_psv_waves_and_threads(&nv_cs.dxil), ((0, u32::MAX), threads));
+            validate_if_possible(&mut nv_cs.dxil, "NVIDIA CS wave_size None");
+
+            // AMD (min=32, max=64): no-op, wave_size stays None.
+            crate::emit::set_host_nvidia(false);
+            crate::emit::set_host_min_wave(32);
+            crate::emit::set_host_max_wave(64);
+            assert!(!crate::emit::host_needs_wave32_pin());
+            let mut amd_cs = run_lower_with(&cs_native, &cs_prog, Vec::new());
+            assert_eq!(amd_cs.wave_size, None, "AMD must leave wave_size None");
+            assert_eq!(read_psv_waves_and_threads(&amd_cs.dxil), ((0, u32::MAX), threads));
+            validate_if_possible(&mut amd_cs.dxil, "AMD CS wave_size None");
+
+            // Intel Arc Battlemage (`16..32`) and Alchemist (`8..32`), across both 1M & 2M heaps.
+            for min_wave in [16u32, 8u32] {
+                for view_limit in [999_999u32, 2_097_151u32] {
+                    crate::emit::set_host_nvidia(false);
+                    crate::emit::set_host_min_wave(min_wave);
+                    crate::emit::set_host_max_wave(32);
+                    crate::emit::set_view_heap_limit(view_limit);
+                    assert!(crate::emit::host_needs_wave32_pin());
+                    let mut arc_cs = run_lower_with(&cs_native, &cs_prog, Vec::new());
+                    assert_eq!(
+                        arc_cs.wave_size,
+                        Some(32),
+                        "Intel Arc min={min_wave} must pin CS WaveSize(32) for {threads:?}"
+                    );
+                    assert_eq!(
+                        read_psv_waves_and_threads(&arc_cs.dxil),
+                        ((32, 32), [64, 1, 1]),
+                        "PSV0 must encode WaveSizeMin=32, WaveSizeMax=32 and flattened [64, 1, 1]"
+                    );
+                    validate_if_possible(
+                        &mut arc_cs.dxil,
+                        "Intel Arc pinned WaveSize(32) CS DXIL",
+                    );
+                }
+            }
+        }
+
+        // 2. Mesh shader (`ms_6_6`, `[128, 1, 1]`): SM 6.6 forbids `WaveSize` on `ms_6_6`, so
+        //    Intel Arc (`min=16, max=32`) must keep `wave_size == None`, skip `c41_fold_mesh_wave32`
+        //    (preserving `[128, 1, 1]`), and pass real `dxil.dll` validation on both 1M & 2M heaps!
+        let mut ms_code = Gfx10::default();
+        ms_code
+            .vop3(0x365, 0, 0xC1, 0x80, 0)
+            .vop3(0x366, 0, 0xC1, VGPR, 0)
+            .vop1(0x001, 1, u16::from(ZERO))
+            .word(0xF800_0941)
+            .word(0x0000_0001)
+            .word(0xF800_08CF)
+            .word(0x0101_0101)
+            .s_endpgm();
+        let pos0 = super::SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let ms_native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(MeshIo {
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 0,
+                outputs: Vec::new(),
+            }),
+            code: ms_code.bytes(),
+        };
+        let ms_prog = shader_ir::build(&ms_native.code, ms_native.wave64, ms_native.vgprs).unwrap();
+
+        for view_limit in [999_999u32, 2_097_151u32] {
+            crate::emit::set_host_nvidia(false);
+            crate::emit::set_host_min_wave(16);
+            crate::emit::set_host_max_wave(32);
+            crate::emit::set_view_heap_limit(view_limit);
+            let (mut arc_ms, ms_threads) = crate::emit::shader::capturing_threads(|| {
+                run_lower_with(&ms_native, &ms_prog, vec![pos0.clone()])
+            });
+            assert_eq!(
+                arc_ms.wave_size, None,
+                "SM 6.6 ms_6_6 must not declare WaveSize metadata"
+            );
+            assert_eq!(
+                ms_threads,
+                Some([128, 1, 1]),
+                "Intel Arc sub-32 wave host must skip fold_mesh_wave32"
+            );
+            assert_eq!(
+                read_psv_waves_and_threads(&arc_ms.dxil),
+                ((0, u32::MAX), [128, 1, 1])
+            );
+            validate_if_possible(&mut arc_ms.dxil, "Intel Arc MS DXIL");
+        }
     }
 }
 

@@ -66,6 +66,89 @@ impl StaticSampler {
     }
 }
 
+/// Parses static samplers from a DXBC `RTS0` serialized root signature chunk,
+/// returning `(shader_register, StaticSampler)` pairs in register space 0.
+pub(crate) fn parse_rts0_static_samplers(rts0: &[u8]) -> Vec<(u32, StaticSampler)> {
+    let read_u32 = |off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = rts0.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let read_f32 = |off: usize| -> Option<f32> { read_u32(off).map(f32::from_bits) };
+
+    let Some(version) = read_u32(0) else {
+        return Vec::new();
+    };
+    let stride = match version {
+        1 | 2 => 52usize,
+        3 => 56usize,
+        _ => return Vec::new(),
+    };
+    let (Some(count), Some(offset)) = (read_u32(12), read_u32(16)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let count = (count as usize).min(64);
+    for idx in 0..count {
+        let Some(base) = (offset as usize).checked_add(idx * stride) else {
+            break;
+        };
+        if base + stride > rts0.len() {
+            break;
+        }
+        let (
+            Some(filter),
+            Some(addr_u),
+            Some(addr_v),
+            Some(addr_w),
+            Some(mip_lod_bias),
+            Some(max_anisotropy),
+            Some(comparison),
+            Some(border),
+            Some(min_lod),
+            Some(max_lod),
+            Some(shader_register),
+            Some(register_space),
+        ) = (
+            read_u32(base),
+            read_u32(base + 4),
+            read_u32(base + 8),
+            read_u32(base + 12),
+            read_f32(base + 16),
+            read_u32(base + 20),
+            read_u32(base + 24),
+            read_u32(base + 28),
+            read_f32(base + 32),
+            read_f32(base + 36),
+            read_u32(base + 40),
+            read_u32(base + 44),
+        )
+        else {
+            break;
+        };
+        if register_space != 0 {
+            continue;
+        }
+        out.push((
+            shader_register,
+            StaticSampler {
+                filter,
+                address: [addr_u, addr_v, addr_w],
+                mip_lod_bias: if mip_lod_bias.is_nan() {
+                    0.0
+                } else {
+                    mip_lod_bias
+                },
+                max_anisotropy,
+                comparison,
+                border,
+                min_lod: if min_lod.is_nan() { 0.0 } else { min_lod },
+                max_lod: if max_lod.is_nan() { f32::MAX } else { max_lod },
+            },
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +172,40 @@ mod tests {
             assert_eq!((s.min_lod, s.max_lod), (unit, 4095.0 * unit));
             assert_eq!(s.mip_lod_bias, -32.0);
         }
+    }
+
+    #[test]
+    fn parses_rts0_static_samplers_v11() {
+        let mut rts = Vec::new();
+        for w in [2u32, 0, 24, 1, 24, 0] {
+            rts.extend_from_slice(&w.to_le_bytes());
+        }
+        let desc_words: [u32; 13] = [
+            0x15,
+            3,
+            3,
+            3,
+            0.0f32.to_bits(),
+            16,
+            4,
+            2,
+            0.0f32.to_bits(),
+            f32::MAX.to_bits(),
+            0,
+            0,
+            0,
+        ];
+        for w in desc_words {
+            rts.extend_from_slice(&w.to_le_bytes());
+        }
+        let parsed = parse_rts0_static_samplers(&rts);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, 0);
+        assert_eq!(parsed[0].1.filter, 0x15);
+        assert_eq!(parsed[0].1.address, [3, 3, 3]);
+        assert_eq!(parsed[0].1.max_anisotropy, 16);
+        assert_eq!(parsed[0].1.comparison, 4);
+        assert_eq!(parsed[0].1.border, 2);
+        assert_eq!(parsed[0].1.max_lod, f32::MAX);
     }
 }

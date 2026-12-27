@@ -35,11 +35,11 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 
 static const uint MAX_BYTE = 2147483584u;
 
-// Wave-agnostic cross-wave combine storage (1 wave on Wave64, 2 on Wave32, 4 on Wave16).
-groupshared uint gs_in_bounds_cnt[4];
-groupshared uint gs_active_cnt[4];
-groupshared uint gs_first_gi[4];
-groupshared uint3 gs_first_meta[4];
+// Wave-agnostic cross-wave combine storage (1 wave on Wave64, 2 on Wave32, 4 on Wave16, 8 on Intel Arc SIMD8).
+groupshared uint gs_in_bounds_cnt[8];
+groupshared uint gs_active_cnt[8];
+groupshared uint gs_first_gi[8];
+groupshared uint3 gs_first_meta[8];
 
 uint table_word(uint table_base, uint byte_off)
 {
@@ -570,9 +570,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         fsub(QuadReadLaneAt(wpos.z, 2), wpos_q0.z));
 
     // ---- Top-level Wave-Agnostic 64-Lane Metadata & Active-Count Combine (ONLY BARRIER IN SHADER!) ----
-    uint wave_lanes = WaveGetLaneCount();
-    uint num_waves = 64u / wave_lanes;
-    uint wave_id = gi / wave_lanes;
+    uint wave_lanes = max(WaveGetLaneCount(), 8u);
+    uint num_waves = min(64u / wave_lanes, 8u);
+    uint wave_id = min(gi / wave_lanes, 7u);
 
     uint w_ib_cnt = WaveActiveCountBits(in_bounds);
     uint w_act_cnt = WaveActiveCountBits(active_pixel);
@@ -582,10 +582,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         gs_in_bounds_cnt[wave_id] = w_ib_cnt;
         gs_active_cnt[wave_id] = w_act_cnt;
         gs_first_gi[wave_id] = w_first;
-        gs_first_meta[wave_id] = uint3(0u, 0u, 0u);
     }
-    if (gi == w_first) {
-        gs_first_meta[wave_id] = uint3(decal_obj_id, decal_slot, decal_sub);
+    // Race-free single-writer metadata publish: `w_first` is wave-uniform, so exactly one lane writes.
+    if (w_first < 64u) {
+        if (gi == w_first) {
+            gs_first_meta[wave_id] = uint3(decal_obj_id, decal_slot, decal_sub);
+        }
+    } else if (WaveIsFirstLane()) {
+        gs_first_meta[wave_id] = uint3(0u, 0u, 0u);
     }
 
     // Barrier 1 (sole barrier in entire shader; top-level uniform).

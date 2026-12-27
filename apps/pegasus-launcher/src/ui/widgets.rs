@@ -735,7 +735,7 @@ impl<'a> DrawCtx<'a> {
         self.stroke_circle(cx, cy - 2.5, 3.0, color, 1.4);
     }
 
-    /// Custom crisp vector Direct2D icons for the 6 sidebar tabs (zero emoji dependency!).
+    /// Custom crisp vector Direct2D icons for the 7 sidebar tabs (zero emoji dependency!).
     pub fn draw_tab_icon(&self, tab: Tab, cx: f32, cy: f32, color: D2D1_COLOR_F) {
         match tab {
             Tab::Play => {
@@ -790,6 +790,28 @@ impl<'a> DrawCtx<'a> {
                 self.stroke_rounded(r, 2.0, color, 1.5);
                 self.line(cx - 6.5, cy - 4.5, cx - 1.5, cy - 7.0, color, 1.5);
                 self.line(cx - 1.5, cy - 7.0, cx + 2.0, cy - 4.5, color, 1.5);
+            }
+            Tab::Diagnostics => {
+                // Oscilloscope / auspex telemetry monitor with live waveform pulse
+                let frame = rect(cx - 7.0, cy - 5.5, cx + 7.0, cy + 5.5);
+                self.stroke_rounded(frame, 2.2, color, 1.4);
+                unsafe {
+                    if let Ok(geo) = self.factory.CreatePathGeometry()
+                        && let Ok(sink) = geo.Open()
+                    {
+                        sink.BeginFigure(pt(cx - 5.2, cy + 0.5), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(pt(cx - 2.6, cy + 0.5));
+                        sink.AddLine(pt(cx - 1.1, cy - 3.2));
+                        sink.AddLine(pt(cx + 1.1, cy + 3.4));
+                        sink.AddLine(pt(cx + 2.6, cy + 0.5));
+                        sink.AddLine(pt(cx + 5.2, cy + 0.5));
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_ok() {
+                            self.set_color(color);
+                            self.rt.DrawGeometry(&geo, self.brush, 1.4, None);
+                        }
+                    }
+                }
             }
             Tab::CrashDoctor => {
                 // Medical cross inside rounded square

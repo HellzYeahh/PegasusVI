@@ -88,7 +88,7 @@ impl Host {
         let runs: Vec<&HostList> = order.iter().map(|&at| lists[at].host()).collect();
         let outcome = self.submit(&runs, true, false, on, behind);
         drop(runs);
-        let Some((held, sent)) = outcome else {
+        let Some((held, submit_lock_hold, sent)) = outcome else {
             // (A submission sent ahead always comes back: not reached.)
             crate::list::recycle(lists, &order);
             return;
@@ -149,6 +149,7 @@ impl Host {
         // it): not this thread, which the frame waits for, nor the relay,
         // whose landings every settle waits for.
         drop(held);
+        drop(submit_lock_hold);
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -162,7 +163,7 @@ impl Host {
     /// swap chain is associated with `present_queue`), waits for GPU completion, and lands
     /// any `cardzones` timestamps (`F10` diagnostic snapshots).
     pub(super) fn execute_present_sync(&self, list: &HostList) {
-        let mut held = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.lock_submitted();
         self.settle(&mut held, super::WHY_SYNC);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2_000);
         for q in [MAIN, COMPUTE] {
@@ -170,11 +171,21 @@ impl Host {
             if target == 0 {
                 continue;
             }
+            let mut spins = 128u32;
+            let mut yields = 8u32;
             // SAFETY: live queue fence queried within bounded deadline.
             while unsafe { self.fences[q].GetCompletedValue() } < target
                 && std::time::Instant::now() < deadline
             {
-                std::thread::sleep(std::time::Duration::from_micros(200));
+                if spins > 0 {
+                    spins -= 1;
+                    std::hint::spin_loop();
+                } else if yields > 0 {
+                    yields -= 1;
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
             }
         }
         let exec_res: windows::core::Result<()> = (|| {
@@ -208,7 +219,7 @@ impl Host {
     ) -> (u64, u64) {
         late_threads();
         let started = enter_submit_guard();
-        let mut held = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.lock_submitted();
         let was_working = submitter_working(true);
         note_submit_phase(1, 1);
         self.sweep(&mut held, true);
@@ -219,17 +230,28 @@ impl Host {
             from: held[MAIN],
             ..QueueReach::default()
         };
-        if self.signalled[COMPUTE].load(Acquire) > 0 {
-            for texture in textures {
-                reads.textures.insert(
-                    texture,
-                    TexUse {
-                        bracket: true,
-                        write: false,
-                    },
-                );
+        let compute_sent = self.signalled[COMPUTE].load(Acquire);
+        if compute_sent > 0 {
+            // Narrow untold present waits: if the GPU compute queue has already
+            // completed every signalled fence, skip building `reads.textures` and
+            // issuing a redundant cross-queue wait.
+            let compute_idle = queues::narrow_untold_waits_enabled()
+                // SAFETY: querying our live D3D12 compute fence.
+                && unsafe { self.fences[COMPUTE].GetCompletedValue() } >= compute_sent;
+            if compute_idle {
+                queues::note_narrowed_wait();
+            } else {
+                for texture in textures {
+                    reads.textures.insert(
+                        texture,
+                        TexUse {
+                            bracket: true,
+                            write: false,
+                        },
+                    );
+                }
+                self.graphics_lists(&reads, 0);
             }
-            self.graphics_lists(&reads, 0);
         }
         let fence = zones::host(|| {
             if on_present_queue {
@@ -310,5 +332,40 @@ impl Host {
         let _waiting = crate::vmcalls::enter(crate::vmcalls::SubmitPhase::RelayWaiting);
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
         crate::pegasus_async::wait_idle();
+    }
+
+    /// Acquires `self.submitted` with zero-cost-when-OFF Inquisitor lock-wait and
+    /// lock-owner tracking (`HOST_SUBMIT_LOCK`), preserving the exact caller `file:line`.
+    #[inline]
+    #[track_caller]
+    pub(super) fn lock_submitted(&self) -> SubmittedGuard<'_> {
+        let guard = {
+            let _lock_wait = pegasus_core::inquisitor::lock_wait_begin("HOST_SUBMIT_LOCK");
+            self.submitted.lock().unwrap_or_else(|e| e.into_inner())
+        };
+        let _hold = pegasus_core::inquisitor::lock_acquired("HOST_SUBMIT_LOCK");
+        SubmittedGuard { guard, _hold }
+    }
+}
+
+/// RAII guard pairing `Host::submitted` mutex ownership with its Inquisitor
+/// `HOST_SUBMIT_LOCK` owner record (drops the mutex guard before releasing the owner slot).
+pub(super) struct SubmittedGuard<'a> {
+    guard: std::sync::MutexGuard<'a, [u64; 2]>,
+    _hold: pegasus_core::inquisitor::LockHoldGuard,
+}
+
+impl std::ops::Deref for SubmittedGuard<'_> {
+    type Target = [u64; 2];
+    #[inline]
+    fn deref(&self) -> &[u64; 2] {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for SubmittedGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u64; 2] {
+        &mut self.guard
     }
 }

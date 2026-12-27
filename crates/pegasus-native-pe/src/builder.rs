@@ -755,8 +755,7 @@ pub fn build_native_pe(original: &[u8]) -> Result<BuiltNativePe, NativePeError> 
     let new_num_sections = num_sections + 2;
     out[coff_off + COFF_NUMBER_OF_SECTIONS..coff_off + COFF_NUMBER_OF_SECTIONS + 2]
         .copy_from_slice(&new_num_sections.to_le_bytes());
-    out[opt_off + layout::OPT_ADDRESS_OF_ENTRY_POINT
-        ..opt_off + layout::OPT_ADDRESS_OF_ENTRY_POINT + 4]
+    out[opt_off + layout::OPT_ADDRESS_OF_ENTRY_POINT..opt_off + layout::OPT_ADDRESS_OF_ENTRY_POINT + 4]
         .copy_from_slice(&pgtext_rva.to_le_bytes());
     out[opt_off + OPT_SIZE_OF_IMAGE..opt_off + OPT_SIZE_OF_IMAGE + 4]
         .copy_from_slice(&new_size_of_image.to_le_bytes());

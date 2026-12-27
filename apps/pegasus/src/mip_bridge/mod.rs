@@ -15,7 +15,7 @@ mod plain_layout;
 mod views;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering as AtomicOrd};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering as AtomicOrd};
 use std::sync::{LazyLock, Mutex as StdMutex, OnceLock};
 
 use pegasus_game::hooks::Function as TitleFn;
@@ -459,8 +459,10 @@ pub(super) fn abort_untranscribed(title_va: u64, reason: &str) -> ! {
 
 static SMALL_HANDLE_BYTES: LazyLock<StdMutex<HashMap<u64, u32>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
+static SMALL_HANDLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CPU_READER_HANDLES: LazyLock<StdMutex<HashSet<u64>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
+static CPU_READER_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 pub(super) fn is_small_range(rounded_bytes: u32) -> bool {
@@ -468,6 +470,9 @@ pub(super) fn is_small_range(rounded_bytes: u32) -> bool {
 }
 
 pub(super) fn is_cpu_reader_handle(handle: u64) -> bool {
+    if CPU_READER_COUNT.load(AtomicOrd::Acquire) == 0 {
+        return false;
+    }
     unpoison_mutex(&CPU_READER_HANDLES).contains(&handle)
 }
 
@@ -517,7 +522,10 @@ pub(super) fn allocate_mip_handle(
     };
     let out_handle = hle_mips::hand_out(&range_spec);
     if is_cpu_read {
-        unpoison_mutex(&CPU_READER_HANDLES).insert(out_handle);
+        let mut readers = unpoison_mutex(&CPU_READER_HANDLES);
+        if readers.insert(out_handle) {
+            CPU_READER_COUNT.store(readers.len(), AtomicOrd::Release);
+        }
     }
     out_handle
 }
@@ -541,7 +549,9 @@ pub(super) fn allocate_whole_handle_counted(
         name_hash,
     );
     if is_small_range(rounded_bytes) {
-        unpoison_mutex(&SMALL_HANDLE_BYTES).insert(handle, rounded_bytes);
+        let mut smalls = unpoison_mutex(&SMALL_HANDLE_BYTES);
+        smalls.insert(handle, rounded_bytes);
+        SMALL_HANDLE_COUNT.store(smalls.len(), AtomicOrd::Release);
         *small_counter = small_counter.wrapping_add(rounded_bytes as i32);
     }
     handle
@@ -554,8 +564,22 @@ pub(super) fn release_whole_handle(handle: u64, rounded_bytes: u32) -> Option<u3
         });
         return None;
     }
-    let tracked = unpoison_mutex(&SMALL_HANDLE_BYTES).remove(&handle);
-    unpoison_mutex(&CPU_READER_HANDLES).remove(&handle);
+    let tracked = if SMALL_HANDLE_COUNT.load(AtomicOrd::Acquire) != 0 {
+        let mut smalls = unpoison_mutex(&SMALL_HANDLE_BYTES);
+        let removed = smalls.remove(&handle);
+        if removed.is_some() {
+            SMALL_HANDLE_COUNT.store(smalls.len(), AtomicOrd::Release);
+        }
+        removed
+    } else {
+        None
+    };
+    if CPU_READER_COUNT.load(AtomicOrd::Acquire) != 0 {
+        let mut readers = unpoison_mutex(&CPU_READER_HANDLES);
+        if readers.remove(&handle) {
+            CPU_READER_COUNT.store(readers.len(), AtomicOrd::Release);
+        }
+    }
     hle_mips::release(handle);
     match tracked {
         Some(prev_sz) if prev_sz != rounded_bytes => {
@@ -582,7 +606,12 @@ pub(super) fn release_in_place_handle(handle: u64) {
         });
         return;
     }
-    unpoison_mutex(&CPU_READER_HANDLES).remove(&handle);
+    if CPU_READER_COUNT.load(AtomicOrd::Acquire) != 0 {
+        let mut readers = unpoison_mutex(&CPU_READER_HANDLES);
+        if readers.remove(&handle) {
+            CPU_READER_COUNT.store(readers.len(), AtomicOrd::Release);
+        }
+    }
     hle_mips::release(handle);
 }
 

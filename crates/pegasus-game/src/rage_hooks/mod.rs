@@ -20,10 +20,14 @@ pub use crash_shields::{
     FrameYieldGuardSpec as FrameYieldGuard, ScriptVmGuardSpec as ScriptVmGuard,
     VisibleObjectListGuardSpec as VisibleObjectListGuard,
 };
+pub use phoenix_clwb::PhoenixClwbSpec as PhoenixClwb;
+pub use phoenix_rage::{GrcCmdBufLayout, GrcContextLayout, PhoenixRageSpec};
 pub use gameplay::{
     AudioMixUnlockSpec as AudioMixUnlock, CpuTurboSpec as CpuTurbo, CsmQualitySpec as CsmQuality,
-    GiUltraFixSpec as GiUltraFix, HairTileShadowsSpec as HairTileShadows,
+    GiProbeLatchSpec as GiProbeLatch, GiUltraFixSpec as GiUltraFix,
+    HairTileShadowsSpec as HairTileShadows, LodScalePersistSpec as LodScalePersist,
     MipStreamingSpec as MipStreaming, PostFxSpec as PostFx, RainHeightSpec as RainHeightRange,
+    RtDistantFullSpec as RtDistantFull, SamplerRebuildSpec as SamplerRebuild,
     SettingsMgrSpec as SettingsManager, SharpenMirrorSpec as SharpenMirror,
     SpeechDiagSpec as Speech, TimecycleHookSpec as Timecycle, TreeLodClampSpec as TreeLodClamp,
 };
@@ -34,8 +38,6 @@ pub use memory::{
     StreamPagerSpec as StreamPager, StreamedChunksSpec as StreamedChunks,
     TtdbBudgetSpec as TtdbBudget, WatchedRingSpec as WatchedRings, WcHeapSpec as WcHeapWrites,
 };
-pub use phoenix_clwb::PhoenixClwbSpec as PhoenixClwb;
-pub use phoenix_rage::{GrcCmdBufLayout, GrcContextLayout, PhoenixRageSpec};
 pub use render::{
     CopyBackSpec as CopyBack, CopyBackTitleCalls as CopyBackCalls,
     CopyBackTitleGlobals as CopyBackGlobals, DescriptorTablesSpec as DescriptorTables,
@@ -139,6 +141,10 @@ pub struct BuildHookCatalog {
     pub timecycle: Option<gameplay::TimecycleHookSpec>,
     pub hair_tile_shadows: Option<gameplay::HairTileShadowsSpec>,
     pub tree_lod_clamp: Option<gameplay::TreeLodClampSpec>,
+    pub lod_scale_persist: Option<gameplay::LodScalePersistSpec>,
+    pub sampler_rebuild: Option<gameplay::SamplerRebuildSpec>,
+    pub rt_distant_full: Option<gameplay::RtDistantFullSpec>,
+    pub gi_probe_latch: Option<gameplay::GiProbeLatchSpec>,
     pub csm_quality: Option<gameplay::CsmQualitySpec>,
     pub gi_ultra_fix: Option<gameplay::GiUltraFixSpec>,
     pub phoenix_clwb: Option<phoenix_clwb::PhoenixClwbSpec>,
@@ -285,6 +291,16 @@ mod tests {
         let tree = cat.tree_lod_clamp.expect("tree_lod_clamp");
         verify_detour_target(tree.frame_update);
         verify_detour_target(tree.switch_dist_fn);
+
+        let lod_persist = cat.lod_scale_persist.expect("lod_scale_persist");
+        verify_detour_target(lod_persist.reset_session);
+        assert_eq!(lod_persist.store_verify_bytes.len(), 8);
+        let lod_store_disp =
+            i32::from_le_bytes(lod_persist.store_verify_bytes[4..8].try_into().unwrap()) as i64;
+        assert_eq!(
+            lod_persist.store_verify_rva as i64 + 8 + lod_store_disp,
+            lod_persist.lod_scale_rva as i64
+        );
         assert_eq!(tree.scale_mul_verify_bytes.len(), 8);
         let mul_disp =
             i32::from_le_bytes(tree.scale_mul_verify_bytes[4..8].try_into().unwrap()) as i64;
@@ -484,7 +500,7 @@ mod tests {
             pr.ctx.async_cmdlist
         );
 
-        // Runtime crash-prevention shields.
+        // Pass 31: Crash-prevention shields.
         let cs = cat.crash_shields.expect("crash_shields");
         verify_detour_target(cs.visible_objects.push_record);
         assert_eq!(
@@ -523,25 +539,27 @@ mod tests {
         assert_eq!(cs.script_vm.null_obj_site_bytes.len(), 6);
         assert_eq!(cs.script_vm.handle_deref_site_bytes.len(), 10);
 
-        // CPU Turbo (zero-spin fence wait, job worker adaptive pop, XblInitialize stub).
+        // Pass 31: CPU Turbo (zero-spin fence wait, job worker adaptive pop, XblInitialize stub).
         let turbo = cat.cpu_turbo.expect("cpu_turbo");
         verify_detour_target(turbo.fence_wait);
         verify_detour_target(turbo.xbl_initialize);
         assert_eq!(turbo.job_worker_pop_call.bytes[0], 0xE8);
         assert_eq!(turbo.xbl_init_caller_verify_bytes[0], 0xE8);
-        let xbl_call_disp =
-            i32::from_le_bytes(turbo.xbl_init_caller_verify_bytes[1..5].try_into().unwrap()) as i64;
+        let xbl_call_disp = i32::from_le_bytes(
+            turbo.xbl_init_caller_verify_bytes[1..5].try_into().unwrap(),
+        ) as i64;
         assert_eq!(
             turbo.xbl_init_caller_verify_rva as i64 + 5 + xbl_call_disp,
             turbo.xbl_initialize.rva as i64
         );
 
-        // Upscaler mip-streaming scale & 28 m/s fast-driving pop-in bypass.
+        // Pass 31: Upscaler mip-streaming scale & 28 m/s fast-driving pop-in bypass.
         let mip = cat.mip_streaming.expect("mip_streaming");
         verify_detour_target(mip.mip_update);
         verify_detour_target(mip.speed_init);
-        let mip_st_disp =
-            i32::from_le_bytes(mip.mip_scale_store_verify_bytes[4..8].try_into().unwrap()) as i64;
+        let mip_st_disp = i32::from_le_bytes(
+            mip.mip_scale_store_verify_bytes[4..8].try_into().unwrap(),
+        ) as i64;
         assert_eq!(
             mip.mip_scale_store_verify_rva as i64 + 8 + mip_st_disp,
             mip.mip_scale_rva as i64
@@ -552,7 +570,7 @@ mod tests {
         assert_eq!(spd_28, 28.0);
         assert_eq!(spd_100, 100.0);
 
-        // Zero-shader opt-in CPU PostFX toggles.
+        // Pass 31: Zero-shader opt-in CPU PostFX toggles.
         let pfx = cat.postfx.expect("postfx");
         verify_detour_target(pfx.vignette);
         verify_detour_target(pfx.dark_edges);
@@ -564,6 +582,78 @@ mod tests {
         assert_eq!(
             pfx.lens_flare_call.rva as i64 + 5 + lf_disp,
             pfx.lens_flare_fn_verify_rva as i64
+        );
+
+        // Visual/RT hooks: live sampler rebuild, full-rate distant RT shadows, GI probe latch.
+        let smp = cat.sampler_rebuild.expect("sampler_rebuild");
+        assert_eq!(smp.rebuild_verify_bytes.len(), 16);
+        let smp_tbl_disp =
+            i32::from_le_bytes(smp.rebuild_verify_bytes[10..14].try_into().unwrap()) as i64;
+        assert_eq!(
+            smp.rebuild_all_rva as i64 + 14 + smp_tbl_disp,
+            smp.table_base_rva as i64
+        );
+        assert_eq!(smp.table_slots, 0x80);
+        assert_eq!(smp.slot_stride, 0x24);
+
+        let rtd = cat.rt_distant_full.expect("rt_distant_full");
+        verify_detour_target(rtd.targets_create);
+        assert_eq!(rtd.rt_dir_load_verify_bytes.len(), 7);
+        assert_eq!(
+            u32::from_le_bytes(rtd.rt_dir_load_verify_bytes[3..7].try_into().unwrap()) as usize,
+            rtd.rt_dir_field_off
+        );
+        let half_store_disp =
+            i32::from_le_bytes(rtd.half_rate_store_verify_bytes[5..9].try_into().unwrap()) as i64;
+        assert_eq!(
+            rtd.half_rate_store_verify_rva as i64 + 9 + half_store_disp,
+            rtd.half_rate_flag_rva as i64
+        );
+        let stride_disp =
+            i32::from_le_bytes(rtd.stride_verify_bytes[2..6].try_into().unwrap()) as i64;
+        assert_eq!(
+            rtd.stride_verify_rva as i64 + 7 + stride_disp,
+            rtd.half_rate_flag_rva as i64
+        );
+        let dispatch_disp =
+            i32::from_le_bytes(rtd.dispatch_verify_bytes[3..7].try_into().unwrap()) as i64;
+        assert_eq!(
+            rtd.dispatch_verify_rva as i64 + 7 + dispatch_disp,
+            rtd.half_rate_flag_rva as i64
+        );
+        let resolve_disp =
+            i32::from_le_bytes(rtd.resolve_verify_bytes[3..7].try_into().unwrap()) as i64;
+        assert_eq!(
+            rtd.resolve_verify_rva as i64 + 7 + resolve_disp,
+            rtd.half_rate_flag_rva as i64
+        );
+
+        let gpl = cat.gi_probe_latch.expect("gi_probe_latch");
+        assert_eq!(gpl.probe_clamp_rva, giu.gi_probe_clamp_rva);
+        assert_eq!(gpl.probe_base_spacing_rva + 4, gpl.probe_clamp_rva);
+        let base_st_disp =
+            i32::from_le_bytes(gpl.base_store_verify_bytes[2..6].try_into().unwrap()) as i64;
+        assert_eq!(
+            gpl.base_store_verify_rva as i64 + 6 + base_st_disp,
+            gpl.probe_base_spacing_rva as i64
+        );
+        let hires_clamp_disp =
+            i32::from_le_bytes(gpl.is_hires_verify_bytes[2..6].try_into().unwrap()) as i64;
+        assert_eq!(
+            gpl.is_hires_verify_rva as i64 + 6 + hires_clamp_disp,
+            gpl.probe_clamp_rva as i64
+        );
+        let hires_base_disp =
+            i32::from_le_bytes(gpl.is_hires_verify_bytes[8..12].try_into().unwrap()) as i64;
+        assert_eq!(
+            gpl.is_hires_verify_rva as i64 + 12 + hires_base_disp,
+            gpl.probe_base_spacing_rva as i64
+        );
+        let cb_rd_disp =
+            i32::from_le_bytes(gpl.cb_read_verify_bytes[2..6].try_into().unwrap()) as i64;
+        assert_eq!(
+            gpl.cb_read_verify_rva as i64 + 6 + cb_rd_disp,
+            gpl.probe_base_spacing_rva as i64
         );
     }
 }

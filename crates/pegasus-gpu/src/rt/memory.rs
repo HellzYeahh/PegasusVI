@@ -427,6 +427,7 @@ pub(crate) fn freed(memory: u64) -> bool {
             for (name, structure) in inside {
                 ended(name, Some(structure));
             }
+            super::records::clear_gpu_built_range(memory, memory.saturating_add(block.len));
             arrays_end(memory, block.len);
             Counted::BlocksReleased.note();
             // A reserved block's memory goes once no span of it is held either.

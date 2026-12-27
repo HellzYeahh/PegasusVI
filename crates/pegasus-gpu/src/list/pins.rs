@@ -84,6 +84,8 @@ mod adapter {
             (targets as *const (), "targets"),
             (clear_dsv as *const (), "clear_dsv"),
             (clear_rtv as *const (), "clear_rtv"),
+            (clear_uav_uint as *const (), "clear_uav_uint"),
+            (clear_uav_float as *const (), "clear_uav_float"),
             (set_marker as *const (), "set_marker"),
             (begin_event as *const (), "begin_event"),
             (end_event as *const (), "end_event"),
@@ -402,7 +404,7 @@ impl Words {
 
 // ---- method tables ----
 
-const OLDER: [(usize, &str); 64] = [
+const OLDER: [(usize, &str); 66] = [
     (0, "query"),
     (2, "release"),
     (7, "parent_device"),
@@ -446,6 +448,8 @@ const OLDER: [(usize, &str); 64] = [
     (50, "targets"),
     (51, "clear_dsv"),
     (52, "clear_rtv"),
+    (53, "clear_uav_uint"),
+    (54, "clear_uav_float"),
     (56, "set_marker"),
     (57, "begin_event"),
     (58, "end_event"),

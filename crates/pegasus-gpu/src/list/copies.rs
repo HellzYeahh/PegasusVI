@@ -7,15 +7,20 @@
 //! class; then it is recorded on the card between the host copies
 //! ([`copy_on_card`]).
 
-use std::sync::Once;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Once, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BOX, D3D12_CLEAR_FLAGS, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
+    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP,
+    D3D12_BARRIER_GROUP_0, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+    D3D12_BARRIER_TYPE_BUFFER, D3D12_BOX, D3D12_BUFFER_BARRIER, D3D12_CLEAR_FLAGS,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, ID3D12Resource,
+    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, ID3D12DescriptorHeap, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -33,6 +38,7 @@ use crate::{heapfeed, pieces};
 const COPY_DEST: u32 = 0x400;
 const COPY_SOURCE: u32 = 0x800;
 const RENDER_TARGET: u32 = 0x4;
+const UNORDERED_ACCESS: u32 = 0x8;
 const DEPTH_WRITE: u32 = 0x10;
 const RESOLVE_DEST: u32 = 0x1000;
 const RESOLVE_SOURCE: u32 = 0x2000;
@@ -1089,6 +1095,247 @@ pub(super) extern "system" fn clear_dsv(
         host.d3d_list()
             .ClearDepthStencilView(target, which, depth, stencil, effective_rects)
     };
+}
+
+/// Ring size for dedicated `ClearUnorderedAccessView*` descriptor pairs.
+/// Large enough to cover many frames of clears concurrently in flight on the GPU.
+const CLEAR_UAV_SLOTS: u32 = 4096;
+
+/// Paired non-shader-visible (`cpu_heap`) and shader-visible (`gpu_heap`)
+/// CBV/SRV/UAV descriptor rings used exclusively by `ClearUnorderedAccessViewUint`
+/// and `ClearUnorderedAccessViewFloat`.
+struct ClearUavHeaps {
+    cpu_heap: ID3D12DescriptorHeap,
+    gpu_heap: ID3D12DescriptorHeap,
+    stride: usize,
+    next: AtomicU32,
+}
+
+impl ClearUavHeaps {
+    fn get() -> Option<&'static Self> {
+        static HEAPS: OnceLock<Option<ClearUavHeaps>> = OnceLock::new();
+        HEAPS
+            .get_or_init(|| {
+                let device = &crate::host::host()?.device;
+                let cpu_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: CLEAR_UAV_SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                };
+                let gpu_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: CLEAR_UAV_SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                };
+                // SAFETY: live device and valid heap descriptions.
+                let cpu_heap = unsafe { device.CreateDescriptorHeap(&cpu_desc) }.ok()?;
+                // SAFETY: live device and valid heap descriptions.
+                let gpu_heap = unsafe { device.CreateDescriptorHeap(&gpu_desc) }.ok()?;
+                // SAFETY: live device.
+                let stride = unsafe {
+                    device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                } as usize;
+                Some(ClearUavHeaps {
+                    cpu_heap,
+                    gpu_heap,
+                    stride,
+                    next: AtomicU32::new(0),
+                })
+            })
+            .as_ref()
+    }
+
+    fn alloc_slot(
+        &self,
+    ) -> (
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        D3D12_GPU_DESCRIPTOR_HANDLE,
+    ) {
+        let slot = (self.next.fetch_add(1, Relaxed) % CLEAR_UAV_SLOTS) as usize;
+        let offset = slot * self.stride;
+        // SAFETY: live descriptor heaps.
+        let mut cpu = unsafe { self.cpu_heap.GetCPUDescriptorHandleForHeapStart() };
+        // SAFETY: live descriptor heaps.
+        let mut gpu_cpu = unsafe { self.gpu_heap.GetCPUDescriptorHandleForHeapStart() };
+        // SAFETY: live descriptor heaps.
+        let mut gpu = unsafe { self.gpu_heap.GetGPUDescriptorHandleForHeapStart() };
+        cpu.ptr += offset;
+        gpu_cpu.ptr += offset;
+        gpu.ptr += offset as u64;
+        (cpu, gpu_cpu, gpu)
+    }
+}
+
+enum ClearUavValues<'a> {
+    Uint(&'a [u32; 4]),
+    Float(&'a [f32; 4]),
+}
+
+fn clear_uav_common(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: ClearUavValues<'_>,
+    count: u32,
+    rects: *const RECT,
+) {
+    let _span = pegasus_tracy::zone_fine!("list: clear uav");
+    let Some(heaps) = ClearUavHeaps::get() else {
+        return;
+    };
+    let view = crate::descriptor::view(cpu_handle).or_else(|| crate::descriptor::view(gpu_handle));
+    let rects = clear_rects(count, rects).unwrap_or(&[]);
+    let as_float = matches!(values, ClearUavValues::Float(_));
+    super::with_state_for_draw(this, |host, draw| {
+        draw.flush_pending_indirect(host);
+        host.bump_indirect_fence_epoch();
+        let (cpu_slot, gpu_cpu_slot, gpu_slot) = heaps.alloc_slot();
+        let Some(target) = crate::descriptor::host::make_clear_uav(
+            view.as_ref(),
+            resource,
+            as_float,
+            cpu_slot,
+            gpu_cpu_slot,
+        ) else {
+            return;
+        };
+        let (host_res, is_buffer) = match target {
+            crate::descriptor::host::ClearUavTarget::Texture {
+                title_resource,
+                host_resource,
+            } => {
+                uses(host, title_resource, UNORDERED_ACCESS);
+                (host_resource, false)
+            }
+            crate::descriptor::host::ClearUavTarget::Buffer { copy, address, len } => {
+                let ask = Ask::sized(crate::askwhy::Who::TableUav, len);
+                if copy.only_held() {
+                    copy.owned_use(host, address, len, ask);
+                } else {
+                    copy.refresh(host, address, len, ask);
+                }
+                copy.gpu_writes(host, address, len);
+                (copy.buffer.clone(), true)
+            }
+        };
+        host.mark_non_pure_barrier();
+        if is_buffer {
+            // Ensure a shadow buffer implicitly promoted to `NON_PIXEL_SHADER_RESOURCE`
+            // earlier in the same command list enters `UNORDERED_ACCESS` cleanly before
+            // `ClearUnorderedAccessView*` (avoids D3D12 debug error #538).
+            let mut pre = D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                pResource: std::mem::ManuallyDrop::new(Some(host_res.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &pre,
+                },
+            };
+            // SAFETY: open `ID3D12GraphicsCommandList7` and live buffer resource.
+            unsafe { host.d3d_list_v7().Barrier(&[group]) };
+            // SAFETY: `pre.pResource` was only borrowed for the synchronous `Barrier` call.
+            unsafe { std::mem::ManuallyDrop::drop(&mut pre.pResource) };
+        }
+        let d3d = host.d3d_list();
+        // SAFETY: open host command list, live resource, shader-visible clear
+        // heap bound for `gpu_slot`, non-shader-visible `cpu_slot`.
+        unsafe {
+            d3d.SetDescriptorHeaps(&[Some(heaps.gpu_heap.clone())]);
+            match values {
+                ClearUavValues::Uint(v) => {
+                    d3d.ClearUnorderedAccessViewUint(gpu_slot, cpu_slot, &host_res, v, rects);
+                }
+                ClearUavValues::Float(v) => {
+                    d3d.ClearUnorderedAccessViewFloat(gpu_slot, cpu_slot, &host_res, v, rects);
+                }
+            }
+        }
+        if is_buffer {
+            let mut post = D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                pResource: std::mem::ManuallyDrop::new(Some(host_res.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: &post,
+                },
+            };
+            // SAFETY: open `ID3D12GraphicsCommandList7` and live buffer resource.
+            unsafe { host.d3d_list_v7().Barrier(&[group]) };
+            // SAFETY: `post.pResource` was only borrowed for the synchronous `Barrier` call.
+            unsafe { std::mem::ManuallyDrop::drop(&mut post.pResource) };
+        }
+        draw.after_foreign(host);
+    });
+}
+
+/// `ClearUnorderedAccessViewUint(gpu_handle, cpu_handle, resource, values, count, rects)`.
+pub(super) extern "system" fn clear_uav_uint(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const RECT,
+) {
+    // SAFETY: title passes four u32 clear values, or null.
+    let Some(values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    clear_uav_common(
+        this,
+        gpu_handle,
+        cpu_handle,
+        resource,
+        ClearUavValues::Uint(values),
+        count,
+        rects,
+    );
+}
+
+/// `ClearUnorderedAccessViewFloat(gpu_handle, cpu_handle, resource, values, count, rects)`.
+pub(super) extern "system" fn clear_uav_float(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const RECT,
+) {
+    // SAFETY: title passes four f32 clear values, or null.
+    let Some(values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    clear_uav_common(
+        this,
+        gpu_handle,
+        cpu_handle,
+        resource,
+        ClearUavValues::Float(values),
+        count,
+        rects,
+    );
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses

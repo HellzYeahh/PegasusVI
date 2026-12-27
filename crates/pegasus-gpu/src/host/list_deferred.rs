@@ -227,6 +227,7 @@ impl HostList {
     }
 
     /// [`HostList::defer`] for work that writes host memory only.
+    #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
         let step = Step::Host(Box::new(work));
         self.deferred().copies.push(step);

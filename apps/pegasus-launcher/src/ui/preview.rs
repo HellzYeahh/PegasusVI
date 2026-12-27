@@ -76,7 +76,7 @@ fn sample(root: PathBuf) -> LauncherState {
     LauncherState::with_hardware(root, hardware)
 }
 
-/// Renders all 6 launcher tabs offscreen at `width x height` (logical DIPs scaled by `dpi / 96.0`)
+/// Renders all 7 launcher tabs offscreen at `width x height` (logical DIPs scaled by `dpi / 96.0`)
 /// directly to PNG files inside `out_dir`, returning the generated PNG paths.
 pub fn render_all_tab_previews(
     out_dir: &Path,
@@ -209,8 +209,9 @@ fn render_tabs(
                 Tab::Health => "tab2_health.png",
                 Tab::Shaders => "tab3_shaders.png",
                 Tab::ModsSaves => "tab4_mods_saves.png",
-                Tab::CrashDoctor => "tab5_crash_doctor.png",
-                Tab::Updates => "tab6_updates.png",
+                Tab::Diagnostics => "tab5_diagnostics.png",
+                Tab::CrashDoctor => "tab6_crash_doctor.png",
+                Tab::Updates => "tab7_updates.png",
             };
             let out_path = out_dir.join(file_name);
             encode_wic_bitmap_to_png(&wic, &bitmap, &out_path, phys_w, phys_h)?;
@@ -483,13 +484,15 @@ pub(super) mod tests {
             assert!(r.left < r.right && r.top < r.bottom);
         }
         if state.current_scroll() > 0.0 {
-            for action in [ToggleD3d12Debug, ToggleSkipIntro] {
+            for action in [ToggleSkipIntro, SetMenuTransparency(50)] {
                 assert!(hits.iter().any(|hit| hit.action == action && hit.enabled));
             }
-            assert!(
-                !hits
-                    .iter()
-                    .any(|hit| hit.action == PrepareGame && hit.enabled)
+            // Hero PrepareGame CTA spans `content_top + 20..58` (`vp_top + 76 - scroll` bottom).
+            let prepare_scrolled_out = state.current_scroll() >= 76.0;
+            assert_eq!(
+                hits.iter()
+                    .any(|hit| hit.action == PrepareGame && hit.enabled),
+                !prepare_scrolled_out
             );
             return;
         }
@@ -776,11 +779,12 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn offscreen_direct2d_renders_all_six_tabs_without_window() {
+    fn offscreen_direct2d_renders_all_seven_tabs_without_window() {
         let dir = std::env::temp_dir().join(format!(
             "pegasus_launcher_d2d_preview_unit-{}",
             std::process::id()
         ));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         let rt_dir = dir.join("fake_runtime");
         let out_dir = dir.join("pngs");
@@ -788,13 +792,138 @@ pub(super) mod tests {
 
         let mut state = fixture(rt_dir);
         let files = render_all_tab_previews(&out_dir, &mut state, 1280, 800, 96.0).unwrap();
-        assert_eq!(files.len(), 6);
+        assert_eq!(files.len(), 7);
         for p in &files {
             let meta = fs::metadata(p).unwrap();
             assert!(meta.len() > 8_000, "PNG too small: {}", p.display());
             let head = fs::read(p).unwrap();
             assert_eq!(&head[..8], b"\x89PNG\r\n\x1a\n");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_tab_hit_boxes_stay_clear_and_play_tab_excludes_diagnostic_controls() {
+        use crate::settings_io::{HudMode, InquisitorSensitivity};
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus_launcher_diag_tab_geom-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let rt_dir = dir.join("runtime");
+        let inq_dir = rt_dir.join("captures").join("inquisitor_20261226_200000");
+        fs::create_dir_all(&inq_dir).unwrap();
+        fs::write(rt_dir.join("game_scarlett_master.exe"), b"fixture").unwrap();
+        fs::write(
+            inq_dir.join("SUMMARY.md"),
+            "# Inquisitor Summary\nTop Verdict: Subrender lock stall (54.2 ms)\n",
+        )
+        .unwrap();
+        fs::write(
+            inq_dir.join("incidents.jsonl"),
+            r#"{"kind":"cpu_stall","culprit":"subrender_lock","stall_ms":54.2}"#,
+        )
+        .unwrap();
+
+        let mut state = sample(rt_dir);
+        state.quick_settings.inquisitor_mode = true;
+        state.quick_settings.inquisitor_pause = true;
+        state.quick_settings.visual_sentinel = true;
+        state.quick_settings.hud_mode = HudMode::Medium;
+        state.config.d3d12_debug = true;
+
+        for (w, h, dpi) in [
+            (1056, 648, 96),
+            (1080, 700, 120),
+            (1280, 800, 96),
+            (1720, 720, 144),
+        ] {
+            // 1. Play tab must NOT expose moved diagnostic/debug controls.
+            let mut play_frame = Frame::new();
+            render_tabs(
+                &dir.join(format!("play_{w}x{h}")),
+                &mut state,
+                w,
+                h,
+                dpi as f32,
+                &[Tab::Play],
+                Some(&mut play_frame),
+            )
+            .unwrap();
+            assert!(
+                play_frame
+                    .hits
+                    .iter()
+                    .any(|hit| hit.enabled && hit.action == ActionId::SelectTab(Tab::Diagnostics)),
+                "sidebar must expose Tab::Diagnostics at {w}x{h}"
+            );
+            for moved in [
+                ActionId::ToggleVisualSentinel,
+                ActionId::ToggleD3d12Debug,
+                ActionId::SetHudMode(HudMode::Off),
+                ActionId::ToggleInquisitorMode,
+            ] {
+                assert!(
+                    !play_frame.hits.iter().any(|hit| hit.action == moved),
+                    "{moved:?} must not remain on Tab::Play"
+                );
+            }
+
+            // 2. Diagnostics tab must expose all consolidated controls cleanly with zero overlap.
+            let mut diag_frame = Frame::new();
+            render_tabs(
+                &dir.join(format!("diag_{w}x{h}")),
+                &mut state,
+                w,
+                h,
+                dpi as f32,
+                &[Tab::Diagnostics],
+                Some(&mut diag_frame),
+            )
+            .unwrap();
+            for expected in [
+                ActionId::ResetAllDiagnostics,
+                ActionId::ToggleInquisitorMode,
+                ActionId::ToggleInquisitorPause,
+                ActionId::SetInquisitorSensitivity(InquisitorSensitivity::Strict),
+                ActionId::SetInquisitorSensitivity(InquisitorSensitivity::Standard),
+                ActionId::SetInquisitorSensitivity(InquisitorSensitivity::Relaxed),
+                ActionId::ToggleVisualSentinel,
+                ActionId::ToggleD3d12Debug,
+                ActionId::SetHudMode(HudMode::Off),
+                ActionId::SetHudMode(HudMode::Extended),
+                ActionId::OpenCapturesFolder,
+                ActionId::OpenLatestVerdict,
+                ActionId::CopyLatestVerdict,
+                ActionId::RefreshDiagnostics,
+            ] {
+                assert!(
+                    diag_frame.hits.iter().any(|hit| hit.action == expected),
+                    "missing {expected:?} hit on Tab::Diagnostics at {w}x{h}"
+                );
+            }
+        }
+
+        // 3. Reset All to Off clears every diagnostic toggle and disables the reset button cleanly.
+        state.reset_all_diagnostics().unwrap();
+        let mut after_reset = Frame::new();
+        render_tabs(
+            &dir.join("diag_after_reset"),
+            &mut state,
+            1280,
+            800,
+            96.0,
+            &[Tab::Diagnostics],
+            Some(&mut after_reset),
+        )
+        .unwrap();
+        assert!(
+            after_reset
+                .hits
+                .iter()
+                .any(|hit| !hit.enabled && hit.action == ActionId::ResetAllDiagnostics),
+            "ResetAllDiagnostics should be cleanly disabled once all diagnostics are OFF"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

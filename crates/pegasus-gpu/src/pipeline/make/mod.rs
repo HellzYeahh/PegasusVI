@@ -131,10 +131,9 @@ pub(crate) struct Pending {
     /// and last frame.
     #[cfg(feature = "diagnostics")]
     drops: Mutex<Option<(u64, u64, u64)>>,
-    /// A capped wait already lost one draw with it, so it is never capped
-    /// again: a one-off draw the lasting rule does not know is lost at most
-    /// once per pipeline (#335).
-    lost_one: AtomicBool,
+    /// Monotonic millisecond timestamp (1-based; `0` = never dropped) when a capped wait
+    /// first deferred a draw for this pipeline, bounding deferral to `drop_timeout()`.
+    first_drop_ms: AtomicU64,
     /// For a quad mask variant, the pipeline it varies.
     variant_of: Option<Arc<Pending>>,
 }
@@ -163,7 +162,7 @@ impl Pending {
             released_warm: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             drops: Mutex::new(None),
-            lost_one: AtomicBool::new(false),
+            first_drop_ms: AtomicU64::new(0),
             variant_of,
         }
     }
@@ -209,14 +208,14 @@ impl Pending {
         Some(self.first_ask.load(Ordering::Relaxed)).filter(|&frame| frame != NOT_ASKED)
     }
 
-    fn is_compute(&self) -> bool {
+    pub(super) fn is_compute(&self) -> bool {
         matches!(self.shaders.as_slice(), [one] if one.stage == "compute")
     }
 
     /// Whether losing a draw or dispatch with it loses something for good:
     /// a dispatch's output is read by later passes and frames, and the
     /// title's decoration bake draws its characters' skin once, at load.
-    fn loss_lasts(&self) -> bool {
+    pub(super) fn loss_lasts(&self) -> bool {
         self.is_compute()
             || self
                 .shaders
@@ -551,27 +550,73 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.built.get()?.as_ref()
 }
 
+/// Monotonic 1-based millisecond clock for bounded cold-PSO drop timeouts.
+#[inline]
+fn monotonic_ms() -> u64 {
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    let origin = *ORIGIN.get_or_init(std::time::Instant::now);
+    (origin.elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64) + 1
+}
+
+/// Pure check deciding whether a pipeline that previously deferred draws at `first_drop_ms`
+/// (`0` = never deferred) has exceeded the bounded `timeout`.
+#[inline]
+pub(super) fn has_drop_timed_out(
+    first_drop_ms: u64,
+    now_ms: u64,
+    timeout: Option<std::time::Duration>,
+) -> bool {
+    if first_drop_ms == 0 {
+        return false;
+    }
+    let Some(limit) = timeout else {
+        return false;
+    };
+    now_ms.saturating_sub(first_drop_ms) >= limit.as_millis() as u64
+}
+
 fn wait_as_planned(p: &Arc<Pending>, frame: u64) {
+    wait_as_planned_with(
+        p,
+        frame,
+        settings::wait_budget(),
+        settings::drop_timeout(),
+        settings::quad_variants_waited_for(),
+    );
+}
+
+fn wait_as_planned_with(
+    p: &Arc<Pending>,
+    frame: u64,
+    per_frame_cap: Option<std::time::Duration>,
+    timeout: Option<std::time::Duration>,
+    variants_waited_for: bool,
+) {
+    let now_ms = monotonic_ms();
+    let timed_out = has_drop_timed_out(p.first_drop_ms.load(Ordering::Relaxed), now_ms, timeout);
     let plan = settings::plan_wait(
         p.loss_lasts(),
         p.variant_of.is_some(),
-        p.lost_one.load(Ordering::Relaxed),
-        settings::wait_budget(),
-        settings::quad_variants_waited_for(),
+        timed_out,
+        per_frame_cap,
+        variants_waited_for,
     );
     match plan {
-        // Opt-out quad mask variant (`PEGASUS_QUAD_VARIANT_WAIT=0` or explicit
-        // `PEGASUS_PIPELINE_WAIT_MS` budget): the draw uses the base pipeline meanwhile
-        // (`draw::State::quad_pipeline`) and spends none of the frame's wait.
+        // Under the 1 ms per-frame budget (or `PEGASUS_QUAD_VARIANT_WAIT=0`), quad mask
+        // variants fall back seamlessly to the base pipeline while compiling in background.
         settings::WaitPlan::NoWait => {}
         settings::WaitPlan::Capped(cap) => {
             waits::capped(p, frame, cap);
             if p.built.get().is_none() {
-                p.lost_one.store(true, Ordering::Relaxed);
+                let _ = p.first_drop_ms.compare_exchange(
+                    0,
+                    monotonic_ms(),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
             }
         }
-        // Default: wait unconditionally until built regardless of whether a title
-        // build's watchdog heartbeat address is pinned (watchdog is still fed when known).
+        // Compute, baked skin/decoration shaders, unbounded opt-out, or post-timeout escalation.
         settings::WaitPlan::Usual => waits::until_built(p, frame),
     }
 }
@@ -749,6 +794,9 @@ mod test_support {
             translated: OnceLock::new(),
             baseline: OnceLock::new(),
             masked: OnceLock::default(),
+            mesh_pixel: OnceLock::new(),
+            mesh_baseline: OnceLock::new(),
+            mesh_masked: OnceLock::new(),
         };
         Arc::new(Pending::new(vec![Arc::new(shader)], None))
     }

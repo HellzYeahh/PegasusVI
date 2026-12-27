@@ -218,4 +218,42 @@ impl Host {
         keep_small_for(compute, number, small, Vec::new());
         sendable.map(|cmd| (cmd, alloc_raw))
     }
+
+    /// Builds a short init list ahead of `run` whenever `run` reads a live title TLAS block
+    /// that has not yet had ANY GPU build submitted in strict submission order.
+    ///
+    /// Returns `None` in the common case where every referenced TLAS was already built by an
+    /// earlier submitted list (so `run` traces the real populated TLAS directly).
+    pub(super) fn init_pending_tlases_list(
+        &self,
+        number: u64,
+        compute: bool,
+        run: &HostList,
+    ) -> Option<(ID3D12CommandList, usize)> {
+        let pending = run.pending_tlas_reads();
+        if pending.is_empty() {
+            return None;
+        }
+        if pending
+            .iter()
+            .all(|(addr, _, _)| crate::rt::is_gpu_built_tlas(*addr))
+        {
+            return None;
+        }
+        let small = self.small_list_for(compute)?;
+        let alloc_raw = small.0.allocator_raw();
+        let recorder = &small.1;
+        let initialized = crate::rt::record_unbuilt_tlas_inits(recorder, &pending);
+        // SAFETY: an open list of ours; always close before keeping.
+        let shut = unsafe { recorder.Close() }.is_ok();
+        let sendable = if initialized > 0 && shut {
+            recorder.cast::<ID3D12CommandList>().ok()
+        } else {
+            None
+        };
+        // `run` already pins every pending TLAS backing buffer and sparse hold through
+        // this same submission `number`.
+        keep_small_for(compute, number, small, Vec::new());
+        sendable.map(|cmd| (cmd, alloc_raw))
+    }
 }

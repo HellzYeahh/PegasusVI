@@ -66,6 +66,10 @@ struct Resource {
     desc: ResourceDesc,
     heap: HeapProperties,
     heap_flags: u32,
+    /// True when this committed GPU-only `DEFAULT` UAV buffer was registered with
+    /// `crate::regions::take` so host shadow copies stay strictly in VRAM with zero
+    /// per-frame GPU->CPU readback mirrors (e.g. native FidelityFX scratch buffers).
+    gpu_only_taken: bool,
 }
 
 impl Resource {
