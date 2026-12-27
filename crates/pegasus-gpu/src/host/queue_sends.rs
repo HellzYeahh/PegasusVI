@@ -8,7 +8,10 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandList, ID3D12Fence, ID3D12GraphicsCommandList,
@@ -307,8 +310,8 @@ impl Host {
                                 gpu_has_backlog,
                                 rt_overlap_priority,
                             );
-                            let use_ramp =
-                                ramp_pending && (!gpu_has_backlog || after_idle || rt_overlap_priority);
+                            let use_ramp = ramp_pending
+                                && (!gpu_has_backlog || after_idle || rt_overlap_priority);
                             if use_ramp && range.len() > 2 && chunk_limit > 1 {
                                 crate::pegasus_coalesce::note_early_kick();
                             }
@@ -324,7 +327,8 @@ impl Host {
                             let mut pull_next_chunk = |split_slot: &mut Option<Range<usize>>| {
                                 split_slot.take().or_else(|| chunks.next())
                             };
-                            if let Some(mut cur_chunk) = pull_next_chunk(&mut deferred_split_chunk) {
+                            if let Some(mut cur_chunk) = pull_next_chunk(&mut deferred_split_chunk)
+                            {
                                 // Ready-prefix split: if `cur_chunk` opens with already-closed or
                                 // lightweight list(s) (e.g. `POST` `CL_a`) followed by a heavy
                                 // unclosed `DeferredClose` (e.g. `CL_b`), split ahead of `CL_b`

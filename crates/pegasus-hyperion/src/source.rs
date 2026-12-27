@@ -272,12 +272,12 @@ fn decode_synthetic_bundle_bytes(path: &Path, data: &[u8]) -> Result<Vec<BakeTex
 
     for _ in 0..count {
         const REC_HDR: usize = 8 + 2 + 2 + 2 + 1 + 1 + 4 + 4 + 4 + 4 + 4 + 4 + 4;
-        let hdr = data.get(pos..pos + REC_HDR).ok_or_else(|| {
-            HyperionError::InvalidSourceBundle {
-                path: path.to_path_buf(),
-                reason: "truncated PTXS record header",
-            }
-        })?;
+        let hdr =
+            data.get(pos..pos + REC_HDR)
+                .ok_or_else(|| HyperionError::InvalidSourceBundle {
+                    path: path.to_path_buf(),
+                    reason: "truncated PTXS record header",
+                })?;
         pos += REC_HDR;
 
         let entry_hash = u64::from_le_bytes(hdr[0..8].try_into().expect("8 bytes"));
@@ -294,12 +294,12 @@ fn decode_synthetic_bundle_bytes(path: &Path, data: &[u8]) -> Result<Vec<BakeTex
         let inter_size = u32::from_le_bytes(hdr[36..40].try_into().expect("4 bytes"));
         let payload_len = u32::from_le_bytes(hdr[40..44].try_into().expect("4 bytes")) as usize;
 
-        let payload = data.get(pos..pos + payload_len).ok_or_else(|| {
-            HyperionError::InvalidSourceBundle {
-                path: path.to_path_buf(),
-                reason: "truncated PTXS record payload",
-            }
-        })?;
+        let payload =
+            data.get(pos..pos + payload_len)
+                .ok_or_else(|| HyperionError::InvalidSourceBundle {
+                    path: path.to_path_buf(),
+                    reason: "truncated PTXS record payload",
+                })?;
         pos += payload_len;
 
         let encoding = match enc_tag {

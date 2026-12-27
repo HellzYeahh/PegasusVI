@@ -312,7 +312,10 @@ pub(crate) fn classify_shader_translate_miss(
     if namespace.contains("baseline") {
         (ShaderMissKind::CompilerFallback, "space2_baseline_fallback")
     } else if namespace.contains("quad-mask") || namespace.contains("quad") {
-        (ShaderMissKind::ShaderTranslateMiss, "quad_mask_variant_miss")
+        (
+            ShaderMissKind::ShaderTranslateMiss,
+            "quad_mask_variant_miss",
+        )
     } else if pgsp_present {
         (
             ShaderMissKind::ShaderTranslateMiss,
@@ -542,7 +545,9 @@ pub(crate) fn on_frame_presented(frame_seq: u64) {
     let draws_delta = if first_sample {
         0
     } else {
-        drawn_cum.saturating_sub(prev_drawn).min(u64::from(u32::MAX)) as u32
+        drawn_cum
+            .saturating_sub(prev_drawn)
+            .min(u64::from(u32::MAX)) as u32
     };
     let disp_delta = if first_sample {
         0
@@ -565,8 +570,8 @@ pub(crate) fn on_frame_presented(frame_seq: u64) {
     let barrier_flushes = FRAME_BARRIER_FLUSHES.swap(0, Ordering::Relaxed);
     let reset_marker = FRAME_RESET_MARKER.swap(false, Ordering::AcqRel);
 
-    let menu_open = crate::overlay::live_menu_rect().is_some()
-        || crate::overlay::mod_overlay_rect().is_some();
+    let menu_open =
+        crate::overlay::live_menu_rect().is_some() || crate::overlay::mod_overlay_rect().is_some();
     let mut consec = CONSECUTIVE_3D_FRAMES.load(Ordering::Relaxed);
     let next_scene = derive_scene_state(
         frame_seq,
@@ -852,7 +857,10 @@ mod tests {
             wait_res,
             inquisitor::PauseWaitResult::TimedOut { .. }
         ));
-        assert!(waited_ms < 500.0, "timeout exceeded expected ceiling: {waited_ms:.1} ms");
+        assert!(
+            waited_ms < 500.0,
+            "timeout exceeded expected ceiling: {waited_ms:.1} ms"
+        );
         assert!(!inquisitor::is_pause_active());
         drop(tok1);
 
@@ -920,15 +928,16 @@ mod tests {
 
     #[test]
     fn pause_on_anomaly_gate_rejects_non_hitch_sub_15ms_incidents() {
-        let make_info = |category: inquisitor::IncidentCategory, impact_ms: f32| AutopsyTriggerInfo {
-            incident_id: 1,
-            frame_seq: 1000,
-            category,
-            confidence: 92,
-            impact_ms,
-            folder_name: String::from("inc_001"),
-            session_dir: None,
-        };
+        let make_info =
+            |category: inquisitor::IncidentCategory, impact_ms: f32| AutopsyTriggerInfo {
+                incident_id: 1,
+                frame_seq: 1000,
+                category,
+                confidence: 92,
+                impact_ms,
+                folder_name: String::from("inc_001"),
+                session_dir: None,
+            };
 
         // Sub-15 ms or non-finite timing incidents MUST NEVER freeze gameplay for autopsy.
         for cat in [

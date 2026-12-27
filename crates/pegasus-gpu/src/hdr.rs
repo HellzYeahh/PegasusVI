@@ -544,7 +544,10 @@ mod vesper_hdr_tests {
     #[test]
     fn tonemapper_parses_and_roundtrips_cleanly() {
         assert_eq!(HdrToneMapper::parse("game"), Some(HdrToneMapper::Game));
-        assert_eq!(HdrToneMapper::parse("neutral"), Some(HdrToneMapper::Neutral));
+        assert_eq!(
+            HdrToneMapper::parse("neutral"),
+            Some(HdrToneMapper::Neutral)
+        );
         assert_eq!(HdrToneMapper::parse("filmic"), Some(HdrToneMapper::Filmic));
         assert_eq!(HdrToneMapper::parse("aces"), Some(HdrToneMapper::Filmic));
         assert_eq!(HdrToneMapper::parse("invalid"), None);

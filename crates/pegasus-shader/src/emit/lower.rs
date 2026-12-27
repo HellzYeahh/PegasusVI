@@ -11881,7 +11881,8 @@ impl<'a> Lower<'a> {
                     .find(|&&(reg, _)| reg == *base_register)
                     .map(|&(_, desc)| desc)
                     .ok_or("an immediate sampler missing from RTS0")?;
-                let slot = self.sampler_slot_entry(LowerSampler::Direct(desc), props.0 & 0x8000 != 0)?;
+                let slot =
+                    self.sampler_slot_entry(LowerSampler::Direct(desc), props.0 & 0x8000 != 0)?;
                 Ok(self.s.sampler_handle(self.cur, slot))
             }
             Source::Built { address, .. } => {
@@ -20870,7 +20871,10 @@ mod lowering_probe_tests {
             "NVIDIA mesh-paired pixel shader with root CBV must request USER_ZERO, got {:?}",
             nv_mesh.user_data
         );
-        validate_if_possible(&mut nv_mesh.dxil, "NVIDIA mesh PS USER_ZERO DXIL must validate");
+        validate_if_possible(
+            &mut nv_mesh.dxil,
+            "NVIDIA mesh PS USER_ZERO DXIL must validate",
+        );
 
         // 3. AMD/non-NVIDIA (even mesh-paired): must NOT emit `USER_ZERO`, and still validate.
         crate::emit::set_host_nvidia(false);
@@ -21182,7 +21186,10 @@ mod lowering_probe_tests {
         let _host_lock = EmitHostTestGuard::lock();
         let read_psv_waves_and_threads = |dxil: &[u8]| -> ((u32, u32), [u32; 3]) {
             let container = crate::dxbc::Container::parse(dxil).expect("valid DXBC");
-            let psv = container.part(crate::dxbc::FourCC::PSV0).expect("PSV0").data;
+            let psv = container
+                .part(crate::dxbc::FourCC::PSV0)
+                .expect("PSV0")
+                .data;
             let min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
             let max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
             let tx = u32::from_le_bytes(psv[40..44].try_into().unwrap());
@@ -21219,7 +21226,10 @@ mod lowering_probe_tests {
             assert!(!crate::emit::host_needs_wave32_pin());
             let mut nv_cs = run_lower_with(&cs_native, &cs_prog, Vec::new());
             assert_eq!(nv_cs.wave_size, None, "NVIDIA must leave wave_size None");
-            assert_eq!(read_psv_waves_and_threads(&nv_cs.dxil), ((0, u32::MAX), threads));
+            assert_eq!(
+                read_psv_waves_and_threads(&nv_cs.dxil),
+                ((0, u32::MAX), threads)
+            );
             validate_if_possible(&mut nv_cs.dxil, "NVIDIA CS wave_size None");
 
             // AMD (min=32, max=64): no-op, wave_size stays None.
@@ -21229,7 +21239,10 @@ mod lowering_probe_tests {
             assert!(!crate::emit::host_needs_wave32_pin());
             let mut amd_cs = run_lower_with(&cs_native, &cs_prog, Vec::new());
             assert_eq!(amd_cs.wave_size, None, "AMD must leave wave_size None");
-            assert_eq!(read_psv_waves_and_threads(&amd_cs.dxil), ((0, u32::MAX), threads));
+            assert_eq!(
+                read_psv_waves_and_threads(&amd_cs.dxil),
+                ((0, u32::MAX), threads)
+            );
             validate_if_possible(&mut amd_cs.dxil, "AMD CS wave_size None");
 
             // Intel Arc Battlemage (`16..32`) and Alchemist (`8..32`), across both 1M & 2M heaps.
@@ -21251,10 +21264,7 @@ mod lowering_probe_tests {
                         ((32, 32), [64, 1, 1]),
                         "PSV0 must encode WaveSizeMin=32, WaveSizeMax=32 and flattened [64, 1, 1]"
                     );
-                    validate_if_possible(
-                        &mut arc_cs.dxil,
-                        "Intel Arc pinned WaveSize(32) CS DXIL",
-                    );
+                    validate_if_possible(&mut arc_cs.dxil, "Intel Arc pinned WaveSize(32) CS DXIL");
                 }
             }
         }

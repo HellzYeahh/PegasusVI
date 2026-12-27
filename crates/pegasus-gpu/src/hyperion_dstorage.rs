@@ -440,8 +440,7 @@ pub mod abi {
             riid: *const Guid,
             ppv: *mut *mut c_void,
         ) -> HRESULT,
-        pub set_debug_flags:
-            unsafe extern "system" fn(this: *mut IDStorageFactory, flags: u32),
+        pub set_debug_flags: unsafe extern "system" fn(this: *mut IDStorageFactory, flags: u32),
         pub set_staging_buffer_size:
             unsafe extern "system" fn(this: *mut IDStorageFactory, size: u32) -> HRESULT,
     }
@@ -507,36 +506,24 @@ pub mod abi {
         pub add_ref: unsafe extern "system" fn(this: *mut IDStorageQueue1) -> u32,
         pub release: unsafe extern "system" fn(this: *mut IDStorageQueue1) -> u32,
         // IDStorageQueue (slots 3..=11)
-        pub enqueue_request: unsafe extern "system" fn(
-            this: *mut IDStorageQueue1,
-            request: *const DStorageRequest,
-        ),
+        pub enqueue_request:
+            unsafe extern "system" fn(this: *mut IDStorageQueue1, request: *const DStorageRequest),
         pub enqueue_status: unsafe extern "system" fn(
             this: *mut IDStorageQueue1,
             status_array: *mut IDStorageStatusArray,
             index: u32,
         ),
-        pub enqueue_signal: unsafe extern "system" fn(
-            this: *mut IDStorageQueue1,
-            fence: *mut c_void,
-            value: u64,
-        ),
+        pub enqueue_signal:
+            unsafe extern "system" fn(this: *mut IDStorageQueue1, fence: *mut c_void, value: u64),
         pub submit: unsafe extern "system" fn(this: *mut IDStorageQueue1),
-        pub cancel_requests_with_tag: unsafe extern "system" fn(
-            this: *mut IDStorageQueue1,
-            mask: u64,
-            value: u64,
-        ),
+        pub cancel_requests_with_tag:
+            unsafe extern "system" fn(this: *mut IDStorageQueue1, mask: u64, value: u64),
         pub close: unsafe extern "system" fn(this: *mut IDStorageQueue1),
         pub get_error_event: unsafe extern "system" fn(this: *mut IDStorageQueue1) -> HANDLE,
-        pub retrieve_error_record: unsafe extern "system" fn(
-            this: *mut IDStorageQueue1,
-            record: *mut c_void,
-        ),
-        pub query: unsafe extern "system" fn(
-            this: *mut IDStorageQueue1,
-            info: *mut DStorageQueueInfo,
-        ),
+        pub retrieve_error_record:
+            unsafe extern "system" fn(this: *mut IDStorageQueue1, record: *mut c_void),
+        pub query:
+            unsafe extern "system" fn(this: *mut IDStorageQueue1, info: *mut DStorageQueueInfo),
         // IDStorageQueue1 (slot 12)
         pub enqueue_set_event:
             unsafe extern "system" fn(this: *mut IDStorageQueue1, handle: HANDLE),
@@ -551,10 +538,8 @@ pub mod abi {
     pub struct IDStorageQueue2Vtbl {
         pub base: IDStorageQueue1Vtbl,
         // IDStorageQueue2 (slot 13)
-        pub get_compression_support: unsafe extern "system" fn(
-            this: *mut IDStorageQueue2,
-            format: u8,
-        ) -> u32,
+        pub get_compression_support:
+            unsafe extern "system" fn(this: *mut IDStorageQueue2, format: u8) -> u32,
     }
 
     /// Exported `DStorageGetFactory(REFIID riid, void **ppv)` signature from `dstorage.dll`.
@@ -917,7 +902,8 @@ impl DirectStorageRuntime {
 
         let clamped_staging = staging_bytes.max(1 << 20);
         // SAFETY: Live `IDStorageFactory` pointer with valid vtable.
-        let stage_hr = unsafe { ((*(*factory).vtbl).set_staging_buffer_size)(factory, clamped_staging) };
+        let stage_hr =
+            unsafe { ((*(*factory).vtbl).set_staging_buffer_size)(factory, clamped_staging) };
         if stage_hr < 0 {
             tracing::warn!(
                 hr = format_args!("{stage_hr:#010x}"),
@@ -926,7 +912,8 @@ impl DirectStorageRuntime {
             );
         }
 
-        let clamped_cap = queue_capacity.clamp(DSTORAGE_MIN_QUEUE_CAPACITY, DSTORAGE_MAX_QUEUE_CAPACITY);
+        let clamped_cap =
+            queue_capacity.clamp(DSTORAGE_MIN_QUEUE_CAPACITY, DSTORAGE_MAX_QUEUE_CAPACITY);
         let queue_name = c"PegasusVI-Hyperion-GPU";
         let qdesc = DStorageQueueDesc {
             source_type: DSTORAGE_REQUEST_SOURCE_FILE,
@@ -1206,7 +1193,8 @@ impl DirectStorageRuntime {
             return None;
         }
         // SAFETY: Live status array and bounds-checked index.
-        let complete = unsafe { ((*(*self.status_array).vtbl).is_complete)(self.status_array, slot_index) };
+        let complete =
+            unsafe { ((*(*self.status_array).vtbl).is_complete)(self.status_array, slot_index) };
         if complete {
             // SAFETY: Live status array and bounds-checked index.
             Some(unsafe {
@@ -1480,14 +1468,8 @@ impl HyperionStreamEngine {
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
 
-        let dstorage = if !force_fallback
-            && let Some(dev) = device
-        {
-            match DirectStorageRuntime::try_create(
-                dev,
-                2048,
-                DSTORAGE_STAGING_BUFFER_SIZE_32MB,
-            ) {
+        let dstorage = if !force_fallback && let Some(dev) = device {
+            match DirectStorageRuntime::try_create(dev, 2048, DSTORAGE_STAGING_BUFFER_SIZE_32MB) {
                 Ok(rt) => Some(rt),
                 Err(err) => {
                     tracing::info!(
@@ -1571,10 +1553,10 @@ impl HyperionStreamEngine {
                 .dstorage
                 .as_ref()
                 .map_or(0, DirectStorageRuntime::staging_buffer_bytes),
-            gdeflate: self
-                .dstorage
-                .as_ref()
-                .map_or_else(GDeflateSupport::default, DirectStorageRuntime::gdeflate_support),
+            gdeflate: self.dstorage.as_ref().map_or_else(
+                GDeflateSupport::default,
+                DirectStorageRuntime::gdeflate_support,
+            ),
             pack_count: self.store.pack_count(),
             total_entries: self.store.total_entries(),
             requests_submitted: self.counters.requests_submitted.load(Ordering::Relaxed),
@@ -1619,7 +1601,9 @@ impl HyperionStreamEngine {
             cancellation_tag,
         ) {
             Ok(()) => {
-                self.counters.requests_submitted.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .requests_submitted
+                    .fetch_add(1, Ordering::Relaxed);
                 self.counters.dstorage_hits.fetch_add(1, Ordering::Relaxed);
                 self.counters
                     .bytes_streamed
@@ -1677,7 +1661,8 @@ impl HyperionStreamEngine {
                     bar_memory::flush_wc();
                 } else {
                     // SAFETY: Standard system/upload RAM destination; write directly via overlapped ReadFile.
-                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(target.write_ptr, out_len) };
+                    let dst_slice =
+                        unsafe { std::slice::from_raw_parts_mut(target.write_ptr, out_len) };
                     handle.read_exact_at(entry.payload_offset, dst_slice)?;
                 }
                 Ok(())
@@ -1703,7 +1688,9 @@ impl HyperionStreamEngine {
 
         match read_res {
             Ok(()) => {
-                self.counters.requests_submitted.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .requests_submitted
+                    .fetch_add(1, Ordering::Relaxed);
                 self.counters.fallback_hits.fetch_add(1, Ordering::Relaxed);
                 self.counters
                     .bytes_streamed
@@ -1887,7 +1874,10 @@ mod hyperion_dstorage_tests {
         // With device=None (simulating absent dstorage.dll), engine activates OverlappedRebarFallback.
         let engine = HyperionStreamEngine::init_optional(Some(&packs_dir), None);
         assert!(engine.is_active());
-        assert_eq!(engine.backend(), HyperionBackendKind::OverlappedRebarFallback);
+        assert_eq!(
+            engine.backend(),
+            HyperionBackendKind::OverlappedRebarFallback
+        );
         assert_eq!(engine.status().pack_count, 2);
         assert_eq!(engine.status().total_entries, 2);
 
@@ -2064,10 +2054,7 @@ mod hyperion_dstorage_tests {
         }
     }
     unsafe extern "system" fn mock_factory_debug(_: *mut IDStorageFactory, _: u32) {}
-    unsafe extern "system" fn mock_factory_staging(
-        _: *mut IDStorageFactory,
-        size: u32,
-    ) -> HRESULT {
+    unsafe extern "system" fn mock_factory_staging(_: *mut IDStorageFactory, size: u32) -> HRESULT {
         MOCK_STATE.staging_size.store(size, Ordering::Relaxed);
         S_OK
     }
@@ -2218,10 +2205,7 @@ mod hyperion_dstorage_tests {
         }
     }
     unsafe extern "system" fn mock_queue_set_event(_: *mut IDStorageQueue1, _: HANDLE) {}
-    unsafe extern "system" fn mock_queue2_comp_support(
-        _: *mut IDStorageQueue2,
-        format: u8,
-    ) -> u32 {
+    unsafe extern "system" fn mock_queue2_comp_support(_: *mut IDStorageQueue2, format: u8) -> u32 {
         if format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE {
             DSTORAGE_COMPRESSION_SUPPORT_GPU_OPTIMIZED
                 | DSTORAGE_COMPRESSION_SUPPORT_USES_COMPUTE_QUEUE

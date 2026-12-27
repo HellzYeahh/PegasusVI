@@ -152,9 +152,7 @@ impl<'a> Header<'a> {
         let part_count = cursor.take_u32()? as usize;
 
         if size < HEADER_LEN || size > data.len() {
-            return Err(ShaderError::Malformed(
-                "container size disagrees with data",
-            ));
+            return Err(ShaderError::Malformed("container size disagrees with data"));
         }
         if part_count > MAX_PART_COUNT {
             return Err(ShaderError::Malformed("implausible part count"));
@@ -276,7 +274,10 @@ impl<'a> Container<'a> {
     #[inline]
     pub fn part(&self, fourcc: FourCC) -> Option<&Part<'a>> {
         if fourcc.known_slot().is_some() {
-            return self.index.lookup(fourcc).and_then(|idx| self.parts.get(idx));
+            return self
+                .index
+                .lookup(fourcc)
+                .and_then(|idx| self.parts.get(idx));
         }
         self.parts.iter().find(|entry| entry.fourcc == fourcc)
     }
@@ -290,9 +291,7 @@ impl<'a> Container<'a> {
 
 #[inline]
 fn read_fixed<const N: usize>(data: &[u8], at: usize) -> Result<[u8; N], ShaderError> {
-    let tail = data
-        .get(at..)
-        .ok_or(ShaderError::Malformed("truncated"))?;
+    let tail = data.get(at..).ok_or(ShaderError::Malformed("truncated"))?;
     tail.first_chunk::<N>()
         .copied()
         .ok_or(ShaderError::Malformed("truncated"))

@@ -609,19 +609,27 @@ mod tests {
             assert!(black.iter().all(|&c| c == 0.0), "{mapper:?}: {black:?}");
             let nan_safe = tonemap_rgb_with([f32::NAN, -1.0, f32::INFINITY], 5.0, mapper);
             assert!(
-                nan_safe.iter().all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)),
+                nan_safe
+                    .iter()
+                    .all(|&c| c.is_finite() && (0.0..=1.0).contains(&c)),
                 "{mapper:?}: {nan_safe:?}"
             );
             let mut prev = 0.0f32;
             for step in 0..=400 {
                 let lum = step as f32 * 0.05;
                 let out = tonemap_rgb_with([lum; 3], 5.0, mapper);
-                assert!(out[0] >= prev - 1e-6 && out[0] <= 1.0, "{mapper:?} @ {lum}: {out:?}");
+                assert!(
+                    out[0] >= prev - 1e-6 && out[0] <= 1.0,
+                    "{mapper:?} @ {lum}: {out:?}"
+                );
                 assert!(close(out[0], out[1], 1e-5) && close(out[1], out[2], 1e-5));
                 prev = out[0];
             }
             let warm = tonemap_rgb_with([3.0, 1.2, 0.3], 5.0, mapper);
-            assert!(warm[0] >= warm[1] && warm[1] >= warm[2], "{mapper:?}: {warm:?}");
+            assert!(
+                warm[0] >= warm[1] && warm[1] >= warm[2],
+                "{mapper:?}: {warm:?}"
+            );
         }
     }
 }

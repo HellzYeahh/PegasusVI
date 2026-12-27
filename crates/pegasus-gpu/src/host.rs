@@ -168,6 +168,7 @@ mod presenting;
 use presenting::Presenter;
 pub(crate) use presenting::report_present_breakdown;
 mod swap_chain_settings;
+pub use swap_chain_settings::set_preferred_output_size;
 use swap_chain_settings::{
     ACTIVE_BUFFERS, BUFFERS, OVERSIZED_SWAPCHAIN, PRESENT_SIZE, SHOWN_IN, TEARING,
     WAITABLE_SWAPCHAIN, swap_chain_buffer_count, swap_chain_flags, swap_chain_flags_for,
@@ -178,7 +179,6 @@ use swap_chain_settings::{
     MAX_SWAPCHAIN_LATENCY, PRESENT_BUFFERS_LOW_VRAM, PRESENT_BUFFERS_STANDARD,
 };
 pub(crate) use swap_chain_settings::{present_flags, present_size, swap_format};
-pub use swap_chain_settings::set_preferred_output_size;
 mod texture_writes;
 use texture_writes::WRITE_STATES;
 mod window_lookup;

@@ -49,11 +49,8 @@ pub const NV_SHADER_EXTN_SLOT_DISABLE: u32 = u32::MAX;
 /// Exact dyadic IEEE-754 test triangle (`V0, V1, V2`) intersected by the boot self-test
 /// ray `(0, 0, 0) -> (0, 0, 1)` at `t = 4.0` with strictly interior barycentrics.
 /// Every coordinate is an exact binary fraction so GPU/CPU representations have 0 rounding error.
-pub const TEST_TRIANGLE_VERTS: [[f32; 3]; 3] = [
-    [-1.25, -0.75, 4.0],
-    [2.5, -0.75, 4.0],
-    [0.375, 1.875, 4.0],
-];
+pub const TEST_TRIANGLE_VERTS: [[f32; 3]; 3] =
+    [[-1.25, -0.75, 4.0], [2.5, -0.75, 4.0], [0.375, 1.875, 4.0]];
 
 /// Expected 9 raw IEEE-754 `u32` bit patterns for [`TEST_TRIANGLE_VERTS`].
 pub const fn expected_triangle_bits() -> [u32; 9] {
@@ -153,9 +150,7 @@ static PROBE_CACHE: OnceLock<ProbeOutcome> = OnceLock::new();
 /// Returns whether NVAPI op98 was certified with 0-ULP verification on this device.
 #[inline]
 pub fn nvapi_op98_verified() -> bool {
-    PROBE_CACHE
-        .get()
-        .is_some_and(|o| o.is_op98_verified())
+    PROBE_CACHE.get().is_some_and(|o| o.is_op98_verified())
 }
 
 /// Returns the active RT vertex-fetch backend (defaults to [`VertexFetchBackend::VendorNeutral`]
@@ -229,7 +224,8 @@ impl NvApiDyn {
             return Err(FallbackReason::NvapiDllMissing);
         }
         // SAFETY: Export name is NUL-terminated ASCII; failure frees library via drop/manual close.
-        let qi_raw = unsafe { GetProcAddress(module, PCSTR(c"nvapi_QueryInterface".as_ptr().cast())) };
+        let qi_raw =
+            unsafe { GetProcAddress(module, PCSTR(c"nvapi_QueryInterface".as_ptr().cast())) };
         let Some(qi_ptr) = qi_raw else {
             // SAFETY: Valid module handle returned by `LoadLibraryW`.
             let _ = unsafe { FreeLibrary(module) };
@@ -692,14 +688,12 @@ fn run_gpu_triangle_selftest(
     }
 
     // 5) Record BLAS -> TLAS -> Dispatch(1,1,1) -> CopyResource -> Fence wait.
-    let alloc: ID3D12CommandAllocator = unsafe {
-        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-    }
-    .map_err(|_| FallbackReason::GpuSelfTestSetupFailed)?;
-    let list: ID3D12GraphicsCommandList4 = unsafe {
-        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, Some(&pso))
-    }
-    .map_err(|_| FallbackReason::GpuSelfTestSetupFailed)?;
+    let alloc: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+            .map_err(|_| FallbackReason::GpuSelfTestSetupFailed)?;
+    let list: ID3D12GraphicsCommandList4 =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, Some(&pso)) }
+            .map_err(|_| FallbackReason::GpuSelfTestSetupFailed)?;
 
     let uav_barrier = |res: &ID3D12Resource| D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -721,7 +715,9 @@ fn run_gpu_triangle_selftest(
         list.BuildRaytracingAccelerationStructure(&blas_build, None);
         let b1 = [uav_barrier(&blas)];
         list.ResourceBarrier(&b1);
-        drop(std::mem::ManuallyDrop::into_inner(b1[0].Anonymous.UAV.pResource.clone()));
+        drop(std::mem::ManuallyDrop::into_inner(
+            b1[0].Anonymous.UAV.pResource.clone(),
+        ));
 
         let tlas_build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: tlas.GetGPUVirtualAddress(),
@@ -732,7 +728,9 @@ fn run_gpu_triangle_selftest(
         list.BuildRaytracingAccelerationStructure(&tlas_build, None);
         let b2 = [uav_barrier(&tlas)];
         list.ResourceBarrier(&b2);
-        drop(std::mem::ManuallyDrop::into_inner(b2[0].Anonymous.UAV.pResource.clone()));
+        drop(std::mem::ManuallyDrop::into_inner(
+            b2[0].Anonymous.UAV.pResource.clone(),
+        ));
 
         list.SetDescriptorHeaps(&[Some(desc_heap.clone())]);
         list.SetComputeRootSignature(&root_sig);
@@ -1065,9 +1063,8 @@ mod tests {
     fn embedded_op98_dxil_has_valid_dxbc_container_header() {
         assert!(NVAPI_OP98_SELFTEST_CS66_DXIL.len() > 256);
         assert_eq!(&NVAPI_OP98_SELFTEST_CS66_DXIL[..4], b"DXBC");
-        let declared_size = u32::from_le_bytes(
-            NVAPI_OP98_SELFTEST_CS66_DXIL[24..28].try_into().unwrap(),
-        ) as usize;
+        let declared_size =
+            u32::from_le_bytes(NVAPI_OP98_SELFTEST_CS66_DXIL[24..28].try_into().unwrap()) as usize;
         assert_eq!(declared_size, NVAPI_OP98_SELFTEST_CS66_DXIL.len());
     }
 

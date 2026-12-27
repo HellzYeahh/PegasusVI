@@ -36,10 +36,10 @@ use pegasus_game::settings::{
 use crate::console::Console;
 
 // Menu action flags and input/mouse entry points re-exported from `settings::menu`.
-pub(crate) use self::menu::{CloseHold, set_script_menu_view};
 #[cfg(test)]
 pub(crate) use self::menu::SWALLOW_MAX;
 pub use self::menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESTART, RIGHT, TOGGLE, UP};
+pub(crate) use self::menu::{CloseHold, set_script_menu_view};
 pub use self::menu::{cursor_is_hand, input, input_with_keys, input_with_state, is_open};
 pub use self::menu::{on_mouse_down, on_mouse_move, on_mouse_up, on_mouse_wheel, on_right_click};
 
@@ -1718,7 +1718,10 @@ pub(super) fn status_of(spec: &SettingDef) -> String {
         SettingTarget::RawReflections => pegasus_gpu::rr::raw_reflections_status(),
         SettingTarget::CsmResolution => match csm_resolution_override() {
             0 => String::from("Stock Series X CSM resolution"),
-            res => format!("High-Res CSM active ({res}x{}, OPTI low-res blocked)", res * 4),
+            res => format!(
+                "High-Res CSM active ({res}x{}, OPTI low-res blocked)",
+                res * 4
+            ),
         },
         SettingTarget::CsmCascadeLambda => match csm_cascade_lambda_override() {
             None => String::from("Stock PSSM cascade split"),
@@ -1797,7 +1800,9 @@ pub(super) fn status_of(spec: &SettingDef) -> String {
         }
         SettingTarget::Aniso16 => {
             if pegasus_gpu::sampler::aniso_16_enabled() {
-                String::from("Active: 16x anisotropic filtering forced live on linear/aniso samplers")
+                String::from(
+                    "Active: 16x anisotropic filtering forced live on linear/aniso samplers",
+                )
             } else {
                 String::from("Stock console sampler anisotropy")
             }
@@ -3562,7 +3567,10 @@ mod settings_unit_tests {
             .map(|s| SettingSlot::new_empty(s, None))
             .collect();
         update_profile_defaults(&mut slots, Console::Ps5Pro);
-        assert_eq!(slots.iter().filter(|s| s.profile_base.is_some()).count(), 11);
+        assert_eq!(
+            slots.iter().filter(|s| s.profile_base.is_some()).count(),
+            11
+        );
         assert!(
             slots
                 .iter()
@@ -3614,8 +3622,12 @@ mod settings_unit_tests {
             if boot_applied {
                 assert_eq!(slots[0].apply_value(current, None), None);
             }
-            for (pick, expected) in [("ultra", 3.0), ("medium", 1.0), ("low", 0.0), ("default", 2.0)]
-            {
+            for (pick, expected) in [
+                ("ultra", 3.0),
+                ("medium", 1.0),
+                ("low", 0.0),
+                ("default", 2.0),
+            ] {
                 slots[0].pending_edit = parse_setting_value(slots[0].spec, pick);
                 prepare_live_edits(&mut slots, console);
                 let staged = slots[0].stage_value(current);
@@ -3771,26 +3783,70 @@ mod settings_unit_tests {
         }
 
         // Clean-room High-Res CSM, PSSM lambda, and Beer RR Raw Reflections settings.
-        let csm_res = SETTING_DEFS.iter().find(|s| s.key == "csm_resolution").unwrap();
-        for (tok, expected) in [("stock", 0.0), ("0", 0.0), ("2048", 2048.0), ("3072", 3072.0), ("4096", 4096.0)] {
-            let val = parse_setting_value(csm_res, tok).flatten().map(|i| csm_res.choices[i].value);
+        let csm_res = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "csm_resolution")
+            .unwrap();
+        for (tok, expected) in [
+            ("stock", 0.0),
+            ("0", 0.0),
+            ("2048", 2048.0),
+            ("3072", 3072.0),
+            ("4096", 4096.0),
+        ] {
+            let val = parse_setting_value(csm_res, tok)
+                .flatten()
+                .map(|i| csm_res.choices[i].value);
             assert_eq!(val, Some(expected), "csm_resolution={tok}");
         }
-        assert_eq!(super::parse_env_value(csm_res, "PEGASUS_CSM_RESOLUTION", "3072x12288"), Some(3072.0));
-        assert_eq!(super::parse_env_value(csm_res, "PEGASUS_CSM_RESOLUTION", "stock"), Some(0.0));
+        assert_eq!(
+            super::parse_env_value(csm_res, "PEGASUS_CSM_RESOLUTION", "3072x12288"),
+            Some(3072.0)
+        );
+        assert_eq!(
+            super::parse_env_value(csm_res, "PEGASUS_CSM_RESOLUTION", "stock"),
+            Some(0.0)
+        );
 
-        let csm_lam = SETTING_DEFS.iter().find(|s| s.key == "csm_cascade_lambda").unwrap();
+        let csm_lam = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "csm_cascade_lambda")
+            .unwrap();
         for (tok, expected) in [("stock", 0.0), ("0.78", 0.78), ("0.85", 0.85)] {
-            let val = parse_setting_value(csm_lam, tok).flatten().map(|i| csm_lam.choices[i].value);
+            let val = parse_setting_value(csm_lam, tok)
+                .flatten()
+                .map(|i| csm_lam.choices[i].value);
             assert_eq!(val, Some(expected), "csm_cascade_lambda={tok}");
         }
-        assert_eq!(super::parse_env_value(csm_lam, "PEGASUS_CSM_CASCADE_LAMBDA", "0.78"), Some(0.78));
+        assert_eq!(
+            super::parse_env_value(csm_lam, "PEGASUS_CSM_CASCADE_LAMBDA", "0.78"),
+            Some(0.78)
+        );
 
-        let raw_refl = SETTING_DEFS.iter().find(|s| s.key == "raw_reflections").unwrap();
-        assert_eq!(parse_setting_value(raw_refl, "on").flatten().map(|i| raw_refl.choices[i].value), Some(1.0));
-        assert_eq!(parse_setting_value(raw_refl, "off").flatten().map(|i| raw_refl.choices[i].value), Some(0.0));
-        assert_eq!(super::parse_env_value(raw_refl, "PEGASUS_RAW_REFL", "0"), Some(0.0));
-        assert_eq!(super::parse_env_value(raw_refl, "PEGASUS_RAW_REFL", "1"), Some(1.0));
+        let raw_refl = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "raw_reflections")
+            .unwrap();
+        assert_eq!(
+            parse_setting_value(raw_refl, "on")
+                .flatten()
+                .map(|i| raw_refl.choices[i].value),
+            Some(1.0)
+        );
+        assert_eq!(
+            parse_setting_value(raw_refl, "off")
+                .flatten()
+                .map(|i| raw_refl.choices[i].value),
+            Some(0.0)
+        );
+        assert_eq!(
+            super::parse_env_value(raw_refl, "PEGASUS_RAW_REFL", "0"),
+            Some(0.0)
+        );
+        assert_eq!(
+            super::parse_env_value(raw_refl, "PEGASUS_RAW_REFL", "1"),
+            Some(1.0)
+        );
     }
 
     #[test]
@@ -3868,9 +3924,9 @@ mod settings_unit_tests {
             "PEGASUS_UPSCALER_MODEL",
             "PEGASUS_UPSCALER_SCALE",
             "PEGASUS_RAY_RECONSTRUCTION",
-    "PEGASUS_RAW_REFL",
-    "PEGASUS_CSM_RESOLUTION",
-    "PEGASUS_CSM_CASCADE_LAMBDA",
+            "PEGASUS_RAW_REFL",
+            "PEGASUS_CSM_RESOLUTION",
+            "PEGASUS_CSM_CASCADE_LAMBDA",
             "PEGASUS_FRAME_GENERATION",
             "PEGASUS_FRAME_GENERATOR",
             "PEGASUS_CONSOLE_PROFILE",
@@ -4189,10 +4245,7 @@ mod settings_unit_tests {
                 Some(("high", 2.0))
             );
             assert_eq!(val_of("reflection_quality"), Some(("high", 1.0)));
-            assert_eq!(
-                val_of("subsurface_scatter_quality"),
-                Some(("medium", 1.0))
-            );
+            assert_eq!(val_of("subsurface_scatter_quality"), Some(("medium", 1.0)));
             assert_eq!(val_of("shadow_alpha_shadow_quality"), Some(("full", 2.0)));
             assert_eq!(val_of("world_height_shadow_quality"), Some(("100%", 1.0)));
             assert_eq!(
@@ -4239,11 +4292,11 @@ mod settings_unit_tests {
             ("water_lighting_quality", "high", 2.0),       // High (raw 2)
         ];
         let series_x_native: [(&str, &str, f64); 5] = [
-            ("directional_shadow_quality", "high", 2.0),   // 2048 (raw 2)
+            ("directional_shadow_quality", "high", 2.0), // 2048 (raw 2)
             ("subsurface_scatter_quality", "medium", 1.0), // Medium (raw 1)
-            ("fur_display_quality", "medium", 1.0),        // Medium (raw 1)
-            ("alpha_transmission", "high", 2.0),           // High (raw 2)
-            ("water_lighting_quality", "high", 2.0),       // High (raw 2)
+            ("fur_display_quality", "medium", 1.0),      // Medium (raw 1)
+            ("alpha_transmission", "high", 2.0),         // High (raw 2)
+            ("water_lighting_quality", "high", 2.0),     // High (raw 2)
         ];
 
         for (console, profile_dials) in [
@@ -4948,10 +5001,8 @@ tc_rt_bvh_distance = default\n";
             );
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "pegasus_inquisitor_hle_ini_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pegasus_inquisitor_hle_ini_{}", std::process::id()));
         ensure_test_dir(&dir);
         let ini = dir.join("settings.ini");
 
@@ -5120,9 +5171,7 @@ tc_rt_bvh_distance = default\n";
 
     #[test]
     fn native_monitor_auto_match_resolves_standard_ultrawide_headless_and_overrides() {
-        use super::{
-            ExplicitOutputSize, resolve_default_output_size, validate_monitor_dims,
-        };
+        use super::{ExplicitOutputSize, resolve_default_output_size, validate_monitor_dims};
 
         // 1. Standard 16:9, 16:10, 21:9, and 32:9 monitors match exact catalog presets at default.
         for dims in [
@@ -5182,17 +5231,11 @@ tc_rt_bvh_distance = default\n";
         // 4. Explicit PEGASUS_RESOLUTION / settings.ini overrides ALWAYS win over monitor auto-match
         //    (e.g. 4K DSR supersampling or PEGASUS_HIDDEN_WINDOW=1 + PEGASUS_RESOLUTION=3840x2160).
         assert_eq!(
-            resolve_default_output_size(
-                ExplicitOutputSize::Fixed(3840, 2160),
-                Some((2560, 1440))
-            ),
+            resolve_default_output_size(ExplicitOutputSize::Fixed(3840, 2160), Some((2560, 1440))),
             Some((3840, 2160))
         );
         assert_eq!(
-            resolve_default_output_size(
-                ExplicitOutputSize::Fixed(1920, 1080),
-                Some((3840, 2160))
-            ),
+            resolve_default_output_size(ExplicitOutputSize::Fixed(1920, 1080), Some((3840, 2160))),
             Some((1920, 1080))
         );
 
@@ -5207,7 +5250,11 @@ tc_rt_bvh_distance = default\n";
             .iter()
             .map(|spec| SettingSlot::new_empty(spec, None))
             .collect();
-        super::activate_initial_slots_with_monitor(&mut slots, Console::SeriesX, Some((2560, 1440)));
+        super::activate_initial_slots_with_monitor(
+            &mut slots,
+            Console::SeriesX,
+            Some((2560, 1440)),
+        );
         let res_slot = slots
             .iter_mut()
             .find(|s| s.spec.key == "resolution")
@@ -5215,7 +5262,10 @@ tc_rt_bvh_distance = default\n";
         assert_eq!(res_slot.auto_default, Some(super::pack_dims(2560, 1440)));
         assert_eq!(res_slot.auto_monitor_dims, Some((2560, 1440)));
         assert_eq!(res_slot.profile_base, None);
-        assert_eq!(res_slot.override_value(None), Some(super::pack_dims(2560, 1440)));
+        assert_eq!(
+            res_slot.override_value(None),
+            Some(super::pack_dims(2560, 1440))
+        );
         pegasus_core::i18n::set_language(Some("en"));
         assert_eq!(res_slot.display_text(None), "Auto (2560x1440)");
         assert_eq!(res_slot.log_label(None), "auto (2560x1440)");
@@ -5230,10 +5280,8 @@ tc_rt_bvh_distance = default\n";
         let _serial = super::TEST_STATE_SERIAL
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!(
-            "pegasus_res_title_ini_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pegasus_res_title_ini_{}", std::process::id()));
         ensure_test_dir(&dir);
         let ini = dir.join("settings.ini");
         std::fs::write(&ini, "[display]\nresolution = title\n").unwrap();
@@ -5242,7 +5290,11 @@ tc_rt_bvh_distance = default\n";
         {
             let guard = super::lock_runtime();
             let rt = guard.as_ref().unwrap();
-            let slot = rt.slots.iter().find(|s| s.spec.key == "resolution").unwrap();
+            let slot = rt
+                .slots
+                .iter()
+                .find(|s| s.spec.key == "resolution")
+                .unwrap();
             assert!(slot.explicit_title_default);
             assert_eq!(slot.auto_default, None);
             assert_eq!(slot.override_value(None), None);

@@ -40,17 +40,8 @@ const TELEPORT_POS_DELTA_M: f32 = 25.0;
 /// Exact 8-hex-char prefixes for key lighting/shadow/cloud/foliage/GI shaders
 /// tracked every frame when Sentinel is enabled for `OBJECT_POP_OUT` attribution.
 pub(crate) const WATCHED_SHADER_PREFIXES: [&str; 11] = [
-    "b1eb5db3",
-    "c0782359",
-    "96ccb14e",
-    "0e64f14f",
-    "002e93a6",
-    "dbdbf362",
-    "7c649c42",
-    "34fb51b8",
-    "915ed81e",
-    "8bbcbda6",
-    "a3d1a26a",
+    "b1eb5db3", "c0782359", "96ccb14e", "0e64f14f", "002e93a6", "dbdbf362", "7c649c42", "34fb51b8",
+    "915ed81e", "8bbcbda6", "a3d1a26a",
 ];
 
 /// Binary ABI matching `struct TileStats` in `shaders/sentinel_reduce.hlsl` (32 bytes).
@@ -292,10 +283,7 @@ impl FrameRecord {
                 f64::from(self.gpu.post_clipped_white_frac),
             );
             j.key_f64("mask_mean_val", f64::from(self.gpu.mask_mean_val));
-            j.key_f64(
-                "mask_nonzero_frac",
-                f64::from(self.gpu.mask_nonzero_frac),
-            );
+            j.key_f64("mask_nonzero_frac", f64::from(self.gpu.mask_nonzero_frac));
             j.key_u64("nan_inf_pixels", u64::from(self.gpu.nan_inf_pixels));
             j.end_object();
         }
@@ -518,8 +506,7 @@ impl SessionSummary {
                     .is_some_and(|&(_, ms)| rec.frame_ms > ms))
         {
             self.worst_frame_spikes.push((rec.frame_seq, rec.frame_ms));
-            self.worst_frame_spikes
-                .sort_by(|a, b| b.1.total_cmp(&a.1));
+            self.worst_frame_spikes.sort_by(|a, b| b.1.total_cmp(&a.1));
             self.worst_frame_spikes.truncate(10);
         }
         let changed = self
@@ -655,10 +642,7 @@ impl DetectorEngine {
         let recent = &recent_buf[..recent_len];
 
         // 1. DRAW_ERROR: any dropped draws OR sudden surge in null-clamped descriptor views.
-        let null_surge = cur
-            .null_clamped_views
-            .saturating_sub(self.last_null_views)
-            >= 64;
+        let null_surge = cur.null_clamped_views.saturating_sub(self.last_null_views) >= 64;
         if cur.draws_dropped > 0 || null_surge {
             let ev = AnomalyEvent {
                 kind: AnomalyKind::DrawError,
@@ -708,8 +692,7 @@ impl DetectorEngine {
 
                 // Only run draw/shader pop-out detection on active 3D world frames
                 // (loading screens and 2D menus naturally fluctuate between 4 and 90 draws).
-                if before.draws_total < MIN_3D_SCENE_DRAWS || cur.draws_total < MIN_3D_SCENE_DRAWS
-                {
+                if before.draws_total < MIN_3D_SCENE_DRAWS || cur.draws_total < MIN_3D_SCENE_DRAWS {
                     continue;
                 }
 
@@ -724,8 +707,8 @@ impl DetectorEngine {
                     .max()
                     .unwrap_or(baseline_draws);
                 let drop_frac = 1.0 - (max_during as f32 / baseline_draws.max(1) as f32);
-                let double_recovery = cur.draws_total as f32 >= before.draws_total as f32 * 1.45
-                    && drop_frac > 0.45;
+                let double_recovery =
+                    cur.draws_total as f32 >= before.draws_total as f32 * 1.45 && drop_frac > 0.45;
                 if cur.draws_total as f32 >= before.draws_total as f32 * 0.85 || double_recovery {
                     let boundary_conserved = gap == 1
                         && drop_frac < 0.45
@@ -762,8 +745,7 @@ impl DetectorEngine {
                 }
 
                 if !culprits.is_empty() {
-                    let names: Vec<&str> =
-                        culprits.iter().map(|(s, _, _, _)| s.as_str()).collect();
+                    let names: Vec<&str> = culprits.iter().map(|(s, _, _, _)| s.as_str()).collect();
                     let stage = if is_draw_split_double {
                         "cpu_draw_split"
                     } else {
@@ -857,7 +839,8 @@ impl DetectorEngine {
 
         if let Some(prev) = self.gpu_hist.last() {
             let prev_3d = self.is_steady_3d_scene(prev);
-            let step_cam_deg = camera_step_deg(prev, &cur).max(self.frame_cam_delta_deg(cur.frame_seq));
+            let step_cam_deg =
+                camera_step_deg(prev, &cur).max(self.frame_cam_delta_deg(cur.frame_seq));
             let step_speed = self.frame_cam_speed(cur.frame_seq);
             let is_cut = cur.reset_marker
                 || prev.reset_marker

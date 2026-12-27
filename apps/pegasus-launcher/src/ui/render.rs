@@ -2292,7 +2292,12 @@ fn draw_diagnostics_tab(
     let warn_pill_x = c2.right - 66.0 - 10.0 - warn_pill_w;
     ctx.draw_text(
         "D3D12 Debug Layer",
-        rect(c2_x, s2_y, (warn_pill_x - 6.0).max(c2_x + 110.0), s2_y + 18.0),
+        rect(
+            c2_x,
+            s2_y,
+            (warn_pill_x - 6.0).max(c2_x + 110.0),
+            s2_y + 18.0,
+        ),
         &ctx.text.body_semi,
         theme::TEXT_PRIMARY,
     );

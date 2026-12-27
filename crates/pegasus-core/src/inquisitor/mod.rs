@@ -194,11 +194,7 @@ mod tests {
     }
 
     #[inline(never)]
-    fn synthetic_lock_owner_hold_fn(
-        mu: &Mutex<()>,
-        owner_locked: &Barrier,
-        hold_ms: u64,
-    ) -> u64 {
+    fn synthetic_lock_owner_hold_fn(mu: &Mutex<()>, owner_locked: &Barrier, hold_ms: u64) -> u64 {
         let _guard = mu.lock().expect("lock mutex");
         let _hold = lock_acquired("TEST_SUBMIT_LOCK");
         let _span = span(SpanKind::QueueSubmit, "owner_holding_submit_lock", 0xCAFE);
@@ -266,7 +262,11 @@ mod tests {
         assert!((InquisitorSensitivity::Relaxed.threshold_ms(16.67) - 60.0).abs() < 0.01);
         assert!((InquisitorSensitivity::Relaxed.threshold_ms(25.0) - 75.0).abs() < 0.01);
 
-        register_title_image(0x0000_7FF6_0000_0000, 0x0800_0000, "game_scarlett_master.exe");
+        register_title_image(
+            0x0000_7FF6_0000_0000,
+            0x0800_0000,
+            "game_scarlett_master.exe",
+        );
         let rva_fmt = format_title_rva_if_match(0x0000_7FF6_0123_4560);
         assert_eq!(
             rva_fmt.as_deref(),
@@ -337,7 +337,9 @@ mod tests {
                 unregister_monitored_thread();
             })
             .expect("spawn render worker");
-        worker.join().expect("worker joined cleanly without deadlock");
+        worker
+            .join()
+            .expect("worker joined cleanly without deadlock");
         flush_reports();
 
         let status = status_snapshot();
@@ -355,8 +357,14 @@ mod tests {
 
         let verdict_path = session_dir.join(&rows[0].folder_name).join("VERDICT.md");
         let autopsy_path = session_dir.join(&rows[0].folder_name).join("autopsy.json");
-        assert!(verdict_path.is_file(), "VERDICT.md missing at {verdict_path:?}");
-        assert!(autopsy_path.is_file(), "autopsy.json missing at {autopsy_path:?}");
+        assert!(
+            verdict_path.is_file(),
+            "VERDICT.md missing at {verdict_path:?}"
+        );
+        assert!(
+            autopsy_path.is_file(),
+            "autopsy.json missing at {autopsy_path:?}"
+        );
 
         let verdict_md = std::fs::read_to_string(&verdict_path).unwrap();
         let summary_md = std::fs::read_to_string(session_dir.join("SUMMARY.md")).unwrap();
@@ -439,7 +447,11 @@ mod tests {
         );
         assert_eq!(rows[0].confidence, 98);
         assert!(rows[0].primary_culprit.contains("TEST_SUBMIT_LOCK"));
-        assert!(rows[0].primary_culprit.contains(&format!("TID {owner_tid_b}")));
+        assert!(
+            rows[0]
+                .primary_culprit
+                .contains(&format!("TID {owner_tid_b}"))
+        );
         assert!(
             verdict_md.contains("synthetic_lock_owner_hold_fn"),
             "Expected owner stack function in VERDICT.md:\n{verdict_md}"
@@ -493,7 +505,10 @@ mod tests {
         assert_eq!(pso.confidence, 99);
         assert!(pso.primary_culprit.contains("4031c6c05fa7ec48"));
         assert!(pso.primary_culprit.contains("42.7"));
-        assert!(pso.primary_culprit.contains("blend_state_hash_unseen_in_disk_cache"));
+        assert!(
+            pso.primary_culprit
+                .contains("blend_state_hash_unseen_in_disk_cache")
+        );
 
         let sh = rows
             .iter()
@@ -922,7 +937,11 @@ mod tests {
         let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         reset_all();
 
-        register_title_image(0x0000_7FF6_0000_0000, 0x0A00_0000, "game_scarlett_master.exe");
+        register_title_image(
+            0x0000_7FF6_0000_0000,
+            0x0A00_0000,
+            "game_scarlett_master.exe",
+        );
         let os_frame = stackwalk::classify_frame(
             0x0000_7FFA_0001_0000,
             "ntdll.dll".into(),
@@ -935,15 +954,8 @@ mod tests {
         assert!(os_frame.is_driver_or_os);
         assert!(!os_frame.is_title_code);
 
-        let title_frame = stackwalk::classify_frame(
-            0x0000_7FF6_01AD_0D60,
-            String::new(),
-            0,
-            None,
-            0,
-            None,
-            None,
-        );
+        let title_frame =
+            stackwalk::classify_frame(0x0000_7FF6_01AD_0D60, String::new(), 0, None, 0, None, None);
         assert!(title_frame.is_title_code);
         assert!(!title_frame.is_driver_or_os);
         assert_eq!(
@@ -964,7 +976,10 @@ mod tests {
         };
         let culprit = stack.first_culprit_frame().expect("culprit frame");
         assert!(culprit.is_title_code);
-        assert_eq!(culprit.culprit_token(), "game_scarlett_master.exe+0x01AD0D60");
+        assert_eq!(
+            culprit.culprit_token(),
+            "game_scarlett_master.exe+0x01AD0D60"
+        );
     }
 
     #[test]
@@ -1008,7 +1023,9 @@ mod tests {
         }
 
         stop.store(true, Ordering::Release);
-        worker.join().expect("worker exited cleanly without deadlock");
+        worker
+            .join()
+            .expect("worker exited cleanly without deadlock");
 
         suspend_samples.sort_unstable();
         total_samples.sort_unstable();
@@ -1303,7 +1320,11 @@ mod tests {
         flush_reports();
 
         let rows = current_summary_rows();
-        assert_eq!(rows.len(), 2, "Expected 2 GPU_BOTTLENECK rows, got {rows:?}");
+        assert_eq!(
+            rows.len(),
+            2,
+            "Expected 2 GPU_BOTTLENECK rows, got {rows:?}"
+        );
         assert!(
             rows.iter()
                 .all(|r| !r.primary_culprit.contains("diag_snapshot")),

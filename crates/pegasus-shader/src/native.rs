@@ -986,7 +986,10 @@ mod tests {
 
     #[test]
     fn fspx_parser_decodes_compute_metadata_bindings_and_rejects_malformed() {
-        assert_eq!(fspx_programs(b"NOPE"), Err(Malformed("ACCC part lacks FSPX magic")));
+        assert_eq!(
+            fspx_programs(b"NOPE"),
+            Err(Malformed("ACCC part lacks FSPX magic"))
+        );
 
         let mut meta = [0u32; 7];
         meta[3] = (8 << 16) | 8; // 8x8x1 threads

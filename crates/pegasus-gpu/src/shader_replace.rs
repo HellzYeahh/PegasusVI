@@ -2310,10 +2310,19 @@ mod shader_replace_unit_tests {
             "c07823591d4c66c0.compute.hlsl",
         ] {
             let src = std::fs::read_to_string(replace_root.join(file)).unwrap();
-            assert!(src.contains("box_sum * (1.0f / 9.0f)"), "{file}: missing Detour 7 1/9 norm");
-            assert!(src.contains("min(63u,"), "{file}: missing 6-bit shadow clamp");
+            assert!(
+                src.contains("box_sum * (1.0f / 9.0f)"),
+                "{file}: missing Detour 7 1/9 norm"
+            );
+            assert!(
+                src.contains("min(63u,"),
+                "{file}: missing 6-bit shadow clamp"
+            );
             assert!(src.contains("min(3u,"), "{file}: missing 2-bit class clamp");
-            assert!(src.contains("divmod_atlas("), "{file}: missing UDIV-free divmod_atlas");
+            assert!(
+                src.contains("divmod_atlas("),
+                "{file}: missing UDIV-free divmod_atlas"
+            );
             assert!(
                 src.contains("inv_center_denom"),
                 "{file}: missing algebraic depth compare"
@@ -2322,15 +2331,24 @@ mod shader_replace_unit_tests {
 
         // PS_Composite invariants: local exposure stays unconditionally enabled (no disable-local-exposure
         // compile-out footgun), adapt_exp sunk into !use_lut, depth sunk into b60 >= 1.
-        let comp = std::fs::read_to_string(replace_root.join("7c649c422f6208e4.pixel.hlsl")).unwrap();
+        let comp =
+            std::fs::read_to_string(replace_root.join("7c649c422f6208e4.pixel.hlsl")).unwrap();
         assert!(!comp.contains("PEGASUS_DISABLE_LOCAL_EXPOSURE"));
         assert!(comp.contains("local_gain = exp2("));
         let pos_use_lut = comp.find("if (use_lut)").expect("if (use_lut)");
-        let pos_b60 = comp.find("if (asint(buf_b60.Load(s_b60)) >= 1)").expect("buf_b60 guard");
+        let pos_b60 = comp
+            .find("if (asint(buf_b60.Load(s_b60)) >= 1)")
+            .expect("buf_b60 guard");
         let pos_depth = comp.find("const float depth_raw").expect("depth_raw");
         let pos_else = comp[pos_use_lut..].find("} else {").expect("use_lut else") + pos_use_lut;
         let pos_adapt = comp.find("float adapt_exp = exp_in;").expect("adapt_exp");
-        assert!(pos_depth > pos_b60 && pos_depth < pos_else, "depth_raw must stay sunk inside buf_b60 >= 1");
-        assert!(pos_adapt > pos_else, "adapt_exp must stay sunk inside !use_lut else branch");
+        assert!(
+            pos_depth > pos_b60 && pos_depth < pos_else,
+            "depth_raw must stay sunk inside buf_b60 >= 1"
+        );
+        assert!(
+            pos_adapt > pos_else,
+            "adapt_exp must stay sunk inside !use_lut else branch"
+        );
     }
 }

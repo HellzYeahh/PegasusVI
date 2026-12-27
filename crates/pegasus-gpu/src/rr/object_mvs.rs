@@ -100,10 +100,7 @@ impl TrackedInstance {
                 + self.xform[1][c] * self.xform[1][c]
                 + self.xform[2][c] * self.xform[2][c]
         };
-        let max_scale = col_len_sq(0)
-            .max(col_len_sq(1))
-            .max(col_len_sq(2))
-            .sqrt();
+        let max_scale = col_len_sq(0).max(col_len_sq(1)).max(col_len_sq(2)).sqrt();
         if !max_scale.is_finite() || max_scale <= 0.05 {
             return 2.8;
         }
@@ -270,7 +267,9 @@ impl TlasMotionRing {
             return 0;
         };
 
-        let frame_span = frame_id.saturating_sub(self.slots[prev_idx].frame_id).max(1) as f32;
+        let frame_span = frame_id
+            .saturating_sub(self.slots[prev_idx].frame_id)
+            .max(1) as f32;
         let records = diff_tlas_slots(&self.slots[write_slot], &self.slots[prev_idx], frame_span);
         let count = records.len();
         self.latest_records = records;
@@ -291,8 +290,9 @@ impl TlasMotionRing {
         }
         // Detect camera-relative TLAS (median near 0 while camera is far from origin) vs
         // world-space TLAS (median near `cam_origin`).
-        let cam_dist_sq =
-            cam_origin[0] * cam_origin[0] + cam_origin[1] * cam_origin[1] + cam_origin[2] * cam_origin[2];
+        let cam_dist_sq = cam_origin[0] * cam_origin[0]
+            + cam_origin[1] * cam_origin[1]
+            + cam_origin[2] * cam_origin[2];
         let med = self.latest_median_origin;
         let med_dist_sq = med[0] * med[0] + med[1] * med[1] + med[2] * med[2];
         let diff_sq = (med[0] - cam_origin[0]).powi(2)
@@ -324,7 +324,8 @@ pub(crate) fn shift_record_origin(
     out.center_radius_sq[2] += origin_offset[2];
     for (r, &ox) in origin_offset.iter().enumerate() {
         let row = &mut out.prev_from_curr[r];
-        let lin_o = row[0] * origin_offset[0] + row[1] * origin_offset[1] + row[2] * origin_offset[2];
+        let lin_o =
+            row[0] * origin_offset[0] + row[1] * origin_offset[1] + row[2] * origin_offset[2];
         row[3] = row[3] + ox - lin_o;
     }
     out
@@ -378,9 +379,24 @@ pub(crate) fn invert_affine_3x4(m: &Affine3x4) -> Option<Affine3x4> {
     let itz = -(inv[2][0] * tx + inv[2][1] * ty + inv[2][2] * tz);
 
     let out: Affine3x4 = [
-        [inv[0][0] as f32, inv[0][1] as f32, inv[0][2] as f32, itx as f32],
-        [inv[1][0] as f32, inv[1][1] as f32, inv[1][2] as f32, ity as f32],
-        [inv[2][0] as f32, inv[2][1] as f32, inv[2][2] as f32, itz as f32],
+        [
+            inv[0][0] as f32,
+            inv[0][1] as f32,
+            inv[0][2] as f32,
+            itx as f32,
+        ],
+        [
+            inv[1][0] as f32,
+            inv[1][1] as f32,
+            inv[1][2] as f32,
+            ity as f32,
+        ],
+        [
+            inv[2][0] as f32,
+            inv[2][1] as f32,
+            inv[2][2] as f32,
+            itz as f32,
+        ],
     ];
     out.iter().flatten().all(|v| v.is_finite()).then_some(out)
 }
@@ -485,7 +501,8 @@ fn diff_tlas_slots(
             let mut blended = [[0.0f32; 4]; 3];
             for r in 0..3 {
                 for c in 0..4 {
-                    blended[r][c] = inst.xform[r][c] + (prev_inst.xform[r][c] - inst.xform[r][c]) * inv_span;
+                    blended[r][c] =
+                        inst.xform[r][c] + (prev_inst.xform[r][c] - inst.xform[r][c]) * inv_span;
                 }
             }
             blended
@@ -495,7 +512,8 @@ fn diff_tlas_slots(
 
         let prev_from_curr = compose_prev_from_curr(&eff_prev, &inst.xform);
         let radius = inst.estimated_radius();
-        let cam_dist_sq = (cp[0] - med[0]).powi(2) + (cp[1] - med[1]).powi(2) + (cp[2] - med[2]).powi(2);
+        let cam_dist_sq =
+            (cp[0] - med[0]).powi(2) + (cp[1] - med[1]).powi(2) + (cp[2] - med[2]).powi(2);
         // Priority score: closer to camera & actively moving cars rank highest.
         let score = cam_dist_sq / (1.0 + dist_sq.sqrt() * 2.0);
         candidates.push((
@@ -596,9 +614,9 @@ pub(crate) fn snapshot_for_guide_pass(cam_origin: [f32; 3]) -> Vec<MovingObjectG
     }
     let cur_frame = crate::frame::frame_index();
     let guard = RING.lock().unwrap_or_else(|p| p.into_inner());
-    guard
-        .as_ref()
-        .map_or_else(Vec::new, |ring| ring.snapshot_for_frame(cur_frame, cam_origin))
+    guard.as_ref().map_or_else(Vec::new, |ring| {
+        ring.snapshot_for_frame(cur_frame, cam_origin)
+    })
 }
 
 #[cfg(test)]
@@ -630,11 +648,7 @@ mod tests {
 
     fn rot_z_at(rad: f32, tx: f32, ty: f32, tz: f32) -> Affine3x4 {
         let (s, c) = rad.sin_cos();
-        [
-            [c, -s, 0.0, tx],
-            [s, c, 0.0, ty],
-            [0.0, 0.0, 1.0, tz],
-        ]
+        [[c, -s, 0.0, tx], [s, c, 0.0, ty], [0.0, 0.0, 1.0, tz]]
     }
 
     #[test]
@@ -725,7 +739,11 @@ mod tests {
 
     #[test]
     fn singular_transform_falls_back_cleanly_to_pure_translation() {
-        let singular = [[0.0, 0.0, 0.0, 4.0], [0.0, 0.0, 0.0, 5.0], [0.0, 0.0, 0.0, 6.0]];
+        let singular = [
+            [0.0, 0.0, 0.0, 4.0],
+            [0.0, 0.0, 0.0, 5.0],
+            [0.0, 0.0, 0.0, 6.0],
+        ];
         let prev = identity_at(1.0, 2.0, 3.0);
         assert!(invert_affine_3x4(&singular).is_none());
         let composed = compose_prev_from_curr(&prev, &singular);
@@ -749,8 +767,18 @@ mod tests {
             }
             // Two dynamic cars with distinct/low-cardinality BLAS keys.
             let t = frame as f32;
-            raw.extend_from_slice(&pack_desc(identity_at(10.0 + t * 1.2, 5.0, 0.0), 1, 0, 0xC001));
-            raw.extend_from_slice(&pack_desc(identity_at(-8.0, 20.0 - t * 0.9, 0.0), 2, 0, 0xC002));
+            raw.extend_from_slice(&pack_desc(
+                identity_at(10.0 + t * 1.2, 5.0, 0.0),
+                1,
+                0,
+                0xC001,
+            ));
+            raw.extend_from_slice(&pack_desc(
+                identity_at(-8.0, 20.0 - t * 0.9, 0.0),
+                2,
+                0,
+                0xC002,
+            ));
             raw
         };
 

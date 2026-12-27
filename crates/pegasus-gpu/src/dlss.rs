@@ -104,7 +104,8 @@ static HOOK_DISABLED_REASON: OnceLock<String> = OnceLock::new();
 
 // Original `amd_fidelityfx_loader_xbox.dll` export pointers saved when IAT-hooking
 // so `upscaler = off` (`OWN`) forwards transparently to Xbox's own FidelityFX runtime.
-type NativeFfxCreateFn = unsafe extern "system" fn(*mut *mut c_void, *const u8, *const c_void) -> u32;
+type NativeFfxCreateFn =
+    unsafe extern "system" fn(*mut *mut c_void, *const u8, *const c_void) -> u32;
 type NativeFfxDestroyFn = unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> u32;
 type NativeFfxDispatchFn = unsafe extern "system" fn(*mut *mut c_void, *const u8) -> u32;
 type NativeFfxQueryFn = unsafe extern "system" fn(*mut *mut c_void, *mut u8) -> u32;
@@ -1928,9 +1929,7 @@ pub extern "system" fn query(ctx_slot: *mut *mut c_void, desc: *mut u8) -> u32 {
     };
     let forward_native = (!raw_ctx.is_null() && is_native_ffx_context(raw_ctx))
         || (raw_ctx.is_null() && !intercepts_ffx());
-    if forward_native
-        && let Some(orig_query) = native_ffx_query_fn()
-    {
+    if forward_native && let Some(orig_query) = native_ffx_query_fn() {
         // SAFETY: Forwarding native Xbox FidelityFX query to the original loader.
         return unsafe { orig_query(ctx_slot, desc) };
     }

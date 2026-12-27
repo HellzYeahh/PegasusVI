@@ -189,7 +189,11 @@ pub(crate) fn late_met(standing: &crate::list::ValueWait) -> Option<[u64; 2]> {
     crate::pegasus_submit::drain();
     RELAY_MOVED.notify_one();
     relay_wait(WHY_VALUE, |now| {
-        flight_watermark_landed(target_flight, FINISHED.load(Ordering::Acquire), now.settling)
+        flight_watermark_landed(
+            target_flight,
+            FINISHED.load(Ordering::Acquire),
+            now.settling,
+        )
     });
     standing.met().then_some([0, 0])
 }

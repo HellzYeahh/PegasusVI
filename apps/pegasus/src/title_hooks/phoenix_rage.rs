@@ -167,10 +167,7 @@ pub fn install(build_hash: &str, img: TitleImage) {
         match unsafe { img.install_detour(&target, hook_fn, slot) } {
             Ok(()) => {
                 installed += 1;
-                tracing::debug!(
-                    "phoenix_rage: detoured {label} at title+{:#x}",
-                    target.rva
-                );
+                tracing::debug!("phoenix_rage: detoured {label} at title+{:#x}", target.rva);
             }
             Err(err) => {
                 tracing::warn!(
@@ -316,10 +313,8 @@ unsafe fn prepare_roots_readonly(
                 let slot = u32::from(TitleImage::read::<u8>(
                     layout.state_ptr + layout.const_slot_off,
                 ));
-                let words = std::slice::from_raw_parts(
-                    (ctx + layout.consts_off) as *const u32,
-                    count,
-                );
+                let words =
+                    std::slice::from_raw_parts((ctx + layout.consts_off) as *const u32, count);
                 if !batch.set_constants(slot, words) {
                     return None;
                 }
@@ -340,11 +335,7 @@ unsafe fn prepare_roots_readonly(
 ///
 /// # Safety
 /// `cmdbuf` must point to a live `grcCmdBuf` with a live managed `list`.
-unsafe fn try_flush_cmdbuf_barriers(
-    cmdbuf: usize,
-    list: This,
-    layout: GrcCmdBufLayout,
-) -> bool {
+unsafe fn try_flush_cmdbuf_barriers(cmdbuf: usize, list: This, layout: GrcCmdBufLayout) -> bool {
     // SAFETY: Caller guarantees live `cmdbuf`.
     let group_count = unsafe { TitleImage::read::<u32>(cmdbuf + layout.group_count_off) };
     if group_count == 0 {
@@ -392,11 +383,7 @@ unsafe fn mirror_pipeline_packet(list: This, pso: This) {
 ///
 /// # Safety
 /// `ctx` must be a live `grcContext*`.
-unsafe fn try_flush_compute_direct(
-    ctx: usize,
-    c: GrcContextLayout,
-    cb: GrcCmdBufLayout,
-) -> bool {
+unsafe fn try_flush_compute_direct(ctx: usize, c: GrcContextLayout, cb: GrcCmdBufLayout) -> bool {
     // SAFETY: Caller guarantees live `ctx`.
     unsafe {
         let list = TitleImage::read::<usize>(ctx + c.direct_cmdlist) as This;
@@ -490,11 +477,7 @@ unsafe fn try_flush_compute_direct(
 ///
 /// # Safety
 /// `ctx` must be a live `grcContext*`.
-unsafe fn try_flush_compute_async(
-    ctx: usize,
-    c: GrcContextLayout,
-    cb: GrcCmdBufLayout,
-) -> bool {
+unsafe fn try_flush_compute_async(ctx: usize, c: GrcContextLayout, cb: GrcCmdBufLayout) -> bool {
     // SAFETY: Caller guarantees live `ctx`.
     unsafe {
         let list = TitleImage::read::<usize>(ctx + c.async_cmdlist) as This;
@@ -867,7 +850,8 @@ extern "system" fn hook_flush_graphics_root_args(ctx: usize, dirty_mask: u64) {
                 skip_tables_when_slot0_neg1: false,
             };
             if let Some(prepared) = prepare_roots_readonly(ctx, decoded, root_layout) {
-                for &(addr, handle) in &prepared.table_cache_writes[..prepared.table_cache_write_count]
+                for &(addr, handle) in
+                    &prepared.table_cache_writes[..prepared.table_cache_write_count]
                 {
                     TitleImage::write::<u64>(addr, handle);
                 }
@@ -1172,7 +1156,10 @@ mod tests {
             assert_eq!(prepared.batch.tables[0], (3, 0xABCD_0000));
             assert_eq!(prepared.batch.tables[1], (5, 0xDEAD_0000));
             assert_eq!(prepared.table_cache_write_count, 1);
-            assert_eq!(prepared.table_cache_writes[0], (ctx + c.gfx_table_cached, 0xABCD_0000));
+            assert_eq!(
+                prepared.table_cache_writes[0],
+                (ctx + c.gfx_table_cached, 0xABCD_0000)
+            );
             assert_eq!(prepared.batch.srv_count, 2);
             assert_eq!(prepared.batch.srvs[0], (6, 0x1111_0000));
             assert_eq!(prepared.batch.srvs[1], (7, 0x2222_0000));

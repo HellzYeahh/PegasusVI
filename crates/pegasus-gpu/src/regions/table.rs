@@ -94,7 +94,11 @@ impl Labels {
         const PAGE_WRITECOMBINE: u32 = 0x400;
         let read_write = (self.protect & 0xFF) == 0x04;
         let uncached_or_wc = (self.protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0;
-        read_write && !uncached_or_wc && !self.is_coherent() && !self.is_wc_heap() && !self.is_pool()
+        read_write
+            && !uncached_or_wc
+            && !self.is_coherent()
+            && !self.is_wc_heap()
+            && !self.is_pool()
     }
 
     pub(crate) fn is_committed_heap(self) -> bool {

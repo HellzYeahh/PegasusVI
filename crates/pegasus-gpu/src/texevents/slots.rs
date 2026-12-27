@@ -9,7 +9,10 @@
 //! then the freed slots. The queue is only taken inside the registry's lock.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::View;

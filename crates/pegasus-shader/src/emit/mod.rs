@@ -1957,11 +1957,15 @@ fn accc_fspx_fidelityfx_shaders_translate_and_validate_on_1m_and_2m_hosts() {
                 Ok(mut host) => {
                     assert_eq!(host.stage, HwStage::Cs);
                     if let Err(e) = val.validate(&mut host.dxil) {
-                        failures.push(format!("{tag} container #{idx} @ {off:#x} dxil.dll failed: {e:?}"));
+                        failures.push(format!(
+                            "{tag} container #{idx} @ {off:#x} dxil.dll failed: {e:?}"
+                        ));
                     }
                 }
                 Err(e) => {
-                    failures.push(format!("{tag} container #{idx} @ {off:#x} translate failed: {e:?}"));
+                    failures.push(format!(
+                        "{tag} container #{idx} @ {off:#x} translate failed: {e:?}"
+                    ));
                 }
             }
         }

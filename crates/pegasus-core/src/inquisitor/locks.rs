@@ -392,7 +392,8 @@ fn lock_acquired_slow(lock_name: &'static str, loc: &'static Location<'static>) 
     let prev_owner = slot.owner_tid.load(Ordering::Relaxed);
     if prev_owner == tid {
         let depth = slot.reentry.load(Ordering::Relaxed);
-        slot.reentry.store(depth.saturating_add(1), Ordering::Relaxed);
+        slot.reentry
+            .store(depth.saturating_add(1), Ordering::Relaxed);
     } else {
         slot.owner_tid.store(tid, Ordering::Relaxed);
         slot.reentry.store(1, Ordering::Relaxed);

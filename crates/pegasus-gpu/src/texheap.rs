@@ -735,8 +735,13 @@ pub(crate) const fn should_scan_for_compaction_tiered(
     in_use: u64,
     working_ceiling: u64,
 ) -> (bool, bool) {
-    let (base_scan, base_emerg) =
-        should_scan_for_compaction(policy, low_vram_active, vram_pressure, in_use, working_ceiling);
+    let (base_scan, base_emerg) = should_scan_for_compaction(
+        policy,
+        low_vram_active,
+        vram_pressure,
+        in_use,
+        working_ceiling,
+    );
     match policy {
         CompactionPolicy::ForceOff => (false, false),
         CompactionPolicy::ForceOn => (
@@ -891,7 +896,8 @@ impl<R> CompactionExecutor<R> {
         let due = self.drain_retired(completed_fence);
         for item in due {
             report.retired_reaped += 1;
-            report.retired_reaped_bytes = report.retired_reaped_bytes.saturating_add(item.byte_size);
+            report.retired_reaped_bytes =
+                report.retired_reaped_bytes.saturating_add(item.byte_size);
             reap_old(item);
         }
 
@@ -1029,22 +1035,21 @@ fn record_d3d12_tex_relocation(
         D3D12_RESOURCE_TRANSITION_BARRIER,
     };
 
-    let make_transition = |res: &ID3D12Resource,
-                           before: D3D12_RESOURCE_STATES,
-                           after: D3D12_RESOURCE_STATES| {
-        D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
-                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: before,
-                    StateAfter: after,
-                }),
-            },
-        }
-    };
+    let make_transition =
+        |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            }
+        };
 
     // SAFETY: `cmd` is an open graphics/copy-capable list; `src` and `dst` are live placed
     // textures with identical `D3D12_RESOURCE_DESC`, kept alive behind `copy_fence`.
@@ -1082,9 +1087,7 @@ fn record_d3d12_tex_relocation(
 pub(crate) fn drain_evacuated_textures() -> usize {
     let (_, completed_fence) = crate::host::submission_marks();
     let due = {
-        let mut guard = COMPACT_EXECUTOR
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut guard = COMPACT_EXECUTOR.lock().unwrap_or_else(|p| p.into_inner());
         let Some(exec) = guard.as_mut() else {
             return 0;
         };
@@ -1116,9 +1119,7 @@ pub(crate) fn execute_compaction_on_list(
     let copy_fence = started_fence.saturating_add(1);
     let mut to_reap: Vec<RetiredEvacuatedTex<D3dPlacedEntry>> = Vec::new();
     let report = {
-        let mut guard = COMPACT_EXECUTOR
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut guard = COMPACT_EXECUTOR.lock().unwrap_or_else(|p| p.into_inner());
         let exec = guard.get_or_insert_with(CompactionExecutor::default);
         exec.execute_plan(
             plan,
@@ -1192,17 +1193,13 @@ pub(crate) fn evaluate_compaction_under_pressure(
     }
     COMPACT_SCANS.fetch_add(1, Ordering::Relaxed);
     let live_candidates = {
-        let guard = COMPACT_EXECUTOR
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let guard = COMPACT_EXECUTOR.lock().unwrap_or_else(|p| p.into_inner());
         guard
             .as_ref()
             .map_or_else(Vec::new, CompactionExecutor::candidates)
     };
     let plan = {
-        let mut guard = COMPACT_PLANNER
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut guard = COMPACT_PLANNER.lock().unwrap_or_else(|p| p.into_inner());
         let planner = guard.get_or_insert_with(CompactionPlanner::default);
         planner.plan(frame, true, emergency, &heaps, &live_candidates)
     }?;
@@ -1499,7 +1496,10 @@ mod tests {
     #[test]
     fn compaction_policy_skips_when_vram_is_plentiful_and_activates_under_pressure() {
         assert_eq!(parse_compaction_policy(None), CompactionPolicy::Auto);
-        assert_eq!(parse_compaction_policy(Some("1")), CompactionPolicy::ForceOn);
+        assert_eq!(
+            parse_compaction_policy(Some("1")),
+            CompactionPolicy::ForceOn
+        );
         assert_eq!(
             parse_compaction_policy(Some("0")),
             CompactionPolicy::ForceOff
@@ -1833,7 +1833,10 @@ mod tests {
         assert_eq!(r1.relocated_bytes, 2 * MIB);
         assert_eq!(r1.rejected_growth, 1);
         assert_eq!(r1.retired_reaped, 0);
-        assert_eq!(copies, vec![(String::from("tex1_heap1"), String::from("tex1_heap2"))]);
+        assert_eq!(
+            copies,
+            vec![(String::from("tex1_heap1"), String::from("tex1_heap2"))]
+        );
         assert_eq!(exec.pending_retirements(), 1);
         assert!(reaped.is_empty());
 

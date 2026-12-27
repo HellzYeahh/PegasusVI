@@ -1453,8 +1453,10 @@ impl WindowApp {
                     self.state.invalidate_preparation();
                     self.refresh_settings();
                     self.state.refresh_diagnostics();
-                    self.state
-                        .set_toast(ToastTone::Info, "Game closed. Settings & dossiers refreshed.");
+                    self.state.set_toast(
+                        ToastTone::Info,
+                        "Game closed. Settings & dossiers refreshed.",
+                    );
                 }
                 WorkerEvent::WorkerFailed => self.worker_failed(),
                 WorkerEvent::PrewarmProgress(mut p) => {

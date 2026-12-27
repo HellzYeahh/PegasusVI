@@ -238,7 +238,11 @@ pub(crate) fn oob_markers_enabled() -> bool {
 
 /// Pure gate deciding whether an OOB marker should be emitted for a frame.
 #[inline]
-pub(crate) fn should_emit_oob_markers(oob_enabled: bool, tick_sleep_on: bool, frame_id: u64) -> bool {
+pub(crate) fn should_emit_oob_markers(
+    oob_enabled: bool,
+    tick_sleep_on: bool,
+    frame_id: u64,
+) -> bool {
     oob_enabled && tick_sleep_on && frame_id != 0
 }
 
@@ -886,7 +890,11 @@ pub(crate) fn on_submit_start() {
         } else {
             item
         };
-        let displaced = q.in_flight.replace(item).map(|f| f.frame_id).filter(|&id| id != 0);
+        let displaced = q
+            .in_flight
+            .replace(item)
+            .map(|f| f.frame_id)
+            .filter(|&id| id != 0);
         (displaced, item.frame_id)
     };
     if let Some(nv) = nv {
@@ -1046,9 +1054,7 @@ pub(crate) fn out_of_band_present_end(frame_id: u64) {
 ///
 /// Prefers `gpu_render_end_time - sim_start_time` (full hardware PC Latency), falling back
 /// cleanly to `present_end_time - sim_start_time` when GPU end timestamps are not populated.
-pub(crate) fn extract_hardware_pc_latency_ms(
-    reports: &[NvLatencyFrameReport; 64],
-) -> Option<f32> {
+pub(crate) fn extract_hardware_pc_latency_ms(reports: &[NvLatencyFrameReport; 64]) -> Option<f32> {
     let mut sum_us = 0u128;
     let mut count = 0usize;
     for r in reports.iter().rev() {
@@ -1082,7 +1088,10 @@ pub(crate) fn extract_hardware_pc_latency_ms(
 /// (`<= 5 Hz`) when HUD/Sentinel/Inquisitor telemetry is active AND Reflex pacing is live.
 /// Returns `None` immediately with zero driver calls on AMD/Intel or when Reflex is off.
 pub(crate) fn poll_hardware_pc_latency_ms() -> Option<f32> {
-    if !crate::hud_telemetry::is_tracking_active() || !pacing_active() || XELL_RESERVED.load(Ordering::Acquire) {
+    if !crate::hud_telemetry::is_tracking_active()
+        || !pacing_active()
+        || XELL_RESERVED.load(Ordering::Acquire)
+    {
         HW_LATENCY_MS_BITS.store(u32::MAX, Ordering::Relaxed);
         return None;
     }
@@ -1533,7 +1542,10 @@ mod tests {
 
         assert_eq!(std::mem::size_of::<NvLatencyFrameReport>(), 240);
         assert_eq!(std::mem::size_of::<NvLatencyResultParamsV1>(), 15_400);
-        assert_eq!(std::mem::offset_of!(NvLatencyResultParamsV1, frame_report), 8);
+        assert_eq!(
+            std::mem::offset_of!(NvLatencyResultParamsV1, frame_report),
+            8
+        );
         assert_eq!(std::mem::offset_of!(NvLatencyResultParamsV1, rsvd), 15_368);
         assert_eq!(nvapi_struct_ver::<NvLatencyResultParamsV1>(), 0x0001_3C28);
 
@@ -1593,7 +1605,8 @@ mod tests {
         );
         // Must NEVER be NVAPI_INCOMPATIBLE_STRUCT_VERSION (-9) or NVAPI_INVALID_ARGUMENT (-5).
         assert_eq!(
-            rc, 0,
+            rc,
+            0,
             "NvAPI_D3D_GetLatency failed with rc={rc} (in_version={in_version:#x}, size={})",
             std::mem::size_of::<NvLatencyResultParamsV1>()
         );

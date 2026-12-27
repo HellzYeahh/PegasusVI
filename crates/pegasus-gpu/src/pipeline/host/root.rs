@@ -19,9 +19,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, Result};
 
-use super::{
-    BindPlan, Lined, PromotedTablePlan, Shader, Stage, is_mesh_paired_stage, translation,
-};
+use super::{BindPlan, Lined, PromotedTablePlan, Shader, Stage, is_mesh_paired_stage, translation};
 
 /// Maximum D3D12 root signature size in 32-bit DWORDs.
 pub(super) const MAX_ROOT_DWORDS: u32 = 64;

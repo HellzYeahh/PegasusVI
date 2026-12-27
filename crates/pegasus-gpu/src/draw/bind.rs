@@ -6,8 +6,8 @@
 //! A `false` from here drops the draw or dispatch: something it reads could
 //! not be given to it.
 
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
 
 use pegasus_shader::{
     ResourceType, RootType,

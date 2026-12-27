@@ -23,7 +23,9 @@ pub enum HyperionError {
     #[error("corrupt .pgtx header or index checksum in {path}")]
     HeaderChecksumMismatch { path: PathBuf },
 
-    #[error("truncated or size-mismatched .pgtx archive {path}: expected {expected} B, got {actual} B")]
+    #[error(
+        "truncated or size-mismatched .pgtx archive {path}: expected {expected} B, got {actual} B"
+    )]
     SizeMismatch {
         path: PathBuf,
         expected: u64,
@@ -42,7 +44,9 @@ pub enum HyperionError {
     #[error("unsupported layout kind tag {tag}")]
     UnsupportedLayoutKind { tag: u8 },
 
-    #[error("cannot CPU-decode GPU-only GDeflate payload; submit via DirectStorage or read raw bytes")]
+    #[error(
+        "cannot CPU-decode GPU-only GDeflate payload; submit via DirectStorage or read raw bytes"
+    )]
     GpuOnlyGDeflatePayload,
 
     #[error("zlib compression/decompression failed: {reason}")]
@@ -57,7 +61,9 @@ pub enum HyperionError {
     #[error("invalid texture geometry or source buffer size: {reason}")]
     InvalidTextureInput { reason: String },
 
-    #[error("duplicate texture key ({archive_id:#018x}, {entry_hash:#018x}, mip={mip_level}, slice={array_slice})")]
+    #[error(
+        "duplicate texture key ({archive_id:#018x}, {entry_hash:#018x}, mip={mip_level}, slice={array_slice})"
+    )]
     DuplicateEntryKey {
         archive_id: u64,
         entry_hash: u64,

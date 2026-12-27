@@ -170,7 +170,8 @@ fn wake_address_all(addr: *const c_void) {
                 continue;
             }
             // SAFETY: Valid loaded module handle and NUL-terminated export name.
-            if let Some(sym) = unsafe { GetProcAddress(module, c"WakeByAddressAll".as_ptr().cast()) }
+            if let Some(sym) =
+                unsafe { GetProcAddress(module, c"WakeByAddressAll".as_ptr().cast()) }
             {
                 // SAFETY: `WakeByAddressAll` matches `unsafe extern "system" fn(*const c_void)`.
                 return Some(unsafe {
@@ -490,27 +491,30 @@ mod unit_tests {
         use windows_sys::Win32::System::LibraryLoader::{
             GetModuleHandleA, GetProcAddress, LoadLibraryA,
         };
-        type WaitOnAddressFn =
-            unsafe extern "system" fn(*const std::ffi::c_void, *const std::ffi::c_void, usize, u32) -> i32;
+        type WaitOnAddressFn = unsafe extern "system" fn(
+            *const std::ffi::c_void,
+            *const std::ffi::c_void,
+            usize,
+            u32,
+        ) -> i32;
 
-        let wait_fn: Option<WaitOnAddressFn> = [
-            c"api-ms-win-core-synch-l1-2-0.dll",
-            c"kernelbase.dll",
-        ]
-        .into_iter()
-        .find_map(|dll| unsafe {
-            let h = GetModuleHandleA(dll.as_ptr().cast());
-            let h = if !h.is_null() {
-                h
-            } else {
-                LoadLibraryA(dll.as_ptr().cast())
-            };
-            if h.is_null() {
-                return None;
-            }
-            GetProcAddress(h, c"WaitOnAddress".as_ptr().cast())
-                .map(|sym| std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitOnAddressFn>(sym))
-        });
+        let wait_fn: Option<WaitOnAddressFn> =
+            [c"api-ms-win-core-synch-l1-2-0.dll", c"kernelbase.dll"]
+                .into_iter()
+                .find_map(|dll| unsafe {
+                    let h = GetModuleHandleA(dll.as_ptr().cast());
+                    let h = if !h.is_null() {
+                        h
+                    } else {
+                        LoadLibraryA(dll.as_ptr().cast())
+                    };
+                    if h.is_null() {
+                        return None;
+                    }
+                    GetProcAddress(h, c"WaitOnAddress".as_ptr().cast()).map(|sym| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitOnAddressFn>(sym)
+            })
+                });
         let Some(wait_on_address) = wait_fn else {
             return;
         };

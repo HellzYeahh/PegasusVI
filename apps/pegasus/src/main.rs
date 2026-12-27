@@ -15,9 +15,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
-use pegasus_app::{Console, Unimplemented, prepare, resolve_loader_mode, run};
 #[cfg(windows)]
 use pegasus_app::nvprofile;
+use pegasus_app::{Console, Unimplemented, prepare, resolve_loader_mode, run};
 
 #[derive(Parser)]
 #[command(
@@ -30,18 +30,10 @@ struct Cli {
     #[arg(long = "lang", global = true, value_name = "TAG")]
     language: Option<String>,
     /// Boot the title via the non-destructive cached Native PE64 runner (`PEGASUS_NATIVE_PE=1`).
-    #[arg(
-        long = "native-pe",
-        global = true,
-        conflicts_with = "classic_loader"
-    )]
+    #[arg(long = "native-pe", global = true, conflicts_with = "classic_loader")]
     native_pe: bool,
     /// Force the legacy in-process DLL-mapped loader fallback (`PEGASUS_NATIVE_PE=0`).
-    #[arg(
-        long = "classic-loader",
-        global = true,
-        conflicts_with = "native_pe"
-    )]
+    #[arg(long = "classic-loader", global = true, conflicts_with = "native_pe")]
     classic_loader: bool,
     #[command(subcommand)]
     command: Command,

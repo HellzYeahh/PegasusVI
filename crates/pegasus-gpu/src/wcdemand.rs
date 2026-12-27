@@ -213,12 +213,7 @@ impl KeepLru {
 
     /// Inserts newly freed committed span `[lo, hi)` (coalescing direct neighbors)
     /// and evicts oldest spans until `cached_bytes <= cap_bytes`.
-    fn insert_and_evict(
-        &mut self,
-        lo: usize,
-        hi: usize,
-        cap_bytes: usize,
-    ) -> Vec<(usize, usize)> {
+    fn insert_and_evict(&mut self, lo: usize, hi: usize, cap_bytes: usize) -> Vec<(usize, usize)> {
         if lo >= hi {
             return Vec::new();
         }
@@ -721,9 +716,8 @@ mod tests {
     fn keep_lru_coalesces_adjacent_freed_spans_and_decommits_real_pages_on_eviction() {
         let len = 8 * HOST_PAGE_SIZE;
         // SAFETY: isolated reserve-only span released at the end of this test.
-        let base_ptr = unsafe {
-            vm::VirtualAlloc(std::ptr::null(), len, vm::MEM_RESERVE, vm::PAGE_READWRITE)
-        };
+        let base_ptr =
+            unsafe { vm::VirtualAlloc(std::ptr::null(), len, vm::MEM_RESERVE, vm::PAGE_READWRITE) };
         assert!(!base_ptr.is_null());
         let base = base_ptr as usize;
 
@@ -743,7 +737,10 @@ mod tests {
 
         let mut lru = KeepLru::new();
         // Free two adjacent 2-page chunks into a 4-page cap -> coalesces into one 4-page span, 0 evictions.
-        assert!(lru.insert_and_evict(base, base + 2 * HOST_PAGE_SIZE, 4 * HOST_PAGE_SIZE).is_empty());
+        assert!(
+            lru.insert_and_evict(base, base + 2 * HOST_PAGE_SIZE, 4 * HOST_PAGE_SIZE)
+                .is_empty()
+        );
         assert!(
             lru.insert_and_evict(
                 base + 2 * HOST_PAGE_SIZE,
@@ -764,10 +761,16 @@ mod tests {
 
         // Trim remainder (pages 2..4) and decommit them on Windows kernel.
         let evicted = lru.trim_to(0);
-        assert_eq!(evicted, vec![(base + 2 * HOST_PAGE_SIZE, base + 4 * HOST_PAGE_SIZE)]);
+        assert_eq!(
+            evicted,
+            vec![(base + 2 * HOST_PAGE_SIZE, base + 4 * HOST_PAGE_SIZE)]
+        );
         for (lo, hi) in evicted {
             // SAFETY: decommitting isolated test span pages.
-            assert_ne!(unsafe { vm::VirtualFree(lo as *mut _, hi - lo, vm::MEM_DECOMMIT) }, 0);
+            assert_ne!(
+                unsafe { vm::VirtualFree(lo as *mut _, hi - lo, vm::MEM_DECOMMIT) },
+                0
+            );
         }
         // SAFETY: release isolated test reservation.
         assert_ne!(unsafe { vm::VirtualFree(base_ptr, 0, vm::MEM_RELEASE) }, 0);

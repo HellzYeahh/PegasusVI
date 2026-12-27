@@ -11,8 +11,8 @@ pub mod cache;
 pub mod sha256;
 
 pub use builder::{
-    AGILITY_SDK_PATH, AGILITY_SDK_VERSION, BOOTSTRAP_SYMBOL, BUILDER_SCHEMA_VERSION,
-    BuiltNativePe, DEFERRED_COMPANION_DLLS, GAMEINPUT_NAMED_SYMBOL, NativePeError, PhoenixHeader,
+    AGILITY_SDK_PATH, AGILITY_SDK_VERSION, BOOTSTRAP_SYMBOL, BUILDER_SCHEMA_VERSION, BuiltNativePe,
+    DEFERRED_COMPANION_DLLS, GAMEINPUT_NAMED_SYMBOL, NativePeError, PhoenixHeader,
     RUNTIME_DLL_NAME, XBOX_REDIRECT_DLLS, build_native_pe,
 };
 pub use cache::{CachedNativePe, ensure_cached_native_pe, stage_native_runtime_dir};
@@ -182,7 +182,11 @@ mod tests {
             ("GameInput.dll", None, Some(1)),
             ("libHttpClient.GDK.dll", Some("HCInitialize"), None),
             ("Bink2Scarlett.dll", Some("BinkOpenWithOptions"), None),
-            ("XboxBvhBuilder.dll", Some("??0XboxBvhBuilder@@QEAA@XZ"), None),
+            (
+                "XboxBvhBuilder.dll",
+                Some("??0XboxBvhBuilder@@QEAA@XZ"),
+                None,
+            ),
             ("amd_fidelityfx_loader_xbox.dll", Some("ffxDispatch"), None),
         ];
 
@@ -224,8 +228,7 @@ mod tests {
         img[RELOC_OFF + 4..RELOC_OFF + 8].copy_from_slice(&12u32.to_le_bytes());
         let seed_reloc: u16 = (10u16 << 12) | 0x40;
         img[RELOC_OFF + 8..RELOC_OFF + 10].copy_from_slice(&seed_reloc.to_le_bytes());
-        img[DATA_OFF + 0x40..DATA_OFF + 0x48]
-            .copy_from_slice(&(IMAGE_BASE + 0x1000).to_le_bytes());
+        img[DATA_OFF + 0x40..DATA_OFF + 0x48].copy_from_slice(&(IMAGE_BASE + 0x1000).to_le_bytes());
 
         let put_dir = |buf: &mut [u8], idx: usize, rva: u32, size: u32| {
             let at = opt + 112 + idx * 8;
@@ -358,7 +361,8 @@ mod tests {
         let delta = simulated_base.wrapping_sub(info.image_base);
         let mut vmem = vec![0u8; info.size_of_image as usize];
         for sec in &info.sections {
-            let src = &built.bytes[sec.file_offset as usize..(sec.file_offset + sec.file_size) as usize];
+            let src =
+                &built.bytes[sec.file_offset as usize..(sec.file_offset + sec.file_size) as usize];
             let copy_len = src.len().min(sec.virtual_size.max(sec.file_size) as usize);
             vmem[sec.rva as usize..sec.rva as usize + copy_len].copy_from_slice(&src[..copy_len]);
         }
@@ -379,8 +383,7 @@ mod tests {
                 let off = usize::from(raw & 0x0FFF);
                 if tag == 10 {
                     let target = page_rva + off;
-                    let old_va =
-                        u64::from_le_bytes(vmem[target..target + 8].try_into().unwrap());
+                    let old_va = u64::from_le_bytes(vmem[target..target + 8].try_into().unwrap());
                     let new_va = old_va.wrapping_add(delta);
                     vmem[target..target + 8].copy_from_slice(&new_va.to_le_bytes());
                     if target == built.sdk_path_ptr_rva as usize {
@@ -402,7 +405,12 @@ mod tests {
         // Decode .pgtext stub with iced-x86 at the ASLR-rebased address and verify every operand!
         let stub_fo = info.rva_to_file_offset(built.pgtext_rva).unwrap() as usize;
         let stub_ip = simulated_base + u64::from(built.pgtext_rva);
-        let mut dec = Decoder::with_ip(64, &built.bytes[stub_fo..stub_fo + 32], stub_ip, DecoderOptions::NONE);
+        let mut dec = Decoder::with_ip(
+            64,
+            &built.bytes[stub_fo..stub_fo + 32],
+            stub_ip,
+            DecoderOptions::NONE,
+        );
 
         let i0 = dec.decode();
         assert_eq!(i0.mnemonic(), Mnemonic::Sub);
@@ -475,7 +483,13 @@ mod tests {
         assert!(!first.cache_hit);
         assert!(first.native_exe_path.is_file());
         assert!(first.native_dir.join(RUNTIME_DLL_NAME).is_file());
-        assert!(first.native_dir.join("D3D12").join("D3D12Core.dll").is_file());
+        assert!(
+            first
+                .native_dir
+                .join("D3D12")
+                .join("D3D12Core.dll")
+                .is_file()
+        );
 
         // Retail source must be 100% unmodified.
         assert_eq!(fs::read(&orig_exe).unwrap(), orig_bytes);

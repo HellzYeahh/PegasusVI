@@ -554,7 +554,10 @@ fn entries_from_reads(
         if pos >= limit || reads.names(pos) {
             continue;
         }
-        let class = match records.read(pos).and_then(crate::descriptor::view_from_words) {
+        let class = match records
+            .read(pos)
+            .and_then(crate::descriptor::view_from_words)
+        {
             Some(crate::descriptor::View::Unordered(..))
             | Some(crate::descriptor::View::Placed(true, ..)) => tablefill::UAV_RUN,
             Some(crate::descriptor::View::Constant(..)) => tablefill::CBV_RUN,

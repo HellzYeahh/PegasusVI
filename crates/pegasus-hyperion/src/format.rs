@@ -145,9 +145,7 @@ impl PgtxKey {
     #[must_use]
     pub const fn hash64(self) -> u64 {
         let packed_sub = (self.mip_level as u64) | ((self.array_slice as u64) << 16);
-        let mut x = self
-            .archive_id
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        let mut x = self.archive_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ self.entry_hash.rotate_left(29)
             ^ packed_sub.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -161,7 +159,11 @@ impl PgtxKey {
 pub fn archive_id_from_name(name: &str) -> u64 {
     let mut normalized = String::with_capacity(name.len());
     for ch in name.chars() {
-        let c = if ch == '\\' { '/' } else { ch.to_ascii_lowercase() };
+        let c = if ch == '\\' {
+            '/'
+        } else {
+            ch.to_ascii_lowercase()
+        };
         normalized.push(c);
     }
     let digest = blake3::hash(normalized.as_bytes());
@@ -243,11 +245,7 @@ impl PgtxHeader {
     /// Computes the canonical BLAKE3 integrity digest over the 96-byte header prefix,
     /// serialized entry table bytes, and serialized O(1) hash table bytes.
     #[must_use]
-    pub fn compute_index_digest(
-        &self,
-        entries_bytes: &[u8],
-        hash_table_bytes: &[u8],
-    ) -> [u8; 32] {
+    pub fn compute_index_digest(&self, entries_bytes: &[u8], hash_table_bytes: &[u8]) -> [u8; 32] {
         let raw = self.to_bytes();
         let mut hasher = blake3::Hasher::new();
         hasher.update(&raw[..PGTX_HEADER_HASHED_PREFIX]);
@@ -397,8 +395,8 @@ pub fn compute_pc_mip_layout(
             reason: format!("zero dimension: {width}x{height}x{depth}"),
         });
     }
-    let fmt = texture::format(dxgi_format)
-        .ok_or(HyperionError::UnsupportedDxgiFormat { dxgi_format })?;
+    let fmt =
+        texture::format(dxgi_format).ok_or(HyperionError::UnsupportedDxgiFormat { dxgi_format })?;
     let elem_w = width.div_ceil(fmt.block);
     let elem_h = height.div_ceil(fmt.block);
     let unpadded_row_bytes =
@@ -422,11 +420,11 @@ pub fn compute_pc_mip_layout(
             .ok_or_else(|| HyperionError::InvalidTextureInput {
                 reason: "slice pitch overflow".into(),
             })?;
-    let total_bytes = slice_pitch
-        .checked_mul(u32::from(depth))
-        .ok_or_else(|| HyperionError::InvalidTextureInput {
+    let total_bytes = slice_pitch.checked_mul(u32::from(depth)).ok_or_else(|| {
+        HyperionError::InvalidTextureInput {
             reason: "total mip size overflow".into(),
-        })?;
+        }
+    })?;
     Ok(PcMipLayout {
         dxgi_format,
         width,
@@ -542,11 +540,12 @@ pub fn repack_linear_rows(
             ),
         });
     }
-    let total_rows = row_count.checked_mul(depth).ok_or_else(|| {
-        HyperionError::InvalidTextureInput {
-            reason: "row_count * depth overflow".into(),
-        }
-    })?;
+    let total_rows =
+        row_count
+            .checked_mul(depth)
+            .ok_or_else(|| HyperionError::InvalidTextureInput {
+                reason: "row_count * depth overflow".into(),
+            })?;
     let required_src = if total_rows == 0 {
         0
     } else {
@@ -588,8 +587,7 @@ pub fn repack_linear_rows(
 pub fn compress_zlib(plain: &[u8]) -> Result<Vec<u8>> {
     let bound = zlib_rs::compress_bound(plain.len()).max(64);
     let mut buf = vec![0u8; bound];
-    let (compressed, rc) =
-        zlib_rs::compress_slice(&mut buf, plain, zlib_rs::DeflateConfig::new(6));
+    let (compressed, rc) = zlib_rs::compress_slice(&mut buf, plain, zlib_rs::DeflateConfig::new(6));
     if rc != zlib_rs::ReturnCode::Ok {
         return Err(HyperionError::Zlib {
             reason: "compress_slice failed",

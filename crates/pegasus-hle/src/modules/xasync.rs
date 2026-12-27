@@ -987,9 +987,7 @@ pub fn XTaskQueueRegisterMonitor(
         ctx_va: callback_ctx as usize,
         fn_va: cb as usize,
     });
-    queue
-        .monitor_count
-        .store(monitors.len(), Ordering::Release);
+    queue.monitor_count.store(monitors.len(), Ordering::Release);
     drop(monitors);
     // SAFETY: `out_token` verified non-null.
     unsafe { out_token.write(token) };
@@ -1000,9 +998,7 @@ pub fn XTaskQueueUnregisterMonitor(queue_handle: *const Queue, token: u64) {
     if let Some(queue) = retain_queue(queue_handle) {
         let mut monitors = lock_unpoisoned(&queue.monitors);
         monitors.retain(|entry| entry.token != token);
-        queue
-            .monitor_count
-            .store(monitors.len(), Ordering::Release);
+        queue.monitor_count.store(monitors.len(), Ordering::Release);
     }
 }
 
@@ -1509,10 +1505,7 @@ pub fn begin_external(
     block: *mut AsyncBlock,
     identity: *const c_void,
 ) -> Result<ExternalAsyncCompletion, HRESULT> {
-    extern "system" fn external_provider(
-        op_code: u32,
-        data_ptr: *const ProviderData,
-    ) -> HRESULT {
+    extern "system" fn external_provider(op_code: u32, data_ptr: *const ProviderData) -> HRESULT {
         // SAFETY: Runtime passes a valid `ProviderData` carrying `Arc<ExternalHandle>`.
         let data = unsafe { &*data_ptr };
         let handle_ptr = data.context.cast::<ExternalHandle>();
@@ -2820,7 +2813,13 @@ mod xasync_tests {
         let mut out = [0u8; 3];
         let mut written = 0usize;
         assert_eq!(
-            XAsyncGetResult(&mut *blk, id, out.len(), out.as_mut_ptr().cast(), &mut written),
+            XAsyncGetResult(
+                &mut *blk,
+                id,
+                out.len(),
+                out.as_mut_ptr().cast(),
+                &mut written
+            ),
             S_OK
         );
         assert_eq!(written, 3);

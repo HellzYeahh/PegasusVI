@@ -328,12 +328,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
             ow = dlss_ow;
         }
     }
-    ConsoleSampler::from_words(words).to_d3d12_with(
-        aniso_16_enabled(),
-        texture_bias_mode(),
-        rw,
-        ow,
-    )
+    ConsoleSampler::from_words(words).to_d3d12_with(aniso_16_enabled(), texture_bias_mode(), rw, ow)
 }
 
 #[cfg(test)]

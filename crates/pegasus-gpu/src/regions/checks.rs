@@ -1341,7 +1341,10 @@ fn owned_seqlock_concurrent_many_ranges_and_overflow_fallback() {
                     // Multi-pool lookups stay consistent.
                     let pool_idx = (iter + reader) & 3;
                     let plo = 0x7000_0000 + pool_idx * 0x100_0000;
-                    assert_eq!(index.pool_range_of(plo + 0x1000), Some((plo, plo + 0x40_0000)));
+                    assert_eq!(
+                        index.pool_range_of(plo + 0x1000),
+                        Some((plo, plo + 0x40_0000))
+                    );
                     // Churning odd indices: taken_ranges_meeting must always be sorted & disjoint.
                     let probe = BASE + ((iter + reader) & 63) * STRIDE;
                     let met = index.taken_ranges_meeting(probe, 4 * STRIDE);
@@ -1380,7 +1383,10 @@ fn owned_seqlock_concurrent_many_ranges_and_overflow_fallback() {
     assert!(index.in_taken(high, SIZE));
     assert!(!index.in_taken(high + SIZE, 0x100));
     assert_eq!(index.taken_meeting(high, SIZE), vec![high]);
-    assert_eq!(index.taken_ranges_meeting(high, SIZE), vec![(high, high + SIZE)]);
+    assert_eq!(
+        index.taken_ranges_meeting(high, SIZE),
+        vec![(high, high + SIZE)]
+    );
 }
 
 #[test]
@@ -1396,7 +1402,10 @@ fn res_snap_answers_with_flags_and_overlapped_execute_read_lock_free() {
         snap.with_flags(0x27),
         Some(vec![(0x1000_0000, 0x0400_0000), (0x1010_0000, 0x0010_0000)])
     );
-    assert_eq!(snap.with_flags(0x183), Some(vec![(0x2000_0000, 0x0200_0000)]));
+    assert_eq!(
+        snap.with_flags(0x183),
+        Some(vec![(0x2000_0000, 0x0200_0000)])
+    );
     assert_eq!(snap.execute_read(0x1000_0000, 0x1000_1000), Some(true));
     // Straddles inner non-execute-read reservation -> false.
     assert_eq!(snap.execute_read(0x1008_0000, 0x1018_0000), Some(false));

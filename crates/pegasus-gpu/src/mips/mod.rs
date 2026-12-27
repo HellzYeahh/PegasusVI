@@ -190,10 +190,7 @@ pub(super) fn push_drain(step: DrainStep) {
 }
 
 #[inline]
-pub(super) fn lock_drain_and_append(
-    before_append: impl FnOnce(),
-    ops: &mut Vec<DrainStep>,
-) {
+pub(super) fn lock_drain_and_append(before_append: impl FnOnce(), ops: &mut Vec<DrainStep>) {
     let mut queue = DRAIN.lock().unwrap_or_else(|e| e.into_inner());
     before_append();
     queue.append(ops);

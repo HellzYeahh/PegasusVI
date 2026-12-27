@@ -204,14 +204,7 @@ mod hyperion_tests {
             let out_path = dir.0.join(format!("pack_{}.pgtx", codec.as_str()));
             let ctrl = BakeControl::new();
             let (file_bytes, count) = bake_archive_from_inputs(
-                archive_id,
-                src_digest,
-                &inputs,
-                &out_path,
-                codec,
-                true,
-                4,
-                &ctrl,
+                archive_id, src_digest, &inputs, &out_path, codec, true, 4, &ctrl,
             )
             .expect("bake archive");
             assert_eq!(count, 4);
@@ -220,9 +213,18 @@ mod hyperion_tests {
             let pack = PgtxPack::open(&out_path).expect("open & verify .pgtx");
             assert_eq!(pack.entry_count(), 4);
             assert!(pack.matches_source_digest(&src_digest));
-            assert_eq!(pack.header().flags & FLAG_DIRECTSTORAGE_ALIGNED_64B, FLAG_DIRECTSTORAGE_ALIGNED_64B);
-            assert_eq!(pack.header().flags & FLAG_PC_ROW_PITCH_256B, FLAG_PC_ROW_PITCH_256B);
-            assert_eq!(pack.header().flags & FLAG_HAS_GDEFLATE_ENTRIES, FLAG_HAS_GDEFLATE_ENTRIES);
+            assert_eq!(
+                pack.header().flags & FLAG_DIRECTSTORAGE_ALIGNED_64B,
+                FLAG_DIRECTSTORAGE_ALIGNED_64B
+            );
+            assert_eq!(
+                pack.header().flags & FLAG_PC_ROW_PITCH_256B,
+                FLAG_PC_ROW_PITCH_256B
+            );
+            assert_eq!(
+                pack.header().flags & FLAG_HAS_GDEFLATE_ENTRIES,
+                FLAG_HAS_GDEFLATE_ENTRIES
+            );
 
             // Verify every entry offset is 64-byte aligned and O(1) lookup hits every key.
             for entry in pack.entries() {
@@ -488,7 +490,10 @@ mod hyperion_tests {
             &ctrl,
         )
         .unwrap_err();
-        assert!(matches!(err, HyperionError::BcPackDecode { bc_format: 1, .. }));
+        assert!(matches!(
+            err,
+            HyperionError::BcPackDecode { bc_format: 1, .. }
+        ));
 
         // 2. Zlib-wrapped BCPack inflates first and then routes to BCPack decoder.
         let inner_garbage = vec![0xFFu8; 16];
@@ -520,7 +525,10 @@ mod hyperion_tests {
             &ctrl,
         )
         .unwrap_err();
-        assert!(matches!(err_z, HyperionError::BcPackDecode { bc_format: 7, .. }));
+        assert!(matches!(
+            err_z,
+            HyperionError::BcPackDecode { bc_format: 7, .. }
+        ));
 
         // 3. Cooperative cancellation stops before writing any pack file.
         let cancel_ctrl = BakeControl::new();

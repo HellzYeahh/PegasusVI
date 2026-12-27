@@ -465,11 +465,8 @@ const CSM_RESOLUTION_CHOICES: &[OptionChoice] = &[
     opt("4096", 4096.0),
 ];
 /// Clean-room PSSM cascade split lambda choices (`ApplyPssmSplitLambda` detour; `0.0` = Stock passthrough).
-const CSM_CASCADE_LAMBDA_CHOICES: &[OptionChoice] = &[
-    opt("stock", 0.0),
-    opt("0.78", 0.78),
-    opt("0.85", 0.85),
-];
+const CSM_CASCADE_LAMBDA_CHOICES: &[OptionChoice] =
+    &[opt("stock", 0.0), opt("0.78", 0.78), opt("0.85", 0.85)];
 /// Verified three-tier water lighting quality (`+0x5EC`): retail native Series X / PS5 Pro
 /// value is `2` (`high`); `off = 0`, `medium = 1`, `high = 2`.
 const WATER_LIGHTING_CHOICES: &[OptionChoice] =
@@ -523,16 +520,16 @@ pub fn is_legacy_ignored_key(key: &str) -> bool {
 /// `0x1403B10A5`), 256px reflections, 0.50 unclamped volumetrics, and native High water
 /// lighting (`2`).
 pub const PS5_PRO_BASE_DIALS: &[(&str, f64)] = &[
-    ("bvh_quality", 3.0),                              // Ultra
-    ("global_illumination_quality", 2.0),              // High
-    ("shadow_alpha_shadow_quality", 2.0),              // Full
-    ("rt_directional_shadows", 0.0),                   // Off (avoids 1024x4096 CSM halving)
-    ("rt_local_shadows", 0.0),                         // Off (hair tile shadows decoupled via 0x1403B10A5)
-    ("directional_shadow_quality", 2.0),               // 2048
-    ("local_shadow_quality", 2.0),                     // High (512)
-    ("reflection_quality", 1.0),                       // High (256px)
+    ("bvh_quality", 3.0),                               // Ultra
+    ("global_illumination_quality", 2.0),               // High
+    ("shadow_alpha_shadow_quality", 2.0),               // Full
+    ("rt_directional_shadows", 0.0),                    // Off (avoids 1024x4096 CSM halving)
+    ("rt_local_shadows", 0.0), // Off (hair tile shadows decoupled via 0x1403B10A5)
+    ("directional_shadow_quality", 2.0), // 2048
+    ("local_shadow_quality", 2.0), // High (512)
+    ("reflection_quality", 1.0), // High (256px)
     ("volumetrics_raymarch_resolution_unclamped", 1.0), // On (0.50 volumetric scale)
-    ("water_lighting_quality", 2.0),                   // High (retail native 2)
+    ("water_lighting_quality", 2.0), // High (retail native 2)
 ];
 
 /// Standard motion blur scale when both motion blur controls remain at default.
@@ -608,11 +605,8 @@ const RTAO_QUALITY_CHOICES: &[OptionChoice] = &[
     opt("quality", 2.0),
 ];
 
-const HDR_TONEMAPPER_CHOICES: &[OptionChoice] = &[
-    opt("game", 0.0),
-    opt("neutral", 1.0),
-    opt("filmic", 2.0),
-];
+const HDR_TONEMAPPER_CHOICES: &[OptionChoice] =
+    &[opt("game", 0.0), opt("neutral", 1.0), opt("filmic", 2.0)];
 const DIST_SCALE_STD: &[OptionChoice] = &[
     opt("0.25", 0.25),
     opt("0.5", 0.5),
@@ -1410,7 +1404,11 @@ pub const SETTINGS: &[OptionSpec] = &[
         "Inquisitor Sensitivity",
         "Adaptive hitch threshold curve: Strict max(25ms, 2.0x), Standard max(35ms, 2.5x), Relaxed max(60ms, 3.0x) of rolling gameplay median.",
         SettingTarget::InquisitorSensitivity,
-        &[opt("strict", 0.0), opt("standard", 1.0), opt("relaxed", 2.0)],
+        &[
+            opt("strict", 0.0),
+            opt("standard", 1.0),
+            opt("relaxed", 2.0),
+        ],
         ApplyTiming::Now,
         Some("PEGASUS_INQUISITOR_SENSITIVITY"),
     ),
@@ -2766,12 +2764,7 @@ mod tests {
         let gi_pairs: Vec<(&str, f64)> = gi.choices.iter().map(|c| (c.text, c.value)).collect();
         assert_eq!(
             gi_pairs,
-            [
-                ("low", 0.0),
-                ("medium", 1.0),
-                ("high", 2.0),
-                ("ultra", 3.0)
-            ]
+            [("low", 0.0), ("medium", 1.0), ("high", 2.0), ("ultra", 3.0)]
         );
 
         let csm_res = find_setting("csm_resolution");
@@ -2995,7 +2988,10 @@ mod tests {
         assert_eq!(mode.when, ApplyTiming::Now);
         assert_eq!(mode.env, Some("PEGASUS_INQUISITOR"));
         assert_eq!(
-            mode.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            mode.choices
+                .iter()
+                .map(|c| (c.text, c.value))
+                .collect::<Vec<_>>(),
             [("off", 0.0), ("on", 1.0)]
         );
 
@@ -3007,7 +3003,11 @@ mod tests {
         assert_eq!(pause.when, ApplyTiming::Now);
         assert_eq!(pause.env, Some("PEGASUS_INQUISITOR_PAUSE"));
         assert_eq!(
-            pause.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            pause
+                .choices
+                .iter()
+                .map(|c| (c.text, c.value))
+                .collect::<Vec<_>>(),
             [("off", 0.0), ("on", 1.0)]
         );
 
@@ -3019,7 +3019,10 @@ mod tests {
         assert_eq!(sens.when, ApplyTiming::Now);
         assert_eq!(sens.env, Some("PEGASUS_INQUISITOR_SENSITIVITY"));
         assert_eq!(
-            sens.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            sens.choices
+                .iter()
+                .map(|c| (c.text, c.value))
+                .collect::<Vec<_>>(),
             [("strict", 0.0), ("standard", 1.0), ("relaxed", 2.0)]
         );
     }

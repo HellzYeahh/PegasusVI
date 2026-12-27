@@ -476,9 +476,7 @@ pub(crate) fn on_present_completed(present_frame: u64) {
             // Suppress Watchdog, Inquisitor frame/GPU classifiers, and `stall_prof` across
             // the intentional capture frame (`next_present`) and `+1` recovery grace window
             // so `diag_snapshot` readback/drain NEVER self-reports as a game hitch.
-            pegasus_core::inquisitor::suppress_autopsy_frames_until(
-                next_present.saturating_add(1),
-            );
+            pegasus_core::inquisitor::suppress_autopsy_frames_until(next_present.saturating_add(1));
 
             // Retire all Frame N+1 flights so every pass/readback from Frame N+1 has landed.
             crate::pegasus_submit::drain();
@@ -541,7 +539,10 @@ pub(crate) fn on_present_completed(present_frame: u64) {
                     target,
                     "diag_snapshot: recording watchdog reset stale capture state back to IDLE"
                 );
-                let _ = ACTIVE_CAPTURE.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let _ = ACTIVE_CAPTURE
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
                 passes::clear();
                 targets::clear();
                 STATE.store(STATE_IDLE, Ordering::Release);
@@ -1356,7 +1357,9 @@ mod tests {
             pegasus_core::inquisitor::PauseWaitResult::NotPaused
         );
         // Capture frame AND +1 grace frame MUST be suppressed; +2 MUST NOT be suppressed!
-        assert!(pegasus_core::inquisitor::is_autopsy_suppressed(capture_frame));
+        assert!(pegasus_core::inquisitor::is_autopsy_suppressed(
+            capture_frame
+        ));
         assert!(pegasus_core::inquisitor::is_autopsy_suppressed(
             capture_frame + 1
         ));

@@ -244,13 +244,7 @@ impl PacingTracker {
         if self.frame_times_ms.len() < 60 {
             return None;
         }
-        let mut slice: Vec<f32> = self
-            .frame_times_ms
-            .iter()
-            .rev()
-            .take(60)
-            .copied()
-            .collect();
+        let mut slice: Vec<f32> = self.frame_times_ms.iter().rev().take(60).copied().collect();
         slice.sort_by(f32::total_cmp);
         let idx = ((slice.len() * 99) / 100).min(slice.len() - 1);
         Some(slice[idx])

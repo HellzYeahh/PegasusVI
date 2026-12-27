@@ -792,7 +792,13 @@ pub fn record_shader_or_pso_miss(event: ShaderMissEvent) {
         None,
     );
     drop(st);
-    dispatch_to_report(dossier, write_folder, summary_rows, total_hits, autopsy_trigger);
+    dispatch_to_report(
+        dossier,
+        write_folder,
+        summary_rows,
+        total_hits,
+        autopsy_trigger,
+    );
 }
 
 /// Pushes a GPU pass / RT / OMM / BAR breakdown frame from `pegasus-gpu`.
@@ -853,7 +859,13 @@ pub fn record_gpu_bottleneck_frame(mut breakdown: GpuFrameBreakdown) {
         None,
     );
     drop(st);
-    dispatch_to_report(dossier, write_folder, summary_rows, total_hits, autopsy_trigger);
+    dispatch_to_report(
+        dossier,
+        write_folder,
+        summary_rows,
+        total_hits,
+        autopsy_trigger,
+    );
 }
 
 /// Pushes a visual anomaly observation (from Augur Sentinel or runtime validators).
@@ -887,7 +899,13 @@ pub fn record_visual_anomaly(input: VisualAnomalyInput) {
         Some(input),
     );
     drop(st);
-    dispatch_to_report(dossier, write_folder, summary_rows, total_hits, autopsy_trigger);
+    dispatch_to_report(
+        dossier,
+        write_folder,
+        summary_rows,
+        total_hits,
+        autopsy_trigger,
+    );
 }
 
 /// Records a clean or anomalous gameplay frame into the 60-frame in-memory context ring.
@@ -912,10 +930,7 @@ pub(crate) fn process_frame_anomaly(packet: FrameAnomalyPacket) {
     let shader_misses = st.take_shader_misses_for(packet.frame_seq);
     let gpu_breakdown = st.take_gpu_breakdown_for(packet.frame_seq);
     let rolling_med_gpu = st.rolling_median_gpu_ms();
-    let frame_owner_tid = packet
-        .mid_stall
-        .as_ref()
-        .map_or(0, |ms| ms.frame_owner_tid);
+    let frame_owner_tid = packet.mid_stall.as_ref().map_or(0, |ms| ms.frame_owner_tid);
 
     let (stalled_stacks, lock_owner_stacks, lock_contentions, active_spans, completed_spans) =
         extract_mid_stall_evidence(packet.mid_stall.as_ref());
@@ -947,7 +962,13 @@ pub(crate) fn process_frame_anomaly(packet: FrameAnomalyPacket) {
         None,
     );
     drop(st);
-    dispatch_to_report(dossier, write_folder, summary_rows, total_hits, autopsy_trigger);
+    dispatch_to_report(
+        dossier,
+        write_folder,
+        summary_rows,
+        total_hits,
+        autopsy_trigger,
+    );
 }
 
 fn dispatch_to_report(
@@ -1078,7 +1099,11 @@ fn classify_fused_evidence(
 
         return CulpritVerdict {
             category: IncidentCategory::LockContention,
-            confidence: if contention.owner_tid.is_some() { 98 } else { 92 },
+            confidence: if contention.owner_tid.is_some() {
+                98
+            } else {
+                92
+            },
             culprit_signature: sig,
             primary_culprit: format!(
                 "Lock `{}` held by {owner_tid_str} in {owner_display} ({:.1} ms)",
@@ -1149,8 +1174,7 @@ fn classify_fused_evidence(
                     .map(|s| format!("{}::{}", s.kind.as_str(), s.tag))
             });
 
-        let has_app_frame = culprit_frame
-            .is_some_and(|f| f.is_pegasus_code || f.is_title_code);
+        let has_app_frame = culprit_frame.is_some_and(|f| f.is_pegasus_code || f.is_title_code);
         let confidence = match (span_label.is_some(), has_app_frame) {
             (true, true) => 97,
             (false, true) => 95,
@@ -1360,7 +1384,9 @@ fn classify_fused_evidence(
         let (subkind, desc, impact) = match pacing {
             PacingAnomalyKind::OnePercentLowCollapse { p99_ms, median_ms } => (
                 "1PCT_LOW",
-                format!("1% low collapse: p99={p99_ms:.1} ms vs median {median_ms:.1} ms ({stage})"),
+                format!(
+                    "1% low collapse: p99={p99_ms:.1} ms vs median {median_ms:.1} ms ({stage})"
+                ),
                 *p99_ms,
             ),
             PacingAnomalyKind::MicroStutterBurst {
@@ -1490,8 +1516,7 @@ fn build_shader_miss_verdict(
         culprit_signature: sig,
         primary_culprit,
         causal_chain: chain,
-        impact_ms: packet
-            .map_or(event.compile_ms, |p| p.frame_ms.max(event.compile_ms)),
+        impact_ms: packet.map_or(event.compile_ms, |p| p.frame_ms.max(event.compile_ms)),
     }
 }
 
@@ -1645,10 +1670,7 @@ fn build_visual_verdict(input: &VisualAnomalyInput, synced_with_hitch: bool) -> 
     } else {
         "post-upscale"
     };
-    let pass_token = input
-        .suspect_pass_name
-        .as_deref()
-        .unwrap_or(&input.region);
+    let pass_token = input.suspect_pass_name.as_deref().unwrap_or(&input.region);
     let first_hash_token = input
         .suspect_shader_hashes
         .first()

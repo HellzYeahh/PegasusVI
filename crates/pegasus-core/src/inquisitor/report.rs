@@ -17,9 +17,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
-use super::classifier::{
-    IncidentDossier, IncidentSummaryRow, current_summary_rows, hud_counters,
-};
+use super::classifier::{IncidentDossier, IncidentSummaryRow, current_summary_rows, hud_counters};
 use super::config::{
     InquisitorSensitivity, SceneState, environment_context, is_enabled, is_window_focused,
     resolved_captures_dir, scene_state, sensitivity,
@@ -484,10 +482,7 @@ fn render_summary_markdown(
         out,
         "| # | Category | Occurrences | Worst ms | p95 ms | Confidence | Primary Culprit | Exact Causal Chain |"
     );
-    let _ = writeln!(
-        out,
-        "|---:|---|---:|---:|---:|---:|---|---|"
-    );
+    let _ = writeln!(out, "|---:|---|---:|---:|---:|---:|---|---|");
     for row in rows {
         let _ = writeln!(
             out,
@@ -519,7 +514,9 @@ fn render_verdict_markdown(d: &IncidentDossier) -> String {
     let _ = writeln!(out, "## Verdict Header");
     let _ = writeln!(out, "- **Category:** `{}`", d.verdict.category.as_str());
     let _ = writeln!(out, "- **Confidence:** `{}%`", d.verdict.confidence);
-    let _ = writeln!(out, "- **Impact:** `{:.2} ms` (Worst: `{:.2} ms`, p95: `{:.2} ms`)",
+    let _ = writeln!(
+        out,
+        "- **Impact:** `{:.2} ms` (Worst: `{:.2} ms`, p95: `{:.2} ms`)",
         sanitize_f32(d.verdict.impact_ms),
         sanitize_f32(d.worst_ms),
         sanitize_f32(d.p95_ms)
@@ -529,7 +526,12 @@ fn render_verdict_markdown(d: &IncidentDossier) -> String {
         "- **Occurrences:** `{}` (Frames `{}..={}`)",
         d.occurrences, d.first_frame, d.last_frame
     );
-    let _ = writeln!(out, "- **Scene / Sensitivity:** `{}` / `{}`", d.scene_state.as_str(), d.sensitivity_label);
+    let _ = writeln!(
+        out,
+        "- **Scene / Sensitivity:** `{}` / `{}`",
+        d.scene_state.as_str(),
+        d.sensitivity_label
+    );
     let _ = writeln!(out, "- **Signature:** `{}`", d.verdict.culprit_signature);
 
     let _ = writeln!(out, "\n## Primary Culprit");
@@ -603,11 +605,13 @@ fn render_verdict_markdown(d: &IncidentDossier) -> String {
         for (idx, stack) in d.stalled_stacks.iter().enumerate() {
             let is_worker_holder = (d.frame_owner_tid == 0 && idx > 0)
                 || (d.frame_owner_tid != 0 && stack.tid != d.frame_owner_tid);
-            let held_span = is_worker_holder.then(|| {
-                d.active_spans
-                    .iter()
-                    .find(|s| s.tid == stack.tid && s.elapsed_ms >= 5.0)
-            }).flatten();
+            let held_span = is_worker_holder
+                .then(|| {
+                    d.active_spans
+                        .iter()
+                        .find(|s| s.tid == stack.tid && s.elapsed_ms >= 5.0)
+                })
+                .flatten();
             if let Some(sp) = held_span {
                 write_span_holder_stack_section(&mut out, stack, sp);
             } else {
@@ -872,8 +876,16 @@ fn render_stack_json(s: &CapturedStack) -> String {
         json_str(s.exec_state.as_str()),
         s.suspend_us,
         s.total_capture_us,
-        if s.user_time_ms.is_finite() { s.user_time_ms } else { 0.0 },
-        if s.kernel_time_ms.is_finite() { s.kernel_time_ms } else { 0.0 },
+        if s.user_time_ms.is_finite() {
+            s.user_time_ms
+        } else {
+            0.0
+        },
+        if s.kernel_time_ms.is_finite() {
+            s.kernel_time_ms
+        } else {
+            0.0
+        },
     );
     for (i, f) in s.frames.iter().enumerate() {
         if i > 0 {

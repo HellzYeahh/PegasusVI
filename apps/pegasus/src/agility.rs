@@ -114,8 +114,9 @@ fn query_windows_version_and_wine() -> (u32, u32, bool) {
     let is_wine = unsafe { GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()) }.is_some();
     // SAFETY: `RtlGetVersion` matches `unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32`.
     let rtl_get_ver: Option<RtlGetVersionFn> = unsafe {
-        GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast())
-            .map(|sym| std::mem::transmute::<unsafe extern "system" fn() -> isize, RtlGetVersionFn>(sym))
+        GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast()).map(|sym| {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, RtlGetVersionFn>(sym)
+        })
     };
     let Some(get_ver) = rtl_get_ver else {
         return (0, 0, is_wine);
@@ -171,21 +172,16 @@ pub(crate) fn enable_win10_gpu_upload_heaps() -> Win10RebarStatus {
         }
     };
     if d3d12.is_null() {
-        return Win10RebarStatus::Unavailable {
-            build,
-            hresult: -1,
-        };
+        return Win10RebarStatus::Unavailable { build, hresult: -1 };
     }
     // SAFETY: Valid module handle and official `d3d12.dll` export signature.
     let enable_fn: Option<EnableExpFn> = unsafe {
-        GetProcAddress(d3d12, c"D3D12EnableExperimentalFeatures".as_ptr().cast())
-            .map(|sym| std::mem::transmute::<unsafe extern "system" fn() -> isize, EnableExpFn>(sym))
+        GetProcAddress(d3d12, c"D3D12EnableExperimentalFeatures".as_ptr().cast()).map(|sym| {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, EnableExpFn>(sym)
+        })
     };
     let Some(enable) = enable_fn else {
-        return Win10RebarStatus::Unavailable {
-            build,
-            hresult: -1,
-        };
+        return Win10RebarStatus::Unavailable { build, hresult: -1 };
     };
 
     let feature = D3D12_GPU_UPLOAD_HEAPS_ON_UNSUPPORTED_OS;

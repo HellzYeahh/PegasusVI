@@ -92,7 +92,8 @@ fn parse_lazy_commit_env(raw: Option<&std::ffi::OsStr>) -> bool {
 fn lazy_commit_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let on = parse_lazy_commit_env(pegasus_core::env::var_os("PEGASUS_XMEM_LAZY_COMMIT").as_deref());
+        let on =
+            parse_lazy_commit_env(pegasus_core::env::var_os("PEGASUS_XMEM_LAZY_COMMIT").as_deref());
         tracing::info!(
             enabled = on,
             "xmem: physical section safe lazy commit-on-map policy"
@@ -2512,7 +2513,12 @@ mod xmem_tests {
             section: Arc::clone(&section),
             slot_start: 0,
         };
-        assert!(arena.install_view(view_a, 2 * PAGE_BYTES, run_01.clone(), (view_a, view_a + 2 * PAGE_BYTES)));
+        assert!(arena.install_view(
+            view_a,
+            2 * PAGE_BYTES,
+            run_01.clone(),
+            (view_a, view_a + 2 * PAGE_BYTES)
+        ));
         assert_eq!(section.committed_slot_count(), 2);
 
         // Verify zero-init invariant on freshly committed pages and OS state == MEM_COMMIT.
@@ -2522,7 +2528,10 @@ mod xmem_tests {
         assert_eq!(mbi.State, MEM_COMMIT);
         // SAFETY: view_a owns 2 committed 64 KiB pages.
         let slice_a = unsafe { std::slice::from_raw_parts_mut(view_a as *mut u8, 2 * PAGE_BYTES) };
-        assert!(slice_a.iter().all(|&b| b == 0), "freshly committed pages must be zero-initialized");
+        assert!(
+            slice_a.iter().all(|&b| b == 0),
+            "freshly committed pages must be zero-initialized"
+        );
 
         // Write distinctive sentinel patterns into both pages.
         slice_a[0] = 0xDE;
@@ -2542,7 +2551,10 @@ mod xmem_tests {
         let slice_b = unsafe { std::slice::from_raw_parts_mut(view_b as *mut u8, PAGE_BYTES) };
         assert_eq!(&slice_b[..2], &[0xDE, 0xAD]);
         slice_b[2] = 0x42;
-        assert_eq!(slice_a[2], 0x42, "aliased view must share coherent physical backing");
+        assert_eq!(
+            slice_a[2], 0x42,
+            "aliased view must share coherent physical backing"
+        );
 
         // 3. Unmap BOTH views, then remap slots 0..3 at view_b -> existing slots 0..2 retain
         //    written bytes while newly mapped slot 2 commits cleanly as zero-initialized!
@@ -2552,14 +2564,21 @@ mod xmem_tests {
             section: Arc::clone(&section),
             slot_start: 0,
         };
-        assert!(arena.install_view(view_b, 3 * PAGE_BYTES, run_012, (view_b, view_b + 3 * PAGE_BYTES)));
+        assert!(arena.install_view(
+            view_b,
+            3 * PAGE_BYTES,
+            run_012,
+            (view_b, view_b + 3 * PAGE_BYTES)
+        ));
         assert_eq!(section.committed_slot_count(), 3);
         // SAFETY: view_b maps committed slots 0..3.
         let remapped = unsafe { std::slice::from_raw_parts(view_b as *const u8, 3 * PAGE_BYTES) };
         assert_eq!(&remapped[..3], &[0xDE, 0xAD, 0x42]);
         assert_eq!(&remapped[PAGE_BYTES..PAGE_BYTES + 2], &[0xBE, 0xEF]);
         assert!(
-            remapped[2 * PAGE_BYTES..3 * PAGE_BYTES].iter().all(|&b| b == 0),
+            remapped[2 * PAGE_BYTES..3 * PAGE_BYTES]
+                .iter()
+                .all(|&b| b == 0),
             "newly mapped slot 2 must be zero-initialized"
         );
 
@@ -2567,6 +2586,10 @@ mod xmem_tests {
         arena.unmap_views_in_range(view_b, 3 * PAGE_BYTES);
         let _ = inspect_and_release_fixture(base_va);
         let (sections, reserved, committed) = lazy_commit_stats();
-        assert!(sections >= 1 && reserved >= 8 * PAGE_BYTES as u64 && committed >= 3 * PAGE_BYTES as u64);
+        assert!(
+            sections >= 1
+                && reserved >= 8 * PAGE_BYTES as u64
+                && committed >= 3 * PAGE_BYTES as u64
+        );
     }
 }

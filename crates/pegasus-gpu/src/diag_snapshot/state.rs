@@ -817,7 +817,10 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
     w.key_object("warpforge");
     w.key_bool("enabled", st.warpforge.enabled);
     w.key_str("requested_backend", st.warpforge.requested_backend.as_str());
-    w.key_str("effective_backend", st.warpforge.effective_backend.hud_tag());
+    w.key_str(
+        "effective_backend",
+        st.warpforge.effective_backend.hud_tag(),
+    );
     w.key_f64("turn_latency_ms", f64::from(st.warpforge.turn_latency_ms));
     w.key_f64("last_delta_deg", f64::from(st.warpforge.last_delta_deg));
     w.key_str("bypass", st.warpforge.bypass.hud_tag());
@@ -865,10 +868,7 @@ pub(crate) fn format_state_json(st: &CapturedState) -> String {
         "compacted_saved_mb",
         st.blas_vault.compacted_saved_bytes as f64 / 1_048_576.0,
     );
-    w.key_f64(
-        "parked_mb",
-        st.blas_vault.parked_bytes as f64 / 1_048_576.0,
-    );
+    w.key_f64("parked_mb", st.blas_vault.parked_bytes as f64 / 1_048_576.0);
     w.key_u64("parked_count", st.blas_vault.parked_count);
     w.key_f64("cap_mb", st.blas_vault.cap_bytes as f64 / 1_048_576.0);
     w.key_u64("refit_decimated", st.blas_vault.refit_decimated);

@@ -388,8 +388,12 @@ pub(crate) fn make_clear_uav(
             Some((twin, twin_uav(twin, desc)?))
         }
         let target = match twinned(crate::resource::twin_resource(title_res), desc.as_ref())
-            .or_else(|| twinned(crate::resource::twin_plane_resource(title_res), desc.as_ref()))
-        {
+            .or_else(|| {
+                twinned(
+                    crate::resource::twin_plane_resource(title_res),
+                    desc.as_ref(),
+                )
+            }) {
             Some((twin, as_twin)) => {
                 desc = Some(as_twin);
                 twin

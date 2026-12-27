@@ -145,7 +145,16 @@ fn the_wait_budget_defaults_to_1ms_and_supports_unbounded_opt_out() {
         );
     }
     // Explicit opt-out restores unbounded blocking wait.
-    for off in ["0", " 0 ", "off", "OFF", "false", "no", "unbounded", "infinite"] {
+    for off in [
+        "0",
+        " 0 ",
+        "off",
+        "OFF",
+        "false",
+        "no",
+        "unbounded",
+        "infinite",
+    ] {
         assert_eq!(wait_budget_from(Some(off)), None, "{off:?}");
     }
     assert_eq!(wait_budget_from(Some("1")), Some(Duration::from_millis(1)));
@@ -166,9 +175,21 @@ fn the_wait_budget_defaults_to_1ms_and_supports_unbounded_opt_out() {
         drop_timeout_from(Some("1500")),
         Some(Duration::from_millis(1500))
     );
-    assert!(!has_drop_timed_out(0, 10_000, Some(Duration::from_millis(3_000))));
-    assert!(!has_drop_timed_out(100, 3_099, Some(Duration::from_millis(3_000))));
-    assert!(has_drop_timed_out(100, 3_100, Some(Duration::from_millis(3_000))));
+    assert!(!has_drop_timed_out(
+        0,
+        10_000,
+        Some(Duration::from_millis(3_000))
+    ));
+    assert!(!has_drop_timed_out(
+        100,
+        3_099,
+        Some(Duration::from_millis(3_000))
+    ));
+    assert!(has_drop_timed_out(
+        100,
+        3_100,
+        Some(Duration::from_millis(3_000))
+    ));
     assert!(!has_drop_timed_out(100, 999_999, None));
 }
 
@@ -198,20 +219,80 @@ fn smart_prewarm_tier_filters_cold_graphics_while_preserving_compute_drawn_and_p
     );
 
     // Full: queues everything.
-    assert!(should_prewarm_listed(PrewarmTier::Full, false, false, false, false));
+    assert!(should_prewarm_listed(
+        PrewarmTier::Full,
+        false,
+        false,
+        false,
+        false
+    ));
     // Smart (default, keep_all_graphics=false): queues compute, baked/lasting, and drawn;
     // defers cold never-drawn graphics pipelines to on-demand 1 ms background compile.
-    assert!(should_prewarm_listed(PrewarmTier::Smart, true, true, false, false));
-    assert!(should_prewarm_listed(PrewarmTier::Smart, false, true, false, false));
-    assert!(should_prewarm_listed(PrewarmTier::Smart, false, false, true, false));
-    assert!(!should_prewarm_listed(PrewarmTier::Smart, false, false, false, false));
-    assert!(should_prewarm_listed(PrewarmTier::Smart, false, false, false, true));
+    assert!(should_prewarm_listed(
+        PrewarmTier::Smart,
+        true,
+        true,
+        false,
+        false
+    ));
+    assert!(should_prewarm_listed(
+        PrewarmTier::Smart,
+        false,
+        true,
+        false,
+        false
+    ));
+    assert!(should_prewarm_listed(
+        PrewarmTier::Smart,
+        false,
+        false,
+        true,
+        false
+    ));
+    assert!(!should_prewarm_listed(
+        PrewarmTier::Smart,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(should_prewarm_listed(
+        PrewarmTier::Smart,
+        false,
+        false,
+        false,
+        true
+    ));
     // Fast: queues only compute and baked/lasting pipelines.
-    assert!(should_prewarm_listed(PrewarmTier::Fast, true, true, false, false));
-    assert!(should_prewarm_listed(PrewarmTier::Fast, false, true, false, false));
-    assert!(!should_prewarm_listed(PrewarmTier::Fast, false, false, true, false));
+    assert!(should_prewarm_listed(
+        PrewarmTier::Fast,
+        true,
+        true,
+        false,
+        false
+    ));
+    assert!(should_prewarm_listed(
+        PrewarmTier::Fast,
+        false,
+        true,
+        false,
+        false
+    ));
+    assert!(!should_prewarm_listed(
+        PrewarmTier::Fast,
+        false,
+        false,
+        true,
+        false
+    ));
     // Off: queues nothing from startup catalog.
-    assert!(!should_prewarm_listed(PrewarmTier::Off, true, true, true, true));
+    assert!(!should_prewarm_listed(
+        PrewarmTier::Off,
+        true,
+        true,
+        true,
+        true
+    ));
 
     // Default keep_graphics_pipelines residency is false (drawn-only residency).
     assert!(!resident::keep_all_graphics());

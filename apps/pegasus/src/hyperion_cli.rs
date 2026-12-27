@@ -12,8 +12,8 @@ use std::sync::Arc;
 use clap::{Args, ValueEnum};
 use pegasus_hyperion::manifest::push_json_string;
 use pegasus_hyperion::{
-    BakeConfig, BakeControl, BakePhase, BakeProgressEvent, HyperionError, PgtxCodec,
-    VerifyReport, bake_directory, verify_directory,
+    BakeConfig, BakeControl, BakePhase, BakeProgressEvent, HyperionError, PgtxCodec, VerifyReport,
+    bake_directory, verify_directory,
 };
 
 /// Compression codec selector exposed by `pegasus bake-packs --codec`.
@@ -395,8 +395,16 @@ mod hyperion_cli_tests {
         let mut bake_buf = Vec::new();
         assert_eq!(execute_with_writer(&bake_args, &ctrl, &mut bake_buf), 0);
         let bake_str = String::from_utf8(bake_buf).unwrap();
-        assert!(bake_str.lines().any(|l| l.contains("\"event\":\"progress\"")));
-        assert!(bake_str.lines().any(|l| l.contains("\"event\":\"complete\"")));
+        assert!(
+            bake_str
+                .lines()
+                .any(|l| l.contains("\"event\":\"progress\""))
+        );
+        assert!(
+            bake_str
+                .lines()
+                .any(|l| l.contains("\"event\":\"complete\""))
+        );
 
         // 3. --check after baking returns exit code 0 (ready=true).
         let mut ok_buf = Vec::new();

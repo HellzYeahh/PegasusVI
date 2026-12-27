@@ -20,8 +20,6 @@ pub use crash_shields::{
     FrameYieldGuardSpec as FrameYieldGuard, ScriptVmGuardSpec as ScriptVmGuard,
     VisibleObjectListGuardSpec as VisibleObjectListGuard,
 };
-pub use phoenix_clwb::PhoenixClwbSpec as PhoenixClwb;
-pub use phoenix_rage::{GrcCmdBufLayout, GrcContextLayout, PhoenixRageSpec};
 pub use gameplay::{
     AudioMixUnlockSpec as AudioMixUnlock, CpuTurboSpec as CpuTurbo, CsmQualitySpec as CsmQuality,
     GiProbeLatchSpec as GiProbeLatch, GiUltraFixSpec as GiUltraFix,
@@ -38,6 +36,8 @@ pub use memory::{
     StreamPagerSpec as StreamPager, StreamedChunksSpec as StreamedChunks,
     TtdbBudgetSpec as TtdbBudget, WatchedRingSpec as WatchedRings, WcHeapSpec as WcHeapWrites,
 };
+pub use phoenix_clwb::PhoenixClwbSpec as PhoenixClwb;
+pub use phoenix_rage::{GrcCmdBufLayout, GrcContextLayout, PhoenixRageSpec};
 pub use render::{
     CopyBackSpec as CopyBack, CopyBackTitleCalls as CopyBackCalls,
     CopyBackTitleGlobals as CopyBackGlobals, DescriptorTablesSpec as DescriptorTables,
@@ -545,9 +545,8 @@ mod tests {
         verify_detour_target(turbo.xbl_initialize);
         assert_eq!(turbo.job_worker_pop_call.bytes[0], 0xE8);
         assert_eq!(turbo.xbl_init_caller_verify_bytes[0], 0xE8);
-        let xbl_call_disp = i32::from_le_bytes(
-            turbo.xbl_init_caller_verify_bytes[1..5].try_into().unwrap(),
-        ) as i64;
+        let xbl_call_disp =
+            i32::from_le_bytes(turbo.xbl_init_caller_verify_bytes[1..5].try_into().unwrap()) as i64;
         assert_eq!(
             turbo.xbl_init_caller_verify_rva as i64 + 5 + xbl_call_disp,
             turbo.xbl_initialize.rva as i64
@@ -557,9 +556,8 @@ mod tests {
         let mip = cat.mip_streaming.expect("mip_streaming");
         verify_detour_target(mip.mip_update);
         verify_detour_target(mip.speed_init);
-        let mip_st_disp = i32::from_le_bytes(
-            mip.mip_scale_store_verify_bytes[4..8].try_into().unwrap(),
-        ) as i64;
+        let mip_st_disp =
+            i32::from_le_bytes(mip.mip_scale_store_verify_bytes[4..8].try_into().unwrap()) as i64;
         assert_eq!(
             mip.mip_scale_store_verify_rva as i64 + 8 + mip_st_disp,
             mip.mip_scale_rva as i64

@@ -83,7 +83,8 @@ pub(crate) const fn qualifies_for_compaction(orig_bytes: u64, compacted_bytes: u
         return false;
     }
     let saved = orig_bytes - compacted_bytes;
-    saved >= MIN_SAVED_BYTES && compacted_bytes.saturating_mul(100) <= orig_bytes.saturating_mul(MAX_RETAINED_PCT)
+    saved >= MIN_SAVED_BYTES
+        && compacted_bytes.saturating_mul(100) <= orig_bytes.saturating_mul(MAX_RETAINED_PCT)
 }
 
 /// Stage 1 candidate awaiting build submission fence completion (`completed_fence >= build_fence`).
@@ -354,9 +355,10 @@ pub(super) fn cancel(title_name: u64) {
 #[allow(dead_code)]
 pub(crate) fn telemetry() -> BlasCompactTelemetry {
     let guard = lock_compactor();
-    guard
-        .as_ref()
-        .map_or_else(BlasCompactTelemetry::default, StaticBlasCompactor::telemetry)
+    guard.as_ref().map_or_else(
+        BlasCompactTelemetry::default,
+        StaticBlasCompactor::telemetry,
+    )
 }
 
 /// Total compacted VRAM bytes saved cumulatively (lock-free fast read).

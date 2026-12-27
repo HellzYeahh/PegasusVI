@@ -20,8 +20,7 @@ pub use guides::{
     rr2_guides_requested, rr2_guides_status, set_rr2_guides,
 };
 pub use raw_refl::{
-    raw_reflections_active, raw_reflections_requested, raw_reflections_status,
-    set_raw_reflections,
+    raw_reflections_active, raw_reflections_requested, raw_reflections_status, set_raw_reflections,
 };
 
 use std::ffi::c_void;
@@ -2627,7 +2626,8 @@ pub(crate) fn record_guide_pass(
         let moving_objs = object_mvs::snapshot_for_guide_pass(cam.cam_origin);
         let ring_frame = rr2_ctx.alloc_ring_frame();
         let base_slot = ring_frame * RR2_SLOTS_PER_DISPATCH;
-        let (first_elem, moving_obj_count) = rr2_ctx.upload_moving_objects(ring_frame, &moving_objs);
+        let (first_elem, moving_obj_count) =
+            rr2_ctx.upload_moving_objects(ring_frame, &moving_objs);
 
         let (trans_scale, trans_max, trans_flag_bit) = match trans_hit.as_ref() {
             Some(th) => (
@@ -2708,7 +2708,11 @@ pub(crate) fn record_guide_pass(
             let hd_dst = rr2_ctx.cpu_handle(base_slot + 3);
             host.device
                 .CreateShaderResourceView(hd_tex, Some(&tex2d_srv(hd_fmt)), hd_dst);
-            crate::shows::wrote(hd_dst, Some(hd_tex), "pegasus RR2 specular hit-distance SRV");
+            crate::shows::wrote(
+                hd_dst,
+                Some(hd_tex),
+                "pegasus RR2 specular hit-distance SRV",
+            );
 
             let raw_dst = rr2_ctx.cpu_handle(base_slot + 4);
             host.device
@@ -2718,7 +2722,11 @@ pub(crate) fn record_guide_pass(
             let tr_dst = rr2_ctx.cpu_handle(base_slot + 5);
             host.device
                 .CreateShaderResourceView(tr_tex, Some(&tex2d_srv(tr_fmt)), tr_dst);
-            crate::shows::wrote(tr_dst, Some(tr_tex), "pegasus RR2 translucency hit-dist SRV");
+            crate::shows::wrote(
+                tr_dst,
+                Some(tr_tex),
+                "pegasus RR2 translucency hit-dist SRV",
+            );
 
             let obj_dst = rr2_ctx.cpu_handle(base_slot + 6);
             host.device.CreateShaderResourceView(
@@ -2832,7 +2840,12 @@ pub(crate) fn record_guide_pass(
             raw_list.SetDescriptorHeaps(&[Some(ctx.heap.clone())]);
             raw_list.SetComputeRootSignature(&ctx.root_sig);
             raw_list.SetPipelineState(pso);
-            raw_list.SetComputeRoot32BitConstants(0, UNIFORM_DWORDS, (&raw const uniforms).cast(), 0);
+            raw_list.SetComputeRoot32BitConstants(
+                0,
+                UNIFORM_DWORDS,
+                (&raw const uniforms).cast(),
+                0,
+            );
             raw_list.SetComputeRootDescriptorTable(1, ctx.gpu_handle(base_slot));
             raw_list.Dispatch(
                 render_dims[0].div_ceil(GROUP_EDGE),

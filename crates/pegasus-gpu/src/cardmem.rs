@@ -328,10 +328,15 @@ impl BoundedComReaper {
             drop(item);
             return false;
         }
-        let prev = self.counters.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
+        let prev = self
+            .counters
+            .queued_bytes
+            .fetch_add(bytes, Ordering::AcqRel);
         let next = prev.saturating_add(bytes);
         if next > self.byte_cap {
-            self.counters.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            self.counters
+                .queued_bytes
+                .fetch_sub(bytes, Ordering::AcqRel);
             self.counters
                 .inline_fallbacks
                 .fetch_add(1, Ordering::Relaxed);
@@ -1010,7 +1015,10 @@ mod tests {
                 VramTrimTier::High
             );
             // Exact 100% and over-budget -> Critical (2s)
-            assert_eq!(classify_vram_trim_tier(budget, budget), VramTrimTier::Critical);
+            assert_eq!(
+                classify_vram_trim_tier(budget, budget),
+                VramTrimTier::Critical
+            );
             assert_eq!(
                 classify_vram_trim_tier(budget, budget + 256 * MIB),
                 VramTrimTier::Critical
@@ -1128,7 +1136,12 @@ mod tests {
         );
         // 5. Never downgrades High / Critical VRAM tiers back to Elevated.
         assert_eq!(
-            classify_vram_trim_tier_with_slack(budget, (budget * 90) / 100, 2 * GIB, Pressure::Normal),
+            classify_vram_trim_tier_with_slack(
+                budget,
+                (budget * 90) / 100,
+                2 * GIB,
+                Pressure::Normal
+            ),
             VramTrimTier::High
         );
         assert_eq!(

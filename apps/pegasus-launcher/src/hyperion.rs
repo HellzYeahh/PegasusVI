@@ -58,11 +58,21 @@ impl PackBadge {
     #[must_use]
     pub const fn summary(self) -> &'static str {
         match self {
-            Self::Absent => "Zero-bake instant play active. Optional texture packs can speed up streaming.",
-            Self::Partial => "Texture pack build paused or incomplete. Resume anytime to finish remaining files.",
-            Self::Ready => "Optional PC texture packs are verified and ready for high-speed streaming.",
-            Self::Stale => "Game files changed since texture packs were built. Run resume to update changed packs.",
-            Self::Corrupt => "One or more texture pack files failed integrity checks. Run resume to repair them.",
+            Self::Absent => {
+                "Zero-bake instant play active. Optional texture packs can speed up streaming."
+            }
+            Self::Partial => {
+                "Texture pack build paused or incomplete. Resume anytime to finish remaining files."
+            }
+            Self::Ready => {
+                "Optional PC texture packs are verified and ready for high-speed streaming."
+            }
+            Self::Stale => {
+                "Game files changed since texture packs were built. Run resume to update changed packs."
+            }
+            Self::Corrupt => {
+                "One or more texture pack files failed integrity checks. Run resume to repair them."
+            }
         }
     }
 }
@@ -208,10 +218,10 @@ pub fn scan_pack_status(
                     existing_pack_bytes += pack.header().total_file_size;
                     total_entries += u64::from(pack.header().entry_count);
 
-                    let manifest_size_mismatch = manifest_entry
-                        .is_some_and(|e| e.source_size_bytes != archive.size_bytes);
-                    let manifest_incomplete = manifest_entry
-                        .is_some_and(|e| e.status != ArchiveBakeStatus::Complete);
+                    let manifest_size_mismatch =
+                        manifest_entry.is_some_and(|e| e.source_size_bytes != archive.size_bytes);
+                    let manifest_incomplete =
+                        manifest_entry.is_some_and(|e| e.status != ArchiveBakeStatus::Complete);
 
                     if manifest_size_mismatch {
                         stale_archives += 1;
@@ -270,8 +280,7 @@ pub fn scan_pack_status(
 
     // Estimate ~1.15x remaining source size (conservative headroom for uncompressed PC row alignment).
     let remaining_source: u64 = if total_archives > 0 && ready_archives < total_archives {
-        source_bytes
-            .saturating_mul((total_archives - ready_archives) as u64)
+        source_bytes.saturating_mul((total_archives - ready_archives) as u64)
             / (total_archives as u64)
     } else {
         0

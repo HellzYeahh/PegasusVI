@@ -482,11 +482,9 @@ impl PgspBuilder {
     /// Adds or selects an ABI section matching `key.profile` + `key.translator_hash`.
     /// Returns the section index, or `None` if `MAX_SECTIONS` would be exceeded.
     pub fn add_section(&mut self, key: SectionKey) -> Option<usize> {
-        if let Some(idx) = self
-            .sections
-            .iter()
-            .position(|s| s.key.profile == key.profile && s.key.translator_hash == key.translator_hash)
-        {
+        if let Some(idx) = self.sections.iter().position(|s| {
+            s.key.profile == key.profile && s.key.translator_hash == key.translator_hash
+        }) {
             return Some(idx);
         }
         if self.sections.len() >= MAX_SECTIONS {
@@ -927,7 +925,8 @@ impl PgspPack {
                     .blob_rel_off
                     .checked_add(u64::from(entry.compressed_len))
                     .ok_or_else(|| invalid("blob range overflow"))?;
-                if rel_end > payload_bytes || (entry.unpacked_len as usize) > MAX_UNPACKED_BLOB_BYTES
+                if rel_end > payload_bytes
+                    || (entry.unpacked_len as usize) > MAX_UNPACKED_BLOB_BYTES
                 {
                     return Err(invalid("PGSP01 blob out of section payload bounds"));
                 }
@@ -1178,7 +1177,10 @@ pub fn classify_dxbc_stage(bytes: &[u8]) -> Option<HwStage> {
     let container = Container::parse(bytes).ok()?;
     if let Ok(programs) = pegasus_shader::native_programs_from_container(&container) {
         for p in &programs {
-            if matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs) {
+            if matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+            ) {
                 return Some(p.stage);
             }
         }
@@ -1269,8 +1271,10 @@ pub fn default_pack_path(shader_cache_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pegasus_shader::emit::{HostShader, PromotedBinding, PromotedKind, StaticSampler, UserData};
     use pegasus_shader::RootType;
+    use pegasus_shader::emit::{
+        HostShader, PromotedBinding, PromotedKind, StaticSampler, UserData,
+    };
 
     fn sample_section_key(profile: AbiProfile, seed: u8) -> SectionKey {
         SectionKey {

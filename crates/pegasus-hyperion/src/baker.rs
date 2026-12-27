@@ -315,7 +315,10 @@ fn decode_and_detile_to_pc(
     }
 }
 
-fn build_single_mip_xbox_layout(swizzle: Swizzle, pc: &crate::format::PcMipLayout) -> Result<Layout> {
+fn build_single_mip_xbox_layout(
+    swizzle: Swizzle,
+    pc: &crate::format::PcMipLayout,
+) -> Result<Layout> {
     let dimension = if pc.depth > 1 {
         Dimension::Tex3d
     } else {
@@ -339,9 +342,7 @@ fn build_single_mip_xbox_layout(swizzle: Swizzle, pc: &crate::format::PcMipLayou
 
 fn expected_surface_bytes(swizzle: Swizzle, pc: &crate::format::PcMipLayout) -> Result<usize> {
     if swizzle == Swizzle::LINEAR {
-        Ok((pc.unpadded_row_bytes as usize)
-            * (pc.row_count as usize)
-            * usize::from(pc.depth))
+        Ok((pc.unpadded_row_bytes as usize) * (pc.row_count as usize) * usize::from(pc.depth))
     } else {
         let layout = build_single_mip_xbox_layout(swizzle, pc)?;
         Ok(layout.size as usize)
@@ -396,10 +397,12 @@ pub fn bake_archive_from_inputs(
     control: &BakeControl,
 ) -> Result<(u64, u32)> {
     control.check_point()?;
-    let tables = Arc::new(Tables::builtin().map_err(|err| HyperionError::BcPackDecode {
-        bc_format: 0,
-        message: format!("failed to load builtin BCPack tables: {err}"),
-    })?);
+    let tables = Arc::new(
+        Tables::builtin().map_err(|err| HyperionError::BcPackDecode {
+            bc_format: 0,
+            message: format!("failed to load builtin BCPack tables: {err}"),
+        })?,
+    );
 
     let worker_count = jobs.max(1).min(inputs.len().max(1));
     let next_idx = AtomicUsize::new(0);

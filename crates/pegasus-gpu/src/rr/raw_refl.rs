@@ -255,7 +255,9 @@ struct RawPassthroughUniforms {
     pad: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<RawPassthroughUniforms>() / 4 == PASSTHROUGH_UNIFORM_DWORDS as usize);
+const _: () = assert!(
+    std::mem::size_of::<RawPassthroughUniforms>() / 4 == PASSTHROUGH_UNIFORM_DWORDS as usize
+);
 
 struct RawReflPool {
     heap: d3d12::ID3D12DescriptorHeap,
@@ -486,9 +488,18 @@ pub(crate) fn forget_snaps() {
     let mut track = RAW_REFL_TRACK.lock().unwrap_or_else(|p| p.into_inner());
     *track = RawReflTrack::default();
     if let Some(Some(pool)) = RAW_POOL.get() {
-        pool.rad_tex.lock().unwrap_or_else(|p| p.into_inner()).take();
-        pool.hit_tex.lock().unwrap_or_else(|p| p.into_inner()).take();
-        pool.dir_tex.lock().unwrap_or_else(|p| p.into_inner()).take();
+        pool.rad_tex
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        pool.hit_tex
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        pool.dir_tex
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
     }
 }
 
@@ -534,7 +545,12 @@ fn bound_table1_tex2d(
     state: &crate::draw::State,
     table_byte_offset: u64,
     expect_uav: bool,
-) -> Option<(usize, Arc<resource::HostTexture>, [u32; 2], dxgi::DXGI_FORMAT)> {
+) -> Option<(
+    usize,
+    Arc<resource::HostTexture>,
+    [u32; 2],
+    dxgi::DXGI_FORMAT,
+)> {
     let table = state.compute_table(1)?;
     let title_res = match (
         expect_uav,
@@ -555,7 +571,12 @@ fn bound_table1_tex2d(
     {
         return None;
     }
-    Some((title_res, copy, [desc.Width as u32, desc.Height], desc.Format))
+    Some((
+        title_res,
+        copy,
+        [desc.Width as u32, desc.Height],
+        desc.Format,
+    ))
 }
 
 fn copy_subrect_to_owned_snap(
@@ -605,10 +626,7 @@ fn copy_subrect_to_owned_snap(
 /// Captures raw pre-denoiser RT reflection radiance (`table1 + 0x100`), raw linear
 /// hit distance (`table1 + 0x40`), and raw ray direction (`table1 + 0x60`) right
 /// before `CS_SpatialFilter_Std` / `CS_SpatialFilter` runs.
-pub(crate) fn capture_before_spatial(
-    cmd_list: &HostList,
-    draw_state: &crate::draw::State,
-) {
+pub(crate) fn capture_before_spatial(cmd_list: &HostList, draw_state: &crate::draw::State) {
     if !raw_reflections_active() {
         return;
     }
@@ -650,38 +668,39 @@ pub(crate) fn capture_before_spatial(
         return;
     };
 
-    crate::cardzones::own(cmd_list, "layer: Beer RR raw pre-denoiser reflection snapshot");
+    crate::cardzones::own(
+        cmd_list,
+        "layer: Beer RR raw pre-denoiser reflection snapshot",
+    );
     copy_subrect_to_owned_snap(cmd_list, &rad_copy, &rad_snap, active_dims);
 
-    let hit_snap = bound_table1_tex2d(draw_state, SPATIAL_RAW_HIT_DIST_SRV_OFFSET, false)
-        .and_then(|(_, hit_copy, hit_dims, hit_fmt_raw)| {
+    let hit_snap = bound_table1_tex2d(draw_state, SPATIAL_RAW_HIT_DIST_SRV_OFFSET, false).and_then(
+        |(_, hit_copy, hit_dims, hit_fmt_raw)| {
             let fmt = super::hit_dist_srv_format(hit_fmt_raw)?;
-            let copy_dims = [active_dims[0].min(hit_dims[0]), active_dims[1].min(hit_dims[1])];
-            let snap = create_committed_snap(
-                &host.device,
-                &pool.hit_tex,
-                copy_dims,
-                fmt,
-                "raw_hit_dist",
-            )?;
+            let copy_dims = [
+                active_dims[0].min(hit_dims[0]),
+                active_dims[1].min(hit_dims[1]),
+            ];
+            let snap =
+                create_committed_snap(&host.device, &pool.hit_tex, copy_dims, fmt, "raw_hit_dist")?;
             copy_subrect_to_owned_snap(cmd_list, &hit_copy, &snap, copy_dims);
             Some(snap)
-        });
+        },
+    );
 
-    let dir_snap = bound_table1_tex2d(draw_state, SPATIAL_RAW_RAY_DIR_SRV_OFFSET, false)
-        .and_then(|(_, dir_copy, dir_dims, dir_fmt_raw)| {
+    let dir_snap = bound_table1_tex2d(draw_state, SPATIAL_RAW_RAY_DIR_SRV_OFFSET, false).and_then(
+        |(_, dir_copy, dir_dims, dir_fmt_raw)| {
             let fmt = srv_format_for_u32(dir_fmt_raw)?;
-            let copy_dims = [active_dims[0].min(dir_dims[0]), active_dims[1].min(dir_dims[1])];
-            let snap = create_committed_snap(
-                &host.device,
-                &pool.dir_tex,
-                copy_dims,
-                fmt,
-                "raw_ray_dir",
-            )?;
+            let copy_dims = [
+                active_dims[0].min(dir_dims[0]),
+                active_dims[1].min(dir_dims[1]),
+            ];
+            let snap =
+                create_committed_snap(&host.device, &pool.dir_tex, copy_dims, fmt, "raw_ray_dir")?;
             copy_subrect_to_owned_snap(cmd_list, &dir_copy, &snap, copy_dims);
             Some(snap)
-        });
+        },
+    );
 
     let mut track = RAW_REFL_TRACK.lock().unwrap_or_else(|p| p.into_inner());
     track.snapped_frame = Some(cur_frame);
@@ -729,7 +748,9 @@ fn uav_store_format(fmt: dxgi::DXGI_FORMAT, pack_9e5: bool) -> Option<(dxgi::DXG
             Some((dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT, false))
         }
         dxgi::DXGI_FORMAT_R11G11B10_FLOAT => Some((dxgi::DXGI_FORMAT_R11G11B10_FLOAT, false)),
-        dxgi::DXGI_FORMAT_R32_UINT | dxgi::DXGI_FORMAT_R32_TYPELESS | dxgi::DXGI_FORMAT_R32_FLOAT
+        dxgi::DXGI_FORMAT_R32_UINT
+        | dxgi::DXGI_FORMAT_R32_TYPELESS
+        | dxgi::DXGI_FORMAT_R32_FLOAT
             if pack_9e5 =>
         {
             Some((dxgi::DXGI_FORMAT_R32_FLOAT, true))
@@ -850,11 +871,8 @@ pub(crate) fn overwrite_denoiser_output_after_compute(
                 dst_dims[1].div_ceil(GROUP_EDGE),
                 1,
             );
-            let uav_post = crate::barriers::uav_texture_barrier(
-                &dst_copy.texture,
-                SUBRESOURCE_ZERO,
-                compute,
-            );
+            let uav_post =
+                crate::barriers::uav_texture_barrier(&dst_copy.texture, SUBRESOURCE_ZERO, compute);
             crate::barriers::record_textures_v7(v7, &[src_out, uav_post]);
         }
         cmd_list.keep(&dst_copy.texture);
@@ -952,7 +970,11 @@ mod tests {
             RAW_REFL_GUIDE_CS66_1M
         ));
         assert!(std::ptr::eq(
-            select_cs66_pair(RAW_REFL_GUIDE_CS66_1M, RAW_REFL_GUIDE_CS66_2M, VIEW_HEAP_2M_LIMIT),
+            select_cs66_pair(
+                RAW_REFL_GUIDE_CS66_1M,
+                RAW_REFL_GUIDE_CS66_2M,
+                VIEW_HEAP_2M_LIMIT
+            ),
             RAW_REFL_GUIDE_CS66_2M
         ));
 

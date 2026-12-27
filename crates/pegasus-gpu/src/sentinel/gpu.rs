@@ -151,10 +151,7 @@ impl ReadbackSlot {
         }
         // SAFETY: `mapped_ptr` points to `TOTAL_TILE_SLOTS` `TileStats` elements after GPU fence retirement.
         let slice = unsafe {
-            std::slice::from_raw_parts(
-                (self.mapped_ptr as *const TileStats).add(offset),
-                count,
-            )
+            std::slice::from_raw_parts((self.mapped_ptr as *const TileStats).add(offset), count)
         };
         slice.to_vec()
     }
@@ -252,12 +249,8 @@ impl SentinelGpu {
                 error = %sm66_err,
                 "sentinel: SM 6.6 PSO failed; falling back to cs_5_1"
             );
-            let fb = host::compile(
-                SENTINEL_REDUCE_HLSL,
-                s!("cs_sentinel_reduce"),
-                s!("cs_5_1"),
-            )
-            .map_err(|e| format!("sentinel cs_5_1 compile: {e}"))?;
+            let fb = host::compile(SENTINEL_REDUCE_HLSL, s!("cs_sentinel_reduce"), s!("cs_5_1"))
+                .map_err(|e| format!("sentinel cs_5_1 compile: {e}"))?;
             make_pso(&fb).map_err(|e| format!("sentinel cs_5_1 PSO: {e}"))
         })?;
 
@@ -669,24 +662,24 @@ pub(crate) fn rotate_and_poll_lagged(
     let mut ready: Option<GpuFrameReadback> = None;
     if next.pending_read && completed_now >= next.fence_value {
         ready = Some(GpuFrameReadback {
-                frame_seq: next.frame_seq,
-                qpc_ns: next.qpc_ns,
-                cam_yaw_deg: next.cam_yaw_deg,
-                cam_pitch_deg: next.cam_pitch_deg,
-                reset_marker: next.reset_marker,
-                shadow_unpacks: next.shadow_unpacks,
-                shadow_restores: next.shadow_restores,
-                pre_tiles: next
-                    .has_pre
-                    .then(|| next.read_tiles(PRE_TILE_OFFSET, COLOR_TILE_COUNT)),
-                post_tiles: next
-                    .has_post
-                    .then(|| next.read_tiles(POST_TILE_OFFSET, COLOR_TILE_COUNT)),
-                mask_tiles: next
-                    .has_mask
-                    .then(|| next.read_tiles(MASK_TILE_OFFSET, MASK_TILE_COUNT)),
-            });
-            next.pending_read = false;
+            frame_seq: next.frame_seq,
+            qpc_ns: next.qpc_ns,
+            cam_yaw_deg: next.cam_yaw_deg,
+            cam_pitch_deg: next.cam_pitch_deg,
+            reset_marker: next.reset_marker,
+            shadow_unpacks: next.shadow_unpacks,
+            shadow_restores: next.shadow_restores,
+            pre_tiles: next
+                .has_pre
+                .then(|| next.read_tiles(PRE_TILE_OFFSET, COLOR_TILE_COUNT)),
+            post_tiles: next
+                .has_post
+                .then(|| next.read_tiles(POST_TILE_OFFSET, COLOR_TILE_COUNT)),
+            mask_tiles: next
+                .has_mask
+                .then(|| next.read_tiles(MASK_TILE_OFFSET, MASK_TILE_COUNT)),
+        });
+        next.pending_read = false;
     }
     next.has_pre = false;
     next.has_post = false;

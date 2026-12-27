@@ -223,7 +223,12 @@ impl Canvas {
             },
         );
         self.text(
-            Rect::new(mode_btn.x + 6, mode_btn.y + 1, mode_btn.w - 12, mode_btn.h - 2),
+            Rect::new(
+                mode_btn.x + 6,
+                mode_btn.y + 1,
+                mode_btn.w - 12,
+                mode_btn.h - 2,
+            ),
             UiSemibold,
             14,
             if v.view_mode_label.is_empty() {
@@ -772,7 +777,12 @@ impl Canvas {
         }
 
         for (r, label, hover, tone) in [
-            (l.reset_btn, &v.reset_label, v.reset_hovered, BtnTone::Normal),
+            (
+                l.reset_btn,
+                &v.reset_label,
+                v.reset_hovered,
+                BtnTone::Normal,
+            ),
             (
                 l.export_btn,
                 &v.export_label,

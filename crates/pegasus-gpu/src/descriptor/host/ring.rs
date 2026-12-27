@@ -57,7 +57,9 @@ impl Taken {
 
         // Mark padding tail bits >= len permanently taken so scans stay in bounds.
         let tail_bits = len & 63;
-        if tail_bits != 0 && let Some(last) = words.last_mut() {
+        if tail_bits != 0
+            && let Some(last) = words.last_mut()
+        {
             *last = !((1u64 << tail_bits) - 1);
         }
 
@@ -721,8 +723,7 @@ mod tests {
 
         let ring = Arc::new(SlotRing::new(BASE, TOTAL, 2));
         // Track live ownership per dynamic slot; a double-claim panics immediately.
-        let owners: Arc<Vec<AtomicU32>> =
-            Arc::new((0..TOTAL).map(|_| AtomicU32::new(0)).collect());
+        let owners: Arc<Vec<AtomicU32>> = Arc::new((0..TOTAL).map(|_| AtomicU32::new(0)).collect());
         let empty_cells: Arc<Vec<Mutex<Option<u8>>>> = Arc::new(Vec::new());
         let gate = Arc::new(Barrier::new(THREADS));
 
@@ -743,7 +744,8 @@ mod tests {
                             assert!(first >= BASE + 2, "reserved slots must never be handed out");
                             let rel = (first - BASE) as usize;
                             for slot in rel..rel + want as usize {
-                                let prev = owners[slot].swap(tid, std::sync::atomic::Ordering::AcqRel);
+                                let prev =
+                                    owners[slot].swap(tid, std::sync::atomic::Ordering::AcqRel);
                                 assert_eq!(prev, 0, "double allocation of slot {slot}");
                             }
                             held.push((first, want));
@@ -752,7 +754,8 @@ mod tests {
                             let (first, n) = held.remove(0);
                             let rel = (first - BASE) as usize;
                             for slot in rel..rel + n as usize {
-                                let prev = owners[slot].swap(0, std::sync::atomic::Ordering::AcqRel);
+                                let prev =
+                                    owners[slot].swap(0, std::sync::atomic::Ordering::AcqRel);
                                 assert_eq!(prev, tid, "slot {slot} corrupted before release");
                             }
                             let _ = ring.release_slots(&cells, first - BASE, n);
@@ -864,9 +867,8 @@ mod tests {
         for i in 0..ITERS {
             let start = (i * 17) % 60_000;
             let want = if i & 1 == 0 { 1 } else { 16 };
-            acc_oracle = acc_oracle.wrapping_add(
-                oracle_find_free_run(&oracle, start, len, want, true).unwrap_or(0),
-            );
+            acc_oracle = acc_oracle
+                .wrapping_add(oracle_find_free_run(&oracle, start, len, want, true).unwrap_or(0));
         }
         let oracle_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
 
@@ -875,8 +877,8 @@ mod tests {
         for i in 0..ITERS {
             let start = (i * 17) % 60_000;
             let want = if i & 1 == 0 { 1 } else { 16 };
-            acc_bitset = acc_bitset
-                .wrapping_add(bitset.find_free_run(start, want, true).unwrap_or(0));
+            acc_bitset =
+                acc_bitset.wrapping_add(bitset.find_free_run(start, want, true).unwrap_or(0));
         }
         let bitset_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
 

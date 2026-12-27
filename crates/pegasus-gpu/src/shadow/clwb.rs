@@ -270,9 +270,7 @@ impl ClwbLedgerInner {
     fn page_initialized(&self, rel_page: usize) -> bool {
         let word = rel_page >> 6;
         let bit = 1u64 << (rel_page & 63);
-        self.init_pages
-            .get(word)
-            .is_some_and(|&w| (w & bit) != 0)
+        self.init_pages.get(word).is_some_and(|&w| (w & bit) != 0)
     }
 
     #[inline]
@@ -510,7 +508,9 @@ impl ClwbShadowState {
                     self.all_pages_initialized.store(true, Ordering::Release);
                 }
             }
-            guard.spans.drain_intersecting(rel_lo, rel_hi, &mut rel_spans);
+            guard
+                .spans
+                .drain_intersecting(rel_lo, rel_hi, &mut rel_spans);
             self.dirty_non_empty
                 .store(!guard.spans.is_empty(), Ordering::Release);
         }
@@ -635,7 +635,10 @@ impl ClwbShadowDirectory {
             }
             touched[s_idx] = true;
             let shard = &self.shards[s_idx];
-            let mut entries = shard.entries.write().unwrap_or_else(PoisonError::into_inner);
+            let mut entries = shard
+                .entries
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             entries.retain(|e| e.state.strong_count() > 0 && e.id != id);
             entries.push(DirEntry {
                 id,
@@ -676,7 +679,10 @@ impl ClwbShadowDirectory {
                 if shard.count.load(Ordering::Acquire) == 0 {
                     continue;
                 }
-                let mut entries = shard.entries.write().unwrap_or_else(PoisonError::into_inner);
+                let mut entries = shard
+                    .entries
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
                 let before = entries.len();
                 entries.retain(|e| e.id != id && e.state.strong_count() > 0);
                 if entries.len() < before {
@@ -905,7 +911,11 @@ mod tests {
 
         // First CLWB announcement promotes eligible shadow to Active.
         assert_eq!(
-            state.record_clwb(base as u64 + 0x100, base as u64 + 0x15C, ClwbSource::DrawpacketRecord),
+            state.record_clwb(
+                base as u64 + 0x100,
+                base as u64 + 0x15C,
+                ClwbSource::DrawpacketRecord
+            ),
             0x5C
         );
         assert!(state.is_active());
@@ -957,16 +967,25 @@ mod tests {
         dir.register(&wide);
 
         // Straddling two 256 KiB chunks delivers once (deduplicated) to `small`.
-        let (hits, bytes) =
-            dir.deliver_range(0x1_0000_0000 + c - 32, 0x1_0000_0000 + c + 32, ClwbSource::RangeWriteback);
+        let (hits, bytes) = dir.deliver_range(
+            0x1_0000_0000 + c - 32,
+            0x1_0000_0000 + c + 32,
+            ClwbSource::RangeWriteback,
+        );
         assert_eq!(hits, 1);
         assert_eq!(bytes, 64);
         assert!(small.is_active());
-        assert!(small.has_dirty_in((0x1_0000_0000 + c - 32) as usize, (0x1_0000_0000 + c + 32) as usize));
+        assert!(small.has_dirty_in(
+            (0x1_0000_0000 + c - 32) as usize,
+            (0x1_0000_0000 + c + 32) as usize
+        ));
 
         // Wide (> 4 MiB) shadow is delivered via WIDE list.
-        let (hits_w, bytes_w) =
-            dir.deliver_range(0x2_0000_0000 + 0x400, 0x2_0000_0000 + 0x480, ClwbSource::DescriptorFlush);
+        let (hits_w, bytes_w) = dir.deliver_range(
+            0x2_0000_0000 + 0x400,
+            0x2_0000_0000 + 0x480,
+            ClwbSource::DescriptorFlush,
+        );
         assert_eq!(hits_w, 1);
         assert_eq!(bytes_w, 0x80);
         assert!(wide.is_active());

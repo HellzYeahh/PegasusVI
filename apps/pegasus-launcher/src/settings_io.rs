@@ -905,7 +905,11 @@ mod tests {
         doc.apply_edit(QuickEdit::VisualSentinel(false));
         let serialized_off = doc.serialize();
         assert!(serialized_off.contains("visual_sentinel = off"));
-        assert!(!LosslessIni::parse(&serialized_off).to_quick_settings().visual_sentinel);
+        assert!(
+            !LosslessIni::parse(&serialized_off)
+                .to_quick_settings()
+                .visual_sentinel
+        );
 
         // Full disk round-trip via `save_quick_setting` / `load_quick_settings`.
         let dir = std::env::temp_dir().join(format!(
@@ -933,7 +937,10 @@ mod tests {
         for (key, target) in [
             ("inquisitor_mode", SettingTarget::InquisitorMode),
             ("inquisitor_pause", SettingTarget::InquisitorPause),
-            ("inquisitor_sensitivity", SettingTarget::InquisitorSensitivity),
+            (
+                "inquisitor_sensitivity",
+                SettingTarget::InquisitorSensitivity,
+            ),
         ] {
             let spec = pegasus_game::settings::SETTINGS
                 .iter()

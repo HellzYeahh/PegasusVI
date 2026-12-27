@@ -304,7 +304,8 @@ impl RtaoPipeline {
         let rs_bytes = unsafe {
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
         };
-        let root_sig: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, rs_bytes) }.ok()?;
+        let root_sig: ID3D12RootSignature =
+            unsafe { device.CreateRootSignature(0, rs_bytes) }.ok()?;
 
         let (dxil, _) = select_dxil(wave64_or_2m);
         let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1094,7 +1095,10 @@ mod tests {
 
     #[test]
     fn rtao_quality_and_default_off_noop_behave_cleanly() {
-        assert_eq!(RtaoQuality::parse("performance"), Some(RtaoQuality::Performance));
+        assert_eq!(
+            RtaoQuality::parse("performance"),
+            Some(RtaoQuality::Performance)
+        );
         assert_eq!(RtaoQuality::parse("balanced"), Some(RtaoQuality::Balanced));
         assert_eq!(RtaoQuality::parse("quality"), Some(RtaoQuality::Quality));
         assert_eq!(RtaoQuality::parse("bogus"), None);

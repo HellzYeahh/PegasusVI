@@ -543,9 +543,7 @@ pub fn remove() -> Result<()> {
 // Unit coverage for executable normalization and NVAPI wide-string encoding.
 #[cfg(test)]
 mod nvprofile_tests {
-    use super::{
-        NvWideStr, bytes_of, discover_native_pe_exes, exe_names, format_heap_budget,
-    };
+    use super::{NvWideStr, bytes_of, discover_native_pe_exes, exe_names, format_heap_budget};
 
     #[test]
     fn exe_names_normalizes_paths_appends_extension_and_deduplicates() {
@@ -571,15 +569,21 @@ mod nvprofile_tests {
         let native_dir = root.join("native");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&native_dir).expect("create temp native dir");
-        std::fs::write(native_dir.join("game_scarlett_native_e95020b2fa4a721d.exe"), b"MZ")
-            .unwrap();
+        std::fs::write(
+            native_dir.join("game_scarlett_native_e95020b2fa4a721d.exe"),
+            b"MZ",
+        )
+        .unwrap();
         std::fs::write(
             native_dir.join("game_scarlett_native_e95020b2fa4a721d.exe.meta"),
             b"meta",
         )
         .unwrap();
-        std::fs::write(native_dir.join("game_scarlett_native_1111222233334444.exe"), b"MZ")
-            .unwrap();
+        std::fs::write(
+            native_dir.join("game_scarlett_native_1111222233334444.exe"),
+            b"MZ",
+        )
+        .unwrap();
         std::fs::write(native_dir.join("unrelated.exe"), b"MZ").unwrap();
 
         let found = discover_native_pe_exes(&[root.clone(), root.clone()]);

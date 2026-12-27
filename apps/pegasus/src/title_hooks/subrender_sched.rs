@@ -197,9 +197,12 @@ fn verify_and_resolve_borrow_pool<'a>(
     }
     let load_disp =
         i32::from_le_bytes([load_bytes[2], load_bytes[3], load_bytes[4], load_bytes[5]]) as isize;
-    let store_disp =
-        i32::from_le_bytes([store_bytes[2], store_bytes[3], store_bytes[4], store_bytes[5]])
-            as isize;
+    let store_disp = i32::from_le_bytes([
+        store_bytes[2],
+        store_bytes[3],
+        store_bytes[4],
+        store_bytes[5],
+    ]) as isize;
     let from_load = (image_base + BORROW_LOAD_RVA + 6).wrapping_add_signed(load_disp);
     let from_store = (image_base + BORROW_STORE_RVA + 6).wrapping_add_signed(store_disp);
     let expected = image_base + BORROW_POOL_RVA;
@@ -513,9 +516,7 @@ fn update_phase_readiness(
     let next_ready = if elapsed_us > next_min.saturating_add(READY_WAIT_DETECT_US) {
         // Phase waited on upstream visibility; estimate actual release time as `end - active`.
         let wait_us = elapsed_us - next_min;
-        let implied_ready = start_offset_us
-            .saturating_add(wait_us)
-            .min(MAX_READY_AT_US);
+        let implied_ready = start_offset_us.saturating_add(wait_us).min(MAX_READY_AT_US);
         if prev_ready == 0 {
             implied_ready
         } else {
@@ -870,8 +871,8 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
             STAT_LPT_POPS.fetch_add(1, Ordering::Relaxed);
         }
         if count > 1 {
-            let batch_elapsed_us = now_ns().saturating_sub(BATCH_START_NS.load(Ordering::Relaxed))
-                / 1_000;
+            let batch_elapsed_us =
+                now_ns().saturating_sub(BATCH_START_NS.load(Ordering::Relaxed)) / 1_000;
             let borrow_avail = sched
                 .borrow_pool_addr
                 .map(|addr| TitleImage::read_volatile::<u32>(addr));
@@ -906,8 +907,7 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
                     && ring[head] >= sched.slot_table_lo
                     && ring[head] < sched.slot_table_hi
                 {
-                    let head_tid =
-                        TitleImage::read::<u32>(ring[head] + sched.slot_type_id_offset);
+                    let head_tid = TitleImage::read::<u32>(ring[head] + sched.slot_type_id_offset);
                     if phase_ready_at_us(&PHASE_READY_AT, head_tid)
                         > batch_elapsed_us.saturating_add(READY_AT_LOOKAHEAD_US)
                     {
@@ -934,9 +934,8 @@ extern "system" fn hook_worker_exec_slot(slot: usize, worker_ctx: usize, async_c
     } else {
         None
     };
-    let boost = type_id.is_some_and(|tid| {
-        should_boost_phase_priority(tid, phase_priority_us(&PHASE_EWMA, tid))
-    });
+    let boost = type_id
+        .is_some_and(|tid| should_boost_phase_priority(tid, phase_priority_us(&PHASE_EWMA, tid)));
     let _prio_guard = ThreadPriorityBoostGuard::enter(boost);
     let _inq_exec = pegasus_core::inquisitor::span(
         pegasus_core::inquisitor::SpanKind::SubrenderSched,
@@ -958,7 +957,13 @@ extern "system" fn hook_worker_exec_slot(slot: usize, worker_ctx: usize, async_c
             );
         }
         update_phase_ewma(&PHASE_EWMA, tid, elapsed_us);
-        update_phase_readiness(&PHASE_MIN_ACTIVE, &PHASE_READY_AT, tid, start_offset_us, elapsed_us);
+        update_phase_readiness(
+            &PHASE_MIN_ACTIVE,
+            &PHASE_READY_AT,
+            tid,
+            start_offset_us,
+            elapsed_us,
+        );
     }
     ret
 }
@@ -1025,7 +1030,8 @@ extern "system" fn hook_budget_redistribute(slot: usize) -> u64 {
     let _defer_guard = DeferredWakeGuard::enter(|sem| {
         if release_fn != 0 && sem != 0 {
             // SAFETY: Matches verified 2-arg `0x144DAA220(HANDLE sem, u32 count)` ABI.
-            let release: extern "system" fn(usize, u32) = unsafe { std::mem::transmute(release_fn) };
+            let release: extern "system" fn(usize, u32) =
+                unsafe { std::mem::transmute(release_fn) };
             release(sem, 1);
         }
     });
@@ -1064,9 +1070,9 @@ fn install_unlock_before_wake(spec: &SubrenderSchedSpec, img: TitleImage) {
     let orig_target = rel32_call_target(img.rva(site.rva), &site.bytes);
     BUDGET_REDISTRIBUTE_ORIG.store(orig_target, Ordering::Release);
     // SAFETY: Verified 5-byte `call rel32` site before title threads have started.
-    if let Err(err) = unsafe {
-        img.install_call_site(&site, hook_budget_redistribute as *const () as usize)
-    } {
+    if let Err(err) =
+        unsafe { img.install_call_site(&site, hook_budget_redistribute as *const () as usize) }
+    {
         BUDGET_REDISTRIBUTE_ORIG.store(0, Ordering::Release);
         tracing::warn!(
             rva = format_args!("{:#x}", site.rva),
@@ -1093,9 +1099,7 @@ fn install_atomic_wake_worker(spec: &SubrenderSchedSpec, img: TitleImage) {
         let tail = img.code_slice(spec.wake_worker_rva + 15, spec.wake_worker_tail.len());
         let lea_matches = lea[0..3] == [0x48, 0x8D, 0x0D];
         let disp = i32::from_le_bytes([lea[3], lea[4], lea[5], lea[6]]) as isize;
-        let target = img
-            .rva(spec.wake_worker_rva + 15)
-            .wrapping_add_signed(disp);
+        let target = img.rva(spec.wake_worker_rva + 15).wrapping_add_signed(disp);
         (
             head == spec.wake_worker_head,
             lea_matches,

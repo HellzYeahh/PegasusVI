@@ -1825,12 +1825,7 @@ mod tests {
             );
             assert_eq!(top, (expected_base * 3) / 4, "ram={} GiB top", ram >> 30);
             let expected_bottom = max_u64((expected_base * 35) / 100, 2 * GIB);
-            assert_eq!(
-                bottom,
-                expected_bottom,
-                "ram={} GiB bottom",
-                ram >> 30
-            );
+            assert_eq!(bottom, expected_bottom, "ram={} GiB bottom", ram >> 30);
             assert!(
                 bottom < top,
                 "ram={} GiB must taper downward from {} MiB to {} MiB",

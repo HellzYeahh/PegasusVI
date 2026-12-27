@@ -872,8 +872,7 @@ pub fn lod_scale_persist(build_hash: &str, img: TitleImage) {
     };
     // SAFETY: Verified build hash mapped in `img`; byte-check store anchor before patching.
     let anchor_ok = unsafe {
-        img.code_slice(cfg.store_verify_rva, cfg.store_verify_bytes.len())
-            == cfg.store_verify_bytes
+        img.code_slice(cfg.store_verify_rva, cfg.store_verify_bytes.len()) == cfg.store_verify_bytes
     };
     if !anchor_ok {
         tracing::warn!("title_hooks: lod_scale_persist anchor byte mismatch; skipping detour");
@@ -1216,7 +1215,11 @@ fn deduplicate_sr_pointer_slots(slot_slices: &mut [&mut [usize]]) -> usize {
 /// Computes the steady GI Ultra probe spacing latch target (`Some(spacing)`) when
 /// `gi_probe_latch = on` and GI Ultra (`Q3`) is active, or `None` (strict NO-OP) otherwise.
 #[inline]
-fn desired_gi_probe_latch_spacing(latch_enabled: bool, gi_q3_active: bool, safe_spacing: u32) -> Option<u32> {
+fn desired_gi_probe_latch_spacing(
+    latch_enabled: bool,
+    gi_q3_active: bool,
+    safe_spacing: u32,
+) -> Option<u32> {
     if !latch_enabled || !gi_q3_active {
         return None;
     }
@@ -1324,9 +1327,7 @@ extern "system" fn hook_sr_create(ctx: usize) -> u64 {
         // Fix 7: On live downgrade (`gi_tier < 3`), un-alias tile-list 2 slots (`E640`/`E660`)
         // that still mirror tile-list 1 (`E680`/`E6A0`) so `SR_CREATE` allocates independent
         // tile-list 2 resources and prevents blocky reflection corruption.
-        if !q3
-            && let Some(layout) = GI_SR_LAYOUT.get()
-        {
+        if !q3 && let Some(layout) = GI_SR_LAYOUT.get() {
             // SAFETY: Verified 4-qword `.bss` global slot tables accessed exclusively during `SR_CREATE`.
             let cleared = unsafe {
                 let list2_buf = &mut *(layout.sr_tile_list2_buf_addr as *mut [usize; 4]);
@@ -1506,10 +1507,8 @@ pub fn gi_ultra_and_sr_control(build_hash: &str, img: TitleImage) {
                     latch.base_store_verify_rva,
                     latch.base_store_verify_bytes.len(),
                 ) == latch.base_store_verify_bytes
-                    && img.code_slice(
-                        latch.is_hires_verify_rva,
-                        latch.is_hires_verify_bytes.len(),
-                    ) == latch.is_hires_verify_bytes
+                    && img.code_slice(latch.is_hires_verify_rva, latch.is_hires_verify_bytes.len())
+                        == latch.is_hires_verify_bytes
                     && img.code_slice(latch.cb_read_verify_rva, latch.cb_read_verify_bytes.len())
                         == latch.cb_read_verify_bytes
             };
@@ -1622,7 +1621,8 @@ fn has_active_sampler_slot(table_bytes: &[u8], slots: usize, stride: usize) -> b
 /// Rebuilds live global title samplers on the render thread whenever `aniso_16`,
 /// `texture_bias`, or live Auto Nyquist upscaler dims change at runtime.
 fn sync_live_samplers_on_frame() {
-    if pegasus_gpu::sampler::texture_bias_mode() == pegasus_gpu::sampler::TextureBiasMode::AutoNyquist
+    if pegasus_gpu::sampler::texture_bias_mode()
+        == pegasus_gpu::sampler::TextureBiasMode::AutoNyquist
     {
         pegasus_gpu::sampler::sync_upscaler_dims_from_dlss();
     }
@@ -1719,8 +1719,7 @@ extern "system" fn hook_rt_shadow_targets_create(graphics_settings: usize) -> u6
     }
 
     // SAFETY: Matches verified 1-arg `rt_shadow_targets_create(graphics_settings)` (`0x140CD0DA0`).
-    let orig: extern "system" fn(usize) -> u64 =
-        unsafe { RT_SHADOW_TARGETS_CREATE_ORIG.load_fn() };
+    let orig: extern "system" fn(usize) -> u64 = unsafe { RT_SHADOW_TARGETS_CREATE_ORIG.load_fn() };
     let ret = orig(graphics_settings);
 
     if temp_flipped && let Some(cfg) = layout {
@@ -1869,7 +1868,10 @@ mod csm_and_gi_ultra_tests {
             GI_PROBE_SPACING_SAFE_4K
         );
         // Zero defensive fallback preserves stock 8px.
-        assert_eq!(select_gi_q3_probe_spacing(0, 1440), GI_PROBE_SPACING_STOCK_Q3);
+        assert_eq!(
+            select_gi_q3_probe_spacing(0, 1440),
+            GI_PROBE_SPACING_STOCK_Q3
+        );
     }
 
     #[test]
@@ -1887,14 +1889,29 @@ mod csm_and_gi_ultra_tests {
         // Stock (0) and invalid sizes return None (exact passthrough).
         assert_eq!(resolve_csm_dimensions(0, false, false), None);
         assert_eq!(resolve_csm_dimensions(1024, false, false), None);
-        assert_eq!(resolve_csm_dimensions(2048, false, false), Some([2048, 8192]));
-        assert_eq!(resolve_csm_dimensions(3072, false, false), Some([3072, 12288]));
-        assert_eq!(resolve_csm_dimensions(4096, false, false), Some([4096, 16384]));
+        assert_eq!(
+            resolve_csm_dimensions(2048, false, false),
+            Some([2048, 8192])
+        );
+        assert_eq!(
+            resolve_csm_dimensions(3072, false, false),
+            Some([3072, 12288])
+        );
+        assert_eq!(
+            resolve_csm_dimensions(4096, false, false),
+            Some([4096, 16384])
+        );
 
         // Low-res fallback atlas (`use_low_res = true`) halves width cleanly per `0x141CE8BD8`
         // instead of wasting 192 MB VRAM on a duplicate 4096x16384 fallback texture.
-        assert_eq!(resolve_csm_dimensions(4096, true, false), Some([2048, 8192]));
-        assert_eq!(resolve_csm_dimensions(3072, true, false), Some([1536, 6144]));
+        assert_eq!(
+            resolve_csm_dimensions(4096, true, false),
+            Some([2048, 8192])
+        );
+        assert_eq!(
+            resolve_csm_dimensions(3072, true, false),
+            Some([1536, 6144])
+        );
         assert_eq!(resolve_csm_dimensions(2048, true, true), Some([1024, 4096]));
 
         // `out_levels` matches retail `0x141CE8BF2..0x141CE8C13` + `0x14328F680`.

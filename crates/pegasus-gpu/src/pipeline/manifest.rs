@@ -840,7 +840,10 @@ mod tests {
             );
         }
 
-        for knob in RUNTIME_ONLY_KNOBS.iter().map(|name| format!("PEGASUS_{name}")) {
+        for knob in RUNTIME_ONLY_KNOBS
+            .iter()
+            .map(|name| format!("PEGASUS_{name}"))
+        {
             assert!(
                 !env_key_affects_pso_blobs(OsStr::new(&knob)),
                 "{knob} must not invalidate manifest"

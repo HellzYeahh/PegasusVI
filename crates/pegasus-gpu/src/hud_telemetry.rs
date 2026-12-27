@@ -127,13 +127,17 @@ static LAST_HEADLESS_POLL_US: AtomicU64 = AtomicU64::new(0);
 /// (used by Augur Sentinel and F10 `state.json`).
 pub(crate) fn latest_latency_snapshot() -> PipelineLatencySnapshot {
     let valid = LAST_SNAP_VALID.load(Ordering::Acquire);
-    let stages_ms = std::array::from_fn(|i| f32::from_bits(LAST_SNAP_STAGES_BITS[i].load(Ordering::Relaxed)));
+    let stages_ms =
+        std::array::from_fn(|i| f32::from_bits(LAST_SNAP_STAGES_BITS[i].load(Ordering::Relaxed)));
     let reflex_bits = LAST_SNAP_REFLEX_BITS.load(Ordering::Relaxed);
-    let reflex_pc_latency_ms = (reflex_bits != u32::MAX).then(|| sanitize_ms(f32::from_bits(reflex_bits)));
+    let reflex_pc_latency_ms =
+        (reflex_bits != u32::MAX).then(|| sanitize_ms(f32::from_bits(reflex_bits)));
     let c2p_bits = LAST_SNAP_C2P_BITS.load(Ordering::Relaxed);
     let cpu_to_present_ms = (c2p_bits != u32::MAX).then(|| sanitize_ms(f32::from_bits(c2p_bits)));
     let total_ms = if valid {
-        reflex_pc_latency_ms.unwrap_or_else(|| sanitize_ms(f32::from_bits(LAST_SNAP_TOTAL_BITS.load(Ordering::Relaxed))))
+        reflex_pc_latency_ms.unwrap_or_else(|| {
+            sanitize_ms(f32::from_bits(LAST_SNAP_TOTAL_BITS.load(Ordering::Relaxed)))
+        })
     } else {
         0.0
     };
@@ -437,10 +441,7 @@ impl PipelineLatencySmoother {
                 sanitize_ms(raw.queue_ms),
                 sanitize_ms(raw.gpu_ms),
             ];
-            let next_c2p = raw
-                .cpu_to_present_ms
-                .map(sanitize_ms)
-                .filter(|&v| v > 0.0);
+            let next_c2p = raw.cpu_to_present_ms.map(sanitize_ms).filter(|&v| v > 0.0);
             let next_hw = raw
                 .reflex_pc_latency_ms
                 .map(sanitize_ms)

@@ -1644,9 +1644,10 @@ pub(crate) fn select_transient_pool_config(
         .or_else(|| raw.split_once('X'))
         .or_else(|| raw.split_once('×'))
     {
-        if let (Ok(count), Some(size_bytes)) =
-            (count_part.trim().parse::<u32>(), parse_chunk_size_kib(size_part))
-            && count > 0
+        if let (Ok(count), Some(size_bytes)) = (
+            count_part.trim().parse::<u32>(),
+            parse_chunk_size_kib(size_part),
+        ) && count > 0
         {
             return Some(clamp_transient_pool(count, size_bytes));
         }

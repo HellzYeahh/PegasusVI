@@ -518,7 +518,9 @@ fn init_null_blocks() -> Option<NullBlocks> {
             kind::BUFFER_READ => {
                 let d = raw_read_desc(0, 1);
                 // SAFETY: valid slot inside CPU-only staging heap.
-                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), first) };
+                unsafe {
+                    device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), first)
+                };
             }
             kind::BUFFER_TYPED_WRITE => {
                 let d = buffer_write_desc(false);
@@ -544,7 +546,9 @@ fn init_null_blocks() -> Option<NullBlocks> {
                     ..Default::default()
                 };
                 // SAFETY: valid slot inside CPU-only staging heap.
-                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), first) };
+                unsafe {
+                    device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), first)
+                };
             }
             kind::BUFFER_RAW_WRITE => {
                 let d = buffer_write_desc(true);

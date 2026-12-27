@@ -1108,8 +1108,8 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tls_cache_tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
 
     struct MockCopy {
         id: u32,
@@ -1156,12 +1156,16 @@ mod tls_cache_tests {
             assert_eq!(hit.1 & FLAG_IS_SMALL != 0, i % 2 == 0);
             assert_eq!(cache.last_hit, i);
             // Boundary misses: past starts_before or past ends_by.
-            assert!(cache
-                .lookup(7, base + 0x8000, base + 0x8100, |_| true, |v| v.id)
-                .is_none());
-            assert!(cache
-                .lookup(7, base + 0x100, base + 0x1_0001, |_| true, |v| v.id)
-                .is_none());
+            assert!(
+                cache
+                    .lookup(7, base + 0x8000, base + 0x8100, |_| true, |v| v.id)
+                    .is_none()
+            );
+            assert!(
+                cache
+                    .lookup(7, base + 0x100, base + 0x1_0001, |_| true, |v| v.id)
+                    .is_none()
+            );
         }
 
         // Inserting 33rd entry replaces slot 0 via clock cursor.
@@ -1177,9 +1181,11 @@ mod tls_cache_tests {
             Rc::new(Arc::clone(&copies[32])),
         );
         assert_eq!(cache.len, 32);
-        assert!(cache
-            .lookup(7, 0x1000_0100, 0x1000_0200, |_| true, |v| v.id)
-            .is_none());
+        assert!(
+            cache
+                .lookup(7, 0x1000_0100, 0x1000_0200, |_| true, |v| v.id)
+                .is_none()
+        );
         assert_eq!(
             cache.lookup(7, base32 + 0x100, base32 + 0x200, |_| true, |v| v.id),
             Some((32, 0))
@@ -1188,9 +1194,11 @@ mod tls_cache_tests {
         assert_eq!(Arc::strong_count(&copies[0]), 1);
 
         // Epoch bump to 8 invalidates all 32 entries in O(1) and drops all cached Arcs.
-        assert!(cache
-            .lookup(8, base32 + 0x100, base32 + 0x200, |_| true, |v| v.id)
-            .is_none());
+        assert!(
+            cache
+                .lookup(8, base32 + 0x100, base32 + 0x200, |_| true, |v| v.id)
+                .is_none()
+        );
         assert_eq!(cache.len, 0);
         for c in &copies {
             assert_eq!(Arc::strong_count(c), 1);
@@ -1226,15 +1234,17 @@ mod tls_cache_tests {
         );
         // Object leaves its class without bumping table epoch -> cache must miss & evict it.
         obj.in_class.store(false, Ordering::Release);
-        assert!(cache
-            .lookup(
-                12,
-                0x4000_0100,
-                0x4000_0200,
-                |c| c.in_class.load(Ordering::Acquire),
-                |c| c.id
-            )
-            .is_none());
+        assert!(
+            cache
+                .lookup(
+                    12,
+                    0x4000_0100,
+                    0x4000_0200,
+                    |c| c.in_class.load(Ordering::Acquire),
+                    |c| c.id
+                )
+                .is_none()
+        );
         assert_eq!(cache.len, 0);
         assert_eq!(Arc::strong_count(&obj), 1);
     }

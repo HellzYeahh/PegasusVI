@@ -1290,7 +1290,11 @@ impl HostPipeline {
                     let built = Self::build_with_mode(&shaders, graphics.as_ref(), quad, true);
                     if let Some(start) = t0 {
                         let lbl = format!("{shaders:?}");
-                        let kind_tag = if graphics.is_none() { "compute" } else { "graphics" };
+                        let kind_tag = if graphics.is_none() {
+                            "compute"
+                        } else {
+                            "graphics"
+                        };
                         crate::inquisitor_bridge::record_pso_miss_runtime(
                             &lbl,
                             &lbl,

@@ -89,10 +89,7 @@ pub enum PrewarmTier {
 
 impl PrewarmTier {
     pub fn parse(raw: Option<&str>) -> Self {
-        match raw
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("full" | "all") => Self::Full,
             Some("fast" | "minimal" | "compute") => Self::Fast,
             Some("off" | "none" | "0" | "false" | "no") => Self::Off,
@@ -123,7 +120,10 @@ pub(super) fn prewarm_tier() -> PrewarmTier {
 }
 
 /// Offline `PEGASUS_PRELOAD=1` runs always warm the full catalog; normal runs honor `configured`.
-pub(super) const fn effective_prewarm_tier(configured: PrewarmTier, is_preload: bool) -> PrewarmTier {
+pub(super) const fn effective_prewarm_tier(
+    configured: PrewarmTier,
+    is_preload: bool,
+) -> PrewarmTier {
     if is_preload {
         PrewarmTier::Full
     } else {

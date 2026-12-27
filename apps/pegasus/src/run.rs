@@ -220,12 +220,12 @@ fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
     let config = pegasus_core::Config::load()?;
     let bin_dir = pegasus_core::runtime_bin_dir()
         .context("unable to resolve PegasusVI bin directory for Native PE launch")?;
-    let host_exe = pegasus_core::runtime_exe_path()
-        .unwrap_or_else(|_| bin_dir.join("pegasus.exe"));
+    let host_exe = pegasus_core::runtime_exe_path().unwrap_or_else(|_| bin_dir.join("pegasus.exe"));
     let orig_exe = std::path::absolute(opts.exe).unwrap_or_else(|_| opts.exe.to_path_buf());
     let title_dir = orig_exe.parent().unwrap_or_else(|| Path::new("."));
 
-    let cached = pegasus_native_pe::ensure_cached_native_pe(&orig_exe, &config.cache_dir, &bin_dir)?;
+    let cached =
+        pegasus_native_pe::ensure_cached_native_pe(&orig_exe, &config.cache_dir, &bin_dir)?;
     println!(
         "phoenix        native PE {} ({})",
         cached.native_exe_path.display(),
@@ -274,11 +274,17 @@ fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
         None => remove_env(ENV_NATIVE_CONSOLE),
     }
     match opts.stream_budget_mb {
-        Some(mb) => set_env(ENV_NATIVE_STREAM_BUDGET_MB, OsString::from(mb.to_string()).as_os_str()),
+        Some(mb) => set_env(
+            ENV_NATIVE_STREAM_BUDGET_MB,
+            OsString::from(mb.to_string()).as_os_str(),
+        ),
         None => remove_env(ENV_NATIVE_STREAM_BUDGET_MB),
     }
     match opts.card_budget_mb {
-        Some(mb) => set_env(ENV_NATIVE_CARD_BUDGET_MB, OsString::from(mb.to_string()).as_os_str()),
+        Some(mb) => set_env(
+            ENV_NATIVE_CARD_BUDGET_MB,
+            OsString::from(mb.to_string()).as_os_str(),
+        ),
         None => remove_env(ENV_NATIVE_CARD_BUDGET_MB),
     }
     if opts.title_args.is_empty() {
@@ -303,9 +309,8 @@ fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
     }
     set_env("PATH", &new_path);
 
-    let to_wide = |s: &std::ffi::OsStr| -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
-    };
+    let to_wide =
+        |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
     let app_wide = to_wide(cached.native_exe_path.as_os_str());
     let cmd_str = build_windows_command_line(&orig_exe, opts.title_args);
     let mut cmd_wide = to_wide(std::ffi::OsStr::new(&cmd_str));
@@ -560,9 +565,8 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
         Some("zero") => UnimplementedPolicy::ReturnZero,
         _ => UnimplementedPolicy::Trap,
     };
-    let cli_console = parse_cli_console_env(
-        pegasus_core::env::var(ENV_NATIVE_CONSOLE).ok().as_deref(),
-    );
+    let cli_console =
+        parse_cli_console_env(pegasus_core::env::var(ENV_NATIVE_CONSOLE).ok().as_deref());
     let stream_budget_mb = pegasus_core::env::var(ENV_NATIVE_STREAM_BUDGET_MB)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
@@ -596,7 +600,8 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
     }
 
     // SAFETY: `live_base` is the live OS-mapped primary executable matching `orig_info`.
-    let mapped = unsafe { LoadedImage::from_native_mapping(live_base, orig_info, orig_exe.clone()) };
+    let mapped =
+        unsafe { LoadedImage::from_native_mapping(live_base, orig_info, orig_exe.clone()) };
 
     // Verify native OS TLS slot 0 (ZERO of 53,246 runtime TLS instruction rewrites!).
     // SAFETY: `live_base` is the live primary executable before any title instructions execute.
@@ -615,7 +620,8 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
 
     // Patch AMD-only `clzero` instructions on non-CLZERO CPUs (0 sites touched on Zen 4).
     // SAFETY: Single-threaded pre-entry phase before any title instructions execute.
-    let _ = unsafe { pegasus_loader::clzero_patch::patch_image_if_needed(live_base, mapped.info()) };
+    let _ =
+        unsafe { pegasus_loader::clzero_patch::patch_image_if_needed(live_base, mapped.info()) };
 
     if let Some(hb_addr) = pegasus_loader::watchdog_heartbeat(live_base, &orig_hash) {
         hle_d3d12x::feed_watchdog_at(hb_addr);
@@ -839,8 +845,7 @@ fn launch_classic(opts: LaunchOptions<'_>) -> Result<()> {
     let settings_path = title_meta.settings_file();
     let console = select_console_profile(opts.console, &settings_path);
     pegasus_hle::settings::apply_boot_ray_tracing(&settings_path);
-    pegasus_hle::modules::d3d12x::shader_replace::load_overrides()
-        .map_err(anyhow::Error::msg)?;
+    pegasus_hle::modules::d3d12x::shader_replace::load_overrides().map_err(anyhow::Error::msg)?;
     pegasus_hle::runtime::set_title(title_meta);
     pegasus_hle::console::set(console);
     println!("console        {}", pegasus_hle::console::current().name());
@@ -1419,9 +1424,7 @@ mod run_unit_tests {
     use pegasus_game::prompts::{PromptPreference, Style};
     use pegasus_hle::modules::gameinput::mouse::ControlsMode;
 
-    use super::{
-        build_windows_command_line, choose_initial_prompt_style, parse_timed_exit_secs,
-    };
+    use super::{build_windows_command_line, choose_initial_prompt_style, parse_timed_exit_secs};
 
     #[test]
     fn exit_after_s_parses_positive_seconds_and_rejects_zero_or_invalid() {

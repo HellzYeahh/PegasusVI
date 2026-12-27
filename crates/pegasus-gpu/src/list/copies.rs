@@ -7,8 +7,8 @@
 //! class; then it is recorded on the card between the host copies
 //! ([`copy_on_card`]).
 
-use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Once, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{

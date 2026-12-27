@@ -782,7 +782,10 @@ impl Batch {
             let spans: Vec<(usize, usize)> = self
                 .pending
                 .iter()
-                .filter_map(|p| p.span().filter(|_| !p.copy.unwatched() && !p.copy.clwb_covered()))
+                .filter_map(|p| {
+                    p.span()
+                        .filter(|_| !p.copy.unwatched() && !p.copy.clwb_covered())
+                })
                 .collect();
             crate::watch::ask_ahead(&spans);
             bump(&PREPARING[0], asked_at.elapsed().as_micros() as u64);

@@ -1744,17 +1744,13 @@ thread_local! {
 pub(crate) fn capturing_threads<T>(f: impl FnOnce() -> T) -> (T, Option<[u32; 3]>) {
     LAST_THREADS.with(|c| *c.borrow_mut() = Some(None));
     let out = f();
-    let threads = LAST_THREADS
-        .with(|c| c.borrow_mut().take())
-        .flatten();
+    let threads = LAST_THREADS.with(|c| c.borrow_mut().take()).flatten();
     (out, threads)
 }
 
 #[cfg(test)]
 #[allow(dead_code)]
-pub(crate) fn capturing_c4_forensics<T>(
-    f: impl FnOnce() -> T,
-) -> (T, super::bitcode::C4Forensics) {
+pub(crate) fn capturing_c4_forensics<T>(f: impl FnOnce() -> T) -> (T, super::bitcode::C4Forensics) {
     LAST_C4_FORENSICS.with(|c| *c.borrow_mut() = Some(Default::default()));
     let out = f();
     let diag = LAST_C4_FORENSICS

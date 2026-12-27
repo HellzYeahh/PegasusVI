@@ -63,8 +63,7 @@ static STAT_XBL_INIT_STUBBED: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn host_logical_cpus() -> usize {
-    *HOST_LOGICAL_CPUS
-        .get_or_init(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+    *HOST_LOGICAL_CPUS.get_or_init(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
 }
 
 /// Phase-aware `SysDependency` spin budget in microseconds.
@@ -134,12 +133,7 @@ fn max_job_spinners() -> u32 {
 pub(crate) fn try_acquire_spinner_slot(active: &AtomicU32, limit: u32) -> bool {
     let mut cur = active.load(Ordering::Relaxed);
     while cur < limit {
-        match active.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::Acquire,
-            Ordering::Relaxed,
-        ) {
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::Acquire, Ordering::Relaxed) {
             Ok(_) => return true,
             Err(observed) => cur = observed,
         }
@@ -354,7 +348,8 @@ extern "system" fn hook_job_worker_try_pop(pool: usize) -> usize {
         return 0;
     }
     // SAFETY: Matches verified 1-arg `0x144D9D9F0(pool) -> job_ptr` ABI.
-    let orig = unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(orig_addr) };
+    let orig =
+        unsafe { std::mem::transmute::<usize, extern "system" fn(usize) -> usize>(orig_addr) };
 
     let first = orig(pool);
     if first != 0 || pool < 0x10000 {

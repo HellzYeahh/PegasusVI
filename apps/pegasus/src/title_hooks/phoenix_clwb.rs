@@ -96,7 +96,8 @@ extern "system" fn hook_clwb_descriptor(addr: usize, copy_flag: u32) {
     }
     if let Some(env) = PHOENIX_ENV.get() {
         // SAFETY: Verified `.data +0x075E_7000` global holds descriptor handle increment size.
-        let byte_len = unsafe { env.img.global_volatile::<u32>(env.spec.descriptor_size_rva) } as usize;
+        let byte_len =
+            unsafe { env.img.global_volatile::<u32>(env.spec.descriptor_size_rva) } as usize;
         if addr != 0 && byte_len > 0 {
             route_both_tiers(addr, byte_len, ClwbSource::DescriptorFlush);
         }
@@ -152,7 +153,11 @@ extern "system" fn hook_standalone_drawpacket_build(
         // SAFETY: `item` remains live upon return to caller; `[item + 0x60]` is `draw_record`.
         let draw_rec = unsafe { TitleImage::read::<usize>(item + env.spec.draw_record_at) };
         if draw_rec != 0 {
-            route_both_tiers(draw_rec, env.spec.draw_record_bytes, ClwbSource::DrawpacketRecord);
+            route_both_tiers(
+                draw_rec,
+                env.spec.draw_record_bytes,
+                ClwbSource::DrawpacketRecord,
+            );
         }
     }
     ret
@@ -182,13 +187,7 @@ extern "system" fn hook_tex_create_resource(grc_tex: usize, init_params: usize) 
 /// Detour for `+0x01E8_6440` (5-arg placed resource initializer calling
 /// `CreatePlacedResourceAtAddressX`). Preserves all 5 arguments verbatim and
 /// registers the resulting resource/base VA in the direct handle cache.
-extern "system" fn hook_tex_create_placed(
-    a0: u64,
-    a1: u64,
-    a2: u64,
-    a3: u64,
-    a4: u64,
-) -> u8 {
+extern "system" fn hook_tex_create_placed(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u8 {
     // SAFETY: Verified 5-arg Win64 fastcall (`rcx, rdx, r8, r9, [rsp+0x20] -> al`).
     let orig: extern "system" fn(u64, u64, u64, u64, u64) -> u8 =
         unsafe { TEX_CREATE_PLACED_ORIG.load_fn() };
@@ -199,8 +198,10 @@ extern "system" fn hook_tex_create_placed(
         // SAFETY: Verified globals written on success at `+0x01E8_68AD` and `+0x01E8_64AC`.
         let (d3d_res, base_va) = unsafe {
             (
-                env.img.global_volatile::<usize>(env.spec.placed_resource_global_rva),
-                env.img.global_volatile::<u64>(env.spec.placed_base_global_rva),
+                env.img
+                    .global_volatile::<usize>(env.spec.placed_resource_global_rva),
+                env.img
+                    .global_volatile::<u64>(env.spec.placed_base_global_rva),
             )
         };
         if d3d_res != 0 {

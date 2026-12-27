@@ -503,8 +503,8 @@ fn unspill(
         let Some(start) = first_idx else {
             continue;
         };
-        let crosses_leader = ((start + 1)..=last_idx)
-            .any(|idx| leaders.binary_search(&list[idx].offset).is_ok());
+        let crosses_leader =
+            ((start + 1)..=last_idx).any(|idx| leaders.binary_search(&list[idx].offset).is_ok());
         if crosses_leader {
             continue;
         }
@@ -525,9 +525,7 @@ fn unspill(
             }
             if let Ok((name, fields)) = checked_fields(&list[idx], wave64)
                 && let Ok(Some((r, w))) = effects(&list[idx], &fields, name, lanes, vgprs)
-                && r.iter()
-                    .chain(w.iter())
-                    .any(|&reg| reg == Reg::V(v as u8))
+                && r.iter().chain(w.iter()).any(|&reg| reg == Reg::V(v as u8))
             {
                 clean = false;
                 break;

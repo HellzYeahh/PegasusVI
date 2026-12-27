@@ -2512,13 +2512,10 @@ mod telemetry {
                 for scale in [0.75_f32, 1.0, 1.25, 1.5, 2.0] {
                     let (avail, label_px, value_px) =
                         crate::overlay::card_row_metrics_px(&ext_hw, scale);
-                    let lw = font::measure_text(FontRole::UiRegular, label_px, &row.pieces[0].text).0;
-                    let rw = font::measure_text(
-                        FontRole::MonoSemibold,
-                        value_px,
-                        &row.pieces[1].text,
-                    )
-                    .0;
+                    let lw =
+                        font::measure_text(FontRole::UiRegular, label_px, &row.pieces[0].text).0;
+                    let rw =
+                        font::measure_text(FontRole::MonoSemibold, value_px, &row.pieces[1].text).0;
                     assert!(
                         lw + rw + 10 <= avail,
                         "PC LATENCY row overflowed at scale {scale}: {lw} + {rw} + 10 > {avail}"

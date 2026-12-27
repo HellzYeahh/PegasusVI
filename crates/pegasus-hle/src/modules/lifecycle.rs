@@ -418,10 +418,7 @@ fn flush_and_terminate() -> ! {
 /// Requests a graceful clean title exit from the F1 Settings Menu (`Exit Game` button / `F4`),
 /// running registered suspend callbacks, executing `before_terminate` (settings flush),
 /// flushing pending game saves and pipeline caches, and terminating cleanly with exit code `0`.
-pub(crate) fn request_clean_exit(
-    reason: &'static str,
-    before_terminate: Box<dyn FnOnce() + Send>,
-) {
+pub(crate) fn request_clean_exit(reason: &'static str, before_terminate: Box<dyn FnOnce() + Send>) {
     end_title(reason, before_terminate);
 }
 

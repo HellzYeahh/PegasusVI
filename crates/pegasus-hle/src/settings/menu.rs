@@ -516,9 +516,7 @@ fn toggle_is_on(opt: &SettingSlot) -> bool {
         | Target::PostFxDarkEdges
         | Target::PostFxLensFlare
         | Target::PostFxHeatHaze
-        | Target::CutsceneBlackBars => opt
-            .saved
-            .is_none_or(|i| opt.spec.choices[i].value >= 0.5),
+        | Target::CutsceneBlackBars => opt.saved.is_none_or(|i| opt.spec.choices[i].value >= 0.5),
         Target::FrameGenerationEnabled
         | Target::RayReconstruction
         | Target::DlssNr
@@ -613,8 +611,7 @@ fn export_preset_to_disk(rt: &SettingsRuntime) -> Result<std::path::PathBuf, Str
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("presets")
     };
-    std::fs::create_dir_all(&presets_dir)
-        .map_err(|err| format!("Export dir failed: {err}"))?;
+    std::fs::create_dir_all(&presets_dir).map_err(|err| format!("Export dir failed: {err}"))?;
     let unix_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1301,7 +1298,8 @@ fn finish_exit_game(snapshot: (std::path::PathBuf, String)) {
 /// Evaluates Space peek hold and F4 Exit Game rising-edge detection for raw held virtual keys.
 /// Returns `true` when `F4` (`VK_F4`) cleanly requests game exit.
 fn update_special_vks(rt: &mut SettingsRuntime, prev_vks: &[u8], down_vks: &[u8]) -> bool {
-    let allow_peek = rt.menu.visible && rt.menu.rebind_capture.is_none() && rt.menu.dropdown.is_none();
+    let allow_peek =
+        rt.menu.visible && rt.menu.rebind_capture.is_none() && rt.menu.dropdown.is_none();
     let want_peek = allow_peek && down_vks.contains(&VK_SPACE);
     if rt.menu.peeking != want_peek {
         rt.menu.peeking = want_peek;
@@ -4484,7 +4482,11 @@ mod unit_tests {
         let layout_adv = compute_layout(&view_adv);
         let mode_btn = layout_adv.view_mode_btn;
         assert_eq!(
-            apply_mouse_down_action(&mut s, mode_btn.x + mode_btn.w / 2, mode_btn.y + mode_btn.h / 2),
+            apply_mouse_down_action(
+                &mut s,
+                mode_btn.x + mode_btn.w / 2,
+                mode_btn.y + mode_btn.h / 2
+            ),
             MouseDownAction::Redraw
         );
         let view_simple = build_view(&s);
@@ -4541,10 +4543,8 @@ mod unit_tests {
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         // 6. Export Preset writes a valid preset INI file atomically to `presets/`.
-        let isolated_dir = std::env::temp_dir().join(format!(
-            "pegasus_preset_export_test_{}",
-            std::process::id()
-        ));
+        let isolated_dir =
+            std::env::temp_dir().join(format!("pegasus_preset_export_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&isolated_dir);
         std::fs::create_dir_all(&isolated_dir).expect("create isolated test dir");
         let orig_path = std::mem::replace(&mut s.path, isolated_dir.join("settings.ini"));

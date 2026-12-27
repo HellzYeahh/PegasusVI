@@ -831,8 +831,13 @@ pub(crate) fn reclaim_placed(placed_chunks: &[(usize, usize)]) {
             }
             let Some((making, upload_mark, dirty_refilled, gpu_owned, bind)) =
                 l.live.get(&piece_addr).and_then(|p| {
-                    (p.source == at && p.source_len == len && p.kind == kind)
-                        .then_some((p.making, p.upload_mark, p.dirty_refilled, p.gpu_owned, p.bind))
+                    (p.source == at && p.source_len == len && p.kind == kind).then_some((
+                        p.making,
+                        p.upload_mark,
+                        p.dirty_refilled,
+                        p.gpu_owned,
+                        p.bind,
+                    ))
                 })
             else {
                 continue;
@@ -1162,7 +1167,13 @@ mod fence_trim_tests {
         ledger.queued_pieces.push((0x40_0002_0000, 3));
 
         for (id, making, base, class, settle) in [
-            (0x40_0000_0000u64, 1u64, placed_va, AssetClass::PlacedGeometry, 0u64),
+            (
+                0x40_0000_0000u64,
+                1u64,
+                placed_va,
+                AssetClass::PlacedGeometry,
+                0u64,
+            ),
             (
                 0x40_0001_0000,
                 2,

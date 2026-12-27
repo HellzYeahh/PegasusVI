@@ -239,8 +239,12 @@ impl HostHeap {
                 let mut runs = [(0u32, 0u32, 0u8); CHUNK];
                 let run_count = coalesce_null_runs(&pending_nulls[..pending_len], &mut runs);
                 for &(run_start, run_len, kind_code) in &runs[..run_count] {
-                    if !nulls::copy_null_run(kind_code, self.cpu(run_start), run_len, self.place.step)
-                    {
+                    if !nulls::copy_null_run(
+                        kind_code,
+                        self.cpu(run_start),
+                        run_len,
+                        self.place.step,
+                    ) {
                         for s in run_start..run_start + run_len {
                             self.make_null(s);
                         }

@@ -161,11 +161,7 @@ fn bound_atlas(
     state: &crate::draw::State,
     which: Role,
 ) -> Option<(Arc<HostTexture>, D3D12_RESOURCE_DESC)> {
-    bound_r8_atlas(
-        state,
-        which.atlas_dword(),
-        !matches!(which, Role::Tracer),
-    )
+    bound_r8_atlas(state, which.atlas_dword(), !matches!(which, Role::Tracer))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -977,7 +973,9 @@ pub(crate) fn bypass_denoise_for_rr(
         let this_frame = crate::frame::frame_index();
         let in_tex = bound_r8_atlas(state, LDS_PACKED_IN_UAV_DWORD, true);
         let out_tex = bound_r8_atlas(state, LDS_PACKED_OUT_UAV_DWORD, true);
-        let in_state = in_tex.as_ref().and_then(|(t, d)| unpacker.track_state(t, d));
+        let in_state = in_tex
+            .as_ref()
+            .and_then(|(t, d)| unpacker.track_state(t, d));
         let out_state = out_tex
             .as_ref()
             .and_then(|(t, d)| unpacker.track_state(t, d));
@@ -1377,7 +1375,9 @@ mod tests {
 
     #[test]
     fn zero_tracer_frame_skips_unpack_and_screen_space_tracers_arm_unpack() {
-        use super::{AtlasTrackState, LdsPackedAction, decide_lds_packed_action, should_unpack_on_frame};
+        use super::{
+            AtlasTrackState, LdsPackedAction, decide_lds_packed_action, should_unpack_on_frame,
+        };
 
         // Frame 100 (PS5 Pro daytime / Series X): zero tracked tracers ran before b1eb5db3.
         assert!(!should_unpack_on_frame(100, None, None));
@@ -1421,7 +1421,9 @@ mod tests {
 
     #[test]
     fn half_width_denoise_guards_a7ea75e2_from_mod16_corruption() {
-        use super::{AtlasTrackState, LdsPackedAction, decide_lds_packed_action, should_unpack_on_frame};
+        use super::{
+            AtlasTrackState, LdsPackedAction, decide_lds_packed_action, should_unpack_on_frame,
+        };
 
         let mut atlas_a = AtlasTrackState::default();
         let mut atlas_b = AtlasTrackState::default();

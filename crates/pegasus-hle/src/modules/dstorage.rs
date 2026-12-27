@@ -1143,10 +1143,7 @@ impl IoScheduler {
         COALESCED_BATCHES.fetch_add(1, atomic::Ordering::Relaxed);
         COALESCED_REQUESTS.fetch_add(count, atomic::Ordering::Relaxed);
         COALESCED_SYSCALLS_SAVED.fetch_add(count.saturating_sub(1), atomic::Ordering::Relaxed);
-        COALESCED_BYTES.fetch_add(
-            win_end.saturating_sub(win_start),
-            atomic::Ordering::Relaxed,
-        );
+        COALESCED_BYTES.fetch_add(win_end.saturating_sub(win_start), atomic::Ordering::Relaxed);
 
         Some(DispatchedWork::Coalesced(CoalescedBatch {
             window_start: win_start,
@@ -1634,9 +1631,8 @@ fn read_file_window_partial(
 /// disk-cache hits, decompression pipelines, and isolated per-request error semantics.
 fn execute_coalesced_batch(batch: &CoalescedBatch) -> Vec<Result<Outcome, HRESULT>> {
     let total_len = (batch.window_end.saturating_sub(batch.window_start)) as usize;
-    let _stall = pegasus_gpu::stall_prof::scope(
-        pegasus_gpu::stall_prof::StallBucket::DstorageCoalesce,
-    );
+    let _stall =
+        pegasus_gpu::stall_prof::scope(pegasus_gpu::stall_prof::StallBucket::DstorageCoalesce);
     let _zone = pegasus_tracy::zone!(
         "dstorage: coalesced batch",
         "{} reqs / {} B",
@@ -1693,7 +1689,11 @@ fn execute_coalesced_batch(batch: &CoalescedBatch) -> Vec<Result<Outcome, HRESUL
                         "coalesced file read reached EOF",
                     ));
                 }
-                execute_request_with_prefetched(req, item.target.as_ref(), &window[rel_start..rel_end])
+                execute_request_with_prefetched(
+                    req,
+                    item.target.as_ref(),
+                    &window[rel_start..rel_end],
+                )
             })
             .collect()
     })
@@ -2804,7 +2804,10 @@ mod unit_tests {
             panic!("expected 2-item 64 KiB compressed batch");
         };
         assert_eq!(b3.items.len(), 2);
-        assert_eq!(b3.window_end - b3.window_start, COALESCE_MAX_COMPRESSED_BYTES);
+        assert_eq!(
+            b3.window_end - b3.window_start,
+            COALESCE_MAX_COMPRESSED_BYTES
+        );
         for item in &b3.items {
             sched.complete_work(item, Ok(()));
         }
@@ -3021,9 +3024,7 @@ mod unit_tests {
 
     #[test]
     fn coalesced_batch_isolates_partial_eof_and_respects_status_and_staging_barriers() {
-        use super::{
-            DispatchedWork, FILE_VTABLE, OpenFile, Outcome, execute_coalesced_batch,
-        };
+        use super::{DispatchedWork, FILE_VTABLE, OpenFile, Outcome, execute_coalesced_batch};
         use std::io::Write;
 
         let tmp_path = std::env::temp_dir().join(format!(
@@ -3092,7 +3093,9 @@ mod unit_tests {
         }
         sched.submit_queue(qid);
 
-        let work = sched.dispatch_next_batch(true).expect("coalesced eof batch");
+        let work = sched
+            .dispatch_next_batch(true)
+            .expect("coalesced eof batch");
         let DispatchedWork::Coalesced(batch) = work else {
             panic!("expected 2-item coalesced batch stopped at status barrier");
         };

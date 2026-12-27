@@ -996,28 +996,29 @@ mod tests {
 
         // Verify the exact tile-emission count for odd-grid PS5 Pro 2224x1248 (`[53, 30, 1]`
         // over `105x59` recon tiles) vs even-grid (`[60, 34, 1]` over `120x68` recon tiles).
-        let simulate_emitted = |groups_x: u32, groups_y: u32, tiles_x: u32, tiles_y: u32, guarded: bool| {
-            let mut emitted = 0u32;
-            let mut oob = 0u32;
-            for gx in 0..groups_x {
-                for gy in 0..groups_y {
-                    for sub_x in 0..2u32 {
-                        for sub_y in 0..2u32 {
-                            let tx = gx * 2 + sub_x;
-                            let ty = gy * 2 + sub_y;
-                            let in_bounds = tx < tiles_x && ty < tiles_y;
-                            if !guarded || in_bounds {
-                                emitted += 1;
-                                if !in_bounds {
-                                    oob += 1;
+        let simulate_emitted =
+            |groups_x: u32, groups_y: u32, tiles_x: u32, tiles_y: u32, guarded: bool| {
+                let mut emitted = 0u32;
+                let mut oob = 0u32;
+                for gx in 0..groups_x {
+                    for gy in 0..groups_y {
+                        for sub_x in 0..2u32 {
+                            for sub_y in 0..2u32 {
+                                let tx = gx * 2 + sub_x;
+                                let ty = gy * 2 + sub_y;
+                                let in_bounds = tx < tiles_x && ty < tiles_y;
+                                if !guarded || in_bounds {
+                                    emitted += 1;
+                                    if !in_bounds {
+                                        oob += 1;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            (emitted, oob)
-        };
+                (emitted, oob)
+            };
 
         // Odd grid [53, 30, 1] with 105x59 recon tiles: stock overflows by 165 entries (6,360 vs 6,195).
         assert_eq!(simulate_emitted(53, 30, 105, 59, false), (6_360, 165));

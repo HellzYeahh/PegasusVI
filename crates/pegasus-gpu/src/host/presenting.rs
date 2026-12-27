@@ -939,11 +939,12 @@ impl Host {
             };
             let world_source: Option<&ID3D12Resource> = active_world
                 .map(|(world, _, _)| nr_world.as_ref().map_or(&world.texture, |nr| &nr.world_tex));
-            let first_access = if copied_whole && warp_plan.is_none() && !crate::sentinel::is_enabled() {
-                crate::barriers::ACCESS_COPY_SOURCE
-            } else {
-                crate::barriers::ACCESS_SHADER_RESOURCE
-            };
+            let first_access =
+                if copied_whole && warp_plan.is_none() && !crate::sentinel::is_enabled() {
+                    crate::barriers::ACCESS_COPY_SOURCE
+                } else {
+                    crate::barriers::ACCESS_SHADER_RESOURCE
+                };
             let (mut into_reads, mut out_of_reads) = match active_world {
                 Some((world, _, _)) if nr_world.is_none() => {
                     crate::barriers::bracket(world, first_access)
@@ -1778,7 +1779,9 @@ impl Host {
                                         let _sub = self.lock_submitted();
                                         let _ = self.xess_idle();
                                     }
-                                    std::thread::sleep(Duration::from_millis(2 * u64::from(attempt)));
+                                    std::thread::sleep(Duration::from_millis(
+                                        2 * u64::from(attempt),
+                                    ));
                                 }
                                 Err(err) => return Err(err),
                             }
@@ -2322,10 +2325,22 @@ mod presenting_unit_tests {
                 .position(|&s| s == step)
                 .expect("step present")
         };
-        assert!(pos(SwapChainRetireStep::DrainPacerAndFg) < pos(SwapChainRetireStep::DropOldPresenterAndSwapChain));
-        assert!(pos(SwapChainRetireStep::SettleAndDrainQueuesPreDrop) < pos(SwapChainRetireStep::ResetPresenterAllocators));
-        assert!(pos(SwapChainRetireStep::ResetPresenterAllocators) < pos(SwapChainRetireStep::DropOldPresenterAndSwapChain));
-        assert!(pos(SwapChainRetireStep::DropOldPresenterAndSwapChain) < pos(SwapChainRetireStep::DrainQueuesPostDrop));
+        assert!(
+            pos(SwapChainRetireStep::DrainPacerAndFg)
+                < pos(SwapChainRetireStep::DropOldPresenterAndSwapChain)
+        );
+        assert!(
+            pos(SwapChainRetireStep::SettleAndDrainQueuesPreDrop)
+                < pos(SwapChainRetireStep::ResetPresenterAllocators)
+        );
+        assert!(
+            pos(SwapChainRetireStep::ResetPresenterAllocators)
+                < pos(SwapChainRetireStep::DropOldPresenterAndSwapChain)
+        );
+        assert!(
+            pos(SwapChainRetireStep::DropOldPresenterAndSwapChain)
+                < pos(SwapChainRetireStep::DrainQueuesPostDrop)
+        );
 
         assert!(should_log_create_failure(1));
         assert!(should_log_create_failure(2));

@@ -115,7 +115,10 @@ mod tests {
         //    - `clwb [r9]` sits at +0x1A..+0x1F.
         //    - `edx != 0` branch at +0x2D loads `g_grcDeviceMain` (`0x0875_9D00`) and calls `[rax + 0xC0]`.
         assert_eq!(s.clwb_descriptor.rva, 0x04EC_C830);
-        assert!(s.clwb_descriptor_verify.starts_with(s.clwb_descriptor.entry));
+        assert!(
+            s.clwb_descriptor_verify
+                .starts_with(s.clwb_descriptor.entry)
+        );
         let size_disp =
             i32::from_le_bytes(s.clwb_descriptor_verify[13..17].try_into().unwrap()) as i64;
         assert_eq!(

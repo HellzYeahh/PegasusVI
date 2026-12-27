@@ -106,10 +106,16 @@ pub(crate) fn compute_lead_control_step(
         clamped_lead_ns
     } else if clamped_lead_ns > prev_ema_lead_ns {
         // 25% upward EWMA absorbs single-frame GPU hitches cleanly.
-        (prev_ema_lead_ns.saturating_mul(3).saturating_add(clamped_lead_ns)) / 4
+        (prev_ema_lead_ns
+            .saturating_mul(3)
+            .saturating_add(clamped_lead_ns))
+            / 4
     } else {
         // 33% downward EWMA releases sleep quickly when GPU catches up.
-        (prev_ema_lead_ns.saturating_mul(2).saturating_add(clamped_lead_ns)) / 3
+        (prev_ema_lead_ns
+            .saturating_mul(2)
+            .saturating_add(clamped_lead_ns))
+            / 3
     };
 
     let low_band = (interval.saturating_mul(HYSTERESIS_LOW_PCT)) / 100;
@@ -120,7 +126,10 @@ pub(crate) fn compute_lead_control_step(
         let excess = next_ema_lead_ns - high_band;
         // Proportional gain 0.25, slew-limited to <= 12.5% of frame interval per update.
         let step = (excess / 4).min((interval / 8).max(1));
-        (prev_pace_delay_ns.saturating_add(step).min(max_sleep), false)
+        (
+            prev_pace_delay_ns.saturating_add(step).min(max_sleep),
+            false,
+        )
     } else if next_ema_lead_ns < low_band {
         let deficit = low_band - next_ema_lead_ns;
         // Faster release gain 0.50, slew-limited to <= 33% of frame interval per update.
@@ -209,7 +218,13 @@ impl FgLatencyLeadPacer {
     }
 
     /// Records the monotonic submission timestamp of an FG GPU batch (`eval_fence`).
-    pub fn record_submit_at(&self, fence_value: u64, target_interval_ns: u64, extra_frames: u32, now_ns: u64) {
+    pub fn record_submit_at(
+        &self,
+        fence_value: u64,
+        target_interval_ns: u64,
+        extra_frames: u32,
+        now_ns: u64,
+    ) {
         if fence_value == 0 || extra_frames == 0 {
             return;
         }
@@ -229,7 +244,12 @@ impl FgLatencyLeadPacer {
 
     /// Records GPU completion of `fence_value`, measures actual batch submission-to-completion
     /// lead, and updates the adaptive feedback controller lock-free.
-    pub fn record_complete_at(&self, fence_value: u64, gpu_interval_ns: u64, now_ns: u64) -> Option<ControlStepResult> {
+    pub fn record_complete_at(
+        &self,
+        fence_value: u64,
+        gpu_interval_ns: u64,
+        now_ns: u64,
+    ) -> Option<ControlStepResult> {
         if fence_value == 0 || !self.fg_active.load(Ordering::Acquire) {
             return None;
         }
@@ -248,7 +268,8 @@ impl FgLatencyLeadPacer {
         } else {
             self.target_interval_ns.load(Ordering::Relaxed)
         };
-        self.target_interval_ns.store(interval_ns, Ordering::Relaxed);
+        self.target_interval_ns
+            .store(interval_ns, Ordering::Relaxed);
 
         // Reject severe CPU/streaming hitch outliers (> 3x native frame interval) and
         // immediately clear any queued sleep so a hitch never feeds back into sim pacing.
@@ -269,8 +290,10 @@ impl FgLatencyLeadPacer {
             interval_ns,
             prev_samples > 0,
         );
-        self.smoothed_lead_ns.store(step.next_ema_lead_ns, Ordering::Relaxed);
-        self.pace_delay_ns.store(step.next_pace_delay_ns, Ordering::Release);
+        self.smoothed_lead_ns
+            .store(step.next_ema_lead_ns, Ordering::Relaxed);
+        self.pace_delay_ns
+            .store(step.next_pace_delay_ns, Ordering::Release);
         self.last_complete_ns.store(now_ns, Ordering::Release);
         Some(step)
     }
@@ -511,7 +534,10 @@ mod tests {
         let tail = &deadband_pace_samples[deadband_pace_samples.len().saturating_sub(20)..];
         let min_p = *tail.iter().min().unwrap();
         let max_p = *tail.iter().max().unwrap();
-        assert_eq!(min_p, max_p, "expected zero oscillation in deadband: {tail:?}");
+        assert_eq!(
+            min_p, max_p,
+            "expected zero oscillation in deadband: {tail:?}"
+        );
 
         // Final lead sits strictly inside [1.10x, 1.25x] frame interval.
         let final_lead = raw_unpaced_lead.saturating_sub(pace);
@@ -536,7 +562,10 @@ mod tests {
             t += frame_ns;
         }
         let peak_sleep = pacer.recommended_sleep_ns(t, true);
-        assert!(peak_sleep >= 2 * MS, "expected built-up sleep: {peak_sleep}");
+        assert!(
+            peak_sleep >= 2 * MS,
+            "expected built-up sleep: {peak_sleep}"
+        );
 
         // GPU suddenly finishes fast (lead drops to 0.5x = 10 ms): sleep drains cleanly to 0.
         for f in 11..=30u64 {
@@ -601,7 +630,11 @@ mod tests {
 
         // Inject an 80 ms (> 3x 16 ms) hitch outlier: must reject sample & zero out sleep immediately.
         pacer.record_submit_at(31, frame_ns, 1, t);
-        assert!(pacer.record_complete_at(31, frame_ns, t + 80 * MS).is_none());
+        assert!(
+            pacer
+                .record_complete_at(31, frame_ns, t + 80 * MS)
+                .is_none()
+        );
         assert_eq!(pacer.recommended_sleep_ns(t + 85 * MS, true), 0);
     }
 

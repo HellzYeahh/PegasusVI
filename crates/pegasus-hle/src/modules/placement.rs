@@ -477,11 +477,7 @@ fn select_role_pin_mask(role: TitleThreadRole, domains: DomainMasks) -> Option<u
 /// `JobPool(0|1)` workers spread across complementary cores/SMT siblings, and
 /// `JobPool(2)` spreads across the background complement domain on asymmetric CPUs.
 #[inline]
-fn ideal_cpu_for_role(
-    role: TitleThreadRole,
-    ordinal: usize,
-    plan: &IdealCorePlan,
-) -> Option<u32> {
+fn ideal_cpu_for_role(role: TitleThreadRole, ordinal: usize, plan: &IdealCorePlan) -> Option<u32> {
     match role {
         TitleThreadRole::Subrender => {
             let n = plan.fast_cpus.len();
@@ -564,7 +560,10 @@ fn apply_role_topology_hints(handle: *mut c_void, role: TitleThreadRole) {
         );
         let _ = set_ideal(handle, cpu);
     }
-    if matches!(role, TitleThreadRole::Subrender | TitleThreadRole::JobPool(0 | 1)) {
+    if matches!(
+        role,
+        TitleThreadRole::Subrender | TitleThreadRole::JobPool(0 | 1)
+    ) {
         disable_thread_eco_qos(handle);
     }
 }
@@ -1751,12 +1750,23 @@ mod placement_tests {
 
         // Verify cooperative role routing & ideal-core ordering across 7800X3D, 7950X3D,
         // 14900K (SMT P+E), and Arrow Lake 285K (non-SMT 8P + 16E).
-        use super::{TitleThreadRole, build_ideal_core_plan, ideal_cpu_for_role, select_role_pin_mask};
+        use super::{
+            TitleThreadRole, build_ideal_core_plan, ideal_cpu_for_role, select_role_pin_mask,
+        };
 
         // 7950X3D: Subrender/Pool0/1 pin to CCD0 V-Cache; Pool 2 routes to CCD1 background!
-        assert_eq!(select_role_pin_mask(TitleThreadRole::Subrender, d_7950), Some(0x0000_FFFF));
-        assert_eq!(select_role_pin_mask(TitleThreadRole::JobPool(0), d_7950), Some(0x0000_FFFF));
-        assert_eq!(select_role_pin_mask(TitleThreadRole::JobPool(2), d_7950), Some(0xFFFF_0000));
+        assert_eq!(
+            select_role_pin_mask(TitleThreadRole::Subrender, d_7950),
+            Some(0x0000_FFFF)
+        );
+        assert_eq!(
+            select_role_pin_mask(TitleThreadRole::JobPool(0), d_7950),
+            Some(0x0000_FFFF)
+        );
+        assert_eq!(
+            select_role_pin_mask(TitleThreadRole::JobPool(2), d_7950),
+            Some(0xFFFF_0000)
+        );
         let plan_7950 = build_ideal_core_plan(&topo_7950x3d, 0xFFFF_FFFF, d_7950);
         // Primary physical cores first (0,2,4,6,8,10,12,14), then SMT siblings (1,3,...,15).
         assert_eq!(
@@ -1764,20 +1774,41 @@ mod placement_tests {
             vec![0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]
         );
         // Subrender workers 0..7 claim physical cores 1..7 (CPUs 2,4,6,8,10,12,14) keeping core 0 clear.
-        assert_eq!(ideal_cpu_for_role(TitleThreadRole::Subrender, 0, &plan_7950), Some(2));
-        assert_eq!(ideal_cpu_for_role(TitleThreadRole::Subrender, 6, &plan_7950), Some(14));
+        assert_eq!(
+            ideal_cpu_for_role(TitleThreadRole::Subrender, 0, &plan_7950),
+            Some(2)
+        );
+        assert_eq!(
+            ideal_cpu_for_role(TitleThreadRole::Subrender, 6, &plan_7950),
+            Some(14)
+        );
         // JobPool(0|1) starts on SMT siblings (index 8 -> CPU 1), avoiding core-0 and primary collision.
-        assert_eq!(ideal_cpu_for_role(TitleThreadRole::JobPool(0), 0, &plan_7950), Some(1));
+        assert_eq!(
+            ideal_cpu_for_role(TitleThreadRole::JobPool(0), 0, &plan_7950),
+            Some(1)
+        );
         // JobPool(2) lands inside CCD1 (bits 16..31).
         let bg_cpu = ideal_cpu_for_role(TitleThreadRole::JobPool(2), 0, &plan_7950).unwrap();
         assert!(bg_cpu >= 16);
 
         // 7800X3D: uniform -> no hard pinning, but soft ideal-processor hints spread across physical cores!
-        assert_eq!(select_role_pin_mask(TitleThreadRole::Subrender, d_7800), None);
-        assert_eq!(select_role_pin_mask(TitleThreadRole::JobPool(2), d_7800), None);
+        assert_eq!(
+            select_role_pin_mask(TitleThreadRole::Subrender, d_7800),
+            None
+        );
+        assert_eq!(
+            select_role_pin_mask(TitleThreadRole::JobPool(2), d_7800),
+            None
+        );
         let plan_7800 = build_ideal_core_plan(&topo_7800x3d, 0x0000_FFFF, d_7800);
-        assert_eq!(ideal_cpu_for_role(TitleThreadRole::Subrender, 0, &plan_7800), Some(2));
-        assert_eq!(ideal_cpu_for_role(TitleThreadRole::JobPool(3), 0, &plan_7800), None);
+        assert_eq!(
+            ideal_cpu_for_role(TitleThreadRole::Subrender, 0, &plan_7800),
+            Some(2)
+        );
+        assert_eq!(
+            ideal_cpu_for_role(TitleThreadRole::JobPool(3), 0, &plan_7800),
+            None
+        );
 
         // Intel Core Ultra 9 285K (8 non-SMT P-cores bits 0..7 + 16 E-cores bits 8..23).
         let mut cores_285k: Vec<CoreEntry> = (0..8)
@@ -1800,11 +1831,20 @@ mod placement_tests {
         let d_285k = compute_domain_masks(&topo_285k, 0x00FF_FFFF);
         assert_eq!(d_285k.fast, Some(0x0000_00FF));
         assert_eq!(d_285k.background, Some(0x00FF_FF00));
-        assert_eq!(select_role_pin_mask(TitleThreadRole::JobPool(2), d_285k), Some(0x00FF_FF00));
+        assert_eq!(
+            select_role_pin_mask(TitleThreadRole::JobPool(2), d_285k),
+            Some(0x00FF_FF00)
+        );
         let plan_285k = build_ideal_core_plan(&topo_285k, 0x00FF_FFFF, d_285k);
         assert_eq!(plan_285k.fast_cpus, vec![0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(ideal_cpu_for_role(TitleThreadRole::Subrender, 0, &plan_285k), Some(1));
-        assert_eq!(ideal_cpu_for_role(TitleThreadRole::JobPool(0), 0, &plan_285k), Some(4));
+        assert_eq!(
+            ideal_cpu_for_role(TitleThreadRole::Subrender, 0, &plan_285k),
+            Some(1)
+        );
+        assert_eq!(
+            ideal_cpu_for_role(TitleThreadRole::JobPool(0), 0, &plan_285k),
+            Some(4)
+        );
         assert!(ideal_cpu_for_role(TitleThreadRole::JobPool(2), 0, &plan_285k).unwrap() >= 8);
     }
 

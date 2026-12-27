@@ -639,7 +639,10 @@ mod pool_tests {
         assert_eq!(pool_bucket(1), Some((0, 4096)));
         assert_eq!(pool_bucket(4096), Some((0, 4096)));
         assert_eq!(pool_bucket(4097), Some((1, 8192)));
-        assert_eq!(pool_bucket(POOL_MAX_BUFFER), Some((POOL_BUCKETS - 1, POOL_MAX_BUFFER)));
+        assert_eq!(
+            pool_bucket(POOL_MAX_BUFFER),
+            Some((POOL_BUCKETS - 1, POOL_MAX_BUFFER))
+        );
         assert_eq!(pool_bucket(POOL_MAX_BUFFER + 1), None);
 
         let (b0, cap0) = pool_bucket(60_000).unwrap();

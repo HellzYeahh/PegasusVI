@@ -183,7 +183,9 @@ impl StreamCore {
         let base = (&*self.status_block as *const Status).cast_mut();
         // SAFETY: `XDspSubmitCommand` is serialized per stream by title callers;
         // atomic fetch_add on `submitted` produces strictly monotonic tickets.
-        let prev = unsafe { AtomicU32::from_ptr(&raw mut (*base).submitted).fetch_add(1, Ordering::AcqRel) };
+        let prev = unsafe {
+            AtomicU32::from_ptr(&raw mut (*base).submitted).fetch_add(1, Ordering::AcqRel)
+        };
         prev.wrapping_add(1)
     }
 

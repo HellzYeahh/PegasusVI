@@ -357,7 +357,8 @@ impl Plan {
             .zip(&shaders)
             .filter(|(sh, out)| out.is_none() && self.recipe_shader_names.contains(&sh.hash))
             .count();
-        let unlisted_failures = shaders.iter().filter(|out| out.is_none()).count() - recipe_failures;
+        let unlisted_failures =
+            shaders.iter().filter(|out| out.is_none()).count() - recipe_failures;
         if unlisted_failures > 0 {
             eprintln!(
                 "Prepare note: {unlisted_failures} unlisted shaders skipped translation (recipes 100% intact)"

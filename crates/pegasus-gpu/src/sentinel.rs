@@ -276,7 +276,8 @@ impl CameraMotionTracker {
 /// `dlss::latest_camera_params()`, even when WarpForge is OFF.
 pub(crate) fn sample_camera_motion_for_frame(present_frame: u64) -> CameraMotionSample {
     let cam_params = crate::dlss::latest_camera_params();
-    let pose_opt = cam_params.and_then(|c| pegasus_core::warp_input::lookup_frame_pose(c.frame_seq));
+    let pose_opt =
+        cam_params.and_then(|c| pegasus_core::warp_input::lookup_frame_pose(c.frame_seq));
     let mut tracker = camera_motion_tracker()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -328,9 +329,15 @@ fn recompute_enabled_state(reason: &'static str) {
     if was && !active {
         flush_session_summary();
         gpu::release_resources();
-        tracing::info!(reason, "sentinel: Augur Sentinel disabled (GPU ring released, summary flushed)");
+        tracing::info!(
+            reason,
+            "sentinel: Augur Sentinel disabled (GPU ring released, summary flushed)"
+        );
     } else if !was && active {
-        tracing::info!(reason, "sentinel: Augur Sentinel armed (3-slot lagged ring + 120f black-box)");
+        tracing::info!(
+            reason,
+            "sentinel: Augur Sentinel armed (3-slot lagged ring + 120f black-box)"
+        );
     }
 }
 
@@ -585,11 +592,7 @@ pub(crate) fn on_frame_presented(host: &Host, frame_seq: u64) {
 
     let cam_params = crate::dlss::latest_camera_params();
     let (cam_fov_y_deg, cam_aspect, cam_jitter) = match cam_params {
-        Some(c) => (
-            c.fov_y_rad.to_degrees(),
-            c.aspect,
-            [c.jitter_x, c.jitter_y],
-        ),
+        Some(c) => (c.fov_y_rad.to_degrees(), c.aspect, [c.jitter_x, c.jitter_y]),
         None => (55.0, 16.0 / 9.0, [0.0, 0.0]),
     };
     let cam_motion = sample_camera_motion_for_frame(frame_seq);
@@ -1017,8 +1020,14 @@ mod tests {
         };
 
         // 1. Pre-upscale AND post-upscale Lambda strobe on steady camera -> stage="both".
-        assert!(eng.evaluate_gpu_frame(make_rb(1, 10.0, 0.20, 0.20)).is_empty());
-        assert!(eng.evaluate_gpu_frame(make_rb(2, 10.2, 0.65, 0.62)).is_empty());
+        assert!(
+            eng.evaluate_gpu_frame(make_rb(1, 10.0, 0.20, 0.20))
+                .is_empty()
+        );
+        assert!(
+            eng.evaluate_gpu_frame(make_rb(2, 10.2, 0.65, 0.62))
+                .is_empty()
+        );
         let evs = eng.evaluate_gpu_frame(make_rb(3, 10.3, 0.21, 0.20));
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].kind, AnomalyKind::LightFlicker);
@@ -1047,8 +1056,14 @@ mod tests {
             }
         };
         let mut eng2 = DetectorEngine::new();
-        assert!(eng2.evaluate_gpu_frame(make_rb_cluster(10, 0.0, 0.50, 0.50, 3)).is_empty());
-        assert!(eng2.evaluate_gpu_frame(make_rb_cluster(11, 0.1, 0.50, 0.05, 3)).is_empty());
+        assert!(
+            eng2.evaluate_gpu_frame(make_rb_cluster(10, 0.0, 0.50, 0.50, 3))
+                .is_empty()
+        );
+        assert!(
+            eng2.evaluate_gpu_frame(make_rb_cluster(11, 0.1, 0.50, 0.05, 3))
+                .is_empty()
+        );
         let evs2 = eng2.evaluate_gpu_frame(make_rb_cluster(12, 0.2, 0.50, 0.49, 3));
         assert_eq!(evs2.len(), 1);
         assert_eq!(evs2[0].kind, AnomalyKind::LightFlicker);
@@ -1057,8 +1072,14 @@ mod tests {
 
         // 3. Fast camera pan (>1.5 deg/frame) MUST suppress LIGHT_FLICKER false positives!
         let mut eng3 = DetectorEngine::new();
-        assert!(eng3.evaluate_gpu_frame(make_rb(20, 0.0, 0.20, 0.20)).is_empty());
-        assert!(eng3.evaluate_gpu_frame(make_rb(21, 4.0, 0.85, 0.85)).is_empty());
+        assert!(
+            eng3.evaluate_gpu_frame(make_rb(20, 0.0, 0.20, 0.20))
+                .is_empty()
+        );
+        assert!(
+            eng3.evaluate_gpu_frame(make_rb(21, 4.0, 0.85, 0.85))
+                .is_empty()
+        );
         let evs3 = eng3.evaluate_gpu_frame(make_rb(22, 8.0, 0.20, 0.20));
         assert!(
             evs3.iter().all(|e| e.kind != AnomalyKind::LightFlicker),
@@ -1149,7 +1170,10 @@ mod tests {
                 );
                 // JSONL lines MUST be strictly single-line valid compact JSON.
                 let jsonl = pop.to_jsonl();
-                assert!(!jsonl.contains('\n'), "events.jsonl entry must be single-line: {jsonl}");
+                assert!(
+                    !jsonl.contains('\n'),
+                    "events.jsonl entry must be single-line: {jsonl}"
+                );
                 assert!(jsonl.contains("\"kind\":\"OBJECT_POP_OUT\""));
             }
             if seq == 125 {
@@ -1164,7 +1188,8 @@ mod tests {
         assert_eq!(chron.last().unwrap().frame_seq, 135);
 
         // Verify CRASH_BLACKBOX.json and session_summary.json serialization are clean & complete.
-        let blackbox = writer::format_crash_blackbox_json("0x887A0006 GPU hang", &eng.summary, &chron);
+        let blackbox =
+            writer::format_crash_blackbox_json("0x887A0006 GPU hang", &eng.summary, &chron);
         assert!(blackbox.contains("\"schema\": \"pegasus_sentinel_crash_blackbox_v1\""));
         assert!(blackbox.contains("\"reason\": \"0x887A0006 GPU hang\""));
         assert!(blackbox.contains("\"OBJECT_POP_OUT\": 1"));
@@ -1195,7 +1220,10 @@ mod tests {
                 eng.ingest_cpu_frame(rec).is_empty(),
                 "loading/menu frame {seq} must not fire OBJECT_POP_OUT"
             );
-            let mut post = uniform_color_tiles(if seq == 5 { 0.70 } else { 0.12 }, if seq == 5 { 0.50 } else { 0.0 });
+            let mut post = uniform_color_tiles(
+                if seq == 5 { 0.70 } else { 0.12 },
+                if seq == 5 { 0.50 } else { 0.0 },
+            );
             if seq == 2 {
                 post[17 * COLOR_TILES_X + 30].mean_luma = 0.0; // loading spinner
             }
@@ -1287,7 +1315,7 @@ mod tests {
 
     #[test]
     fn sentinel_v2_rejects_single_tile_dlss_rr_glint_and_catches_severe_hitch_draw_split_into_inquisitor()
-    {
+     {
         use pegasus_core::inquisitor::{self, IncidentCategory, SceneState};
         let _inq_guard = crate::inquisitor_bridge::INQUISITOR_TEST_MUTEX
             .lock()
@@ -1343,8 +1371,16 @@ mod tests {
             }
         };
         let mut eng_multi = DetectorEngine::new();
-        assert!(eng_multi.evaluate_gpu_frame(make_multi(10, 0.0, 0.25, 0.25)).is_empty());
-        assert!(eng_multi.evaluate_gpu_frame(make_multi(11, 0.4, 0.78, 0.75)).is_empty());
+        assert!(
+            eng_multi
+                .evaluate_gpu_frame(make_multi(10, 0.0, 0.25, 0.25))
+                .is_empty()
+        );
+        assert!(
+            eng_multi
+                .evaluate_gpu_frame(make_multi(11, 0.4, 0.78, 0.75))
+                .is_empty()
+        );
         let multi_evs = eng_multi.evaluate_gpu_frame(make_multi(12, 0.8, 0.26, 0.25));
         assert_eq!(multi_evs.len(), 1);
         assert_eq!(multi_evs[0].kind, AnomalyKind::LightFlicker);
@@ -1432,7 +1468,9 @@ mod tests {
             mask_tiles: Some(uniform_mask_tiles(0.20, 0.30)),
         });
         assert!(
-            hitch_gpu_evs.iter().any(|e| e.kind == AnomalyKind::ShadowMaskDrop),
+            hitch_gpu_evs
+                .iter()
+                .any(|e| e.kind == AnomalyKind::ShadowMaskDrop),
             "GPU anomaly on >250ms gameplay hitch frame MUST NOT be silently dropped"
         );
 
@@ -1476,7 +1514,10 @@ mod tests {
         ask_enabled(Some(true));
         set_inquisitor_auto_arm(true);
         set_inquisitor_auto_arm(false);
-        assert!(is_enabled(), "explicit user Sentinel ON must survive Inquisitor OFF");
+        assert!(
+            is_enabled(),
+            "explicit user Sentinel ON must survive Inquisitor OFF"
+        );
         ask_enabled(Some(false));
 
         inquisitor::shutdown();
@@ -1514,22 +1555,23 @@ mod tests {
             ]
         };
 
-        let make_cam = |cam_seq: u64, yaw_deg: f64, origin: [f64; 3]| crate::dlss::CameraFrameParams {
-            fov_y_rad: 1.0,
-            aspect: 16.0 / 9.0,
-            near_plane: 0.1,
-            far_plane: 1000.0,
-            jitter_x: 0.0,
-            jitter_y: 0.0,
-            render_w: 2560,
-            render_h: 1440,
-            output_w: 3840,
-            output_h: 2160,
-            depth_inverted: true,
-            frame_seq: cam_seq,
-            world_to_view: build_w2v(yaw_deg, origin),
-            view_to_clip: IDENTITY_MAT4,
-        };
+        let make_cam =
+            |cam_seq: u64, yaw_deg: f64, origin: [f64; 3]| crate::dlss::CameraFrameParams {
+                fov_y_rad: 1.0,
+                aspect: 16.0 / 9.0,
+                near_plane: 0.1,
+                far_plane: 1000.0,
+                jitter_x: 0.0,
+                jitter_y: 0.0,
+                render_w: 2560,
+                render_h: 1440,
+                output_w: 3840,
+                output_h: 2160,
+                depth_inverted: true,
+                frame_seq: cam_seq,
+                world_to_view: build_w2v(yaw_deg, origin),
+                view_to_clip: IDENTITY_MAT4,
+            };
 
         // 1. Verify CameraMotionTracker extracts exact rotation + world translation speed
         //    with `pose_opt = None` (WarpForge OFF!).
@@ -1558,10 +1600,16 @@ mod tests {
             "expected ~3.5 deg rotation with WarpForge OFF, got {}",
             m2.delta_deg
         );
-        assert!(m2.yaw_deg.abs() > 3.0, "accumulated yaw_deg must track rotation");
+        assert!(
+            m2.yaw_deg.abs() > 3.0,
+            "accumulated yaw_deg must track rotation"
+        );
 
         // Deduplication on identical present_frame returns exact same sample.
-        assert_eq!(tracker.update(12, Some(make_cam(3, 3.6, [100.2, 201.25, 10.0])), None), m2);
+        assert_eq!(
+            tracker.update(12, Some(make_cam(3, 3.6, [100.2, 201.25, 10.0])), None),
+            m2
+        );
 
         // 2. Fast highway driving (`speed = 0.65 m/frame`, straight road `yaw_delta = 0.05 deg`):
         //    single-frame 1-2 tile pre+post highway streetlight pass-by glint MUST be suppressed!
@@ -1703,14 +1751,19 @@ mod tests {
         // Check empty -> partial -> exact-full -> wrapped across multiple wrap offsets.
         for total in 1..=(FRAME_RING_CAP as u64 + 125) {
             ring.push(make_rec(total));
-            if matches!(total, 1 | 2 | 5 | 6 | 10 | 119 | 120 | 121 | 122 | 125 | 238 | 239 | 240 | 245)
-            {
+            if matches!(
+                total,
+                1 | 2 | 5 | 6 | 10 | 119 | 120 | 121 | 122 | 125 | 238 | 239 | 240 | 245
+            ) {
                 let expected_len = (total as usize).min(FRAME_RING_CAP);
                 let first_seq = total - expected_len as u64 + 1;
                 let expected_all: Vec<u64> = (first_seq..=total).collect();
 
                 let fwd: Vec<u64> = ring.iter_chronological().map(|r| r.frame_seq).collect();
-                assert_eq!(fwd, expected_all, "iter_chronological fwd mismatch at total={total}");
+                assert_eq!(
+                    fwd, expected_all,
+                    "iter_chronological fwd mismatch at total={total}"
+                );
 
                 let rev: Vec<u64> = ring
                     .iter_chronological()
@@ -1718,7 +1771,10 @@ mod tests {
                     .map(|r| r.frame_seq)
                     .collect();
                 let expected_rev: Vec<u64> = expected_all.iter().copied().rev().collect();
-                assert_eq!(rev, expected_rev, "iter_chronological rev mismatch at total={total}");
+                assert_eq!(
+                    rev, expected_rev,
+                    "iter_chronological rev mismatch at total={total}"
+                );
 
                 for n in [0usize, 1, 2, 5, 6, 30, 119, 120, 200] {
                     let take = expected_len.min(n);

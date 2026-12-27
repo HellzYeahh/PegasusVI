@@ -138,10 +138,7 @@ impl HyperionManifest {
     pub fn to_json_string(&self) -> String {
         let mut out = String::with_capacity(256 + self.archives.len() * 220);
         out.push_str("{\n");
-        out.push_str(&format!(
-            "  \"schema_version\": {},\n",
-            self.schema_version
-        ));
+        out.push_str(&format!("  \"schema_version\": {},\n", self.schema_version));
         out.push_str("  \"game_dir\": ");
         push_json_string(&mut out, &self.game_dir);
         out.push_str(",\n");
@@ -218,11 +215,10 @@ impl HyperionManifest {
             let pack_size_bytes = elem.req_u64("pack_size_bytes")?;
             let entry_count = elem.req_u64("entry_count")? as u32;
             let codec_str = elem.req_str("codec")?;
-            let codec = PgtxCodec::parse_name(codec_str).ok_or_else(|| {
-                HyperionError::InvalidManifest {
+            let codec =
+                PgtxCodec::parse_name(codec_str).ok_or_else(|| HyperionError::InvalidManifest {
                     reason: format!("unknown codec '{codec_str}'"),
-                }
-            })?;
+                })?;
             let status_str = elem.req_str("status")?;
             let status = ArchiveBakeStatus::parse_name(status_str).ok_or_else(|| {
                 HyperionError::InvalidManifest {
@@ -620,9 +616,10 @@ impl<'a> JsonParser<'a> {
                             reason: "truncated UTF-8 sequence in string".into(),
                         }
                     })?;
-                    let s = std::str::from_utf8(raw).map_err(|_| HyperionError::InvalidManifest {
-                        reason: "invalid UTF-8 sequence in string".into(),
-                    })?;
+                    let s =
+                        std::str::from_utf8(raw).map_err(|_| HyperionError::InvalidManifest {
+                            reason: "invalid UTF-8 sequence in string".into(),
+                        })?;
                     out.push_str(s);
                     self.pos = end;
                 }

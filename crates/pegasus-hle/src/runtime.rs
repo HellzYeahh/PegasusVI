@@ -377,14 +377,11 @@ pub mod tray11_rage_workers {
     pub const EXPECTED_DESC_BLOCK: [u8; 96] = [
         // Pool 0 (+0x6188d28)
         0x06, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        // Pool 1 (+0x6188d40)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Pool 1 (+0x6188d40)
         0x06, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        // Pool 3 (+0x6188d58)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Pool 3 (+0x6188d58)
         0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        // Pool 2 (+0x6188d70)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Pool 2 (+0x6188d70)
         0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xfe, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
@@ -427,17 +424,23 @@ pub fn verify_tray11_fingerprint(image: &[u8]) -> Result<(), RageWorkerPatchRepo
     if image[t11::RVA_SPAWNER..t11::RVA_SPAWNER + t11::SPAWNER_PROLOGUE.len()]
         != t11::SPAWNER_PROLOGUE
     {
-        return Err(RageWorkerPatchReport::FingerprintMismatch("spawner_prologue"));
+        return Err(RageWorkerPatchReport::FingerprintMismatch(
+            "spawner_prologue",
+        ));
     }
-    if image[t11::RVA_WORKER_COUNT_READ..t11::RVA_WORKER_COUNT_READ + t11::WORKER_COUNT_READ_BYTES.len()]
+    if image[t11::RVA_WORKER_COUNT_READ
+        ..t11::RVA_WORKER_COUNT_READ + t11::WORKER_COUNT_READ_BYTES.len()]
         != t11::WORKER_COUNT_READ_BYTES
     {
-        return Err(RageWorkerPatchReport::FingerprintMismatch("worker_count_read"));
+        return Err(RageWorkerPatchReport::FingerprintMismatch(
+            "worker_count_read",
+        ));
     }
     if image[t11::RVA_THUNK..t11::RVA_THUNK + t11::THUNK_BYTES.len()] != t11::THUNK_BYTES {
         return Err(RageWorkerPatchReport::FingerprintMismatch("pool_thunk"));
     }
-    let desc = &image[t11::RVA_POOL_DESCRIPTORS..t11::RVA_POOL_DESCRIPTORS + t11::EXPECTED_DESC_BLOCK.len()];
+    let desc = &image
+        [t11::RVA_POOL_DESCRIPTORS..t11::RVA_POOL_DESCRIPTORS + t11::EXPECTED_DESC_BLOCK.len()];
     for &off in &t11::CPU_IDS_OFFSETS {
         let ptr = u64::from_le_bytes(desc[off..off + 8].try_into().unwrap());
         if ptr != 0 {
@@ -445,7 +448,9 @@ pub fn verify_tray11_fingerprint(image: &[u8]) -> Result<(), RageWorkerPatchRepo
         }
     }
     if desc != t11::EXPECTED_DESC_BLOCK {
-        return Err(RageWorkerPatchReport::FingerprintMismatch("pool_descriptors"));
+        return Err(RageWorkerPatchReport::FingerprintMismatch(
+            "pool_descriptors",
+        ));
     }
     Ok(())
 }
@@ -570,8 +575,7 @@ mod runtime_tests {
             .copy_from_slice(&t11::WORKER_COUNT_READ_BYTES);
         img[t11::RVA_THUNK..t11::RVA_THUNK + t11::THUNK_BYTES.len()]
             .copy_from_slice(&t11::THUNK_BYTES);
-        img[t11::RVA_POOL_DESCRIPTORS
-            ..t11::RVA_POOL_DESCRIPTORS + t11::EXPECTED_DESC_BLOCK.len()]
+        img[t11::RVA_POOL_DESCRIPTORS..t11::RVA_POOL_DESCRIPTORS + t11::EXPECTED_DESC_BLOCK.len()]
             .copy_from_slice(&t11::EXPECTED_DESC_BLOCK);
 
         // Non-null cpu_ids_ptr MUST abort cleanly with 0 bytes patched.

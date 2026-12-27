@@ -427,15 +427,13 @@ fn parse_inquisitor_session(
         md_culprits.unwrap_or(0)
     };
 
-    let raw_top = md_verdict
-        .or(jsonl_top_verdict)
-        .unwrap_or_else(|| {
-            if incident_count == 0 {
-                "Clean session — 0 verified anomalies or hitches recorded.".to_owned()
-            } else {
-                format!("{incident_count} verified incident(s) logged in {session_name}.")
-            }
-        });
+    let raw_top = md_verdict.or(jsonl_top_verdict).unwrap_or_else(|| {
+        if incident_count == 0 {
+            "Clean session — 0 verified anomalies or hitches recorded.".to_owned()
+        } else {
+            format!("{incident_count} verified incident(s) logged in {session_name}.")
+        }
+    });
     let top_verdict = scrub_privacy_paths(&raw_top, runtime_root, game_dir);
 
     let detail_raw = if !kind_counts.is_empty() {
@@ -455,7 +453,10 @@ fn parse_inquisitor_session(
         if culprit_preview.is_empty() {
             format!("Breakdown: {}", breakdown.join(" · "))
         } else {
-            format!("Breakdown: {}  |  Culprits: {culprit_preview}", breakdown.join(" · "))
+            format!(
+                "Breakdown: {}  |  Culprits: {culprit_preview}",
+                breakdown.join(" · ")
+            )
         }
     } else if !excerpt_lines.is_empty() {
         excerpt_lines
@@ -578,7 +579,10 @@ fn parse_sentinel_session(
     kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut shaders: Vec<(String, u64)> = Vec::new();
-    if let Some(arr) = doc.get("top_offending_shaders").and_then(JsonValue::as_array) {
+    if let Some(arr) = doc
+        .get("top_offending_shaders")
+        .and_then(JsonValue::as_array)
+    {
         for entry in arr {
             if let Some(name) = entry.get("shader").and_then(JsonValue::as_str) {
                 let hits = entry.get("hits").and_then(JsonValue::as_u64).unwrap_or(1);
@@ -780,10 +784,8 @@ mod tests {
 
     #[test]
     fn parses_newest_inquisitor_summary_and_incidents_jsonl_with_privacy_scrubbing() {
-        let root = std::env::temp_dir().join(format!(
-            "pegasus-diag-inquisitor-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("pegasus-diag-inquisitor-{}", std::process::id()));
         let game = root.join("SecretGameRoot");
         let _ = fs::remove_dir_all(&root);
 

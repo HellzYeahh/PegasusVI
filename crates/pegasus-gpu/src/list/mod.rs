@@ -276,10 +276,12 @@ impl SingleWriterDrawState {
             }
             let owner = self.recording_owner.load(Ordering::Acquire);
             if owner == 0 {
-                if let Err(actual) =
-                    self.recording_owner
-                        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
-                {
+                if let Err(actual) = self.recording_owner.compare_exchange(
+                    0,
+                    me,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
                     self.active_borrower.store(0, Ordering::Release);
                     panic!(
                         "TitleList::draw raced claiming open recording owner (caller_tid={me}, owner_tid={actual})"

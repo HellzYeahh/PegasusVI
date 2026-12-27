@@ -397,7 +397,10 @@ fn current_exe_module_lower() -> &'static str {
     STEM.get_or_init(|| {
         std::env::current_exe()
             .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .and_then(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            })
             .unwrap_or_default()
     })
     .as_str()
@@ -597,8 +600,7 @@ mod win64 {
         unsafe extern "system" fn(HANDLE, u64, *mut u64, *mut SYMBOL_INFOW) -> i32;
     type FnSymGetLineFromAddrW64 =
         unsafe extern "system" fn(HANDLE, u64, *mut u32, *mut IMAGEHLP_LINEW64) -> i32;
-    type FnReadMem64 =
-        unsafe extern "system" fn(HANDLE, u64, *mut c_void, u32, *mut u32) -> i32;
+    type FnReadMem64 = unsafe extern "system" fn(HANDLE, u64, *mut c_void, u32, *mut u32) -> i32;
     type FnTableAccess64 = unsafe extern "system" fn(HANDLE, u64) -> *mut c_void;
     type FnGetModuleBase64 = unsafe extern "system" fn(HANDLE, u64) -> u64;
     type FnTranslateAddress64 = unsafe extern "system" fn(HANDLE, HANDLE, *mut c_void) -> u64;
@@ -807,7 +809,12 @@ mod win64 {
         /// Handles binaries built with `/PDBALTPATH:pegasus.pdb` (such as
         /// `pegasus_runtime.dll` or cargo test binaries) where the sibling
         /// `<stem>.pdb` sits right beside the loaded `.exe`/`.dll`.
-        fn try_load_sibling_pdb(&mut self, h_proc: HANDLE, module_base: u64, module_path: &str) -> bool {
+        fn try_load_sibling_pdb(
+            &mut self,
+            h_proc: HANDLE,
+            module_base: u64,
+            module_path: &str,
+        ) -> bool {
             if module_base == 0 || module_path.is_empty() {
                 return false;
             }
@@ -880,8 +887,7 @@ mod win64 {
                         self.maybe_refresh_modules(h_proc);
                     }
                     if let Some(fns2) = &self.fns
-                        && let Some((sym, disp)) =
-                            sym_from_addr(fns2.sym_from_addr_w, h_proc, addr)
+                        && let Some((sym, disp)) = sym_from_addr(fns2.sym_from_addr_w, h_proc, addr)
                     {
                         symbol_name = Some(sym);
                         symbol_offset = disp;
@@ -1120,7 +1126,8 @@ mod win64 {
         let mut kernel: FILETIME = unsafe { core::mem::zeroed() };
         let mut user: FILETIME = unsafe { core::mem::zeroed() };
         // SAFETY: valid thread handle and stack output structs.
-        let ok = unsafe { GetThreadTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        let ok =
+            unsafe { GetThreadTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
         if ok == 0 {
             (0, 0)
         } else {
@@ -1269,8 +1276,7 @@ mod win64 {
         let h_proc = unsafe { GetCurrentProcess() };
 
         if let Some(fns) = &eng.fns {
-            let _snap_guard =
-                ActiveSnapGuard::install(initial_rsp, &eng.stack_scratch[..copy_len]);
+            let _snap_guard = ActiveSnapGuard::install(initial_rsp, &eng.stack_scratch[..copy_len]);
             // SAFETY: `STACKFRAME64` is plain C data.
             let mut frame: STACKFRAME64 = unsafe { core::mem::zeroed() };
             frame.AddrPC.Offset = aligned_ctx.0.Rip;
@@ -1304,7 +1310,8 @@ mod win64 {
                 if pc == 0 {
                     break;
                 }
-                if pc_count > 0 && raw_pcs[pc_count - 1] == pc && frame.AddrStack.Offset == prev_sp {
+                if pc_count > 0 && raw_pcs[pc_count - 1] == pc && frame.AddrStack.Offset == prev_sp
+                {
                     break;
                 }
                 prev_sp = frame.AddrStack.Offset;

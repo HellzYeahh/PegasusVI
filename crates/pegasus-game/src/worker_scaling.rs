@@ -1010,7 +1010,8 @@ mod tests {
         assert_eq!(sched.wake_worker_rva, 0x0001_9CE0);
         assert_eq!(sched.wake_worker_tail[14], 0xE9);
         let wake_jmp_disp = i32::from_le_bytes(sched.wake_worker_tail[15..19].try_into().unwrap());
-        let wake_jmp_target = (sched.wake_worker_rva + 34).wrapping_add_signed(wake_jmp_disp as isize);
+        let wake_jmp_target =
+            (sched.wake_worker_rva + 34).wrapping_add_signed(wake_jmp_disp as isize);
         assert_eq!(wake_jmp_target, sched.release_sem_rva);
 
         // Verify none of the scheduler ring/slot globals overlap relocated worker-scaling tables.

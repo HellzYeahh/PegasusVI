@@ -613,15 +613,16 @@ impl Owned {
         match self.judged(|_, t| (t, t.verdict(t.crosses(at, end)))) {
             Some((_, Verdict::No)) => Vec::new(),
             Some((t, Verdict::Yes)) => vec![t.lo],
-            Some((_, Verdict::Look)) => self
-                .taken_seq
-                .crossing_starts_rev(at, end)
-                .unwrap_or_else(|| {
-                    self.book()
-                        .taken_crossing(at, end)
-                        .map(|(lo, _)| lo)
-                        .collect()
-                }),
+            Some((_, Verdict::Look)) => {
+                self.taken_seq
+                    .crossing_starts_rev(at, end)
+                    .unwrap_or_else(|| {
+                        self.book()
+                            .taken_crossing(at, end)
+                            .map(|(lo, _)| lo)
+                            .collect()
+                    })
+            }
             None => self
                 .book()
                 .taken_crossing(at, end)
@@ -636,18 +637,19 @@ impl Owned {
         match self.judged(|_, t| (t, t.verdict(t.crosses(at, end)))) {
             Some((_, Verdict::No)) => Vec::new(),
             Some((t, Verdict::Yes)) => vec![(t.lo, t.hi)],
-            Some((_, Verdict::Look)) => self
-                .taken_seq
-                .crossing_ranges_asc(at, end)
-                .unwrap_or_else(|| {
-                    let mut ranges: Vec<(usize, usize)> = self
-                        .book()
-                        .taken_crossing(at, end)
-                        .map(|(lo, buf)| (lo, buf.end))
-                        .collect();
-                    ranges.reverse();
-                    ranges
-                }),
+            Some((_, Verdict::Look)) => {
+                self.taken_seq
+                    .crossing_ranges_asc(at, end)
+                    .unwrap_or_else(|| {
+                        let mut ranges: Vec<(usize, usize)> = self
+                            .book()
+                            .taken_crossing(at, end)
+                            .map(|(lo, buf)| (lo, buf.end))
+                            .collect();
+                        ranges.reverse();
+                        ranges
+                    })
+            }
             None => {
                 let mut ranges: Vec<(usize, usize)> = self
                     .book()

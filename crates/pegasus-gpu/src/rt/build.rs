@@ -1780,15 +1780,8 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
         if let Some(ref omm) = from_omm {
             omm.keep_on(hl);
         }
-        let copied_top = top.then(|| {
-            (
-                into,
-                block.clone(),
-                dest_gpu,
-                mapping.clone(),
-                keep.clone(),
-            )
-        });
+        let copied_top =
+            top.then(|| (into, block.clone(), dest_gpu, mapping.clone(), keep.clone()));
         let copy = HostStructure {
             buffer: block,
             address: dest_gpu,

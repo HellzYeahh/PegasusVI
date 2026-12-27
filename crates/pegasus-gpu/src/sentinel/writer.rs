@@ -99,7 +99,8 @@ fn writer_tx() -> &'static SyncSender<WriterMsg> {
                         }
                         WriterMsg::Summary(summary) => {
                             let json = summary.to_json();
-                            let _ = write_atomic(&dir.join("session_summary.json"), json.as_bytes());
+                            let _ =
+                                write_atomic(&dir.join("session_summary.json"), json.as_bytes());
                         }
                         WriterMsg::RingDump {
                             filename,

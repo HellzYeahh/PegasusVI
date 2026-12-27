@@ -403,11 +403,7 @@ pub(crate) const fn spare_cap_for_state(
             if low_vram {
                 low_vram_card_spares
             } else {
-                crate::resident::card_spare_heaps_for(
-                    resident_active,
-                    vram_pressure,
-                    host_pressure,
-                )
+                crate::resident::card_spare_heaps_for(resident_active, vram_pressure, host_pressure)
             }
         }
         HeapKind::BarUpload => {
@@ -1177,8 +1173,7 @@ mod unit_tests {
         // while live slot 0 and young slots (< 20s) stay untouched.
         let evicted_zero = super::select_idle_eviction_indices(&entries, max_idle, 0);
         assert_eq!(evicted_zero, vec![4, 5]);
-        let evicted_2s =
-            super::select_idle_eviction_indices(&entries, Duration::from_secs(2), 0);
+        let evicted_2s = super::select_idle_eviction_indices(&entries, Duration::from_secs(2), 0);
         assert_eq!(evicted_2s, vec![1, 2, 3, 4, 5]);
     }
 }

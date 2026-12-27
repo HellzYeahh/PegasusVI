@@ -1398,7 +1398,9 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(resolve_redirect_url(&gtahub_cur, "https://lucia.st.evil.invalid/file.zip").is_err());
+        assert!(
+            resolve_redirect_url(&gtahub_cur, "https://lucia.st.evil.invalid/file.zip").is_err()
+        );
         assert!(resolve_redirect_url(&cur, "/HellzYeahh/PegasusVI/releases").is_ok());
         for bad in [
             "http://github.com/downgrade",

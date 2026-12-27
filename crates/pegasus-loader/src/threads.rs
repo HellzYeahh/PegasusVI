@@ -430,7 +430,11 @@ fn own_module_handle() -> win_base::HMODULE {
             &mut handle,
         )
     };
-    if ok != 0 { handle } else { std::ptr::null_mut() }
+    if ok != 0 {
+        handle
+    } else {
+        std::ptr::null_mut()
+    }
 }
 
 fn running_in_primary_exe() -> bool {
@@ -450,10 +454,7 @@ fn current_thread_started_in_host_module() -> bool {
 }
 
 /// Returns true when `thread`'s Win32 start address falls inside `expected_module`.
-fn thread_starts_in_handle(
-    thread: win_base::HANDLE,
-    expected_module: win_base::HMODULE,
-) -> bool {
+fn thread_starts_in_handle(thread: win_base::HANDLE, expected_module: win_base::HMODULE) -> bool {
     if expected_module.is_null() {
         return false;
     }

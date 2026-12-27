@@ -382,29 +382,13 @@ impl CpuTopology {
             return Self::fallback(process_mask.count_ones().max(1));
         }
 
-        let max_eff = cores
-            .iter()
-            .map(|c| c.efficiency_class)
-            .max()
-            .unwrap_or(0);
-        let min_eff = cores
-            .iter()
-            .map(|c| c.efficiency_class)
-            .min()
-            .unwrap_or(0);
+        let max_eff = cores.iter().map(|c| c.efficiency_class).max().unwrap_or(0);
+        let min_eff = cores.iter().map(|c| c.efficiency_class).min().unwrap_or(0);
         let is_hybrid = max_eff > min_eff;
 
         let distinct_l3 = l3_domains.len();
-        let max_l3_bytes = l3_domains
-            .iter()
-            .map(|d| d.size_bytes)
-            .max()
-            .unwrap_or(0);
-        let min_l3_bytes = l3_domains
-            .iter()
-            .map(|d| d.size_bytes)
-            .min()
-            .unwrap_or(0);
+        let max_l3_bytes = l3_domains.iter().map(|d| d.size_bytes).max().unwrap_or(0);
+        let min_l3_bytes = l3_domains.iter().map(|d| d.size_bytes).min().unwrap_or(0);
         let is_asymmetric_l3 = distinct_l3 > 1 && max_l3_bytes > min_l3_bytes;
 
         let (kind, preferred_cores, secondary_cores, preferred_l3_bytes) = if is_hybrid {
@@ -420,7 +404,12 @@ impl CpuTopology {
                     sec.push(c.id);
                 }
             }
-            (TopologyKind::HybridPerformanceEfficiency, pref, sec, pref_l3)
+            (
+                TopologyKind::HybridPerformanceEfficiency,
+                pref,
+                sec,
+                pref_l3,
+            )
         } else if is_asymmetric_l3 {
             // Dual-CCD X3D (e.g. 7950X3D / 9950X3D): pick the highest-L3 V-Cache CCD!
             let best_l3_id = l3_domains
@@ -862,9 +851,12 @@ pub fn compute_rage_worker_plan(
         RageWorkerOverride::Stock => (STOCK_RAGE_POOL0_WORKERS, STOCK_RAGE_POOL1_WORKERS),
         RageWorkerOverride::Auto => {
             const FIXED_POOLS: u32 = 2; // Pool 2 + Pool 3 strictly 1 each.
-            let budget = logical.saturating_sub(FIXED_POOLS + subrender_workers).max(2);
+            let budget = logical
+                .saturating_sub(FIXED_POOLS + subrender_workers)
+                .max(2);
             let max_one = budget.saturating_sub(1).max(1);
-            let p0 = ((budget * 8 + 6) / 13).clamp(MIN_RAGE_POOL_WORKERS, max_one.min(MAX_RAGE_POOL_WORKERS));
+            let p0 = ((budget * 8 + 6) / 13)
+                .clamp(MIN_RAGE_POOL_WORKERS, max_one.min(MAX_RAGE_POOL_WORKERS));
             let p1 = budget
                 .saturating_sub(p0)
                 .clamp(MIN_RAGE_POOL_WORKERS, MAX_RAGE_POOL_WORKERS);
@@ -872,9 +864,11 @@ pub fn compute_rage_worker_plan(
         }
         RageWorkerOverride::Delta(delta) => {
             let p0 = (STOCK_RAGE_POOL0_WORKERS as i32 + delta)
-                .clamp(MIN_RAGE_POOL_WORKERS as i32, MAX_RAGE_POOL_WORKERS as i32) as u32;
+                .clamp(MIN_RAGE_POOL_WORKERS as i32, MAX_RAGE_POOL_WORKERS as i32)
+                as u32;
             let p1 = (STOCK_RAGE_POOL1_WORKERS as i32 + delta / 2)
-                .clamp(MIN_RAGE_POOL_WORKERS as i32, MAX_RAGE_POOL_WORKERS as i32) as u32;
+                .clamp(MIN_RAGE_POOL_WORKERS as i32, MAX_RAGE_POOL_WORKERS as i32)
+                as u32;
             (p0, p1)
         }
         RageWorkerOverride::Explicit { pool0, pool1 } => (
@@ -894,7 +888,8 @@ pub fn compute_rage_worker_plan(
 
 /// Returns the active process [`RageWorkerPlan`] from host topology and `PEGASUS_RAGE_EXTRA_WORKERS`.
 pub fn recommended_rage_worker_plan(subrender_workers: u32) -> RageWorkerPlan {
-    let mode = parse_rage_worker_override(crate::env::var_os("PEGASUS_RAGE_EXTRA_WORKERS").as_deref());
+    let mode =
+        parse_rage_worker_override(crate::env::var_os("PEGASUS_RAGE_EXTRA_WORKERS").as_deref());
     compute_rage_worker_plan(host(), subrender_workers, mode)
 }
 
@@ -940,12 +935,16 @@ mod win32 {
     fn query_relation(rel: u32) -> Option<Vec<u8>> {
         let mut needed: u32 = 0;
         // SAFETY: first call probes required byte length with null buffer.
-        let ok = unsafe { GetLogicalProcessorInformationEx(rel, core::ptr::null_mut(), &mut needed) };
+        let ok =
+            unsafe { GetLogicalProcessorInformationEx(rel, core::ptr::null_mut(), &mut needed) };
         if ok != 0 {
             return None;
         }
         // SAFETY: reads thread-local Win32 last error immediately after probe.
-        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || needed == 0 || needed > (4 << 20) {
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER
+            || needed == 0
+            || needed > (4 << 20)
+        {
             return None;
         }
         let mut buf = vec![0u8; needed as usize];
@@ -962,9 +961,8 @@ mod win32 {
         let mut proc_mask: usize = 0;
         let mut sys_mask: usize = 0;
         // SAFETY: valid process pseudo-handle and stack output pointers.
-        let ok = unsafe {
-            GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask)
-        };
+        let ok =
+            unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut proc_mask, &mut sys_mask) };
         if ok != 0 && proc_mask != 0 {
             proc_mask as u64
         } else {
@@ -1225,8 +1223,16 @@ mod tests {
         assert_eq!(topo_rev.preferred_mask, ccd1_mask);
         assert_eq!(topo_rev.secondary_mask, ccd0_mask);
         let plan_rev = PlacementPlan::build(&topo_rev);
-        assert_eq!(plan_rev.assignment_for(ThreadRole::TitleMain).affinity_mask, ccd1_mask);
-        assert_eq!(plan_rev.assignment_for(ThreadRole::Background).affinity_mask, ccd0_mask);
+        assert_eq!(
+            plan_rev.assignment_for(ThreadRole::TitleMain).affinity_mask,
+            ccd1_mask
+        );
+        assert_eq!(
+            plan_rev
+                .assignment_for(ThreadRole::Background)
+                .affinity_mask,
+            ccd0_mask
+        );
     }
 
     #[test]
@@ -1249,7 +1255,10 @@ mod tests {
         assert_eq!(topo.secondary_mask, e_mask);
 
         let plan = PlacementPlan::build(&topo);
-        assert_eq!(plan.assignment_for(ThreadRole::TitleMain).affinity_mask, p_mask);
+        assert_eq!(
+            plan.assignment_for(ThreadRole::TitleMain).affinity_mask,
+            p_mask
+        );
         assert_eq!(
             plan.assignment_for(ThreadRole::PegasusSubmit).affinity_mask,
             p_mask
@@ -1261,7 +1270,8 @@ mod tests {
             1
         );
         assert_eq!(
-            plan.assignment_for(ThreadRole::RageSubrender(0)).affinity_mask,
+            plan.assignment_for(ThreadRole::RageSubrender(0))
+                .affinity_mask,
             p_mask
         );
         assert_eq!(

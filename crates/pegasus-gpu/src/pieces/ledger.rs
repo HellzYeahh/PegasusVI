@@ -442,9 +442,10 @@ impl Ledger {
             return;
         };
         let _ = self.pending_trim.invalidate_id(address);
-        let _ = self
-            .pending_trim
-            .invalidate_range(piece.source, piece.source.saturating_add(piece.source_len.max(1)));
+        let _ = self.pending_trim.invalidate_range(
+            piece.source,
+            piece.source.saturating_add(piece.source_len.max(1)),
+        );
         self.publish_trim_wait();
         crate::descriptor::stage::entries_left(address, address + piece.size.max(1));
         for block in blocks(piece.source, piece.source + piece.source_len.max(1)) {

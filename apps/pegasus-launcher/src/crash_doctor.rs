@@ -244,13 +244,13 @@ pub fn clear_crash_history(runtime_root: &Path) -> Result<ClearCrashResult> {
         if missing {
             continue;
         }
-        let meta = fs::symlink_metadata(&cur)
-            .with_context(|| format!("inspecting {}", cur.display()))?;
+        let meta =
+            fs::symlink_metadata(&cur).with_context(|| format!("inspecting {}", cur.display()))?;
         if !meta.file_type().is_file() {
             bail!("refusing to clear non-regular file at {label}");
         }
-        let canon_target = fs::canonicalize(&cur)
-            .with_context(|| format!("canonicalizing {}", cur.display()))?;
+        let canon_target =
+            fs::canonicalize(&cur).with_context(|| format!("canonicalizing {}", cur.display()))?;
         if !canon_target.starts_with(&canon_root) {
             bail!("refusing to clear path outside install root: {label}");
         }
@@ -950,7 +950,8 @@ pub fn analyze_runtime_logs_for_vendor(
 
         let is_crash_log = label.ends_with("crashes.log");
         if is_crash_log {
-            if let Some(ts) = extract_latest_unix_time(&content).or_else(|| file_mtime_unix_secs(path))
+            if let Some(ts) =
+                extract_latest_unix_time(&content).or_else(|| file_mtime_unix_secs(path))
             {
                 crash_timestamps.push(((*label).to_owned(), ts));
             }
@@ -959,7 +960,8 @@ pub fn analyze_runtime_logs_for_vendor(
                 .iter()
                 .any(|d| d.severity == DiagnosisSeverity::Critical);
             if !play_has_critical
-                && let Some(ts) = extract_latest_unix_time(&content).or_else(|| file_mtime_unix_secs(path))
+                && let Some(ts) =
+                    extract_latest_unix_time(&content).or_else(|| file_mtime_unix_secs(path))
             {
                 latest_clean_play_ts = Some(ts);
             }
@@ -1388,7 +1390,8 @@ mod tests {
              [SILENT_EXIT] pegasus.exe exited unexpectedly with code 0x887a0006 (DXGI_ERROR_DEVICE_HUNG — TDR)\n\
              DXGI_ERROR_DEVICE_REMOVED (0x887A0005)\n";
 
-        let nv = diagnose_log_text_for_vendor("logs\\crashes.log", tdr_log, Some(GpuVendor::Nvidia));
+        let nv =
+            diagnose_log_text_for_vendor("logs\\crashes.log", tdr_log, Some(GpuVendor::Nvidia));
         assert!(!nv.is_empty());
         for d in &nv {
             let combined = format!("{} {}", d.plain_english, d.recommendation).to_ascii_lowercase();
@@ -1425,7 +1428,9 @@ mod tests {
             "raw unix time must be converted: {formatted}"
         );
         assert!(
-            formatted.len() >= 16 && formatted.as_bytes()[4] == b'-' && formatted.as_bytes()[7] == b'-',
+            formatted.len() >= 16
+                && formatted.as_bytes()[4] == b'-'
+                && formatted.as_bytes()[7] == b'-',
             "expected YYYY-MM-DD HH:MM prefix: {formatted}"
         );
 
@@ -1449,8 +1454,7 @@ mod tests {
         )
         .unwrap();
 
-        let report =
-            analyze_runtime_logs_for_vendor(&base, None, Some(GpuVendor::Nvidia));
+        let report = analyze_runtime_logs_for_vendor(&base, None, Some(GpuVendor::Nvidia));
         assert_eq!(report.primary.severity, DiagnosisSeverity::Historical);
         assert_eq!(
             report.primary.severity.label(),
@@ -1481,7 +1485,13 @@ mod tests {
         let cleared = clear_crash_history(&base).expect("clear regular crash logs");
         assert_eq!(cleared.cleared_files.len(), 2);
         assert!(!base.join("logs").join("crashes.log").exists());
-        assert!(!base.join("data").join("7952987A").join("crashes.log").exists());
+        assert!(
+            !base
+                .join("data")
+                .join("7952987A")
+                .join("crashes.log")
+                .exists()
+        );
 
         let report = analyze_runtime_logs_for_vendor(&base, None, Some(GpuVendor::Nvidia));
         assert_eq!(report.primary.severity, DiagnosisSeverity::Healthy);
@@ -1508,8 +1518,8 @@ mod tests {
                 ])
                 .output();
             if status.is_ok_and(|o| o.status.success()) {
-                let err = clear_crash_history(&base)
-                    .expect_err("junction in logs\\ must be refused");
+                let err =
+                    clear_crash_history(&base).expect_err("junction in logs\\ must be refused");
                 assert!(
                     err.to_string().contains("reparse") || err.to_string().contains("symlink"),
                     "unexpected error: {err}"
@@ -1534,8 +1544,7 @@ pegasus: host GPU failure: host command list failed to reset (0x887A0005); devic
   title said: FFX FSR4 ACO: DeserializeComputePipelineStateX FAILED hr=0x80004001 for 'FFX_FSR4_PASS_21' -- falling back to NewBE
   title said: FFX FSR4 ACO: DeserializeComputePipelineStateX FAILED hr=0x80004001 for 'FFX_FSR4_RCAS_PASS' -- falling back to NewBE
 ";
-        let diags =
-            diagnose_log_text_for_vendor("logs\\crashes.log", log, Some(GpuVendor::Amd));
+        let diags = diagnose_log_text_for_vendor("logs\\crashes.log", log, Some(GpuVendor::Amd));
         assert!(
             diags
                 .iter()

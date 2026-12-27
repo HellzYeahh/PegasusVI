@@ -111,9 +111,7 @@ impl DenoiserGuideSet {
             specular_albedo: self.specular,
             normals_and_roughness: self.normals,
             specular_hit_distance: self.specular_hit_distance.unwrap_or(std::ptr::null_mut()),
-            specular_motion_vectors: self
-                .specular_motion_vectors
-                .unwrap_or(std::ptr::null_mut()),
+            specular_motion_vectors: self.specular_motion_vectors.unwrap_or(std::ptr::null_mut()),
             raw_specular_radiance: self.raw_specular_radiance.unwrap_or(std::ptr::null_mut()),
             translucency_surface_guide: self.translucency_guide.unwrap_or(std::ptr::null_mut()),
             firefly_attenuation_mask: self.firefly_mask.unwrap_or(std::ptr::null_mut()),
@@ -620,8 +618,14 @@ mod tests {
         assert_eq!(ffx.translucency_surface_guide, dummy_tr);
         assert_eq!(ffx.firefly_attenuation_mask, dummy_ff);
         assert_eq!(ffx.render_dims, [1706, 960]);
-        assert!(ffx.flags.contains(DenoiserGuideFlags::OBJECT_SPACE_SPECULAR_MVS));
-        assert!(ffx.flags.contains(DenoiserGuideFlags::TRANSLUCENCY_GLASS_WATER));
+        assert!(
+            ffx.flags
+                .contains(DenoiserGuideFlags::OBJECT_SPACE_SPECULAR_MVS)
+        );
+        assert!(
+            ffx.flags
+                .contains(DenoiserGuideFlags::TRANSLUCENCY_GLASS_WATER)
+        );
     }
 
     #[test]
