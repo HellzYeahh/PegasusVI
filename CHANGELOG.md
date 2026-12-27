@@ -4,7 +4,7 @@ All notable changes to **PegasusVI** are documented in this file.
 
 ---
 
-## [v3.5.0] — 2026-12-26
+## [v3.6.2] — 2026-12-26
 
 ### Native PE Mode, Smart Prewarm & Ultra-Low-Latency Pacing
 - **Non-Destructive Native PE Mode (`bin\pegasus_runtime.dll`):** Runs the title natively on Windows with zero modification to retail game files, delivering faster startup and lower per-frame overhead automatically whenever `pegasus_runtime.dll` is present beside `pegasus.exe`, with instant `--classic-loader` fallback anytime.

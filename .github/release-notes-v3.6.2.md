@@ -1,10 +1,10 @@
-# PegasusVI v3.5.0 — Native PE Mode, Ultra-Low Latency, 8 GB RAM Diet, `LOD 4x` Clarity & Multi-Vendor Hardening
+# PegasusVI v3.6.2 — Native PE Mode, Ultra-Low Latency, 8 GB RAM Diet, `LOD 4x` Clarity & Multi-Vendor Hardening
 
 > **Open-source `GPL-3.0-or-later` verifiable release.** Built cleanly from public source on GitHub Actions (`windows-latest`) with universal portable `x86-64` binaries (`pegasus-launcher.exe`, `bin\pegasus.exe`, `bin\pegasus_runtime.dll`, `mods\pegasus_trainer.dll`), `bin\prepare.recipes`, DirectX 12 Agility SDK `1.621.0`, `SDL3.dll` (`3.4.20`), **`21` clean-room dual-heap (`1M` + `heap-2097152` `2M`) replacement shaders (`46` compiled `.dxil` variants)**, plug-and-play signed **NVIDIA DLSS `v310.9.16`** in Core, separate official **AMD FidelityFX SDK `v2.4.0`** and **Intel XeSS SDK `v3.0.2`** vendor packs, **SLSA Build Provenance attestations**, and **GitHub Immutable Releases**.
 
 ---
 
-## What's New in `v3.5.0`
+## What's New in `v3.6.2`
 
 - **Non-Destructive Native PE Mode (`bin\pegasus_runtime.dll`) & Smart Prewarm:** Runs your title natively on Windows with zero modification to retail game files, fast startup via **Smart Prewarm** and an instant memory-mapped full-shader pack, resilient **Prepare Game** handling, and instant `--classic-loader` fallback anytime.
 - **Ultra-Low-Latency Frame Pacing & `1 ms` Cold Pipeline Cap:** Pairs native **NVIDIA Reflex On + Boost** minimum-queue pacing, 3-buffer tearing VRR presentation, automatic Frame Generation pause in menus, and unfocused `30 FPS` power saving with a hard **`1 ms` per-frame cold pipeline wait cap** eliminating mid-drive shader compile stutters.
@@ -24,11 +24,11 @@
 
 ## Release Archives
 
-1. **Required (All GPUs — Plug-and-Play Core, `< 100 MiB`):** **`PegasusVI-v3.5.0-core-win64-portable.zip`** — universal portable `x86-64` `pegasus-launcher.exe`, `bin\pegasus.exe`, `bin\pegasus_runtime.dll`, `mods\pegasus_trainer.dll`, `bin\prepare.recipes`, Agility SDK `1.621.0`, `SDL3.dll` (`3.4.20`), VC++ runtime, verified official **NVIDIA DLSS `v310.9.16`** (`nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`), docs, and all `21` clean-room dual-heap shaders (`46` `.dxil` variants).
-2. **Optional (AMD Radeon — FidelityFX SDK `v2.4.0`):** **`PegasusVI-v3.5.0-optional-amd-fsr.zip`** (`bin\fsr\amd_fidelityfx_{loader,upscaler,framegeneration}_dx12.dll`) — 1-click install via Launcher **Easy Setup / PC Health / Updates**, or extract into your PegasusVI root folder.
-3. **Optional (Intel Arc / XeSS SDK `v3.0.2`):** **`PegasusVI-v3.5.0-optional-intel-xess.zip`** (`bin\xess\{libxell,libxess,libxess_fg}.dll`) — 1-click install via Launcher **Easy Setup / PC Health / Updates**, or extract into your PegasusVI root folder.
-4. **Optional (NVIDIA RTX — DLSS 5 Neural Rendering `v310.8.0.0`):** **`PegasusVI-v3.5.0-optional-dlss-nr.zip`** (`bin\dlss\nvngx_dlssnr.dll`) — extract into your PegasusVI root folder or install via Easy Setup / Updates.
-5. **Optional Standalone NVIDIA DLSS Packs (`v3.0.x` Launcher Compatibility):** **`PegasusVI-v3.5.0-optional-dlss-sr-fg.zip`** and **`PegasusVI-v3.5.0-optional-dlss-rr.zip`** (already included inside Core).
+1. **Required (All GPUs — Plug-and-Play Core, `< 100 MiB`):** **`PegasusVI-v3.6.2-core-win64-portable.zip`** — universal portable `x86-64` `pegasus-launcher.exe`, `bin\pegasus.exe`, `bin\pegasus_runtime.dll`, `mods\pegasus_trainer.dll`, `bin\prepare.recipes`, Agility SDK `1.621.0`, `SDL3.dll` (`3.4.20`), VC++ runtime, verified official **NVIDIA DLSS `v310.9.16`** (`nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`), docs, and all `21` clean-room dual-heap shaders (`46` `.dxil` variants).
+2. **Optional (AMD Radeon — FidelityFX SDK `v2.4.0`):** **`PegasusVI-v3.6.2-optional-amd-fsr.zip`** (`bin\fsr\amd_fidelityfx_{loader,upscaler,framegeneration}_dx12.dll`) — 1-click install via Launcher **Easy Setup / PC Health / Updates**, or extract into your PegasusVI root folder.
+3. **Optional (Intel Arc / XeSS SDK `v3.0.2`):** **`PegasusVI-v3.6.2-optional-intel-xess.zip`** (`bin\xess\{libxell,libxess,libxess_fg}.dll`) — 1-click install via Launcher **Easy Setup / PC Health / Updates**, or extract into your PegasusVI root folder.
+4. **Optional (NVIDIA RTX — DLSS 5 Neural Rendering `v310.8.0.0`):** **`PegasusVI-v3.6.2-optional-dlss-nr.zip`** (`bin\dlss\nvngx_dlssnr.dll`) — extract into your PegasusVI root folder or install via Easy Setup / Updates.
+5. **Optional Standalone NVIDIA DLSS Packs (`v3.0.x` Launcher Compatibility):** **`PegasusVI-v3.6.2-optional-dlss-sr-fg.zip`** and **`PegasusVI-v3.6.2-optional-dlss-rr.zip`** (already included inside Core).
 
 ---
 
@@ -37,13 +37,13 @@
 Verify that any official archive or binary was built directly from this repository on GitHub Actions using the GitHub CLI:
 
 ```powershell
-gh attestation verify PegasusVI-v3.5.0-core-win64-portable.zip --repo HellzYeahh/PegasusVI
+gh attestation verify PegasusVI-v3.6.2-core-win64-portable.zip --repo HellzYeahh/PegasusVI
 ```
 
 Verify local archive SHA-256 digests against `SHA256SUMS.txt`:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 PegasusVI-v3.5.0-*.zip | Format-Table Hash, Path -AutoSize
+Get-FileHash -Algorithm SHA256 PegasusVI-v3.6.2-*.zip | Format-Table Hash, Path -AutoSize
 ```
 
 ---
