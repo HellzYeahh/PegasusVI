@@ -59,6 +59,17 @@ pub(super) struct SettingSlot {
     pub(super) baseline: Option<f64>,
     /// Active console profile default (e.g., PS5 Pro base dial), distinct from user picks.
     profile_base: Option<f64>,
+    /// Hardware-probed automatic default (e.g. primary monitor resolution for `OutputSize`),
+    /// distinct from console `profile_base` and explicit user overrides.
+    auto_default: Option<f64>,
+    /// Raw physical primary monitor pixel dimensions probed when `auto_default` was resolved.
+    auto_monitor_dims: Option<(u32, u32)>,
+    /// `true` when `resolution = title` or `PEGASUS_RESOLUTION=title` explicitly requested the
+    /// title's own native saved output resolution (bypassing monitor auto-match).
+    explicit_title_default: bool,
+    /// `true` when `PEGASUS_RESOLUTION=title` was explicitly set in the startup environment
+    /// (overrides any saved `settings.ini` resolution for this session).
+    env_title_default: bool,
     /// Last value stamped into a title block so reloads never mistake our write for native.
     last_written: Option<f64>,
     /// Startup environment override `(raw_text, numeric_value)` if set.
@@ -74,6 +85,10 @@ impl SettingSlot {
             pending_edit: None,
             baseline: None,
             profile_base: None,
+            auto_default: None,
+            auto_monitor_dims: None,
+            explicit_title_default: false,
+            env_title_default: false,
             last_written: None,
             env_override,
         }
@@ -108,13 +123,14 @@ impl SettingSlot {
     }
 
     fn default_value(&self) -> Option<f64> {
-        self.profile_base.or(self.baseline)
+        self.profile_base.or(self.auto_default).or(self.baseline)
     }
 
     fn override_value(&self, forced: Option<f64>) -> Option<f64> {
         let raw = forced
             .or_else(|| self.effective_value())
-            .or(self.profile_base)?;
+            .or(self.profile_base)
+            .or(self.auto_default)?;
         // Round F32 fields to exact IEEE-754 f32 representation so subsequent block
         // readbacks compare equal bit-for-bit against `last_written`.
         Some(match self.spec.target {
@@ -207,6 +223,9 @@ impl SettingSlot {
             };
             return format!("{tag} ({})", self.format_numeric(val));
         }
+        if let Some(val) = self.auto_default {
+            return format!("auto ({})", self.format_numeric(val));
+        }
         match self.baseline {
             Some(val) => format!("title ({})", self.format_numeric(val)),
             None => String::from("title"),
@@ -252,6 +271,10 @@ impl SettingSlot {
                 display_choice(SettingTarget::ConsoleProfile, "ps5-pro")
             };
             return format!("{prefix} ({})", self.display_number(val));
+        }
+        if let Some(val) = self.auto_default {
+            let auto_word = pegasus_core::i18n::text("menu.choice.auto");
+            return format!("{auto_word} ({})", self.display_number(val));
         }
         let title_word = pegasus_core::i18n::text("menu.value.title");
         match self.baseline {
@@ -445,6 +468,147 @@ fn parse_dimensions(raw: &str) -> Option<(u32, u32)> {
     let w = ws.trim().parse::<u32>().ok()?.clamp(16, 16384);
     let h = hs.trim().parse::<u32>().ok()?.clamp(16, 16384);
     Some((w, h))
+}
+
+/// Explicit output-resolution preference parsed before consulting the primary monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExplicitOutputSize {
+    /// Default (`resolution = default`, no explicit `PEGASUS_RESOLUTION`): match primary monitor.
+    Default,
+    /// Explicit `"title"` token (`resolution = title` or `PEGASUS_RESOLUTION=title`): leave the
+    /// title's own native output resolution untouched (e.g. 4K DSR supersampling on 1440p).
+    TitleDefault,
+    /// Explicit `(width, height)` override from `PEGASUS_RESOLUTION` or `settings.ini`.
+    Fixed(u32, u32),
+}
+
+/// Validates physical monitor pixel dimensions probed from Win32 display APIs.
+/// Rejects headless/RDP/degenerate extents and odd dimensions.
+pub(crate) const fn validate_monitor_dims(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width >= 1280
+        && height >= 720
+        && width <= 7680
+        && height <= 4320
+        && width.is_multiple_of(2)
+        && height.is_multiple_of(2)
+    {
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
+/// Selects the best title-verified catalog output resolution matching `monitor_dims`:
+/// - Exact pixel match in `OUTPUT_RES_CHOICES` whenever present (`1920x1080`, `2560x1440`,
+///   `3840x2160`, `3440x1440`, `5120x1440`, `2560x1600`, `1920x1200`, etc.).
+/// - Otherwise the largest catalog preset that fits within `monitor_dims` (preferring an exact
+///   aspect-ratio match first, then largest area), keeping `ui_pool_for_resolution` and
+///   `overlay::menu_scale` valid while never exceeding the monitor's physical pixel bounds.
+pub(crate) fn match_catalog_output_size(
+    choices: &[pegasus_game::settings::Choice],
+    monitor_dims: (u32, u32),
+) -> Option<(u32, u32)> {
+    let (mw, mh) = validate_monitor_dims(monitor_dims.0, monitor_dims.1)?;
+    for choice in choices {
+        let (cw, ch) = unpack_dims(choice.value);
+        if (cw, ch) == (mw, mh) {
+            return Some((cw, ch));
+        }
+    }
+    let mut best_same_aspect: Option<(u64, (u32, u32))> = None;
+    let mut best_any: Option<(u64, (u32, u32))> = None;
+    for choice in choices {
+        let (cw, ch) = unpack_dims(choice.value);
+        if cw > mw || ch > mh {
+            continue;
+        }
+        let area = u64::from(cw) * u64::from(ch);
+        let same_aspect = u64::from(cw) * u64::from(mh) == u64::from(ch) * u64::from(mw);
+        if same_aspect && best_same_aspect.is_none_or(|(best, _)| area > best) {
+            best_same_aspect = Some((area, (cw, ch)));
+        }
+        if best_any.is_none_or(|(best, _)| area > best) {
+            best_any = Some((area, (cw, ch)));
+        }
+    }
+    best_same_aspect.or(best_any).map(|(_, dims)| dims)
+}
+
+/// Pure resolver for startup default output resolution:
+/// - `ExplicitOutputSize::Fixed(w, h)` always wins (including when `PEGASUS_HIDDEN_WINDOW=1`).
+/// - `ExplicitOutputSize::TitleDefault` returns `None` so the title keeps its native default.
+/// - `ExplicitOutputSize::Default` auto-matches `monitor_dims` against the verified catalog
+///   (falling back cleanly to `None` on headless/RDP or invalid monitor dimensions).
+pub(crate) fn resolve_default_output_size(
+    explicit: ExplicitOutputSize,
+    monitor_dims: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    match explicit {
+        ExplicitOutputSize::Fixed(w, h) => Some((w, h)),
+        ExplicitOutputSize::TitleDefault => None,
+        ExplicitOutputSize::Default => {
+            let spec = SETTING_DEFS
+                .iter()
+                .find(|s| matches!(s.target, SettingTarget::OutputSize { .. }))?;
+            match_catalog_output_size(spec.choices, monitor_dims?)
+        }
+    }
+}
+
+/// Probes the primary monitor's true physical pixel dimensions via Win32:
+/// 1. `EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, ...)` (true physical pixels,
+///    completely immune to Windows 125%/150%/200% DPI scaling).
+/// 2. Fallback to `MonitorFromPoint((0, 0), MONITOR_DEFAULTTOPRIMARY)` + `GetMonitorInfoW`.
+/// 3. Fallback to `GetSystemMetrics(SM_CXSCREEN / SM_CYSCREEN)`.
+///
+/// Returns `None` cleanly on headless/RDP/degenerate sessions or non-Windows targets.
+#[cfg(windows)]
+fn probe_primary_monitor_dims() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+    // 1. Primary DPI-proof physical pixel mode query.
+    // SAFETY: Zeroed `DEVMODEW` with `dmSize` initialized to its exact byte size.
+    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    // SAFETY: Null device name queries the primary display's current physical mode.
+    if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) } != 0
+        && let Some(dims) = validate_monitor_dims(dm.dmPelsWidth, dm.dmPelsHeight)
+    {
+        return Some(dims);
+    }
+
+    // 2. Fallback: primary monitor bounding rect via `MonitorFromPoint` + `GetMonitorInfoW`.
+    // SAFETY: Point `(0, 0)` with `MONITOR_DEFAULTTOPRIMARY` always yields a valid HMONITOR or null.
+    let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    if !hmon.is_null() {
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `hmon` is non-null and `info.cbSize` is initialized.
+        if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+            let w = (info.rcMonitor.right - info.rcMonitor.left).max(0) as u32;
+            let h = (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u32;
+            if let Some(dims) = validate_monitor_dims(w, h) {
+                return Some(dims);
+            }
+        }
+    }
+
+    // 3. Final fallback: primary desktop `GetSystemMetrics`.
+    // SAFETY: `GetSystemMetrics` has no preconditions.
+    let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    validate_monitor_dims(cx.max(0) as u32, cy.max(0) as u32)
+}
+
+#[cfg(not(windows))]
+fn probe_primary_monitor_dims() -> Option<(u32, u32)> {
+    None
 }
 
 fn parse_bool_word(raw: &str) -> Option<f64> {
@@ -1235,18 +1399,27 @@ fn parse_env_value(spec: &SettingDef, var_name: &str, trimmed: &str) -> Option<f
 }
 
 /// Reads and validates a startup `PEGASUS_*` environment override for `spec`.
-fn read_env_override(spec: &SettingDef) -> Option<(String, f64)> {
-    let (var_name, raw_val) = fetch_env_override_raw(spec)?;
+/// Returns `(env_override, env_title_default)` where `env_title_default` is `true`
+/// when `PEGASUS_RESOLUTION=title` explicitly opts out of native monitor auto-match.
+fn read_env_override_full(spec: &SettingDef) -> (Option<(String, f64)>, bool) {
+    let Some((var_name, raw_val)) = fetch_env_override_raw(spec) else {
+        return (None, false);
+    };
     let trimmed = raw_val.trim();
+    if matches!(spec.target, SettingTarget::OutputSize { .. })
+        && trimmed.eq_ignore_ascii_case("title")
+    {
+        return (None, true);
+    }
     if let Some(numeric) = parse_env_value(spec, var_name, trimmed) {
-        return Some((trimmed.to_owned(), numeric));
+        return (Some((trimmed.to_owned(), numeric)), false);
     }
     tracing::warn!(
         var = var_name,
         value = raw_val,
         "ignoring unrecognized startup environment setting override"
     );
-    None
+    (None, false)
 }
 
 /// Pushes a host-layer setting directly to `pegasus-gpu` or `pegasus-core`.
@@ -2084,13 +2257,17 @@ impl SettingsRuntime {
             .iter()
             .find(|slot| matches!(slot.spec.target, SettingTarget::OutputSize { .. }))
             .and_then(|slot| {
-                let pick = if next_start { slot.saved } else { slot.active };
-                slot.spec.choices.get(pick?)
+                let val = if next_start {
+                    slot.saved
+                        .and_then(|i| slot.spec.choices.get(i))
+                        .map(|c| c.value)
+                        .or(slot.auto_default)
+                } else {
+                    slot.effective_value().or(slot.auto_default)
+                };
+                val.map(unpack_dims)
             })
-            .is_some_and(|choice| {
-                let (w, h) = unpack_dims(choice.value);
-                is_extended_output_size(w, h)
-            })
+            .is_some_and(|(w, h)| is_extended_output_size(w, h))
     }
 }
 
@@ -2111,13 +2288,26 @@ pub fn hud_safeframe() -> u32 {
         .unwrap_or(0)
 }
 
-/// Active startup output resolution from `PEGASUS_RESOLUTION` or `settings.ini`.
+/// Active startup output resolution from `PEGASUS_RESOLUTION`, `settings.ini`,
+/// or Native Monitor Auto-Match (when `resolution = default`).
 pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = lock_runtime();
     let rt = guard.as_ref()?;
     rt.slots.iter().find_map(|entry| {
         matches!(entry.spec.target, SettingTarget::OutputSize { .. })
-            .then(|| entry.effective_value().map(unpack_dims))
+            .then(|| {
+                let explicit = if entry.env_title_default {
+                    ExplicitOutputSize::TitleDefault
+                } else if let Some(val) = entry.effective_value() {
+                    let (w, h) = unpack_dims(val);
+                    ExplicitOutputSize::Fixed(w, h)
+                } else if entry.explicit_title_default {
+                    ExplicitOutputSize::TitleDefault
+                } else {
+                    ExplicitOutputSize::Default
+                };
+                resolve_default_output_size(explicit, entry.auto_monitor_dims)
+            })
             .flatten()
     })
 }
@@ -2193,9 +2383,19 @@ fn populate_slots_from_ini(
             legacy_fg_implied = Some(false);
             continue;
         }
+        if matches!(slot.spec.target, SettingTarget::OutputSize { .. })
+            && pair.val.trim().eq_ignore_ascii_case("title")
+        {
+            slot.saved = None;
+            slot.explicit_title_default = true;
+            continue;
+        }
         match parse_setting_value(slot.spec, pair.val) {
             Some(pick) => {
                 slot.saved = pick;
+                if matches!(slot.spec.target, SettingTarget::OutputSize { .. }) {
+                    slot.explicit_title_default = false;
+                }
                 if slot.spec.key == "frame_generation" && pick.is_some() {
                     legacy_fg_implied = Some(true);
                 }
@@ -2258,17 +2458,40 @@ fn reconcile_frame_gen_overrides(
     }
 }
 
+#[cfg(test)]
 fn activate_initial_slots(slots: &mut [SettingSlot], console: Console) {
+    activate_initial_slots_with_monitor(slots, console, None);
+}
+
+fn activate_initial_slots_with_monitor(
+    slots: &mut [SettingSlot],
+    console: Console,
+    monitor_dims: Option<(u32, u32)>,
+) {
     let mut deferred_inquisitor_mode: Option<Option<f64>> = None;
     ANISO_16_EXPLICIT.store(0, Ordering::Release);
     TEXTURE_BIAS_EXPLICIT.store(0, Ordering::Release);
     HIGH_END_PC_ENABLED.store(false, Ordering::Release);
     for entry in slots.iter_mut() {
-        entry.active = entry
-            .env_override
-            .as_ref()
-            .and_then(|(_, val)| entry.choice_for_value(*val))
-            .or(entry.saved);
+        entry.active = if entry.env_title_default {
+            None
+        } else {
+            entry
+                .env_override
+                .as_ref()
+                .and_then(|(_, val)| entry.choice_for_value(*val))
+                .or(entry.saved)
+        };
+        if matches!(entry.spec.target, SettingTarget::OutputSize { .. }) {
+            let explicit = if entry.env_title_default || entry.explicit_title_default {
+                ExplicitOutputSize::TitleDefault
+            } else {
+                ExplicitOutputSize::Default
+            };
+            let resolved = resolve_default_output_size(explicit, monitor_dims);
+            entry.auto_default = resolved.map(|(w, h)| pack_dims(w, h));
+            entry.auto_monitor_dims = resolved.and(monitor_dims);
+        }
         if entry.spec.target == SettingTarget::ConsoleProfile {
             let current = console.numeric_value();
             entry.active = entry.choice_for_value(current);
@@ -2378,18 +2601,42 @@ fn print_startup_summary(ini_path: &Path, slots: &[SettingSlot]) {
         .iter()
         .filter(|s| matches!(s.spec.target, SettingTarget::OutputSize { .. }))
     {
-        let origin = match (&slot.env_override, slot.active) {
-            (Some((_, val)), _) => format!(
-                "{} via {}",
+        if slot.env_title_default {
+            println!(
+                "resolution     output target for this session: title saved default via {}",
+                slot.spec.env.unwrap_or_default()
+            );
+            continue;
+        }
+        match (
+            &slot.env_override,
+            slot.active,
+            slot.auto_default,
+            slot.auto_monitor_dims,
+        ) {
+            (Some((_, val)), _, _, _) => println!(
+                "resolution     output target for this session: {} via {}",
                 slot.format_numeric(*val),
                 slot.spec.env.unwrap_or_default()
             ),
-            (None, Some(idx)) => {
-                format!("{} via {}", slot.spec.choices[idx].text, ini_path.display())
+            (None, Some(idx), _, _) => println!(
+                "resolution     output target for this session: {} via {}",
+                slot.spec.choices[idx].text,
+                ini_path.display()
+            ),
+            (None, None, Some(val), Some((mw, mh))) => println!(
+                "resolution     auto (match monitor): {} (monitor {mw}x{mh})",
+                slot.format_numeric(val)
+            ),
+            (None, None, _, _) => {
+                let origin = if slot.explicit_title_default {
+                    "title saved default (explicit)"
+                } else {
+                    "title saved default"
+                };
+                println!("resolution     output target for this session: {origin}");
             }
-            (None, None) => String::from("title saved default"),
-        };
-        println!("resolution     output target for this session: {origin}");
+        }
     }
 }
 
@@ -2400,13 +2647,19 @@ pub fn load(ini_path: PathBuf) {
     let doc = file::IniDoc::from_str(&raw_text);
     let mut slots: Vec<SettingSlot> = SETTING_DEFS
         .iter()
-        .map(|spec| SettingSlot::new_empty(spec, read_env_override(spec)))
+        .map(|spec| {
+            let (env_override, env_title) = read_env_override_full(spec);
+            let mut slot = SettingSlot::new_empty(spec, env_override);
+            slot.env_title_default = env_title;
+            slot
+        })
         .collect();
 
     let (explicit_fg_toggle, legacy_fg_implied) =
         populate_slots_from_ini(&ini_path, &doc, &mut slots);
     reconcile_frame_gen_overrides(&mut slots, explicit_fg_toggle, legacy_fg_implied);
-    activate_initial_slots(&mut slots, crate::console::current());
+    let monitor_dims = probe_primary_monitor_dims();
+    activate_initial_slots_with_monitor(&mut slots, crate::console::current(), monitor_dims);
     print_startup_summary(&ini_path, &slots);
 
     let mut runtime = SettingsRuntime {
@@ -2433,6 +2686,7 @@ pub fn load(ini_path: PathBuf) {
         PENDING_PUSH.store(false, Ordering::Release);
         *guard = Some(runtime);
     }
+    pegasus_gpu::set_preferred_output_size(requested_resolution());
 
     #[cfg(windows)]
     {
@@ -2874,6 +3128,8 @@ pub unsafe fn applying(block_ptr: *mut u8) {
                 } else {
                     " [PS5 Pro]"
                 }
+            } else if slot.effective_value().is_none() && slot.auto_default.is_some() {
+                " [Auto Monitor]"
             } else {
                 ""
             };
@@ -4856,6 +5112,146 @@ tc_rt_bvh_distance = default\n";
             pegasus_gpu::hdr::tonemapper(),
             pegasus_gpu::hdr::HdrToneMapper::Game
         );
+
+        *super::lock_runtime() = None;
+        let _ = std::fs::remove_file(&ini);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn native_monitor_auto_match_resolves_standard_ultrawide_headless_and_overrides() {
+        use super::{
+            ExplicitOutputSize, resolve_default_output_size, validate_monitor_dims,
+        };
+
+        // 1. Standard 16:9, 16:10, 21:9, and 32:9 monitors match exact catalog presets at default.
+        for dims in [
+            (2560, 1440),
+            (1920, 1080),
+            (3840, 2160),
+            (3440, 1440),
+            (5120, 1440),
+            (2560, 1600),
+            (1920, 1200),
+            (2560, 1080),
+            (3840, 1600),
+            (1280, 720),
+        ] {
+            assert_eq!(
+                resolve_default_output_size(ExplicitOutputSize::Default, Some(dims)),
+                Some(dims),
+                "exact catalog monitor {dims:?}"
+            );
+        }
+
+        // 2. Non-catalog monitors fit cleanly inside monitor bounds preferring matching aspect ratio.
+        assert_eq!(
+            resolve_default_output_size(ExplicitOutputSize::Default, Some((5120, 2880))),
+            Some((3840, 2160))
+        );
+        assert_eq!(
+            resolve_default_output_size(ExplicitOutputSize::Default, Some((2880, 1800))),
+            Some((2560, 1600))
+        );
+        assert_eq!(
+            resolve_default_output_size(ExplicitOutputSize::Default, Some((1600, 900))),
+            Some((1280, 720))
+        );
+
+        // 3. Headless/RDP/out-of-bounds/odd monitor probes fall back cleanly to None (title default).
+        for invalid in [
+            (0, 0),
+            (800, 600),
+            (1024, 768),
+            (1279, 720),
+            (2561, 1440),
+            (2560, 1441),
+            (8192, 4320),
+        ] {
+            assert_eq!(validate_monitor_dims(invalid.0, invalid.1), None);
+            assert_eq!(
+                resolve_default_output_size(ExplicitOutputSize::Default, Some(invalid)),
+                None
+            );
+        }
+        assert_eq!(
+            resolve_default_output_size(ExplicitOutputSize::Default, None),
+            None
+        );
+
+        // 4. Explicit PEGASUS_RESOLUTION / settings.ini overrides ALWAYS win over monitor auto-match
+        //    (e.g. 4K DSR supersampling or PEGASUS_HIDDEN_WINDOW=1 + PEGASUS_RESOLUTION=3840x2160).
+        assert_eq!(
+            resolve_default_output_size(
+                ExplicitOutputSize::Fixed(3840, 2160),
+                Some((2560, 1440))
+            ),
+            Some((3840, 2160))
+        );
+        assert_eq!(
+            resolve_default_output_size(
+                ExplicitOutputSize::Fixed(1920, 1080),
+                Some((3840, 2160))
+            ),
+            Some((1920, 1080))
+        );
+
+        // 5. Explicit `resolution = title` / `PEGASUS_RESOLUTION=title` intentionally bypasses auto-match.
+        assert_eq!(
+            resolve_default_output_size(ExplicitOutputSize::TitleDefault, Some((2560, 1440))),
+            None
+        );
+
+        // 6. End-to-end SettingSlot activation + F1 display text + boot apply with synthetic monitor.
+        let mut slots: Vec<SettingSlot> = SETTING_DEFS
+            .iter()
+            .map(|spec| SettingSlot::new_empty(spec, None))
+            .collect();
+        super::activate_initial_slots_with_monitor(&mut slots, Console::SeriesX, Some((2560, 1440)));
+        let res_slot = slots
+            .iter_mut()
+            .find(|s| s.spec.key == "resolution")
+            .unwrap();
+        assert_eq!(res_slot.auto_default, Some(super::pack_dims(2560, 1440)));
+        assert_eq!(res_slot.auto_monitor_dims, Some((2560, 1440)));
+        assert_eq!(res_slot.profile_base, None);
+        assert_eq!(res_slot.override_value(None), Some(super::pack_dims(2560, 1440)));
+        pegasus_core::i18n::set_language(Some("en"));
+        assert_eq!(res_slot.display_text(None), "Auto (2560x1440)");
+        assert_eq!(res_slot.log_label(None), "auto (2560x1440)");
+        // Boot apply overrides title's native 4K block to matched 2560x1440.
+        assert_eq!(
+            res_slot.apply_value(super::pack_dims(3840, 2160), None),
+            Some(super::pack_dims(2560, 1440))
+        );
+        pegasus_core::i18n::set_language(None);
+
+        // 7. Explicit `resolution = title` in INI bypasses monitor auto-match cleanly.
+        let _serial = super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus_res_title_ini_{}",
+            std::process::id()
+        ));
+        ensure_test_dir(&dir);
+        let ini = dir.join("settings.ini");
+        std::fs::write(&ini, "[display]\nresolution = title\n").unwrap();
+        super::load(ini.clone());
+        assert_eq!(super::requested_resolution(), None);
+        {
+            let guard = super::lock_runtime();
+            let rt = guard.as_ref().unwrap();
+            let slot = rt.slots.iter().find(|s| s.spec.key == "resolution").unwrap();
+            assert!(slot.explicit_title_default);
+            assert_eq!(slot.auto_default, None);
+            assert_eq!(slot.override_value(None), None);
+        }
+
+        // 8. Explicit `resolution = 3840x2160` in INI wins over any probed monitor.
+        std::fs::write(&ini, "[display]\nresolution = 3840x2160\n").unwrap();
+        super::load(ini.clone());
+        assert_eq!(super::requested_resolution(), Some((3840, 2160)));
 
         *super::lock_runtime() = None;
         let _ = std::fs::remove_file(&ini);

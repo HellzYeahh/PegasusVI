@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
 use windows::Win32::Graphics::Direct3D12::{
@@ -74,7 +75,9 @@ impl HeapKind {
     const fn max_piece_bytes_for(self, low_vram: bool) -> u64 {
         match (self, low_vram) {
             (Self::CardMemory, _) => 32 << 20,
-            (Self::BarUpload, false) => 32 << 20,
+            // Allow 32.1-48 MiB BAR upload surges to sub-allocate inside pooled 64 MiB
+            // `BarUpload` slabs instead of falling through to kernel `CreateCommittedResource`.
+            (Self::BarUpload, false) => 48 << 20,
             (Self::BarUpload, true) => 16 << 20,
             (Self::UploadMemory, false) => 16 << 20,
             (Self::UploadMemory, true) => 8 << 20,
@@ -197,6 +200,9 @@ impl ExtentBook {
 struct Slab {
     heap: ID3D12Heap,
     book: ExtentBook,
+    /// Timestamp recorded when the last fence-retired extent left this slab empty.
+    /// `None` whenever at least one live resource or tile run occupies the slab.
+    emptied_at: Option<Instant>,
 }
 
 struct PoolArena {
@@ -230,6 +236,7 @@ impl PoolArena {
         let (_, idx, r_start, r_len, aligned) = chosen?;
         let slab = self.slabs[idx].as_mut()?;
         slab.book.split_run(r_start, r_len, aligned, len);
+        slab.emptied_at = None;
         Some((slab.heap.clone(), idx, aligned))
     }
 
@@ -261,7 +268,14 @@ impl PoolArena {
             .enumerate()
             .filter(|&(i, s)| i != idx && s.as_ref().is_some_and(|sl| sl.book.is_empty_slab()))
             .count();
-        (other_empties >= spare_limit).then(|| self.slabs[idx].take())?
+        if other_empties >= spare_limit {
+            self.slabs[idx].take()
+        } else {
+            if let Some(retained) = self.slabs[idx].as_mut() {
+                retained.emptied_at = Some(Instant::now());
+            }
+            None
+        }
     }
 }
 
@@ -363,33 +377,90 @@ fn acquire_extent(
     let slab = Slab {
         heap: heap.clone(),
         book: ExtentBook::from_first_take(slab_size, len),
+        emptied_at: None,
     };
     let idx = lock_table()[kind as usize].insert_slab(slab);
     Some((heap, idx, 0))
 }
 
-fn spare_cap_for(kind: HeapKind) -> usize {
-    let low_vram = crate::low_vram::is_active();
-    let host_tight =
-        crate::resident::host_memory_pressure() >= crate::resident::Pressure::SoftCapped;
+/// Pure spare-slab retention cap across GPU/RAM pressure states:
+/// - Keeps a warm 64 MiB `BarUpload` slab under `SoftCapped` host pressure (instead of 0)
+///   so BAR upload bursts never thrash `CreateHeap(64 MiB)` on every frame, while dropping to
+///   `0` under `PriorityDowngrade`/`EmergencyEvict` or `< 10 GiB` low-VRAM mode.
+/// - Scales `CardMemory` spare retention down smoothly (`3 -> 2 -> 1`) as host commit tightens.
+#[inline]
+pub(crate) const fn spare_cap_for_state(
+    kind: HeapKind,
+    low_vram: bool,
+    low_vram_card_spares: usize,
+    resident_active: bool,
+    vram_pressure: crate::resident::Pressure,
+    host_pressure: crate::resident::Pressure,
+) -> usize {
+    use crate::resident::Pressure;
     match kind {
         HeapKind::CardMemory => {
             if low_vram {
-                crate::low_vram::card_spare_heaps()
+                low_vram_card_spares
             } else {
-                crate::resident::card_spare_heaps()
+                crate::resident::card_spare_heaps_for(
+                    resident_active,
+                    vram_pressure,
+                    host_pressure,
+                )
             }
         }
         HeapKind::BarUpload => {
-            if low_vram || host_tight {
+            if low_vram
+                || (vram_pressure as u8) >= (Pressure::PriorityDowngrade as u8)
+                || (host_pressure as u8) >= (Pressure::PriorityDowngrade as u8)
+            {
                 return 0;
             }
-            let bonus = crate::resident::is_active()
-                && crate::resident::vram_pressure() == crate::resident::Pressure::Normal;
-            1 + usize::from(bonus)
+            if matches!(host_pressure, Pressure::SoftCapped) {
+                return 1;
+            }
+            let bonus = resident_active && matches!(vram_pressure, Pressure::Normal);
+            if bonus { 2 } else { 1 }
         }
-        _ => usize::from(!(low_vram || host_tight)),
+        HeapKind::UploadMemory | HeapKind::ReadBackMemory | HeapKind::Shared => {
+            if low_vram || (host_pressure as u8) >= (Pressure::PriorityDowngrade as u8) {
+                0
+            } else {
+                1
+            }
+        }
     }
+}
+
+fn spare_cap_for(kind: HeapKind) -> usize {
+    let low_vram = crate::low_vram::is_active();
+    spare_cap_for_state(
+        kind,
+        low_vram,
+        if low_vram {
+            crate::low_vram::card_spare_heaps()
+        } else {
+            1
+        },
+        crate::resident::is_active(),
+        crate::resident::vram_pressure(),
+        crate::resident::host_memory_pressure(),
+    )
+}
+
+/// `Send` wrapper for offloading retired `ID3D12Heap` slabs onto the bounded COM reaper.
+/// Field `0` is held purely for its `Drop` semantics on the reaper thread.
+struct SendSlab(#[allow(dead_code)] Slab);
+
+// SAFETY: `ID3D12Heap` COM handles are free-threaded and `Slab` is exclusively owned after removal.
+unsafe impl Send for SendSlab {}
+
+fn drop_retired_slab(kind: HeapKind, slab: Slab) {
+    let bytes = slab.book.total_bytes;
+    hostmem::heap_of_pieces_gone(kind.residency_place(), bytes);
+    METRICS.slabs_freed.fetch_add(1, Ordering::Relaxed);
+    let _ = crate::cardmem::reap_com(bytes as usize, SendSlab(slab));
 }
 
 fn recycle_extent(kind: HeapKind, idx: usize, offset: u64, len: u64, is_buffer: bool) {
@@ -399,10 +470,114 @@ fn recycle_extent(kind: HeapKind, idx: usize, offset: u64, len: u64, is_buffer: 
         METRICS.returned.fetch_add(1, Ordering::Relaxed);
     }
     if let Some(slab) = dropped_slab {
-        hostmem::heap_of_pieces_gone(kind.residency_place(), slab.book.total_bytes);
-        METRICS.slabs_freed.fetch_add(1, Ordering::Relaxed);
-        drop(slab);
+        drop_retired_slab(kind, slab);
     }
+}
+
+/// Pure selector picking oldest completely-empty, idle-aged slab indices to evict
+/// while retaining the newest empty slabs covering at least `reserve_bytes`.
+///
+/// Each input element is `(slot_idx, is_empty, total_bytes, idle_duration)`.
+/// Non-empty slabs (live GPU resources) are NEVER eligible for eviction.
+pub(crate) fn select_idle_eviction_indices(
+    entries: &[(usize, bool, u64, Option<Duration>)],
+    max_idle: Duration,
+    reserve_bytes: u64,
+) -> Vec<usize> {
+    // Collect all empty slabs with their idle age (youngest first so we retain hot ones).
+    let mut empties: Vec<(usize, u64, Duration)> = entries
+        .iter()
+        .filter_map(|&(idx, is_empty, bytes, idle)| {
+            is_empty.then_some((idx, bytes, idle.unwrap_or(Duration::ZERO)))
+        })
+        .collect();
+    if empties.is_empty() {
+        return Vec::new();
+    }
+    // Sort ascending by idle duration (newest empty slabs first; tie-break by index).
+    empties.sort_by_key(|&(idx, _, idle)| (idle, idx));
+
+    let mut kept_bytes = 0u64;
+    let mut evict = Vec::new();
+    for (idx, bytes, idle) in empties {
+        if kept_bytes < reserve_bytes {
+            kept_bytes = kept_bytes.saturating_add(bytes);
+            continue;
+        }
+        if idle >= max_idle {
+            evict.push(idx);
+        }
+    }
+    evict
+}
+
+/// Proactively evicts completely-empty, fence-retired backing slabs across all 5 heap
+/// kinds that have sat idle for at least `max_idle`, retaining a warm working reserve
+/// (`card_reserve_bytes` for `CardMemory`, `bar_reserve_bytes` for `BarUpload`, and
+/// up to 1 host slab while host pressure is below `PriorityDowngrade`).
+///
+/// Never evicts a slab with any live placement (`!is_empty_slab()`), and releases
+/// COM heaps outside `ARENA_TABLE` (offloading `<= 64 MiB` slabs onto the non-blocking
+/// bounded COM reaper). Returns `(slabs_freed, bytes_freed)`.
+pub(crate) fn trim_idle_slabs(
+    max_idle: Duration,
+    card_reserve_bytes: u64,
+    bar_reserve_bytes: u64,
+) -> (usize, u64) {
+    const ALL_KINDS: [HeapKind; 5] = [
+        HeapKind::CardMemory,
+        HeapKind::BarUpload,
+        HeapKind::UploadMemory,
+        HeapKind::ReadBackMemory,
+        HeapKind::Shared,
+    ];
+    let now = Instant::now();
+    let low_vram = crate::low_vram::is_active();
+    let host_tight =
+        crate::resident::host_memory_pressure() >= crate::resident::Pressure::PriorityDowngrade;
+
+    let to_drop: Vec<(HeapKind, Slab)> = {
+        let mut table = lock_table();
+        let mut evicted = Vec::new();
+        for kind in ALL_KINDS {
+            let reserve = match kind {
+                HeapKind::CardMemory => card_reserve_bytes,
+                HeapKind::BarUpload => bar_reserve_bytes,
+                HeapKind::UploadMemory | HeapKind::ReadBackMemory | HeapKind::Shared => {
+                    if low_vram || host_tight {
+                        0
+                    } else {
+                        kind.backing_bytes_for(low_vram)
+                    }
+                }
+            };
+            let arena = &mut table[kind as usize];
+            let entries: Vec<(usize, bool, u64, Option<Duration>)> = arena
+                .slabs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, maybe)| {
+                    let s = maybe.as_ref()?;
+                    let idle = s.emptied_at.map(|t| now.saturating_duration_since(t));
+                    Some((idx, s.book.is_empty_slab(), s.book.total_bytes, idle))
+                })
+                .collect();
+            for idx in select_idle_eviction_indices(&entries, max_idle, reserve) {
+                if let Some(slab) = arena.slabs[idx].take() {
+                    evicted.push((kind, slab));
+                }
+            }
+        }
+        evicted
+    };
+
+    let freed_slabs = to_drop.len();
+    let mut freed_bytes = 0u64;
+    for (kind, slab) in to_drop {
+        freed_bytes = freed_bytes.saturating_add(slab.book.total_bytes);
+        drop_retired_slab(kind, slab);
+    }
+    (freed_slabs, freed_bytes)
 }
 
 /// Evicts excess empty `CardMemory` slabs beyond `keep_empty` outside the arena lock.
@@ -424,17 +599,13 @@ pub(crate) fn trim_card_spares(keep_empty: usize) {
         evicted
     };
     for slab in to_drop {
-        hostmem::heap_of_pieces_gone(
-            HeapKind::CardMemory.residency_place(),
-            slab.book.total_bytes,
-        );
-        METRICS.slabs_freed.fetch_add(1, Ordering::Relaxed);
-        drop(slab);
+        drop_retired_slab(HeapKind::CardMemory, slab);
     }
 }
 
-/// Evicts all empty host-backed / BAR upload slabs (`UploadMemory`, `ReadBackMemory`,
-/// `Shared`, `BarUpload`) outside the arena lock when host RAM or commit tightens.
+/// Evicts excess empty host-backed / BAR upload slabs (`UploadMemory`, `ReadBackMemory`,
+/// `Shared`, `BarUpload`) beyond each kind's active spare cap outside the arena lock when
+/// host RAM or commit tightens.
 pub(crate) fn trim_host_spares() {
     const KINDS: [HeapKind; 4] = [
         HeapKind::UploadMemory,
@@ -446,21 +617,23 @@ pub(crate) fn trim_host_spares() {
         let mut table = lock_table();
         let mut evicted = Vec::new();
         for kind in KINDS {
+            let keep_empty = spare_cap_for(kind);
             let arena = &mut table[kind as usize];
+            let mut retained = 0usize;
             for entry in &mut arena.slabs {
-                if entry.as_ref().is_some_and(|s| s.book.is_empty_slab())
-                    && let Some(slab) = entry.take()
-                {
-                    evicted.push((kind, slab));
+                if entry.as_ref().is_some_and(|s| s.book.is_empty_slab()) {
+                    if retained < keep_empty {
+                        retained += 1;
+                    } else if let Some(slab) = entry.take() {
+                        evicted.push((kind, slab));
+                    }
                 }
             }
         }
         evicted
     };
     for (kind, slab) in to_drop {
-        hostmem::heap_of_pieces_gone(kind.residency_place(), slab.book.total_bytes);
-        METRICS.slabs_freed.fetch_add(1, Ordering::Relaxed);
-        drop(slab);
+        drop_retired_slab(kind, slab);
     }
 }
 
@@ -884,5 +1057,128 @@ mod unit_tests {
         } else {
             assert_eq!(over.unwrap(), (u64::MAX, 0));
         }
+    }
+
+    #[test]
+    fn bar_upload_piece_cap_absorbs_32_1_mb_surges_and_preserves_soft_capped_warm_slab() {
+        use crate::resident::Pressure;
+        // 32.1 MiB BAR upload surge fits inside pooled 64 MiB BarUpload slab on normal GPUs.
+        assert!(33 * (1 << 20) <= HeapKind::BarUpload.max_piece_bytes_for(false));
+        assert!(
+            HeapKind::BarUpload.max_piece_bytes_for(false)
+                <= HeapKind::BarUpload.backing_bytes_for(false)
+        );
+
+        // Under SoftCapped host pressure, keep 1 warm 64 MiB BarUpload slab (zero CreateHeap thrash)
+        // and trim CardMemory spares from 3 -> 2 (256 MiB reserve); drop BarUpload to 0 on PriorityDowngrade.
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::BarUpload,
+                false,
+                1,
+                true,
+                Pressure::Normal,
+                Pressure::Normal
+            ),
+            2
+        );
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::BarUpload,
+                false,
+                1,
+                true,
+                Pressure::Normal,
+                Pressure::SoftCapped
+            ),
+            1
+        );
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::BarUpload,
+                false,
+                1,
+                true,
+                Pressure::Normal,
+                Pressure::PriorityDowngrade
+            ),
+            0
+        );
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::CardMemory,
+                false,
+                1,
+                true,
+                Pressure::Normal,
+                Pressure::Normal
+            ),
+            3
+        );
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::CardMemory,
+                false,
+                1,
+                true,
+                Pressure::Normal,
+                Pressure::SoftCapped
+            ),
+            2
+        );
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::CardMemory,
+                false,
+                1,
+                true,
+                Pressure::Normal,
+                Pressure::EmergencyEvict
+            ),
+            0
+        );
+        // Low-VRAM GPUs always enforce 0 BarUpload spares and their own CardMemory cap.
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::BarUpload,
+                true,
+                1,
+                false,
+                Pressure::Normal,
+                Pressure::Normal
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn idle_slab_eviction_never_touches_live_slabs_and_keeps_warm_reserve() {
+        use std::time::Duration;
+        const SLAB_128M: u64 = 128 << 20;
+        let max_idle = Duration::from_secs(20);
+        let entries = [
+            // slot 0: live (non-empty) -> MUST NEVER be evicted even if old
+            (0, false, SLAB_128M, Some(Duration::from_secs(600))),
+            // slot 1: empty 5s (youngest -> retained in 256 MiB reserve)
+            (1, true, SLAB_128M, Some(Duration::from_secs(5))),
+            // slot 2: empty 12s (second youngest -> retained in 256 MiB reserve)
+            (2, true, SLAB_128M, Some(Duration::from_secs(12))),
+            // slot 3: empty 19s (above reserve, but below 20s idle age -> keep for now)
+            (3, true, SLAB_128M, Some(Duration::from_secs(19))),
+            // slot 4: empty 20s (above reserve and >= 20s idle -> EVICT)
+            (4, true, SLAB_128M, Some(Duration::from_secs(20))),
+            // slot 5: empty 90s (above reserve and >= 20s idle -> EVICT)
+            (5, true, SLAB_128M, Some(Duration::from_secs(90))),
+        ];
+        let evicted = super::select_idle_eviction_indices(&entries, max_idle, 256 << 20);
+        assert_eq!(evicted, vec![4, 5]);
+
+        // With zero reserve (EmergencyEvict/Critical), every empty slab >= max_idle is evicted,
+        // while live slot 0 and young slots (< 20s) stay untouched.
+        let evicted_zero = super::select_idle_eviction_indices(&entries, max_idle, 0);
+        assert_eq!(evicted_zero, vec![4, 5]);
+        let evicted_2s =
+            super::select_idle_eviction_indices(&entries, Duration::from_secs(2), 0);
+        assert_eq!(evicted_2s, vec![1, 2, 3, 4, 5]);
     }
 }

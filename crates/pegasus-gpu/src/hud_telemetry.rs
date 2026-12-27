@@ -51,10 +51,19 @@ pub(crate) const STAGE_LABELS: [&str; 6] = ["SIM", "SUB", "PRS", "DRV", "QUE", "
 
 /// Monotonic microsecond clock origin shared across lock-free telemetry hooks.
 #[inline]
-fn mono_us() -> u64 {
+pub(crate) fn mono_us() -> u64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
     let origin = *ORIGIN.get_or_init(Instant::now);
     origin.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+/// Returns `true` when any telemetry consumer (F2 HUD, Augur Sentinel, or Inquisitor) is active.
+/// Single-atomic fast path (`false` = zero work on hot frame hooks).
+#[inline]
+pub(crate) fn is_tracking_active() -> bool {
+    crate::overlay::perf::is_shown()
+        || crate::sentinel::is_enabled()
+        || pegasus_core::inquisitor::is_enabled()
 }
 
 /// Clamps non-finite, negative, or Alt-Tab outlier stage durations cleanly to `0.0..=MAX_STAGE_MS`.
@@ -88,6 +97,11 @@ static PRESENT_ACCUM_US: AtomicU64 = AtomicU64::new(0);
 static DRIVER_ECL_ACCUM_US: AtomicU64 = AtomicU64::new(0);
 static HUD_FRAMES_IN_WINDOW: AtomicU64 = AtomicU64::new(0);
 
+// Exact cross-vendor wall-clock `SimStart -> real swap.Present() end` accumulators.
+static CPU_TO_PRESENT_ACCUM_US: AtomicU64 = AtomicU64::new(0);
+static CPU_TO_PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
+static CPU_TO_PRESENT_ASYNC_FG: AtomicBool = AtomicBool::new(false);
+
 // Exact hardware GPU timestamps published by `cardzones` when `PEGASUS_CARD_TIMES=1`.
 static CARD_TIMES_PUBLISHED: AtomicBool = AtomicBool::new(false);
 static CARD_TIMES_UNSENT_BITS: AtomicU32 = AtomicU32::new(0);
@@ -104,14 +118,22 @@ static CARD_CLOCK_GPU_ACTIVE_BITS: AtomicU32 = AtomicU32::new(0);
 static LAST_SNAP_VALID: AtomicBool = AtomicBool::new(false);
 static LAST_SNAP_EXACT: AtomicBool = AtomicBool::new(false);
 static LAST_SNAP_STAGES_BITS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+static LAST_SNAP_TOTAL_BITS: AtomicU32 = AtomicU32::new(0);
+static LAST_SNAP_REFLEX_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static LAST_SNAP_C2P_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
+static LAST_HEADLESS_POLL_US: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the most recently published 6-stage pipeline latency snapshot lock-freely
 /// (used by Augur Sentinel and F10 `state.json`).
 pub(crate) fn latest_latency_snapshot() -> PipelineLatencySnapshot {
     let valid = LAST_SNAP_VALID.load(Ordering::Acquire);
     let stages_ms = std::array::from_fn(|i| f32::from_bits(LAST_SNAP_STAGES_BITS[i].load(Ordering::Relaxed)));
+    let reflex_bits = LAST_SNAP_REFLEX_BITS.load(Ordering::Relaxed);
+    let reflex_pc_latency_ms = (reflex_bits != u32::MAX).then(|| sanitize_ms(f32::from_bits(reflex_bits)));
+    let c2p_bits = LAST_SNAP_C2P_BITS.load(Ordering::Relaxed);
+    let cpu_to_present_ms = (c2p_bits != u32::MAX).then(|| sanitize_ms(f32::from_bits(c2p_bits)));
     let total_ms = if valid {
-        stages_ms.iter().copied().sum()
+        reflex_pc_latency_ms.unwrap_or_else(|| sanitize_ms(f32::from_bits(LAST_SNAP_TOTAL_BITS.load(Ordering::Relaxed))))
     } else {
         0.0
     };
@@ -120,6 +142,8 @@ pub(crate) fn latest_latency_snapshot() -> PipelineLatencySnapshot {
         card_times_exact: LAST_SNAP_EXACT.load(Ordering::Relaxed),
         stages_ms,
         total_ms,
+        reflex_pc_latency_ms,
+        cpu_to_present_ms,
     }
 }
 
@@ -130,16 +154,32 @@ pub(crate) fn inquisitor_hud_line() -> Option<(String, bool)> {
     pegasus_core::inquisitor::hud_line()
 }
 
-/// Records the start of a RAGE simulation tick (called after any Reflex sleep).
+/// Records the start of a RAGE simulation tick (called after any Reflex sleep) and returns
+/// the monotonic timestamp (`mono_us() + 1`) for end-to-end `SimStart -> PresentEnd` tracking,
+/// or `0` when no telemetry consumer is active.
 #[inline]
-pub(crate) fn note_sim_begin() {
-    if !crate::overlay::perf::is_shown()
-        && !crate::sentinel::is_enabled()
-        && !pegasus_core::inquisitor::is_enabled()
-    {
+pub(crate) fn note_sim_begin() -> u64 {
+    if !is_tracking_active() {
+        return 0;
+    }
+    let ts = mono_us().saturating_add(1);
+    SIM_START_US.store(ts, Ordering::Relaxed);
+    ts
+}
+
+/// Records completion of a real `IDXGISwapChain::Present` call (direct non-FG present or
+/// Async FG `FrameSlot::Native` present) paired with the frame's `sim_start_us` token.
+#[inline]
+pub(crate) fn note_frame_present_end(sim_start_us: u64, async_fg_present: bool) {
+    if sim_start_us == 0 {
         return;
     }
-    SIM_START_US.store(mono_us().saturating_add(1), Ordering::Relaxed);
+    let elapsed = mono_us().saturating_add(1).saturating_sub(sim_start_us);
+    if elapsed > 0 && elapsed <= (MAX_STAGE_MS as u64) * 1_000 {
+        CPU_TO_PRESENT_ACCUM_US.fetch_add(elapsed, Ordering::Relaxed);
+        CPU_TO_PRESENT_COUNT.fetch_add(1, Ordering::Relaxed);
+        CPU_TO_PRESENT_ASYNC_FG.store(async_fg_present, Ordering::Relaxed);
+    }
 }
 
 /// Records the completion of a RAGE simulation tick.
@@ -198,10 +238,7 @@ pub(crate) fn note_driver_ecl_us(us: u64) {
 /// Counts one presented frame into the current HUD telemetry sampling window.
 #[inline]
 pub(crate) fn note_present_frame() {
-    if !crate::overlay::perf::is_shown()
-        && !crate::sentinel::is_enabled()
-        && !pegasus_core::inquisitor::is_enabled()
-    {
+    if !is_tracking_active() {
         return;
     }
     HUD_FRAMES_IN_WINDOW.fetch_add(1, Ordering::Relaxed);
@@ -212,6 +249,23 @@ pub(crate) fn note_present_frame() {
             if span <= (MAX_STAGE_MS as u64) * 1_000 {
                 ORIGIN_SPAN_ACCUM_US.fetch_add(span, Ordering::Relaxed);
                 ORIGIN_SPAN_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    // When the F2 HUD is hidden but Sentinel or Inquisitor is active, still keep hardware
+    // Reflex PC Latency refreshed at <= 4 Hz without draining the HUD accumulators.
+    if !crate::overlay::perf::is_shown() {
+        let now_us = mono_us().saturating_add(1);
+        let prev = LAST_HEADLESS_POLL_US.load(Ordering::Relaxed);
+        if prev == 0 || now_us.saturating_sub(prev) >= 250_000 {
+            LAST_HEADLESS_POLL_US.store(now_us, Ordering::Relaxed);
+            match crate::reflex::poll_hardware_pc_latency_ms() {
+                Some(hw_ms) => {
+                    LAST_SNAP_REFLEX_BITS.store(sanitize_ms(hw_ms).to_bits(), Ordering::Relaxed);
+                }
+                None => {
+                    LAST_SNAP_REFLEX_BITS.store(u32::MAX, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -278,6 +332,15 @@ pub(crate) struct RawLatencySample {
     /// `true` when `Queue` and `GPU` come from `PEGASUS_CARD_TIMES=1` hardware timestamps;
     /// `false` when gracefully derived from live `CardClock` / GPU busy estimates.
     pub(crate) card_times_exact: bool,
+    /// Wall-clock `SimStart -> real swap.Present() end` latency in milliseconds (`None` if
+    /// no `sim_tick_begin` -> `Present` pair completed in this sampling window).
+    pub(crate) cpu_to_present_ms: Option<f32>,
+    /// `true` when `cpu_to_present_ms` was captured after Async FG's `FrameSlot::Native` present
+    /// (which already waits on `eval_fence`, so GPU render time is already inside `cpu_to_present_ms`).
+    pub(crate) async_fg_present: bool,
+    /// Real hardware NVIDIA Reflex PC Latency (`gpu_render_end_time - sim_start_time`, ms)
+    /// from `NvAPI_D3D_GetLatency`, or `None` when Reflex is inactive / non-NVIDIA / warming up.
+    pub(crate) reflex_pc_latency_ms: Option<f32>,
 }
 
 /// Smoothed, sanitized per-frame pipeline latency breakdown rendered in the Extended HUD.
@@ -287,8 +350,47 @@ pub(crate) struct PipelineLatencySnapshot {
     pub(crate) card_times_exact: bool,
     /// `[Sim, Submit, Present, Driver, Queue, GPU]` in milliseconds (all finite and `>= 0.0`).
     pub(crate) stages_ms: [f32; 6],
-    /// Total estimated end-to-end pipeline latency (sum of the 6 non-negative stages, ms).
+    /// Non-double-counted end-to-end latency in milliseconds: equals hardware Reflex PC Latency
+    /// (`reflex_pc_latency_ms`) when live, otherwise the cross-vendor non-double-counted estimate.
     pub(crate) total_ms: f32,
+    /// Live hardware NVIDIA Reflex PC Latency (`Some(ms)` when `NvAPI_D3D_GetLatency` is active;
+    /// `None` on AMD/Intel or when Reflex is off / warming up).
+    pub(crate) reflex_pc_latency_ms: Option<f32>,
+    /// Smoothed cross-vendor `SimStart -> PresentEnd` wall-clock latency in ms (`None` if unavailable).
+    pub(crate) cpu_to_present_ms: Option<f32>,
+}
+
+/// Computes non-double-counted cross-vendor pipeline latency (ms) from the 6 stage timings
+/// and optional wall-clock `SimStart -> PresentEnd` span.
+///
+/// - When `cpu_to_present_ms` is present:
+///   - On **Async FG** (`async_fg_present == true`), `FrameSlot::Native` presents *after*
+///     `eval_fence` has already retired on the GPU, so `cpu_to_present_ms` already spans
+///     `SimStart -> Render -> GPU Eval -> Pacer -> Native PresentEnd` (zero GPU double-count!).
+///   - On **Direct non-FG** (`async_fg_present == false`), `cpu_to_present_ms` captures the
+///     exact non-overlapping CPU pipeline (`SimStart -> PresentEnd` without double-counting
+///     `SUB`/`DRV` or `SIM` wait backpressure), plus the GPU execution tail `gpu_ms`.
+/// - When `cpu_to_present_ms` is absent (early boot / synthetic sample), absorbs overlapping
+///   `DRV` (`ExecuteCommandLists`) into `SUB` (`submit_ms.max(driver_ms)`) so `SUB + DRV` is
+///   never double-counted.
+pub(crate) fn compute_est_pipeline_latency_ms(
+    stages_ms: &[f32; 6],
+    cpu_to_present_ms: Option<f32>,
+    async_fg_present: bool,
+) -> f32 {
+    let gpu = sanitize_ms(stages_ms[5]);
+    if let Some(c2p) = cpu_to_present_ms.map(sanitize_ms).filter(|&v| v > 0.0) {
+        return if async_fg_present {
+            sanitize_ms(c2p)
+        } else {
+            sanitize_ms(c2p + gpu)
+        };
+    }
+    let sim = sanitize_ms(stages_ms[0]);
+    let sub_drv = sanitize_ms(stages_ms[1]).max(sanitize_ms(stages_ms[3]));
+    let prs = sanitize_ms(stages_ms[2]);
+    let que = sanitize_ms(stages_ms[4]);
+    sanitize_ms(sim + sub_drv + prs + que + gpu)
 }
 
 impl PipelineLatencySnapshot {
@@ -299,12 +401,16 @@ impl PipelineLatencySnapshot {
     }
 }
 
-/// Pure EMA smoother for the 6-stage pipeline latency breakdown.
+/// Pure EMA smoother for the 6-stage pipeline latency breakdown, cross-vendor end-to-end
+/// estimate, and live NVIDIA Reflex hardware PC Latency.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct PipelineLatencySmoother {
     initialized: bool,
     card_times_exact: bool,
     ema_ms: [f32; 6],
+    ema_est_total_ms: f32,
+    ema_c2p_ms: Option<f32>,
+    ema_reflex_ms: Option<f32>,
 }
 
 impl PipelineLatencySmoother {
@@ -313,6 +419,9 @@ impl PipelineLatencySmoother {
             initialized: false,
             card_times_exact: false,
             ema_ms: [0.0; 6],
+            ema_est_total_ms: 0.0,
+            ema_c2p_ms: None,
+            ema_reflex_ms: None,
         }
     }
 
@@ -328,22 +437,51 @@ impl PipelineLatencySmoother {
                 sanitize_ms(raw.queue_ms),
                 sanitize_ms(raw.gpu_ms),
             ];
+            let next_c2p = raw
+                .cpu_to_present_ms
+                .map(sanitize_ms)
+                .filter(|&v| v > 0.0);
+            let next_hw = raw
+                .reflex_pc_latency_ms
+                .map(sanitize_ms)
+                .filter(|&v| v > 0.0);
+            let next_est = compute_est_pipeline_latency_ms(&next, next_c2p, raw.async_fg_present);
             let sum: f32 = next.iter().sum();
-            if sum > 0.0 {
+            if sum > 0.0 || next_est > 0.0 || next_hw.is_some() {
+                let keep = 1.0 - LATENCY_EMA_ALPHA;
                 if !self.initialized {
                     self.ema_ms = next;
+                    self.ema_est_total_ms = next_est;
+                    self.ema_c2p_ms = next_c2p;
+                    self.ema_reflex_ms = next_hw;
                     self.initialized = true;
                 } else {
-                    let keep = 1.0 - LATENCY_EMA_ALPHA;
                     for (cur, val) in self.ema_ms.iter_mut().zip(next) {
                         *cur = sanitize_ms(*cur * keep + val * LATENCY_EMA_ALPHA);
                     }
+                    self.ema_est_total_ms =
+                        sanitize_ms(self.ema_est_total_ms * keep + next_est * LATENCY_EMA_ALPHA);
+                    self.ema_c2p_ms = match (self.ema_c2p_ms, next_c2p) {
+                        (Some(cur), Some(val)) => {
+                            Some(sanitize_ms(cur * keep + val * LATENCY_EMA_ALPHA))
+                        }
+                        (None, Some(val)) => Some(val),
+                        (cur, None) => cur,
+                    };
+                    // Immediately drop hardware Reflex mode when Reflex turns off or reports none.
+                    self.ema_reflex_ms = match (self.ema_reflex_ms, next_hw) {
+                        (Some(cur), Some(val)) => {
+                            Some(sanitize_ms(cur * keep + val * LATENCY_EMA_ALPHA))
+                        }
+                        (None, Some(val)) => Some(val),
+                        (_, None) => None,
+                    };
                 }
                 self.card_times_exact = raw.card_times_exact;
             }
         }
         let total_ms = if self.initialized {
-            self.ema_ms.iter().copied().sum()
+            self.ema_reflex_ms.unwrap_or(self.ema_est_total_ms)
         } else {
             0.0
         };
@@ -352,11 +490,22 @@ impl PipelineLatencySmoother {
             card_times_exact: self.card_times_exact,
             stages_ms: self.ema_ms,
             total_ms,
+            reflex_pc_latency_ms: self.initialized.then_some(self.ema_reflex_ms).flatten(),
+            cpu_to_present_ms: self.initialized.then_some(self.ema_c2p_ms).flatten(),
         };
         if snap.valid {
             for (dst, &val) in LAST_SNAP_STAGES_BITS.iter().zip(&snap.stages_ms) {
                 dst.store(val.to_bits(), Ordering::Relaxed);
             }
+            LAST_SNAP_TOTAL_BITS.store(snap.total_ms.to_bits(), Ordering::Relaxed);
+            LAST_SNAP_REFLEX_BITS.store(
+                snap.reflex_pc_latency_ms.map_or(u32::MAX, f32::to_bits),
+                Ordering::Relaxed,
+            );
+            LAST_SNAP_C2P_BITS.store(
+                snap.cpu_to_present_ms.map_or(u32::MAX, f32::to_bits),
+                Ordering::Relaxed,
+            );
             LAST_SNAP_EXACT.store(snap.card_times_exact, Ordering::Relaxed);
             LAST_SNAP_VALID.store(true, Ordering::Release);
         }
@@ -485,6 +634,13 @@ pub(crate) fn sample_raw_latency(
     let drain_us = SUBMIT_DRAIN_ACCUM_US.swap(0, Ordering::Relaxed);
     let present_us = PRESENT_ACCUM_US.swap(0, Ordering::Relaxed);
     let driver_us = DRIVER_ECL_ACCUM_US.swap(0, Ordering::Relaxed);
+    let c2p_us = CPU_TO_PRESENT_ACCUM_US.swap(0, Ordering::Relaxed);
+    let c2p_cnt = CPU_TO_PRESENT_COUNT.swap(0, Ordering::Relaxed);
+    let async_fg_present = CPU_TO_PRESENT_ASYNC_FG.load(Ordering::Relaxed);
+    let cpu_to_present_ms = (c2p_cnt > 0)
+        .then(|| sanitize_ms(c2p_us as f32 / (c2p_cnt as f32 * 1000.0)))
+        .filter(|&v| v > 0.0);
+    let reflex_pc_latency_ms = crate::reflex::poll_hardware_pc_latency_ms();
 
     let prep_bits = SUBMIT_PREP_MS_BITS.load(Ordering::Relaxed);
     let prep_ms = if prep_bits == u32::MAX {
@@ -525,7 +681,7 @@ pub(crate) fn sample_raw_latency(
         )
     });
 
-    let host_sum = sim_ms + submit_ms + present_ms + driver_ms;
+    let host_sum = sim_ms + submit_ms.max(driver_ms) + present_ms;
     let (queue_ms, gpu_ms, card_times_exact) = resolve_queue_and_gpu_ms(
         card_times,
         card_clock,
@@ -542,6 +698,9 @@ pub(crate) fn sample_raw_latency(
         queue_ms,
         gpu_ms,
         card_times_exact,
+        cpu_to_present_ms,
+        async_fg_present,
+        reflex_pc_latency_ms,
     })
 }
 
@@ -972,7 +1131,8 @@ mod tests {
         assert_eq!(empty.total_ms, 0.0);
         assert!(empty.stacked_bar_parts().is_empty());
 
-        // First valid sample initializes EMA immediately (no slow ramp from zero).
+        // First valid sample initializes EMA immediately (no slow ramp from zero) and avoids
+        // double-counting overlapping `DRV` (1.0) inside `SUB` (1.5): 2.0 + 1.5 + 0.5 + 1.2 + 9.8 = 15.0 ms.
         let first = smoother.update(Some(RawLatencySample {
             sim_ms: 2.0,
             submit_ms: 1.5,
@@ -981,10 +1141,14 @@ mod tests {
             queue_ms: 1.2,
             gpu_ms: 9.8,
             card_times_exact: true,
+            cpu_to_present_ms: None,
+            async_fg_present: false,
+            reflex_pc_latency_ms: None,
         }));
         assert!(first.valid);
         assert!(first.card_times_exact);
-        assert!((first.total_ms - 16.0).abs() < 1e-4);
+        assert!(first.reflex_pc_latency_ms.is_none());
+        assert!((first.total_ms - 15.0).abs() < 1e-4);
 
         // Poisoned sample with NaN/Inf/negatives never corrupts EMA state.
         let poisoned = smoother.update(Some(RawLatencySample {
@@ -995,12 +1159,73 @@ mod tests {
             queue_ms: 100_000.0,
             gpu_ms: 10.0,
             card_times_exact: false,
+            cpu_to_present_ms: Some(f32::NAN),
+            async_fg_present: false,
+            reflex_pc_latency_ms: Some(f32::INFINITY),
         }));
         assert!(poisoned.valid);
         assert!(poisoned.total_ms.is_finite() && poisoned.total_ms > 0.0);
+        assert!(poisoned.reflex_pc_latency_ms.is_none());
         for v in poisoned.stages_ms {
             assert!(v.is_finite() && (0.0..=MAX_STAGE_MS).contains(&v));
         }
+    }
+
+    #[test]
+    fn non_double_counted_cross_vendor_and_reflex_hardware_pc_latency_preference() {
+        // Reproduce the old inflated 6-stage reading (`SIM=27.6, SUB=3.3, PRS=0.7, DRV=0.8,
+        // QUE=5.6, GPU=28.5` -> naive sum = 66.5 ms) alongside real wall-clock `SimStart -> PresentEnd`.
+        let stages = [27.6, 3.3, 0.7, 0.8, 5.6, 28.5];
+
+        // 1. Direct non-FG with `cpu_to_present = 12.4 ms`: `12.4 + GPU(28.5) = 40.9 ms`
+        //    (neither `SIM` backpressure nor overlapping `SUB`+`DRV` double-counted).
+        let direct_est = compute_est_pipeline_latency_ms(&stages, Some(12.4), false);
+        assert!((direct_est - 40.9).abs() < 1e-3, "got {direct_est}");
+
+        // 2. Async FG (`FrameSlot::Native` already waited on `eval_fence` GPU completion):
+        //    `cpu_to_present = 36.2 ms` is used directly without adding `GPU` a second time!
+        let fg_est = compute_est_pipeline_latency_ms(&stages, Some(36.2), true);
+        assert!((fg_est - 36.2).abs() < 1e-3, "got {fg_est}");
+
+        // 3. Fallback without `cpu_to_present_ms`: `DRV` (0.8) absorbed into `SUB` (3.3).
+        let fallback_est = compute_est_pipeline_latency_ms(&stages, None, false);
+        assert!((fallback_est - 65.7).abs() < 1e-3, "got {fallback_est}");
+
+        // 4. Hardware NVIDIA Reflex PC Latency takes strict priority when live, and reverts
+        //    immediately to the cross-vendor estimate when Reflex turns off (`None`).
+        let mut smoother = PipelineLatencySmoother::new();
+        let hw = smoother.update(Some(RawLatencySample {
+            sim_ms: 27.6,
+            submit_ms: 3.3,
+            present_ms: 0.7,
+            driver_ms: 0.8,
+            queue_ms: 5.6,
+            gpu_ms: 28.5,
+            card_times_exact: false,
+            cpu_to_present_ms: Some(36.2),
+            async_fg_present: true,
+            reflex_pc_latency_ms: Some(24.8),
+        }));
+        assert!(hw.valid);
+        assert_eq!(hw.reflex_pc_latency_ms, Some(24.8));
+        assert!((hw.total_ms - 24.8).abs() < 1e-3);
+        assert_eq!(hw.cpu_to_present_ms, Some(36.2));
+
+        let reverted = smoother.update(Some(RawLatencySample {
+            sim_ms: 27.6,
+            submit_ms: 3.3,
+            present_ms: 0.7,
+            driver_ms: 0.8,
+            queue_ms: 5.6,
+            gpu_ms: 28.5,
+            card_times_exact: false,
+            cpu_to_present_ms: Some(36.2),
+            async_fg_present: true,
+            reflex_pc_latency_ms: None,
+        }));
+        assert!(reverted.valid);
+        assert!(reverted.reflex_pc_latency_ms.is_none());
+        assert!((reverted.total_ms - 36.2).abs() < 1e-3);
     }
 
     #[test]

@@ -810,7 +810,9 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
     {
         crate::heaps::trim_card_spares(1);
     }
-    if split.host >= Pressure::SoftCapped && prev_host_pressure < split.host {
+    if split.host >= Pressure::PriorityDowngrade
+        || (split.host >= Pressure::SoftCapped && prev_host_pressure < split.host)
+    {
         static LAST_HOST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
         let now_ms = elapsed_ms_since_start();
         let prev_ms = LAST_HOST_TRIM_MS.load(Ordering::Relaxed);
@@ -818,6 +820,7 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
         if emergency || prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= 5_000 {
             LAST_HOST_TRIM_MS.store(now_ms, Ordering::Relaxed);
             crate::heaps::trim_host_spares();
+            crate::heaps::trim_card_spares(card_spare_heaps());
             if emergency {
                 let _ = crate::wcdemand::trim_keep_lru(0);
             }
@@ -834,10 +837,14 @@ fn elapsed_ms_since_start() -> u64 {
 }
 
 /// Whether write-only staging/geometry upload buffers should use ReBAR `GPU_UPLOAD` VRAM.
-/// Strictly requires active Resident Mode, `Normal` local VRAM pressure, and `cardmem::may_place(bytes)`.
+/// Strictly requires active Resident Mode, `Normal` local VRAM pressure, host pressure
+/// below `PriorityDowngrade`, and `cardmem::may_place(bytes)`.
 #[inline]
 pub(crate) fn use_bar_upload(bytes: u64) -> bool {
-    is_active() && vram_pressure() == Pressure::Normal && crate::cardmem::may_place(bytes)
+    is_active()
+        && vram_pressure() == Pressure::Normal
+        && host_memory_pressure() < Pressure::PriorityDowngrade
+        && crate::cardmem::may_place(bytes)
 }
 
 /// Records a write-only `GPU_UPLOAD` BAR staging/upload allocation for telemetry.
@@ -847,14 +854,34 @@ pub(crate) fn note_bar_upload(bytes: u64) {
     BAR_UPLOAD_BYTES.fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// Empty spare `128 MiB` `CardMemory` heaps retained by `crate::heaps`.
+/// Pure `CardMemory` spare-slab cap helper shared with `crate::heaps`.
+#[inline]
+pub(crate) const fn card_spare_heaps_for(
+    active: bool,
+    vram_pressure: Pressure,
+    host_pressure: Pressure,
+) -> usize {
+    if matches!(vram_pressure, Pressure::EmergencyEvict)
+        || matches!(host_pressure, Pressure::EmergencyEvict)
+    {
+        return 0;
+    }
+    if !active || !matches!(vram_pressure, Pressure::Normal) {
+        return 1;
+    }
+    match host_pressure {
+        Pressure::Normal => 3,
+        Pressure::SoftCapped => 2,
+        Pressure::PriorityDowngrade => 1,
+        Pressure::EmergencyEvict => 0,
+    }
+}
+
+/// Empty spare `128 MiB` `CardMemory` heaps retained by `crate::heaps` (scales down
+/// smoothly under host commit pressure to protect Windows commit headroom).
 #[inline]
 pub(crate) fn card_spare_heaps() -> usize {
-    if is_active() && vram_pressure() == Pressure::Normal {
-        4
-    } else {
-        1
-    }
+    card_spare_heaps_for(is_active(), vram_pressure(), host_memory_pressure())
 }
 
 /// Idle unmap timeout for `crate::sparse` reserved-buffer chunks (microseconds),

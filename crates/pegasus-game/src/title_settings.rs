@@ -1010,7 +1010,7 @@ pub const SETTINGS: &[OptionSpec] = &[
         MenuTab::Display,
         "resolution",
         "Output resolution",
-        "Match your screen's aspect ratio. Set Render resolution to Auto.",
+        "Default automatically matches your primary monitor. Pick a fixed size (or 'title' in settings.ini) to override; set Render resolution to Auto.",
         SettingTarget::OutputSize {
             width_at: 0x654,
             height_at: 0x658,

@@ -34,20 +34,44 @@ pub(super) const fn swap_chain_is_low_vram(dedicated_bytes: u64, low_vram_active
     low_vram_active || (dedicated_bytes > 0 && dedicated_bytes <= LOW_VRAM_SWAPCHAIN_MAX_BYTES)
 }
 
-/// Pure multi-hardware swap-chain back-buffer count selector.
-///
-/// - Native (FG OFF) and XeSS proxy swap chains run on `queues[MAIN]` with 3 triple-buffered
-///   flip-discard buffers (zero cross-queue WDDM context-switch overhead).
-/// - DLSS-FG / FSR-FG swap chains run on dedicated `Host::present_queue` with 5 buffers
-///   (`> 10 GiB` VRAM) or 4 buffers (`<= 10 GiB` low-VRAM) so multi-Present pacing never
-///   blocks on DWM scanout backbuffers.
+/// Pure multi-hardware swap-chain back-buffer count selector (tearing-default legacy entry
+/// point retained for compatibility with `swap_settings_tests`; callers pass live tearing and
+/// FG multiplier through [`swap_chain_buffer_count_for`]).
 pub(super) const fn swap_chain_buffer_count(low_vram: bool, dedicated_present_fg: bool) -> u32 {
+    swap_chain_buffer_count_for(low_vram, dedicated_present_fg, true, 2)
+}
+
+/// Pure tearing-aware, multi-hardware swap-chain back-buffer count selector.
+///
+/// - `!dedicated_present_fg` (native FG OFF / XeSS proxy on `queues[MAIN]`): **3** buffers
+///   (`max_latency = 2`).
+/// - `dedicated_present_fg && tearing` (Direct-Flip VRR): **3** buffers (`max_latency = 2`) for
+///   `2x–3x` FG for minimum latency, stepping up to **4** buffers (`max_latency = 3`) for
+///   `4x+` Multi-FG on `> 10 GiB` VRAM cards (`3` on low-VRAM).
+/// - `dedicated_present_fg && !tearing` (DWM composed / oversized 4K DSR / VSync): **4** buffers
+///   (`max_latency = 3`) for `2x–3x` FG so `Synth + Native + DWM scanout` never starves on a
+///   3-buffer chain, stepping up to **5** buffers (`max_latency = 4`) for `4x+` Multi-FG on
+///   `> 10 GiB` VRAM cards (`4` on low-VRAM).
+pub(super) const fn swap_chain_buffer_count_for(
+    low_vram: bool,
+    dedicated_present_fg: bool,
+    tearing: bool,
+    fg_rate_x: u32,
+) -> u32 {
     if !dedicated_present_fg {
         BUFFERS
-    } else if low_vram {
-        PRESENT_BUFFERS_LOW_VRAM
+    } else if tearing {
+        if fg_rate_x >= 4 && !low_vram {
+            4
+        } else if low_vram {
+            PRESENT_BUFFERS_LOW_VRAM
+        } else {
+            PRESENT_BUFFERS_STANDARD
+        }
+    } else if fg_rate_x >= 4 && !low_vram {
+        5
     } else {
-        PRESENT_BUFFERS_STANDARD
+        4
     }
 }
 
@@ -86,6 +110,26 @@ pub(super) static SHOWN_IN: AtomicUsize = AtomicUsize::new(0);
 
 /// Width, then height, of the swap chain's buffers as last made; both 0 before the first.
 pub(super) static PRESENT_SIZE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Preferred host output resolution selected at startup (e.g. DPI-immune native monitor
+/// auto-match `2560x1440` or explicit `settings.ini`/`PEGASUS_RESOLUTION`). Used so
+/// UI-only boot frames presenting an oversized `3840x2160` Xbox UI plane still create the
+/// initial swap chain at the native monitor size with `ALLOW_TEARING` Direct-Flip VRR.
+static PREFERRED_OUTPUT_SIZE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Records the startup preferred output resolution (`None` clears to title default).
+pub fn set_preferred_output_size(size: Option<(u32, u32)>) {
+    let (w, h) = size.unwrap_or((0, 0));
+    PREFERRED_OUTPUT_SIZE[0].store(w, Relaxed);
+    PREFERRED_OUTPUT_SIZE[1].store(h, Relaxed);
+}
+
+/// Returns the startup preferred output resolution when set to a non-zero size.
+pub(super) fn preferred_output_size() -> Option<(u32, u32)> {
+    let w = PREFERRED_OUTPUT_SIZE[0].load(Relaxed);
+    let h = PREFERRED_OUTPUT_SIZE[1].load(Relaxed);
+    (w > 0 && h > 0).then_some((w, h))
+}
 
 /// Pure combination of swap-chain creation/resize flags from `tearing` and `waitable`.
 pub(super) fn swap_chain_flags_for(tearing: bool, waitable: bool) -> dxgi::DXGI_SWAP_CHAIN_FLAG {
@@ -194,4 +238,55 @@ pub(crate) fn swap_format(texture_format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
         .iter()
         .find(|(first, last, _)| first.0 <= number && number <= last.0)
         .map(|&(_, _, shown_as)| shown_as)
+}
+
+#[cfg(test)]
+mod tearing_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn tearing_aware_swap_chain_buffer_and_latency_matrix() {
+        // 1. Native / non-dedicated-FG (FG OFF or XeSS): always 3 buffers (max_latency = 2).
+        for low_vram in [false, true] {
+            for tearing in [false, true] {
+                for rate_x in [1u32, 2, 3, 4, 6] {
+                    let bufs = swap_chain_buffer_count_for(low_vram, false, tearing, rate_x);
+                    assert_eq!(
+                        bufs, 3,
+                        "non-FG must always use 3 buffers (low_vram={low_vram}, tearing={tearing}, rate_x={rate_x})"
+                    );
+                    assert_eq!(swap_chain_max_latency(bufs), 2);
+                }
+            }
+        }
+
+        // 2. Dedicated FG + tearing (Direct-Flip VRR):
+        //    2x-3x -> 3 buffers (max_latency = 2); 4x+ -> 4 buffers (max_latency = 3) unless low_vram.
+        for rate_x in [1u32, 2, 3] {
+            assert_eq!(swap_chain_buffer_count_for(false, true, true, rate_x), 3);
+            assert_eq!(swap_chain_buffer_count_for(true, true, true, rate_x), 3);
+            assert_eq!(swap_chain_max_latency(3), 2);
+        }
+        for rate_x in [4u32, 5, 6] {
+            assert_eq!(swap_chain_buffer_count_for(false, true, true, rate_x), 4);
+            assert_eq!(swap_chain_max_latency(4), 3);
+            assert_eq!(swap_chain_buffer_count_for(true, true, true, rate_x), 3);
+            assert_eq!(swap_chain_max_latency(3), 2);
+        }
+
+        // 3. Dedicated FG + !tearing (DWM composed / oversized 4K DSR / VSync):
+        //    2x-3x -> 4 buffers (max_latency = 3), eliminating the 3-buffer DWM stall;
+        //    4x+ -> 5 buffers (max_latency = 4) unless low_vram (stays at 4).
+        for rate_x in [1u32, 2, 3] {
+            assert_eq!(swap_chain_buffer_count_for(false, true, false, rate_x), 4);
+            assert_eq!(swap_chain_buffer_count_for(true, true, false, rate_x), 4);
+            assert_eq!(swap_chain_max_latency(4), 3);
+        }
+        for rate_x in [4u32, 5, 6] {
+            assert_eq!(swap_chain_buffer_count_for(false, true, false, rate_x), 5);
+            assert_eq!(swap_chain_max_latency(5), 4);
+            assert_eq!(swap_chain_buffer_count_for(true, true, false, rate_x), 4);
+            assert_eq!(swap_chain_max_latency(4), 3);
+        }
+    }
 }

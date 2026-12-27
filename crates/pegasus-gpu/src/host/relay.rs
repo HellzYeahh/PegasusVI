@@ -22,9 +22,10 @@ use windows::Win32::System::Threading::CreateEventW;
 
 use super::card_clock::{submitter_stood, submitter_working};
 use super::{
-    COPY_BACK, Declared, LATE_STATS, LATE_WAITED, LINE_LANDED, LINE_MOVED, Late, Line, Prelude,
-    RELAY_MOVED, RELAY_STATS, SUBMISSION_US, WHY_FENCE, WHY_SYNC, WHY_VALUE, end_on_gpu_failure,
-    host, line, mark_frame_thread, merge_spans, sending_ahead, touches, wait_card,
+    COPY_BACK, Declared, FINISHED, LATE_STATS, LATE_WAITED, LINE_LANDED, LINE_MOVED, Late, Line,
+    Prelude, RELAY_MOVED, RELAY_STATS, SUBMISSION_US, WHY_FENCE, WHY_SYNC, WHY_VALUE,
+    end_on_gpu_failure, host, line, mark_frame_thread, merge_spans, sending_ahead, touches,
+    wait_card,
 };
 #[cfg(feature = "diagnostics")]
 use crate::copystat;
@@ -105,6 +106,23 @@ fn judge(
     Answer::Meets(behind)
 }
 
+/// Returns `true` once every flight up to `target_flight` (and all trailing
+/// `Late::Write` / `Late::Signal` entries behind it) has finished landing into title memory.
+/// When `target_flight == 0` (only an in-progress landing was observed in `in_hand`),
+/// completes as soon as `settling` clears.
+#[inline]
+pub(super) const fn flight_watermark_landed(
+    target_flight: u64,
+    finished: u64,
+    settling: bool,
+) -> bool {
+    if target_flight > 0 {
+        finished >= target_flight
+    } else {
+        !settling
+    }
+}
+
 /// A queue stands at `wait`, which memory does not meet now: whether it
 /// is met once the flights in the air have run, and if so, per host queue,
 /// the fence value the waiting work goes behind (0: none).
@@ -116,10 +134,11 @@ fn judge(
 /// the other a wait for that fence value. Writes of flights being landed
 /// (already run) are looked at first. Where the flights may write the
 /// bytes in a way not known here (shaders, a timestamp, another width),
-/// they are settled and memory is asked again.
+/// they are waited on up to the snapshotted flight watermark without taking
+/// `Host::submitted`, then memory is asked again.
 pub(crate) fn late_met(standing: &crate::list::ValueWait) -> Option<[u64; 2]> {
     let place = standing.place();
-    {
+    let target_flight: u64 = {
         let held = line();
         if held.line.is_empty() && held.in_hand.is_empty() {
             return None;
@@ -143,9 +162,13 @@ pub(crate) fn late_met(standing: &crate::list::ValueWait) -> Option<[u64; 2]> {
         // signalled behind the list holding it, which is the flight's own
         // fence unless that list ends at the write.
         let mut flight: Option<(usize, u64)> = None;
+        let mut max_flight: u64 = 0;
         for item in &held.line {
             match *item {
-                Late::Run(ref f) => flight = Some((f.queue, f.fence)),
+                Late::Run(ref f) => {
+                    flight = Some((f.queue, f.fence));
+                    max_flight = max_flight.max(f.number);
+                }
                 Late::Write(at, what, bytes, mark) => {
                     let by = flight.map(|(queue, fence)| (queue, fence, mark));
                     if let Some(behind) = weigh(by, (at, what, bytes)) {
@@ -158,8 +181,16 @@ pub(crate) fn late_met(standing: &crate::list::ValueWait) -> Option<[u64; 2]> {
         if !unsure {
             return None;
         }
-    }
-    settle_now(WHY_VALUE);
+        max_flight
+    };
+    // Flush any queued async host packets and wait only for the snapshotted
+    // flight watermark to land — never acquiring `Host::submitted` so concurrent
+    // frame submissions stay unblocked while this memory-value wait resolves.
+    crate::pegasus_submit::drain();
+    RELAY_MOVED.notify_one();
+    relay_wait(WHY_VALUE, |now| {
+        flight_watermark_landed(target_flight, FINISHED.load(Ordering::Acquire), now.settling)
+    });
     standing.met().then_some([0, 0])
 }
 
@@ -178,9 +209,21 @@ pub(crate) fn settle_now(why: usize) {
     device.settle(&mut submitted, why);
 }
 
-/// Settles for a fence the title blocks on without an event.
+/// Flushes queued async host submissions and wakes the relay thread before a title
+/// thread blocks on a specific `ConsoleFence` (`WaitOnAddress` / `advanced_cv`).
+///
+/// Intentionally does NOT acquire `Host::submitted` (`HOST_SUBMIT_LOCK`) and does NOT
+/// drain unrelated in-flight frames in `relay_wait(is_empty)`: `pegasus-relay`
+/// continuously lands completed flights and fires `Late::Signal` -> `fence::set` ->
+/// `WakeByAddressAll` / `advanced_cv` without taking the submission lock, keeping
+/// `Host::submit` completely unblocked while the caller waits solely on its target fence.
 pub(crate) fn settle_for_fence() {
-    settle_now(WHY_FENCE);
+    if !sending_ahead() {
+        return;
+    }
+    crate::pegasus_submit::drain();
+    RELAY_MOVED.notify_one();
+    let _ = WHY_FENCE;
 }
 
 /// Settles for a queue the title suspends (`crate::queue`), so that what
@@ -483,5 +526,32 @@ pub(super) fn relay_hand_back(back: &[Declared]) {
         copystat::compared(*start, end - start, merged);
         #[cfg(not(feature = "diagnostics"))]
         let _ = (start, end);
+    }
+}
+
+#[cfg(test)]
+mod relay_unit_tests {
+    use super::{flight_watermark_landed, settle_for_fence};
+
+    #[test]
+    fn flight_watermark_completes_once_target_lands_even_while_newer_flight_settles() {
+        // Target flight 42 not finished yet -> keep waiting regardless of settling flag.
+        assert!(!flight_watermark_landed(42, 41, false));
+        assert!(!flight_watermark_landed(42, 41, true));
+        // Target flight 42 finished -> done immediately even if flight 43 started settling.
+        assert!(flight_watermark_landed(42, 42, false));
+        assert!(flight_watermark_landed(42, 42, true));
+        assert!(flight_watermark_landed(42, 50, true));
+        // Target 0 (only an in-progress landing was in `in_hand`) -> wait until `settling` clears.
+        assert!(!flight_watermark_landed(0, 42, true));
+        assert!(flight_watermark_landed(0, 42, false));
+    }
+
+    #[test]
+    fn settle_for_fence_flushes_without_blocking_when_no_host_or_in_flight() {
+        // Must return immediately without touching `Host::submitted` or blocking in `relay_wait`.
+        let t0 = std::time::Instant::now();
+        settle_for_fence();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
     }
 }

@@ -260,6 +260,23 @@ fn needs_recreate_for_oversize(
     dims_changed && tearing_active && now_too_big
 }
 
+/// Resolves the host swap-chain output dimensions so an oversized separate Xbox 4K UI
+/// plane (`3840x2160`, retained for `+247AF25` UI pool slack) never inflates a
+/// monitor-matched `2560x1440` or `1920x1080` swap chain beyond the display, keeping
+/// `ALLOW_TEARING` Direct-Flip VRR, 3-buffer low latency, and 1:1 world `CopyResource`
+/// active while `planes::record` downscales the separate UI plane crisply.
+fn select_present_output_size(
+    world_size: Option<(u32, u32)>,
+    planes_max_size: (u32, u32),
+    preferred_output: Option<(u32, u32)>,
+) -> (u32, u32) {
+    match (world_size, preferred_output) {
+        (Some(world), _) => world,
+        (None, Some((pw, ph))) if pw > 0 && ph > 0 => (pw, ph),
+        (None, _) => planes_max_size,
+    }
+}
+
 /// Keep one ordered plane list for FG and the native path. Only the largest dimensions
 /// are needed after this walk, even when they come from different planes.
 fn picture_planes<T>(
@@ -478,11 +495,12 @@ impl Host {
         shown: Option<&HostTexture>,
         over: &[std::sync::Arc<HostTexture>],
         frame: u64,
+        frame_token: crate::reflex::PresentFrameToken,
     ) -> Option<bool> {
         // Retry only errors detected before DXGI Present. Each attempt owns
         // its own locals, so no back-buffer reference crosses retirement.
         with_native_retry(
-            |retry| self.present_once(shown, over, frame, retry),
+            |retry| self.present_once(shown, over, frame, frame_token, retry),
             xess::retirement_blocked,
         )
     }
@@ -492,6 +510,7 @@ impl Host {
         shown: Option<&HostTexture>,
         over: &[std::sync::Arc<HostTexture>],
         frame: u64,
+        frame_token: crate::reflex::PresentFrameToken,
         retry: &mut bool,
     ) -> Option<bool> {
         let _zone = pegasus_tracy::zone!("present: the copy and Present");
@@ -532,7 +551,12 @@ impl Host {
             Some((_, size, _)) => size,
             None => presentable_over.first()?.1,
         };
-        let ((width, height), laid) = picture_planes(first_size, presentable_over.into_iter());
+        let (planes_max_size, laid) = picture_planes(first_size, presentable_over.into_iter());
+        let (width, height) = select_present_output_size(
+            active_world.map(|(_, size, _)| size),
+            planes_max_size,
+            swap_chain_settings::preferred_output_size(),
+        );
         if !laid_sizes.is_empty() && !SAID_PLANES.swap(true, Ordering::Relaxed) {
             let picture_size_now = (width, height);
             tracing::debug!(
@@ -582,6 +606,7 @@ impl Host {
         plan.choose_chain(previous, new_latency);
         let want_dedicated_present =
             plan.key.is_none() && plan.target.0 != dlssfg::FgProvider::Xess && plan.target.1 > 0;
+        let want_fg_rate_x = plan.target.1.saturating_add(1);
         let queue_mode_changed = held
             .as_ref()
             .is_some_and(|p| p.dedicated_present_queue != want_dedicated_present);
@@ -595,14 +620,30 @@ impl Host {
                 && unsafe { larger_than_monitor(p.window, width, height) };
             needs_recreate_for_oversize(dims_changed, tearing_active, now_too_big)
         });
+        let low_vram_now =
+            swap_chain_is_low_vram(self.card_memory_bytes(), crate::low_vram::is_active());
+        let effective_tearing_now =
+            TEARING.load(Ordering::Relaxed) && !swap_chain_settings::vsync_enabled();
+        let want_buffers = swap_chain_settings::swap_chain_buffer_count_for(
+            low_vram_now,
+            want_dedicated_present,
+            effective_tearing_now,
+            want_fg_rate_x,
+        );
+        let buffer_count_changed = held.as_ref().is_some_and(|p| {
+            p.xess.is_none()
+                && p.dedicated_present_queue == want_dedicated_present
+                && ACTIVE_BUFFERS.load(Ordering::Relaxed) != want_buffers
+        });
         if (previous != plan.key
             || queue_mode_changed
-            || (oversize_recreate && !xess::retirement_blocked()))
+            || ((oversize_recreate || buffer_count_changed) && !xess::retirement_blocked()))
             && held.is_some()
         {
             // Never hand the existing chain to an SDK that consumes the
             // application's reference. Also recreate when toggling DLSS/FSR FG
-            // (switching swap-chain ownership between `MAIN` and `present_queue`)
+            // (switching swap-chain ownership between `MAIN` and `present_queue`),
+            // when changing tearing/FG buffer headroom (e.g. 2x <-> 4x or VSync),
             // or when a tearing-enabled chain grows larger than its monitor.
             if oversize_recreate {
                 tracing::info!(
@@ -614,8 +655,18 @@ impl Host {
             } else if queue_mode_changed {
                 tracing::info!(
                     dedicated_present_queue = want_dedicated_present,
+                    fg_rate_x = want_fg_rate_x,
                     frame,
                     "swap chain: switching presentation queue for live Frame Generation toggle"
+                );
+            } else if buffer_count_changed {
+                tracing::info!(
+                    prev_buffers = ACTIVE_BUFFERS.load(Ordering::Relaxed),
+                    want_buffers,
+                    fg_rate_x = want_fg_rate_x,
+                    effective_tearing = effective_tearing_now,
+                    frame,
+                    "swap chain: recreating for updated tearing/FG back-buffer headroom"
                 );
             }
             reuse = held.as_ref().map(|p| p.window);
@@ -629,6 +680,7 @@ impl Host {
                 reuse,
                 plan.key,
                 want_dedicated_present,
+                want_fg_rate_x,
             ) {
                 Ok(made) => {
                     let prior_fails = CREATE_FAIL_STREAK.swap(0, Ordering::Relaxed);
@@ -753,6 +805,7 @@ impl Host {
                 plan.target,
                 nr_world.as_ref().map(|nr| &nr.world_tex),
                 hudless_tex,
+                frame_token,
             );
             if generated {
                 let fg_us = fg_t0.map_or(0, |t| t.elapsed().as_micros() as u64);
@@ -1256,6 +1309,11 @@ impl Host {
                         present_flags(),
                     )
                 };
+                // Direct non-FG present path: all rendering command lists (including the
+                // present copy/overlay list) have been submitted; bracket the real `Present`
+                // cleanly with `RenderSubmitEnd` + `FramePresentStart` / `FramePresentEnd`.
+                crate::reflex::render_submit_end(frame_token.frame_id);
+                crate::reflex::frame_present_begin(frame_token.frame_id);
                 let hr = if let Some(proxy) = presenter.xess.as_mut() {
                     // The snapshot is private and absent from the guest texture
                     // hazard ledger. Order a compute producer explicitly after
@@ -1295,6 +1353,7 @@ impl Host {
                 } else {
                     present()
                 };
+                crate::reflex::frame_present_end(frame_token, false);
                 note_present_result(hr);
                 let in_dxgi = called_at.elapsed();
                 let dxgi_us = in_dxgi.as_micros() as u64;
@@ -1582,6 +1641,7 @@ impl Host {
     }
 
     /// Makes the swap chain, for the title's window or else a window of ours.
+    #[allow(clippy::too_many_arguments)]
     fn presenter(
         &self,
         width: u32,
@@ -1590,6 +1650,7 @@ impl Host {
         reuse: Option<HWND>,
         key: Option<xess::Key>,
         want_dedicated_present: bool,
+        fg_rate_x: u32,
     ) -> windows::core::Result<Presenter> {
         let shown_in = match reuse.or_else(title_window) {
             Some(title_made) => title_made,
@@ -1674,7 +1735,17 @@ impl Host {
             };
             let low_vram_chain =
                 swap_chain_is_low_vram(self.card_memory_bytes(), crate::low_vram::is_active());
-            let buffers = swap_chain_buffer_count(low_vram_chain, dedicated_present_queue);
+            let effective_tearing = tearing && !swap_chain_settings::vsync_enabled();
+            let buffers = if !dedicated_present_queue {
+                swap_chain_buffer_count(low_vram_chain, false)
+            } else {
+                swap_chain_settings::swap_chain_buffer_count_for(
+                    low_vram_chain,
+                    true,
+                    effective_tearing,
+                    fg_rate_x,
+                )
+            };
             let max_latency = swap_chain_max_latency(buffers);
             let (swap_chain, waitable_created) = if let Some((chain, session)) = proxy {
                 xess = Some(session);
@@ -1783,6 +1854,8 @@ impl Host {
                 format = format.0,
                 buffers,
                 tearing,
+                effective_tearing,
+                fg_rate_x,
                 waitable = latency_waitable.is_some(),
                 max_latency = if waitable_created { max_latency } else { 0 },
                 dedicated_present_queue,
@@ -1975,6 +2048,36 @@ mod presenting_unit_tests {
         let (size, laid) = picture_planes((1920, 1080), planes.into_iter());
         assert_eq!(size, (2560, 1440));
         assert_eq!(laid, [(7, 28), (2, 87), (7, 29)]);
+    }
+
+    #[test]
+    fn oversized_separate_ui_never_inflates_monitor_matched_swap_chain() {
+        // World rendered at 2560x1440 (monitor-matched) with a separate 3840x2160 Xbox UI plane:
+        // swap chain stays at 2560x1440 so ALLOW_TEARING Direct-Flip VRR and 1:1 world copy stay on.
+        assert_eq!(
+            select_present_output_size(Some((2560, 1440)), (3840, 2160), Some((2560, 1440))),
+            (2560, 1440)
+        );
+        // Boot/menu UI-only frame before 3D world appears: honor preferred 2560x1440 right from
+        // frame 1 so the initial swap chain gets ALLOW_TEARING instead of locking tearing=false.
+        assert_eq!(
+            select_present_output_size(None, (3840, 2160), Some((2560, 1440))),
+            (2560, 1440)
+        );
+        // Explicit 4K / Series X title default (no smaller monitor match): stays 3840x2160.
+        assert_eq!(
+            select_present_output_size(Some((3840, 2160)), (3840, 2160), Some((3840, 2160))),
+            (3840, 2160)
+        );
+        assert_eq!(
+            select_present_output_size(None, (3840, 2160), None),
+            (3840, 2160)
+        );
+        // Ultrawide 3440x1440 world with 1920x1080 or 3840x2160 UI: matches world 3440x1440.
+        assert_eq!(
+            select_present_output_size(Some((3440, 1440)), (3840, 2160), Some((3440, 1440))),
+            (3440, 1440)
+        );
     }
 
     #[test]

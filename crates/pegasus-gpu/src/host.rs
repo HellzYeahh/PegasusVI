@@ -178,6 +178,7 @@ use swap_chain_settings::{
     MAX_SWAPCHAIN_LATENCY, PRESENT_BUFFERS_LOW_VRAM, PRESENT_BUFFERS_STANDARD,
 };
 pub(crate) use swap_chain_settings::{present_flags, present_size, swap_format};
+pub use swap_chain_settings::set_preferred_output_size;
 mod texture_writes;
 use texture_writes::WRITE_STATES;
 mod window_lookup;

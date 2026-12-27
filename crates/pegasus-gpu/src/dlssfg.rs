@@ -1660,7 +1660,7 @@ struct FramePacket {
     slot_idx: usize,
     eval_fence: u64,
     gen_cnt: u32,
-    reflex_frame_id: u64,
+    reflex_token: crate::reflex::PresentFrameToken,
     interval: Duration,
     win_spec: ([u32; 2], dxgi::DXGI_FORMAT),
     swap: win_dxgi::IDXGISwapChain3,
@@ -1784,11 +1784,15 @@ fn drain_pacer_under_lock(
     }
     DRAINING_FLAG.store(true, Ordering::Release);
     NEXT_EVAL_READY_TARGET.store(0, Ordering::Release);
+    let mut dropped_reflex_fid = 0u64;
     if let Some(sess) = guard.as_mut() {
         sess.draining = true;
         while let Some(pkt) = sess.pending_frames.pop_front() {
             if let Some(slot) = sess.surface_slots.get_mut(pkt.slot_idx) {
                 slot.in_pacer_queue = false;
+            }
+            if pkt.reflex_token.frame_id != 0 {
+                dropped_reflex_fid = pkt.reflex_token.frame_id;
             }
             STAT_DROPPED_GEN.fetch_add(u64::from(pkt.gen_cnt), Ordering::Relaxed);
             sess.present_retire_queue
@@ -1796,6 +1800,9 @@ fn drain_pacer_under_lock(
             // Explicitly drop `pkt.swap` (`IDXGISwapChain3`) immediately.
             drop(pkt.swap);
         }
+    }
+    if dropped_reflex_fid != 0 {
+        crate::reflex::on_async_present_dropped(dropped_reflex_fid);
     }
     PACER_WAKE.notify_all();
     // Generous deadline (at least 5s) so a slow DWM `Present()` or `eval_fence` wait on the
@@ -2827,6 +2834,7 @@ pub(crate) fn present(
     (provider_kind, req_n): (FgProvider, u32),
     world_override: Option<&d3d12::ID3D12Resource>,
     hudless_tex: Option<d3d12::ID3D12Resource>,
+    reflex_token: crate::reflex::PresentFrameToken,
 ) -> bool {
     if provider_kind == FgProvider::Xess {
         return false;
@@ -2998,7 +3006,11 @@ pub(crate) fn present(
         return false;
     };
     let slot_busy_pv = sess.surface_slots[slot_idx].last_present_fence;
-    let _ = gpu_host.wait_main_on_fence(&sess.present_fence, slot_busy_pv);
+    // Skip redundant cross-queue GPU Wait when `present_queue` has already retired this slot.
+    // SAFETY: `present_fence` lives for the session's lifetime.
+    if slot_busy_pv != 0 && unsafe { sess.present_fence.GetCompletedValue() } < slot_busy_pv {
+        let _ = gpu_host.wait_main_on_fence(&sess.present_fence, slot_busy_pv);
+    }
 
     let Some(surfs) =
         sess.ensure_surfaces_in_slot(slot_idx, color_dims, swap_fmt, gen_cnt as usize, overlays)
@@ -3261,7 +3273,16 @@ pub(crate) fn present(
         gen_cnt
     };
 
-    let reflex_frame_id = crate::reflex::current_present_frame_id();
+    // All rendering + FG evaluation work for this frame has now been submitted on `MAIN`.
+    // Close the in-band Reflex game frame (`RenderSubmitEnd` + `FramePresentStart/End`)
+    // immediately on `rage-render-main` (matching NVIDIA Streamline DLSS-G + Reflex): all
+    // async-pacer `present_queue` blits and `swap.Present()` calls emit `OutOfBand*` (`9..=12`)
+    // so `Spaced` half-frame presentation sleep never poisons `NvAPI_D3D_Sleep` into a
+    // half-rate 30 FPS feedback lock.
+    crate::reflex::render_submit_end(reflex_token.frame_id);
+    crate::reflex::frame_present_begin(reflex_token.frame_id);
+    crate::reflex::frame_present_end_marker_only(reflex_token.frame_id);
+
     let pose_anchor = pegasus_core::warp_input::latest_frame_anchor();
     crate::fg_lead::record_gpu_submit(eval_fv, sess.smoothed_interval, packet_gen_cnt);
     sess.surface_slots[slot_idx].in_pacer_queue = true;
@@ -3271,7 +3292,7 @@ pub(crate) fn present(
         slot_idx,
         eval_fence: eval_fv,
         gen_cnt: packet_gen_cnt,
-        reflex_frame_id,
+        reflex_token,
         interval: sess.smoothed_interval,
         win_spec: sess.win_spec,
         swap: sess.swap.clone(),
@@ -3565,11 +3586,16 @@ fn pacer_thread_main() {
                     }
                 }
 
-                // PresentQueue stays IN-BAND for Reflex LowLatency2 by default; OOB markers
-                // are emitted only when explicitly opted in via `PEGASUS_REFLEX_OOB=1`.
-                let emit_oob = crate::reflex::oob_markers_enabled();
+                let is_synth = matches!(slot, FrameSlot::Synth(_));
+                let marker_action = crate::reflex::classify_async_fg_slot_markers(
+                    is_synth,
+                    crate::reflex::oob_markers_enabled(),
+                    crate::reflex::tick_sleep_active(),
+                    pkt.reflex_token.frame_id,
+                );
+                let emit_oob = marker_action == crate::reflex::AsyncFgSlotMarkerAction::OutOfBand;
                 if emit_oob {
-                    crate::reflex::out_of_band_render_submit_begin(pkt.reflex_frame_id);
+                    crate::reflex::out_of_band_render_submit_begin(pkt.reflex_token.frame_id);
                 }
                 let pfv = {
                     let _zone = pegasus_tracy::zone!("pegasus FG blit present_queue");
@@ -3583,18 +3609,26 @@ fn pacer_thread_main() {
                     })
                 };
                 if emit_oob {
-                    crate::reflex::out_of_band_render_submit_end(pkt.reflex_frame_id);
+                    crate::reflex::out_of_band_render_submit_end(pkt.reflex_token.frame_id);
                 }
                 if let Some(fv) = pfv {
                     last_pfv = fv;
                     // Call `swap.Present()` OUTSIDE `SESSION_LOCK` so DWM/DXGI scanout latency
                     // can NEVER block `rage-render-main` from submitting Frame `N+1`!
-                    if emit_oob {
-                        crate::reflex::out_of_band_present_begin(pkt.reflex_frame_id);
+                    match marker_action {
+                        crate::reflex::AsyncFgSlotMarkerAction::OutOfBand => {
+                            crate::reflex::out_of_band_present_begin(pkt.reflex_token.frame_id);
+                            present_swap_chain(&pkt.swap);
+                            crate::reflex::out_of_band_present_end(pkt.reflex_token.frame_id);
+                        }
+                        crate::reflex::AsyncFgSlotMarkerAction::None => {
+                            present_swap_chain(&pkt.swap);
+                        }
                     }
-                    present_swap_chain(&pkt.swap);
-                    if emit_oob {
-                        crate::reflex::out_of_band_present_end(pkt.reflex_frame_id);
+                    if !is_synth {
+                        // Publish exact cross-vendor `SimStart -> real Native PresentEnd`
+                        // latency for AMD/Intel/fallback HUD telemetry.
+                        crate::reflex::note_cross_vendor_present_end(pkt.reflex_token, true);
                     }
                 }
             }

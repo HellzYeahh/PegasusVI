@@ -1039,14 +1039,23 @@ mod telemetry {
 
     fn push_latency_breakdown_rows(rows: &mut Vec<Line>, cols: u16, snap: &TelemetrySnapshot) {
         let lat = &snap.pipeline_latency;
-        let label = if !lat.valid || lat.card_times_exact {
-            "LATENCY"
-        } else {
-            "LATENCY (EST)"
-        };
-        let (total_text, total_tone) = if lat.valid {
+        let hw_reflex_ms = lat
+            .valid
+            .then_some(lat.reflex_pc_latency_ms)
+            .flatten()
+            .map(hud_telemetry::sanitize_ms)
+            .filter(|&v| v > 0.0);
+        let (label, total_text, total_tone) = if let Some(hw) = hw_reflex_ms {
+            let tone = if hw >= 50.0 {
+                Shade::Rgb(ALERT_CRIMSON)
+            } else if hw >= 25.0 {
+                Shade::Fixed
+            } else {
+                Shade::Value
+            };
+            ("PC LATENCY", format!("{hw:.1} ms (REFLEX)"), tone)
+        } else if lat.valid {
             let total = hud_telemetry::sanitize_ms(lat.total_ms);
-            let prefix = if lat.card_times_exact { "" } else { "~" };
             let tone = if total >= 50.0 {
                 Shade::Rgb(ALERT_CRIMSON)
             } else if total >= 25.0 {
@@ -1054,9 +1063,9 @@ mod telemetry {
             } else {
                 Shade::Value
             };
-            (format!("{prefix}{total:.1} ms"), tone)
+            ("LATENCY (EST)", format!("~{total:.1} ms"), tone)
         } else {
-            ("-".to_owned(), Shade::Dim)
+            ("LATENCY (EST)", "-".to_owned(), Shade::Dim)
         };
         rows.push(kv_row(cols, label, total_text, total_tone));
 
@@ -1964,6 +1973,8 @@ mod telemetry {
                     card_times_exact: true,
                     stages_ms: [2.1, 1.4, 0.7, 0.9, 1.5, 16.9],
                     total_ms: 23.5,
+                    reflex_pc_latency_ms: Some(24.8),
+                    cpu_to_present_ms: Some(6.6),
                 },
                 shader_heap: hud_telemetry::evaluate_shader_heap(
                     hud_telemetry::HudGpuVendor::Nvidia,
@@ -2476,38 +2487,62 @@ mod telemetry {
                     .any(|r| matches!(r.look, RowStyle::StageLegend(_)))
             );
 
-            // 2. Extended HUD with exact CARD_TIMES=1 + NVIDIA 2048 MB unlocked.
-            let ext_exact = build_panel(OverlayStyle::Extended, &base);
-            assert!(has_text(&ext_exact, "LATENCY") && !has_text(&ext_exact, "LATENCY (EST)"));
-            assert!(has_text(&ext_exact, "23.5 ms"));
-            assert!(has_text(&ext_exact, "G:88412 C:2144 READY"));
-            assert!(has_text(&ext_exact, "12M 1R · 90556 MAN"));
-            assert!(has_text(&ext_exact, "SHADER HEAP"));
-            assert!(has_text(&ext_exact, "390 / 2048 MB (G:312 C:78)"));
-            assert!(!has_text(&ext_exact, "nv-profile --mb 2048"));
+            // 2. Extended HUD with live hardware NVIDIA Reflex PC Latency + NVIDIA 2048 MB unlocked.
+            let ext_hw = build_panel(OverlayStyle::Extended, &base);
+            assert!(has_text(&ext_hw, "PC LATENCY") && !has_text(&ext_hw, "LATENCY (EST)"));
+            assert!(has_text(&ext_hw, "24.8 ms (REFLEX)"));
+            assert!(has_text(&ext_hw, "G:88412 C:2144 READY"));
+            assert!(has_text(&ext_hw, "12M 1R · 90556 MAN"));
+            assert!(has_text(&ext_hw, "SHADER HEAP"));
+            assert!(has_text(&ext_hw, "390 / 2048 MB (G:312 C:78)"));
+            assert!(!has_text(&ext_hw, "nv-profile --mb 2048"));
             assert!(
-                ext_exact
+                ext_hw
                     .rows
                     .iter()
                     .any(|r| matches!(&r.look, RowStyle::StageLegend(items) if items.len() == 6))
             );
+            {
+                use crate::overlay::font::{self, FontRole};
+                let row = ext_hw
+                    .rows
+                    .iter()
+                    .find(|r| r.pieces.first().is_some_and(|p| p.text == "PC LATENCY"))
+                    .expect("PC LATENCY row present");
+                for scale in [0.75_f32, 1.0, 1.25, 1.5, 2.0] {
+                    let (avail, label_px, value_px) =
+                        crate::overlay::card_row_metrics_px(&ext_hw, scale);
+                    let lw = font::measure_text(FontRole::UiRegular, label_px, &row.pieces[0].text).0;
+                    let rw = font::measure_text(
+                        FontRole::MonoSemibold,
+                        value_px,
+                        &row.pieces[1].text,
+                    )
+                    .0;
+                    assert!(
+                        lw + rw + 10 <= avail,
+                        "PC LATENCY row overflowed at scale {scale}: {lw} + {rw} + 10 > {avail}"
+                    );
+                }
+            }
             for scale in [0.65_f32, 0.75, 1.0, 1.25, 1.5, 2.25] {
-                let pic = raster_panel(&ext_exact, scale);
+                let pic = raster_panel(&ext_hw, scale);
                 assert!(pic.width > 120 && pic.height > 300);
             }
 
-            // 3. Extended HUD with CARD_TIMES=0 graceful degradation (`LATENCY (EST)` + `~ms`).
+            // 3. Extended HUD without hardware Reflex (`LATENCY (EST)` + `~ms`, cross-vendor).
             let mut est_snap = sample_snapshot();
             est_snap.pipeline_latency.card_times_exact = false;
+            est_snap.pipeline_latency.reflex_pc_latency_ms = None;
             let ext_est = build_panel(OverlayStyle::Extended, &est_snap);
-            assert!(has_text(&ext_est, "LATENCY (EST)"));
+            assert!(has_text(&ext_est, "LATENCY (EST)") && !has_text(&ext_est, "PC LATENCY"));
             assert!(has_text(&ext_est, "~23.5 ms"));
 
             // 4. Warmup (invalid latency) displays "-" cleanly with zero NaN/panics.
             let mut warm_snap = sample_snapshot();
             warm_snap.pipeline_latency = PipelineLatencySnapshot::default();
             let ext_warm = build_panel(OverlayStyle::Extended, &warm_snap);
-            assert!(has_text(&ext_warm, "LATENCY"));
+            assert!(has_text(&ext_warm, "LATENCY (EST)"));
             let _ = raster_panel(&ext_warm, 1.0);
 
             // 5. NVIDIA default 512 MB cap at >= 75% triggers amber warning + nv-profile hint.

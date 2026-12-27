@@ -76,6 +76,24 @@ impl VramTrimTier {
     }
 }
 
+/// Free VRAM heap slack threshold (`512 MiB`) that escalates trim tier when host
+/// RAM / Windows commit pressure is elevated (`host_pressure != Normal`).
+pub(crate) const SLACK_ESCALATE_UNDER_HOST_PRESSURE_BYTES: u64 = 512 << 20;
+/// Unconditional free VRAM heap slack threshold (`1024 MiB`) that escalates trim tier
+/// even on high-VRAM GPUs with plentiful local VRAM headroom so idle WDDM-backed heaps
+/// never accumulate multi-gigabyte commit bloat.
+pub(crate) const SLACK_ESCALATE_UNCONDITIONAL_BYTES: u64 = 1024 << 20;
+/// Hot working reserve kept for empty `CardMemory` slabs during proactive slack trimming
+/// (`256 MiB` = 2 x 128 MiB slabs on normal GPUs) so zero allocation churn occurs.
+pub(crate) const PROACTIVE_CARD_RESERVE_NORMAL_BYTES: u64 = 256 << 20;
+/// Tight-pressure `CardMemory` reserve (`128 MiB` = 1 slab).
+pub(crate) const PROACTIVE_CARD_RESERVE_TIGHT_BYTES: u64 = 128 << 20;
+/// Low-VRAM `CardMemory` reserve (`64 MiB` = 1 half-sized slab).
+pub(crate) const PROACTIVE_CARD_RESERVE_LOW_VRAM_BYTES: u64 = 64 << 20;
+/// Warm working reserve kept for empty `BarUpload` slabs (`64 MiB` = 1 slab) under
+/// normal / soft-capped pressure to avoid per-burst `CreateHeap` stalls.
+pub(crate) const PROACTIVE_BAR_RESERVE_BYTES: u64 = 64 << 20;
+
 /// Classifies live local VRAM utilization into its proactive age-tiered trim band
 /// using overflow-free integer arithmetic (`in_use * 100` vs `budget * pct`).
 #[inline]
@@ -95,6 +113,64 @@ pub const fn classify_vram_trim_tier(budget_bytes: u64, in_use_bytes: u64) -> Vr
         VramTrimTier::Warm
     } else {
         VramTrimTier::Calm
+    }
+}
+
+/// Classifies the effective proactive VRAM trim tier combining local VRAM utilization,
+/// live `free_slack_bytes`, and `host_pressure` (Windows commit / DDR5 headroom).
+///
+/// Escalates to at least [`VramTrimTier::Elevated`] (`20s` idle retention instead of `300s`)
+/// whenever `free_slack_bytes >= 512 MiB` AND (`host_pressure != Normal` OR
+/// `free_slack_bytes >= 1024 MiB`), reclaiming WDDM-backed idle heaps before commit tightens.
+#[inline]
+pub const fn classify_vram_trim_tier_with_slack(
+    budget_bytes: u64,
+    in_use_bytes: u64,
+    free_slack_bytes: u64,
+    host_pressure: crate::resident::Pressure,
+) -> VramTrimTier {
+    let base = classify_vram_trim_tier(budget_bytes, in_use_bytes);
+    let slack_triggers = free_slack_bytes >= SLACK_ESCALATE_UNCONDITIONAL_BYTES
+        || (free_slack_bytes >= SLACK_ESCALATE_UNDER_HOST_PRESSURE_BYTES
+            && !matches!(host_pressure, crate::resident::Pressure::Normal));
+    if slack_triggers && (base as u8) < (VramTrimTier::Elevated as u8) {
+        VramTrimTier::Elevated
+    } else {
+        base
+    }
+}
+
+/// Returns `(card_reserve_bytes, bar_reserve_bytes)` retained as warm empty working
+/// headroom during proactive slack trims so idle heaps are released back to WDDM
+/// without triggering allocation churn on active frames.
+#[inline]
+pub const fn proactive_slack_reserves(
+    trim_tier: VramTrimTier,
+    host_pressure: crate::resident::Pressure,
+    low_vram: bool,
+) -> (u64, u64) {
+    if matches!(trim_tier, VramTrimTier::Critical)
+        || matches!(host_pressure, crate::resident::Pressure::EmergencyEvict)
+    {
+        return (0, 0);
+    }
+    if matches!(trim_tier, VramTrimTier::High)
+        || matches!(host_pressure, crate::resident::Pressure::PriorityDowngrade)
+    {
+        let card = if low_vram {
+            PROACTIVE_CARD_RESERVE_LOW_VRAM_BYTES
+        } else {
+            PROACTIVE_CARD_RESERVE_TIGHT_BYTES
+        };
+        return (card, 0);
+    }
+    if low_vram {
+        (PROACTIVE_CARD_RESERVE_LOW_VRAM_BYTES, 0)
+    } else {
+        (
+            PROACTIVE_CARD_RESERVE_NORMAL_BYTES,
+            PROACTIVE_BAR_RESERVE_BYTES,
+        )
     }
 }
 
@@ -540,18 +616,6 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
     drop(guard);
 
     if let Some(f) = fresh_figs {
-        let trim_tier = classify_vram_trim_tier(f.budget_bytes, f.in_use);
-        let prev_tier =
-            VramTrimTier::from_u8(CURRENT_TRIM_TIER.swap(trim_tier as u8, Ordering::Relaxed));
-        if trim_tier != prev_tier {
-            tracing::info!(
-                from = prev_tier.label(),
-                to = trim_tier.label(),
-                in_use_mb = f.in_use >> 20,
-                budget_mb = f.budget_bytes >> 20,
-                "cardmem: proactive VRAM trim tier transition"
-            );
-        }
         crate::resident::update_from_sample(dedicated_bytes, f.budget_bytes, f.in_use);
         crate::low_vram::update_from_sample(
             dedicated_bytes,
@@ -560,7 +624,28 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
             f.shared_in_use,
             crate::resident::is_active(),
         );
-        if trim_tier >= VramTrimTier::High {
+        let free_slack_bytes = crate::hostmem::read_ledger().free_bytes[MemoryPlace::Vram as usize];
+        let host_pressure = crate::resident::host_memory_pressure();
+        let trim_tier = classify_vram_trim_tier_with_slack(
+            f.budget_bytes,
+            f.in_use,
+            free_slack_bytes,
+            host_pressure,
+        );
+        let prev_tier =
+            VramTrimTier::from_u8(CURRENT_TRIM_TIER.swap(trim_tier as u8, Ordering::Relaxed));
+        if trim_tier != prev_tier {
+            tracing::info!(
+                from = prev_tier.label(),
+                to = trim_tier.label(),
+                in_use_mb = f.in_use >> 20,
+                budget_mb = f.budget_bytes >> 20,
+                free_slack_mb = free_slack_bytes >> 20,
+                host_pressure = host_pressure.label(),
+                "cardmem: proactive VRAM trim tier transition"
+            );
+        }
+        if trim_tier >= VramTrimTier::Elevated {
             let now_ms = elapsed_ms_since_boot();
             let last_ms = LAST_PROACTIVE_TRIM_MS.load(Ordering::Relaxed);
             let min_interval_ms = if trim_tier == VramTrimTier::Critical {
@@ -573,10 +658,32 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
                 || now_ms.saturating_sub(last_ms) >= min_interval_ms
             {
                 LAST_PROACTIVE_TRIM_MS.store(now_ms, Ordering::Relaxed);
-                crate::rt::trim_vault();
-                crate::rt::trim_omm();
-                let keep_spares = usize::from(trim_tier != VramTrimTier::Critical);
-                crate::heaps::trim_card_spares(keep_spares);
+                let (card_reserve, bar_reserve) = proactive_slack_reserves(
+                    trim_tier,
+                    host_pressure,
+                    crate::low_vram::is_active(),
+                );
+                let (freed_slabs, freed_bytes) = crate::heaps::trim_idle_slabs(
+                    Duration::from_millis(trim_tier.age_ms()),
+                    card_reserve,
+                    bar_reserve,
+                );
+                if freed_slabs > 0 {
+                    tracing::info!(
+                        tier = trim_tier.label(),
+                        freed_slabs,
+                        freed_mb = freed_bytes >> 20,
+                        card_reserve_mb = card_reserve >> 20,
+                        bar_reserve_mb = bar_reserve >> 20,
+                        "cardmem: proactive slack trim released idle backing heaps"
+                    );
+                }
+                if trim_tier >= VramTrimTier::High {
+                    crate::rt::trim_vault();
+                    crate::rt::trim_omm();
+                    let keep_spares = usize::from(trim_tier != VramTrimTier::Critical);
+                    crate::heaps::trim_card_spares(keep_spares);
+                }
             }
         }
         let _ = crate::texheap::evaluate_compaction_under_pressure(
@@ -978,6 +1085,83 @@ mod tests {
         assert_eq!(st.reaped_items, 3);
         assert_eq!(st.inline_fallbacks, 1);
         assert_eq!(st.queued_bytes, 0);
+    }
+
+    #[test]
+    fn slack_aware_vram_trim_escalates_from_calm_under_host_pressure_or_1gib_slack() {
+        use crate::resident::Pressure;
+        let budget = 32 * GIB;
+        let used_15g = 15 * GIB; // 47% VRAM (Calm by VRAM% alone)
+
+        // 1. Live play.log scenario: 15 GB / 32 GB VRAM, 3.1 GB free slack, SoftCapped host -> Elevated (20s)!
+        assert_eq!(
+            classify_vram_trim_tier_with_slack(budget, used_15g, 3100 * MIB, Pressure::SoftCapped),
+            VramTrimTier::Elevated
+        );
+        // 2. >= 512 MiB slack under host_pressure != Normal escalates Calm -> Elevated (20s).
+        assert_eq!(
+            classify_vram_trim_tier_with_slack(budget, used_15g, 512 * MIB, Pressure::SoftCapped),
+            VramTrimTier::Elevated
+        );
+        assert_eq!(
+            classify_vram_trim_tier_with_slack(
+                budget,
+                used_15g,
+                512 * MIB,
+                Pressure::PriorityDowngrade
+            ),
+            VramTrimTier::Elevated
+        );
+        // 3. Below 512 MiB slack stays Calm even under SoftCapped host pressure (no churn).
+        assert_eq!(
+            classify_vram_trim_tier_with_slack(budget, used_15g, 511 * MIB, Pressure::SoftCapped),
+            VramTrimTier::Calm
+        );
+        // 4. >= 1024 MiB slack escalates Calm -> Elevated even when host_pressure == Normal.
+        assert_eq!(
+            classify_vram_trim_tier_with_slack(budget, used_15g, 1024 * MIB, Pressure::Normal),
+            VramTrimTier::Elevated
+        );
+        assert_eq!(
+            classify_vram_trim_tier_with_slack(budget, used_15g, 1023 * MIB, Pressure::Normal),
+            VramTrimTier::Calm
+        );
+        // 5. Never downgrades High / Critical VRAM tiers back to Elevated.
+        assert_eq!(
+            classify_vram_trim_tier_with_slack(budget, (budget * 90) / 100, 2 * GIB, Pressure::Normal),
+            VramTrimTier::High
+        );
+        assert_eq!(
+            classify_vram_trim_tier_with_slack(budget, budget, 2 * GIB, Pressure::Normal),
+            VramTrimTier::Critical
+        );
+
+        // 6. Hot working reserves preserve 256 MiB CardMemory + 64 MiB BarUpload under Elevated+SoftCapped,
+        //    step down to 128 MiB / 0 under PriorityDowngrade/High, and 0 / 0 under Critical/Emergency.
+        assert_eq!(
+            proactive_slack_reserves(VramTrimTier::Elevated, Pressure::SoftCapped, false),
+            (256 * MIB, 64 * MIB)
+        );
+        assert_eq!(
+            proactive_slack_reserves(VramTrimTier::Elevated, Pressure::PriorityDowngrade, false),
+            (128 * MIB, 0)
+        );
+        assert_eq!(
+            proactive_slack_reserves(VramTrimTier::High, Pressure::Normal, false),
+            (128 * MIB, 0)
+        );
+        assert_eq!(
+            proactive_slack_reserves(VramTrimTier::Critical, Pressure::Normal, false),
+            (0, 0)
+        );
+        assert_eq!(
+            proactive_slack_reserves(VramTrimTier::Elevated, Pressure::EmergencyEvict, false),
+            (0, 0)
+        );
+        assert_eq!(
+            proactive_slack_reserves(VramTrimTier::Elevated, Pressure::Normal, true),
+            (64 * MIB, 0)
+        );
     }
 }
 

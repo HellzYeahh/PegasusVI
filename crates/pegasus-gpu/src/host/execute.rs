@@ -52,6 +52,13 @@ fn into_flight(
     (flight, done.writes)
 }
 
+/// Pure predicate deciding whether `execute_late` should apply `WHY_MOST`
+/// backpressure after enqueueing a flight onto `LINE`.
+#[inline]
+pub(super) const fn should_backpressure_in_air(lists_in_air: usize) -> bool {
+    lists_in_air >= LATE_MOST
+}
+
 impl Host {
     /// Runs closed lists on the graphics queue and waits for them; with
     /// [`sending_ahead`], everything sent to the card before them lands first.
@@ -134,22 +141,26 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)),
             );
-            *in_air >= LATE_MOST
+            should_backpressure_in_air(*in_air)
         };
         LATE_STATS[0].fetch_add(1, Relaxed);
         RELAY_MOVED.notify_one();
+        // The flight is already queued in FIFO order on `LINE` and its fence
+        // values are published, so release `HOST_SUBMIT_LOCK` BEFORE waiting on
+        // `WHY_MOST` backpressure — keeping `Present` (`execute_own`) and other
+        // queue callers unblocked while older flights land.
+        drop(held);
+        drop(submit_lock_hold);
         zones::to(Place::Most);
         if crowded {
             // Until fewer are in the air, not until none are.
-            relay_wait(WHY_MOST, |now| now.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |now| !should_backpressure_in_air(now.lists));
         } else {
             LINE_MOVED.notify_one();
         }
         // The lander resets the lists of landed flights (each landing wakes
         // it): not this thread, which the frame waits for, nor the relay,
         // whose landings every settle waits for.
-        drop(held);
-        drop(submit_lock_hold);
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -367,5 +378,22 @@ impl std::ops::DerefMut for SubmittedGuard<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [u64; 2] {
         &mut self.guard
+    }
+}
+
+#[cfg(test)]
+mod execute_unit_tests {
+    use super::{LATE_MOST, should_backpressure_in_air};
+
+    #[test]
+    fn late_most_threshold_holds_multi_frame_4x_lod_bursts_without_premature_stall() {
+        // 4x LOD heavy city scenes emit ~49 lists/frame; LATE_MOST must comfortably
+        // hold multiple frames in flight before applying WHY_MOST backpressure.
+        const { assert!(LATE_MOST >= 256) };
+        assert!(!should_backpressure_in_air(0));
+        assert!(!should_backpressure_in_air(49));
+        assert!(!should_backpressure_in_air(LATE_MOST - 1));
+        assert!(should_backpressure_in_air(LATE_MOST));
+        assert!(should_backpressure_in_air(LATE_MOST + 16));
     }
 }

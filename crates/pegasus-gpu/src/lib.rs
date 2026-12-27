@@ -190,7 +190,7 @@ mod writers;
 // --- Public Re-Exports ---
 pub use host::{
     PresenterMessageHook, alt_enter, on_every_report, on_failure, on_frame_thread,
-    on_presenter_message, on_report, pass_presenter_message,
+    on_presenter_message, on_report, pass_presenter_message, set_preferred_output_size,
 };
 pub use hostmem::note_title_wc_allocator;
 

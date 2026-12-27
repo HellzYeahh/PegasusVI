@@ -142,14 +142,19 @@ pub(super) extern "system" fn present(
                 tracing::debug!(frame, resource = ?main, layouts = ?picture.barrier_ranges(), "present: the picture of a captured frame");
             }
             // Every submission queued for the submit thread reaches the D3D12
-            // queue before Reflex marks the end of the frame's submissions.
+            // queue before Reflex routes the frame token to the true Present boundary
+            // (direct `swap.Present()` or Async FG's `pegasus-frame-pacer`).
             crate::pegasus_submit::drain();
-            let latency_mark = reflex::present_begin();
+            let frame_token = reflex::take_present_frame_token();
             let shown = {
                 let _stall = crate::stall_prof::scope(crate::stall_prof::StallBucket::PresentWait);
-                device.present(world_pic.as_ref().map(|(_, p)| p.as_ref()), &layered, frame)
+                device.present(
+                    world_pic.as_ref().map(|(_, p)| p.as_ref()),
+                    &layered,
+                    frame,
+                    frame_token,
+                )
             };
-            reflex::present_end(latency_mark);
             #[cfg(feature = "diagnostics")]
             {
                 let primary_res = world_pic
