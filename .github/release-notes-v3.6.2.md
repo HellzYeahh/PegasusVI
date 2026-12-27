@@ -21,7 +21,7 @@
 
 ---
 
-## ⚡ $\color{#5AD29D}{\textsf{\textbf{Ultra-Low Latency, Butter-Smooth Pacing \& Automatic Native VRR}}}$
+## ⚡ $\color{#5AD29D}{\textsf{\textbf{Ultra-Low Latency, Butter-Smooth Pacing + Automatic Native VRR}}}$
 
 - **Zero-Sawtooth Frame Generation & Reflex On + Boost:** Tightly synchronized low-latency frame pacing across `2x–6x` Frame Generation and native rendering — cutting real input-to-photon latency dramatically while keeping GPU utilization pinned high with ruler-flat frame delivery.
 - **Automatic Native Monitor Resolution & Direct-Flip VRR:** Automatically matches your display's physical resolution (`1080p`, `1440p`, `4K`, `16:10`, `21:9`, `32:9`) out of the box so Variable Refresh Rate (G-SYNC / FreeSync) and Direct Flip engage immediately — while keeping `4K` supersampling (`3840x2160`) and stock console output one click away in `F1 → Display`.
@@ -30,7 +30,7 @@
 
 ---
 
-## 🚀 $\color{#6FB2F4}{\textsf{\textbf{Huge Performance Upgrade, Native PE Mode \& 8 GB RAM Diet}}}$
+## 🚀 $\color{#6FB2F4}{\textsf{\textbf{Huge Performance Upgrade, Native PE Mode + 8 GB RAM Diet}}}$
 
 - **Non-Destructive Native PE Mode (`bin\pegasus_runtime.dll`):** Runs your title natively on Windows with zero modification to retail game files, delivering faster boot times and lower per-frame CPU overhead automatically with instant `--classic-loader` fallback anytime.
 - **Massive RAM & VRAM Efficiency Cut:** Safe lazy memory commitment, GPU-fenced host RAM reclamation, static Ray Tracing acceleration-structure compaction, proactive idle VRAM slack trimming, sparse texture-heap compaction, and off-thread game saves & audio DSP dramatically lower system RAM (`~8–9 GB`) and VRAM pressure across 8–32 GB GPUs.
@@ -40,7 +40,7 @@
 
 ---
 
-## ✨ $\color{#F2D27A}{\textsf{\textbf{Image Stability, LOD 4x Clarity \& Multi-Vendor Hardening}}}$
+## ✨ $\color{#F2D27A}{\textsf{\textbf{Image Stability, LOD 4x Clarity + Multi-Vendor Hardening}}}$
 
 - **`LOD 4x` & Sharp Upscaled Textures:** Restores full native upscaled texture sharpness under DLSS, FSR, and XeSS, persists custom `LOD` scales up to **`4x`** across save loads, and unlocks an opt-in **`PC Ultra`** high-speed texture streaming bundle while keeping pure **Xbox Series X**, **Series S** (including native Series S upscaling), and **PS5 Pro** presets untouched.
 - **Live Visual Controls & Ray Tracing Upgrades:** Live zero-restart **`16x` Anisotropic Filtering** and **Texture Mip Bias**, **Full-Rate Distant RT Shadows**, opt-in **Standalone RT Ambient Occlusion**, upgraded **DLSS Ray Reconstruction 2.0** denoiser guides, rock-solid `4096` Cascaded Shadow Maps with lower VRAM cost, 4K/Ultrawide **`GI Ultra`** hardening, `203`-nit HDR10 with selectable tone mapping, and **`5` zero-cost post-processing toggles**.
@@ -48,7 +48,7 @@
 
 ---
 
-## 🎛️ $\color{#E8C56C}{\textsf{\textbf{First-Class F1 Menu UX, Mini HUD \& Diagnostics Command Deck}}}$
+## 🎛️ $\color{#E8C56C}{\textsf{\textbf{First-Class F1 Menu UX, Mini HUD + Diagnostics Command Deck}}}$
 
 - **Upgraded 7-Language `F1` Settings Menu:** Adds a working **`Exit Game [F4]`** button with clean save/settings flush, **`Hold Space to peek`** live scene preview, **`Simple / Advanced`** mode toggle, tinted `• Live / • Resets frame / • Restart` row pills, pending-restart banner, **`Export Preset`**, and a clean new **`Mini` `F2` HUD** style.
 - **`PegasusVI Inquisitor` & Launcher `Diagnostics` Tab (Opt-In, Default OFF):** Moves diagnostic tooling cleanly into a dedicated Direct2D Launcher **Diagnostics** tab with calibrated live anomaly detection, zero-copy visual telemetry buffers, stack-walking profiler, `Augur Sentinel`, and 1-click privacy-scrubbed report copying (`0` overhead when off).
@@ -74,7 +74,7 @@ Special thanks to **`@parMaster`** (Intel Arc B580 diagnostics & verification), 
 
 ---
 
-## 🔐 $\color{#5AD29D}{\textsf{\textbf{Verifying Official Releases (SLSA Provenance \& SHA-256)}}}$
+## 🔐 $\color{#5AD29D}{\textsf{\textbf{Verifying Official Releases (SLSA Provenance + SHA-256)}}}$
 
 Verify that any official archive or binary was built directly from this repository on GitHub Actions using the GitHub CLI:
 
