@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
-use super::bind::{Kept, RANGED_PLACED, SHARDS, shard_of};
+use super::bind::{Kept, RANGED_PLACED, SHARD_NONEMPTY, SHARDS, shard_index};
 use super::changes::slot_moved;
 use super::entries::{Entry, EntryPages, PLACED_TABLE, RANGED, RANGED_ENTRIES, TABLE};
 use super::frames::THREADS;
@@ -132,16 +132,23 @@ fn reclaim_cleared_entry(
 /// Reclaims a single flagged (`met == true`) entry from its kept-by-address shard
 /// without scanning unrelated keys or shards.
 fn reclaim_flagged_shard_key(record_key: u64) {
+    let idx = shard_index(record_key);
+    if !SHARD_NONEMPTY[idx].load(Acquire) {
+        return;
+    }
     let mut gone: Option<Arc<Kept>> = None;
     let mut unfiled: Option<Arc<Kept>> = None;
     {
-        let mut shard = lock(shard_of(record_key));
+        let mut shard = lock(&SHARDS[idx]);
         if let Some(map) = shard.as_mut()
             && map
                 .get(&record_key)
                 .is_some_and(|present| present.met.load(Acquire))
         {
             gone = map.remove(&record_key);
+            if map.is_empty() {
+                SHARD_NONEMPTY[idx].store(false, Release);
+            }
             if gone.as_ref().is_some_and(|k| k.range.is_some())
                 && let Some(index) = lock(&RANGED_PLACED).as_mut()
             {
@@ -179,7 +186,11 @@ pub(crate) fn sweep_idle() {
         Tally::IdlePlacedViews,
         current,
     );
-    SHARDS.iter().for_each(|shard| sweep_shard(shard, current));
+    for (idx, shard) in SHARDS.iter().enumerate() {
+        if SHARD_NONEMPTY[idx].load(Acquire) {
+            sweep_shard(idx, shard, current);
+        }
+    }
     // Threads idle this long: their set ends.
     let threads = lock(&THREADS).clone();
     for thread in threads {
@@ -229,7 +240,7 @@ fn sweep_table(
 }
 
 /// Lets go of the idle views of one kept-by-address shard.
-fn sweep_shard(shard: &super::bind::Shard, current: u64) {
+fn sweep_shard(idx: usize, shard: &super::bind::Shard, current: u64) {
     // Retired, and dropped, after the locks are released.
     let mut idle: Vec<Arc<Kept>> = Vec::new();
     let mut unfiled: Vec<Arc<Kept>> = Vec::new();
@@ -240,6 +251,9 @@ fn sweep_shard(shard: &super::bind::Shard, current: u64) {
             .map(|(&seen_key, _)| seen_key)
             .collect();
         idle.extend(keys.iter().filter_map(|seen_key| map.remove(seen_key)));
+        if map.is_empty() {
+            SHARD_NONEMPTY[idx].store(false, Release);
+        }
         let ranged = idle.iter().filter(|gone| gone.range.is_some());
         if ranged.clone().next().is_some()
             && let Some(index) = lock(&RANGED_PLACED).as_mut()

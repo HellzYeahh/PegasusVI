@@ -529,57 +529,38 @@ impl CmdStream {
     }
 
     #[inline]
-    fn intern_root(&mut self, root: &ID3D12RootSignature) -> u32 {
-        let raw = root.as_raw();
-        if let Some(last) = self.roots.last()
-            && last.as_raw() == raw
-        {
-            return (self.roots.len() - 1) as u32;
-        }
-        let idx = self.roots.len() as u32;
-        self.roots.push(root.clone());
-        idx
-    }
-
-    #[inline]
-    fn intern_pso(&mut self, pso: &ID3D12PipelineState) -> u32 {
-        let raw = pso.as_raw();
-        if let Some(last) = self.psos.last()
-            && last.as_raw() == raw
-        {
-            return (self.psos.len() - 1) as u32;
-        }
-        let idx = self.psos.len() as u32;
-        self.psos.push(pso.clone());
-        idx
-    }
-
-    #[inline]
-    fn intern_sig(&mut self, sig: &ID3D12CommandSignature) -> u32 {
-        let raw = sig.as_raw();
-        if let Some(last) = self.sigs.last()
-            && last.as_raw() == raw
-        {
-            return (self.sigs.len() - 1) as u32;
-        }
-        let idx = self.sigs.len() as u32;
-        self.sigs.push(sig.clone());
-        idx
-    }
-
-    #[inline]
-    fn intern_resource(&mut self, res: &ID3D12Resource) -> u32 {
-        let raw = res.as_raw();
-        let len = self.resources.len();
+    fn intern_tail<T: Interface + Clone>(table: &mut Vec<T>, item: &T) -> u32 {
+        let raw = item.as_raw();
+        let len = table.len();
         let start = len.saturating_sub(16);
         for idx in (start..len).rev() {
-            if self.resources[idx].as_raw() == raw {
+            if table[idx].as_raw() == raw {
                 return idx as u32;
             }
         }
         let idx = len as u32;
-        self.resources.push(res.clone());
+        table.push(item.clone());
         idx
+    }
+
+    #[inline]
+    fn intern_root(&mut self, root: &ID3D12RootSignature) -> u32 {
+        Self::intern_tail(&mut self.roots, root)
+    }
+
+    #[inline]
+    fn intern_pso(&mut self, pso: &ID3D12PipelineState) -> u32 {
+        Self::intern_tail(&mut self.psos, pso)
+    }
+
+    #[inline]
+    fn intern_sig(&mut self, sig: &ID3D12CommandSignature) -> u32 {
+        Self::intern_tail(&mut self.sigs, sig)
+    }
+
+    #[inline]
+    fn intern_resource(&mut self, res: &ID3D12Resource) -> u32 {
+        Self::intern_tail(&mut self.resources, res)
     }
 
     #[inline]
@@ -2711,6 +2692,9 @@ pub(crate) struct ListCoalesce {
     early_materialized_cmds: AtomicUsize,
     /// Pass 23C background early-replay lifecycle (`EARLY_IDLE..=EARLY_DONE`).
     early_state: AtomicU8,
+    /// Lock-free dirty flag set whenever `stream` is mutated so clean resets
+    /// (`clear_recording` / `discard_stream`) skip locking `stream` completely.
+    stream_dirty: AtomicBool,
     /// Shadow-captured enhanced barriers from `barriers::title_groups`.
     pending: Mutex<PendingBarriers>,
     /// Deferred micro-command stream (`Coalesce 2.0`).
@@ -2729,6 +2713,7 @@ impl ListCoalesce {
             stream_len: AtomicUsize::new(0),
             early_materialized_cmds: AtomicUsize::new(0),
             early_state: AtomicU8::new(EARLY_IDLE),
+            stream_dirty: AtomicBool::new(false),
             pending: Mutex::default(),
             stream: Mutex::default(),
         }
@@ -2786,8 +2771,11 @@ impl ListCoalesce {
         self.stream_has_gpu_work.store(false, Ordering::Relaxed);
         self.stream_len.store(0, Ordering::Relaxed);
         self.early_materialized_cmds.store(0, Ordering::Relaxed);
-        let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        s.clear();
+        if self.stream_dirty.swap(false, Ordering::AcqRel) {
+            let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+            s.clear();
+            self.stream_dirty.store(false, Ordering::Release);
+        }
     }
 
     /// Stops stream capture and drains any captured commands onto `target` directly.
@@ -2820,6 +2808,9 @@ impl ListCoalesce {
         if !self.stream_capturing.swap(false, Ordering::AcqRel) {
             return false;
         }
+        if !self.stream_dirty.load(Ordering::Acquire) {
+            return false;
+        }
         let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         if !s.cmds.is_empty() {
             target.invalidate_native_global_barrier();
@@ -2830,23 +2821,17 @@ impl ListCoalesce {
             // Preserve every COM interface recorded onto `target` by `replay_onto` before
             // clearing `s`: unlike `replay_captured_onto` (whose stream stays alive until
             // GPU retirement), `materialize_into` clears `s` while `target` is still open.
-            for sig in &s.sigs {
-                target.keep(sig);
-            }
-            for res in &s.resources {
-                target.keep(res);
-            }
-            for pso in &s.psos {
-                target.keep(pso);
-            }
-            for root in &s.roots {
-                target.keep(root);
-            }
-            for heap in &s.heaps {
-                target.keep(heap);
+            {
+                let mut keep = target.keep_batch();
+                keep.keep_slice(&s.sigs);
+                keep.keep_slice(&s.resources);
+                keep.keep_slice(&s.psos);
+                keep.keep_slice(&s.roots);
+                keep.keep_slice(&s.heaps);
             }
             let mat_cmds = s.cmds.len();
             s.clear();
+            self.stream_dirty.store(false, Ordering::Release);
             self.early_materialized_cmds
                 .store(mat_cmds, Ordering::Release);
             self.stream_len.store(0, Ordering::Relaxed);
@@ -2854,6 +2839,8 @@ impl ListCoalesce {
             STATS[STREAMS_MATERIALIZED].fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        s.clear();
+        self.stream_dirty.store(false, Ordering::Release);
         false
     }
 
@@ -3022,6 +3009,7 @@ impl ListCoalesce {
             return false;
         }
         f(&mut s);
+        self.stream_dirty.store(true, Ordering::Release);
         if gpu_work {
             s.has_gpu_work = true;
             self.stream_has_gpu_work.store(true, Ordering::Release);
@@ -3379,6 +3367,7 @@ impl ListCoalesce {
             return;
         }
         let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        self.stream_dirty.store(true, Ordering::Release);
         s.fg_tag = tag;
         s.fg_dag_opaque_write = dag_opaque_write;
         s.fg_has_writes = has_writes || dag_opaque_write;
@@ -3709,8 +3698,11 @@ impl ListCoalesce {
         self.early_materialized_cmds.store(0, Ordering::Relaxed);
         self.early_state.store(EARLY_IDLE, Ordering::Relaxed);
         self.drop_pending();
-        let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        s.clear();
+        if self.stream_dirty.swap(false, Ordering::AcqRel) {
+            let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+            s.clear();
+            self.stream_dirty.store(false, Ordering::Release);
+        }
     }
 
     /// Appends this list's captured barriers into `accum`, splitting into `overflow` if
@@ -4161,15 +4153,12 @@ impl BarrierBatch {
         }
         if prune_22c && self.buffers.is_empty() && self.textures.is_empty() {
             let cmd_v7 = target_list.raw_d3d_list_v7();
-            let (pg, pr) = tracker.barrier_coalescer.push_all(
-                &self.globals,
-                &[],
-                &[],
-                compute,
-                |gs, bs, ts| {
-                    barriers::record_all_raw(cmd_v7, gs, bs, ts);
-                },
-            );
+            let (pg, pr) =
+                tracker
+                    .barrier_coalescer
+                    .push_all(&self.globals, &[], &[], compute, |gs, bs, ts| {
+                        barriers::record_all_raw(cmd_v7, gs, bs, ts);
+                    });
             barriers::record_pruned_globals(pg);
             barriers::record_pruned_noop_resource_barriers(pr);
             STATS[BARRIER_CALLS_EMITTED].fetch_add(1, Ordering::Relaxed);
@@ -4623,6 +4612,7 @@ mod tests {
             list.mark_opened(true);
             let mut stream = list.stream.lock().unwrap();
             stream.push_barrier(&[wait], &[], true);
+            list.stream_dirty.store(true, Ordering::Release);
             assert_eq!(stream.len(), 1);
             assert_eq!(stream.globals, [wait]);
         }
@@ -5401,7 +5391,7 @@ mod tests {
 
     #[test]
     fn ready_prefix_split_fires_ready_cl_a_before_heavy_cl_b_without_splitting_all_light_or_head_heavy()
-     {
+    {
         // Classic even-frame POST pattern: chunk = [CL_a (idx 5, already closed), CL_b (idx 6, 420 cmds)].
         // Must split at 6 so CL_a hits DIRECT immediately while CL_b prefetches on pegasus-replay!
         assert_eq!(
@@ -5465,5 +5455,129 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn stream_dirty_skips_lock_on_clean_reset_and_discard() {
+        let (mock, _journal) = crate::host::pix_test_support::mock_host_list();
+        mock.coalesce.mark_opened(true);
+        assert!(!mock.coalesce.stream_dirty.load(Ordering::Acquire));
+
+        // While clean, neither `clear_recording` nor `discard_stream` may acquire `stream.lock()`.
+        std::thread::scope(|scope| {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let coalesce = &mock.coalesce;
+            scope.spawn(move || {
+                let _hold = coalesce.stream.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                done_rx.recv().unwrap();
+            });
+            locked_rx.recv().unwrap();
+            coalesce.clear_recording();
+            coalesce.discard_stream();
+            done_tx.send(()).unwrap();
+        });
+
+        // `note_fg_bind_with_accesses` marks `stream_dirty` and `discard_stream` clears it.
+        mock.coalesce.mark_opened(true);
+        let access = pegasus_framegraph::dag::FgResAccess::buffer(0x1000, true, 1, 1);
+        mock.coalesce.note_fg_bind_with_accesses(
+            pegasus_framegraph::tags::FgPassTag::ShadowTileRt,
+            false,
+            false,
+            true,
+            false,
+            true,
+            &[access],
+        );
+        assert!(mock.coalesce.stream_dirty.load(Ordering::Acquire));
+        mock.coalesce.discard_stream();
+        assert!(!mock.coalesce.stream_dirty.load(Ordering::Acquire));
+        assert!(mock.coalesce.stream.lock().unwrap().fg_accesses.is_empty());
+
+        // Pushing a command marks `stream_dirty`; `materialize_into` clears it so a subsequent
+        // `clear_recording` skips `stream.lock()` completely.
+        mock.coalesce.mark_opened(true);
+        assert!(
+            mock.coalesce
+                .push_card_zone(&mock, 7, None, Cow::Borrowed("dirty-test"), false)
+        );
+        assert!(mock.coalesce.stream_dirty.load(Ordering::Acquire));
+        mock.coalesce.materialize_into(&mock);
+        assert!(!mock.coalesce.stream_dirty.load(Ordering::Acquire));
+
+        std::thread::scope(|scope| {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let coalesce = &mock.coalesce;
+            scope.spawn(move || {
+                let _hold = coalesce.stream.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                done_rx.recv().unwrap();
+            });
+            locked_rx.recv().unwrap();
+            coalesce.clear_recording();
+            done_tx.send(()).unwrap();
+        });
+
+        let _ = mock.coalesce.claim_close();
+    }
+
+    #[test]
+    fn cmd_stream_16_slot_tail_interning_for_root_pso_sig_and_resource() {
+        let make_res = |i: usize| crate::host::fake_resource::stand_in(0x1_0000 + i as u64 * 0x100);
+        // SAFETY: `fake_resource::stand_in` provides a COM vtable whose slots 0..3 implement
+        // `QueryInterface(IUnknown)`, `AddRef`, and `Release`; interning only reads `as_raw`
+        // and clones/drops COM references without invoking interface-specific methods.
+        let make_root = |i: usize| unsafe { ID3D12RootSignature::from_raw(make_res(i).into_raw()) };
+        let make_pso = |i: usize| unsafe { ID3D12PipelineState::from_raw(make_res(i).into_raw()) };
+        let make_sig =
+            |i: usize| unsafe { ID3D12CommandSignature::from_raw(make_res(i).into_raw()) };
+
+        let mut s = CmdStream::default();
+        let roots: Vec<_> = (0..17).map(make_root).collect();
+        let psos: Vec<_> = (0..17).map(make_pso).collect();
+        let sigs: Vec<_> = (0..17).map(make_sig).collect();
+        let resources: Vec<_> = (0..17).map(make_res).collect();
+
+        for i in 0..16 {
+            assert_eq!(s.intern_root(&roots[i]), i as u32);
+            assert_eq!(s.intern_pso(&psos[i]), i as u32);
+            assert_eq!(s.intern_sig(&sigs[i]), i as u32);
+            assert_eq!(s.intern_resource(&resources[i]), i as u32);
+        }
+        // Index 0 is inside the trailing 16-entry window (`0..16`) -> dedup hit!
+        assert_eq!(s.intern_root(&roots[0]), 0);
+        assert_eq!(s.intern_pso(&psos[0]), 0);
+        assert_eq!(s.intern_sig(&sigs[0]), 0);
+        assert_eq!(s.intern_resource(&resources[0]), 0);
+        assert_eq!(s.roots.len(), 16);
+        assert_eq!(s.psos.len(), 16);
+        assert_eq!(s.sigs.len(), 16);
+        assert_eq!(s.resources.len(), 16);
+
+        // Intern 17th unique entry (index 16); window shifts to `1..17`.
+        assert_eq!(s.intern_root(&roots[16]), 16);
+        assert_eq!(s.intern_pso(&psos[16]), 16);
+        assert_eq!(s.intern_sig(&sigs[16]), 16);
+        assert_eq!(s.intern_resource(&resources[16]), 16);
+
+        // Index 1 is at the oldest edge of `1..17` -> dedup hit!
+        assert_eq!(s.intern_root(&roots[1]), 1);
+        assert_eq!(s.intern_pso(&psos[1]), 1);
+        assert_eq!(s.intern_sig(&sigs[1]), 1);
+        assert_eq!(s.intern_resource(&resources[1]), 1);
+        assert_eq!(s.roots.len(), 17);
+
+        // Index 0 fell outside the trailing 16-entry window -> appended at index 17.
+        assert_eq!(s.intern_root(&roots[0]), 17);
+        assert_eq!(s.intern_pso(&psos[0]), 17);
+        assert_eq!(s.intern_sig(&sigs[0]), 17);
+        assert_eq!(s.intern_resource(&resources[0]), 17);
+        assert_eq!(s.roots.len(), 18);
+        assert_eq!(s.psos.len(), 18);
+        assert_eq!(s.sigs.len(), 18);
+        assert_eq!(s.resources.len(), 18);
     }
 }

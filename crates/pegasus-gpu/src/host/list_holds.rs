@@ -7,7 +7,6 @@
 use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
-#[cfg(feature = "diagnostics")]
 use std::sync::MutexGuard;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -179,6 +178,31 @@ impl HostList {
             }
         }
         keep_once(&mut self.deferred(), object);
+    }
+
+    /// Starts a lazy batched-keep scope that acquires `self.deferred()` at most
+    /// once across one or more [`KeepBatch::keep_slice`] calls, fast-skipping
+    /// items already cached in `kept_lately`.
+    #[inline]
+    pub(crate) fn keep_batch(&self) -> KeepBatch<'_> {
+        KeepBatch {
+            list: self,
+            fast: crate::perf_flags::opt_fast_indirect(),
+            work: None,
+        }
+    }
+
+    /// Holds every COM object in `items` until the reset, fast-skipping items
+    /// already cached in `kept_lately` (when `opt_fast_indirect()` is on) and
+    /// acquiring `self.deferred()` at most once for all remaining items.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn keep_slice<T: Interface>(&self, items: &[T]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut batch = self.keep_batch();
+        batch.keep_slice(items);
     }
 
     /// Holds host buffer `buffer` alive for scoped `D3D12_BUFFER_BARRIER`s
@@ -396,4 +420,86 @@ pub(crate) struct AutoAsyncFootprint {
     pub(crate) textures: Vec<(usize, bool)>,
     pub(crate) buffer_ptrs: Vec<usize>,
     pub(crate) has_buffer_writes: bool,
+}
+
+/// Lazy guard returned by [`HostList::keep_batch`] that acquires `deferred()`
+/// at most once across multiple typed slices of COM interfaces.
+pub(crate) struct KeepBatch<'a> {
+    list: &'a HostList,
+    fast: bool,
+    work: Option<MutexGuard<'a, Deferred>>,
+}
+
+impl KeepBatch<'_> {
+    #[inline]
+    pub(crate) fn keep_slice<T: Interface>(&mut self, items: &[T]) {
+        if items.is_empty() {
+            return;
+        }
+        for item in items {
+            if self.fast {
+                let key = item.as_raw() as usize;
+                if key != 0 {
+                    let place = &self.list.kept_lately[(key >> 6) % HELD_LATELY];
+                    if place.load(Relaxed) == key {
+                        continue;
+                    }
+                    let work = self.work.get_or_insert_with(|| self.list.deferred());
+                    keep_once(work, item);
+                    // Stored while `deferred` is locked: `forget_recording` clears both under it.
+                    place.store(key, Relaxed);
+                    continue;
+                }
+            }
+            let work = self.work.get_or_insert_with(|| self.list.deferred());
+            keep_once(work, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod keep_slice_tests {
+    #[test]
+    fn host_list_keep_slice_and_keep_batch_dedup_and_fast_skip() {
+        let (mock, journal) = super::super::pix_test_support::mock_host_list();
+        let r0 = super::super::fake_resource::stand_in(0x1000);
+        let r1 = super::super::fake_resource::stand_in(0x2000);
+        let r2 = super::super::fake_resource::stand_in(0x3000);
+        let r3 = super::super::fake_resource::stand_in(0x4000);
+
+        mock.keep_slice(&[r0.clone(), r1.clone(), r0.clone()]);
+        assert!(mock.kept_for_test(&r0));
+        assert!(mock.kept_for_test(&r1));
+        assert!(!mock.kept_for_test(&r2));
+        assert_eq!(mock.deferred().kept_ids.len(), 2);
+
+        // When `opt_fast_indirect()` is active, re-keeping already-cached items via
+        // `keep_slice` / `keep_batch` hits `kept_lately` and does not acquire `deferred()`.
+        if crate::perf_flags::opt_fast_indirect() {
+            let _hold = mock.deferred();
+            mock.keep_slice(&[r0.clone(), r1.clone()]);
+            let mut batch = mock.keep_batch();
+            batch.keep_slice(&[r0.clone(), r1.clone()]);
+            assert!(batch.work.is_none(), "cached slice must not lock deferred");
+        }
+
+        {
+            let mut batch = mock.keep_batch();
+            batch.keep_slice(&[r1.clone(), r2.clone()]);
+            batch.keep_slice(std::slice::from_ref(&r3));
+        }
+        assert!(mock.kept_for_test(&r2));
+        assert!(mock.kept_for_test(&r3));
+        assert_eq!(mock.deferred().kept_ids.len(), 4);
+
+        mock.forget_recording();
+        assert!(!mock.kept_for_test(&r0));
+        assert!(!mock.kept_for_test(&r3));
+        mock.keep_slice(std::slice::from_ref(&r0));
+        assert!(mock.kept_for_test(&r0));
+        assert_eq!(mock.deferred().kept_ids.len(), 1);
+
+        let _ = mock.coalesce.claim_close();
+        journal.assert_clean();
+    }
 }

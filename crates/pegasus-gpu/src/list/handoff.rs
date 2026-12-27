@@ -10,6 +10,7 @@
 //! four in ten a budget and an argument buffer (one run: "104 host lists
 //! made 21.2 ms" a frame, plus the graphics kernel's time to free them).
 
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, Once};
 
 use super::split::Part;
@@ -90,6 +91,21 @@ impl Pool {
         Some(parked.host)
     }
 
+    fn take_many(&mut self, compute: bool, count: usize) -> Vec<HostList> {
+        let bucket = &mut self.lists[usize::from(compute)];
+        let n = count.min(bucket.len());
+        if n == 0 {
+            return Vec::new();
+        }
+        let start = bucket.len() - n;
+        let mut out = Vec::with_capacity(n);
+        for parked in bucket.drain(start..) {
+            self.kept -= parked.kept;
+            out.push(parked.host);
+        }
+        out
+    }
+
     /// Parks `host` if the pool has room for it; otherwise gives it back.
     fn admit(&mut self, queue: usize, host: HostList, kept: u64) -> Option<HostList> {
         if self.len() >= MOST_IDLE || self.kept + kept > MOST_IDLE_BYTES {
@@ -116,9 +132,106 @@ fn cleared_states() -> MutexGuard<'static, Vec<DrawState>> {
     CLEARED_STATES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A cleared draw state, or a new one.
-fn reused_state() -> DrawState {
-    cleared_states().pop().unwrap_or_default()
+/// Spares and cleared draw states popped once per global pool upfront for a
+/// submission's [`detach`] or [`detach_parts`] call. Any unconsumed entries
+/// (for instance if a fallback list creation fails) are returned on drop.
+struct DetachBatch {
+    spares: [Vec<HostList>; 2],
+    states: Vec<DrawState>,
+}
+
+impl DetachBatch {
+    fn pop(gfx_need: usize, compute_need: usize) -> Self {
+        let total_need = gfx_need + compute_need;
+        if total_need == 0 {
+            return Self {
+                spares: [Vec::new(), Vec::new()],
+                states: Vec::new(),
+            };
+        }
+        let spares = {
+            let mut pool = idle();
+            [
+                pool.take_many(false, gfx_need),
+                pool.take_many(true, compute_need),
+            ]
+        };
+        let states = {
+            let mut keep = cleared_states();
+            let n = total_need.min(keep.len());
+            if n > 0 {
+                let start = keep.len() - n;
+                keep.split_off(start)
+            } else {
+                Vec::new()
+            }
+        };
+        Self { spares, states }
+    }
+
+    /// A closed spare host list for a submitted title list: from the local
+    /// batch first, otherwise newly created outside all pool locks.
+    fn take_spare(&mut self, compute: bool) -> Option<HostList> {
+        if let Some(parked) = self.spares[usize::from(compute)].pop() {
+            return Some(parked);
+        }
+        let made = crate::host::host()?.new_closed_list_for(compute).ok();
+        made.map(|mut host| {
+            host.mark_for_title();
+            host
+        })
+    }
+
+    /// A cleared draw state from the local batch, or a fresh default outside
+    /// all pool locks.
+    fn take_state(&mut self) -> DrawState {
+        self.states.pop().unwrap_or_default()
+    }
+}
+
+impl Drop for DetachBatch {
+    fn drop(&mut self) {
+        if !self.spares[0].is_empty() || !self.spares[1].is_empty() {
+            let mut pool = idle();
+            for (queue, spares) in self.spares.iter_mut().enumerate() {
+                for host in spares.drain(..) {
+                    let kept = host.scratch_kept();
+                    let _ = pool.admit(queue, host, kept);
+                }
+            }
+        }
+        if !self.states.is_empty() {
+            let mut keep = cleared_states();
+            for state in self.states.drain(..) {
+                if keep.len() >= MOST_IDLE {
+                    break;
+                }
+                keep.push(state);
+            }
+        }
+    }
+}
+
+/// Counts unique non-null lists with a host list needing graphics vs compute spares.
+fn count_detach_needs(lists: &[This]) -> (usize, usize) {
+    let mut gfx = 0usize;
+    let mut compute = 0usize;
+    for (i, &this) in lists.iter().enumerate() {
+        if this.is_null() || lists[..i].contains(&this) {
+            continue;
+        }
+        // SAFETY: one of our lists, closed and submitted: nothing records into it.
+        let list = unsafe { TitleList::at(this) };
+        if list.host.is_none() {
+            continue;
+        }
+        if list.on_compute() {
+            compute += 1;
+        } else {
+            gfx += 1;
+        }
+    }
+    (gfx, compute)
 }
 
 /// A host list open for recording on one of this thread's allocators, for
@@ -136,29 +249,13 @@ pub(super) fn fresh_list(compute: bool) -> Option<HostList> {
     })
 }
 
-/// A host list for a title list whose host side a submission takes:
-/// closed and on no allocator, because the title's next call on that list
-/// is its reset, which opens it on the recording thread. An idle one, or a
-/// new one.
-fn spare_list(compute: bool) -> Option<HostList> {
-    let parked = idle().take(compute);
-    parked.or_else(|| {
-        let made = crate::host::host()?.new_closed_list_for(compute).ok();
-        made.map(|mut host| {
-            host.mark_for_title();
-            host
-        })
-    })
-}
-
-/// Gives title list `list` a spare host list and returns the one it
-/// recorded into; none if there is no spare (the list keeps its own) or
+/// Gives title list `list` a spare host list from `batch` and returns the one
+/// it recorded into; none if there is no spare (the list keeps its own) or
 /// the list had no host list.
-fn swap_host(list: &mut TitleList) -> Option<HostList> {
-    if let Some(hl) = list.host.as_ref() {
-        hl.coalesce.finish_or_cancel_early_replay(hl);
-    }
-    let spare = spare_list(list.on_compute())?;
+fn swap_host(list: &mut TitleList, batch: &mut DetachBatch) -> Option<HostList> {
+    let hl = list.host.as_ref()?;
+    hl.coalesce.finish_or_cancel_early_replay(hl);
+    let spare = batch.take_spare(list.on_compute())?;
     list.host.replace(spare)
 }
 
@@ -193,16 +290,20 @@ struct Stripped {
 
 /// Takes the earlier parts, the waits in front of the current host list
 /// (if `with_gate`), the upload memory and the draw state from `list`,
-/// which is left a cleared state.
-fn strip(list: &mut TitleList, with_gate: bool) -> Stripped {
+/// which is left a cleared state from `batch`.
+fn strip(list: &mut TitleList, with_gate: bool, batch: &mut DetachBatch) -> Stripped {
     let parts = std::mem::take(&mut list.split.closed);
     let gate = if with_gate {
         std::mem::take(&mut list.split.gate)
     } else {
         Vec::new()
     };
-    let blocks = std::mem::take(&mut *list.blocks.lock().unwrap_or_else(|e| e.into_inner()));
-    let cleared = reused_state();
+    let blocks = if list.has_blocks.swap(false, Ordering::AcqRel) {
+        std::mem::take(&mut *list.blocks.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        Vec::new()
+    };
+    let cleared = batch.take_state();
     let draw = list.draw.replace_on_submit(cleared);
     Stripped {
         parts,
@@ -219,19 +320,25 @@ fn strip(list: &mut TitleList, with_gate: bool) -> Stripped {
 /// writes (`split::end_at_write`) gives its parts in order, its upload
 /// memory and draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut out: Vec<Detached> = Vec::new();
-    let mut order = Vec::new();
-    // Lists taken so far, with where their host lists are in `out`.
-    let mut done_lists: Vec<(This, Vec<usize>)> = Vec::new();
+    let (gfx_need, compute_need) = count_detach_needs(lists);
+    let unique_need = gfx_need + compute_need;
+    if unique_need == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut batch = DetachBatch::pop(gfx_need, compute_need);
+    let mut out: Vec<Detached> = Vec::with_capacity(lists.len());
+    let mut order: Vec<usize> = Vec::with_capacity(lists.len());
+    // Lists taken so far, with their `order[start..end]` slice.
+    let mut done_lists: Vec<(This, usize, usize)> = Vec::with_capacity(unique_need);
     for &this in lists.iter().filter(|this| !this.is_null()) {
-        if let Some((_, at)) = done_lists.iter().find(|(other, _)| *other == this) {
-            order.extend_from_slice(at);
+        if let Some(&(_, start, end)) = done_lists.iter().find(|(other, _, _)| *other == this) {
+            order.extend_from_within(start..end);
             continue;
         }
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { TitleList::at_mut(this) };
-        let Some(last) = swap_host(list) else {
+        let Some(last) = swap_host(list, &mut batch) else {
             continue;
         };
         taking(
@@ -243,24 +350,23 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             blocks,
             draw,
             ..
-        } = strip(list, false);
-        let mut at = Vec::with_capacity(parts.len() + 1);
+        } = strip(list, false, &mut batch);
+        let start = order.len();
         for part in parts {
-            at.push(out.len());
+            order.push(out.len());
             out.push(Detached {
                 host: part.host,
                 blocks: Vec::new(),
                 draw: None,
             });
         }
-        at.push(out.len());
+        order.push(out.len());
         out.push(Detached {
             host: last,
             blocks,
             draw: Some(draw),
         });
-        order.extend_from_slice(&at);
-        done_lists.push((this, at));
+        done_lists.push((this, start, order.len()));
     }
     (out, order)
 }
@@ -276,15 +382,22 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
 /// the list has no wait and its host lists sit in the entry being filled;
 /// if not, the repeat is dropped (said once).
 pub(crate) fn detach_parts(lists: &[This]) -> Staged {
+    let (gfx_need, compute_need) = count_detach_needs(lists);
+    let unique_need = gfx_need + compute_need;
+    if unique_need == 0 {
+        return Vec::new();
+    }
+    let mut batch = DetachBatch::pop(gfx_need, compute_need);
     let mut entries: Staged = vec![(Vec::new(), Vec::new(), Vec::new())];
-    // Lists taken so far: for one without waits, its entry and the places
-    // of its host lists there.
-    let mut done_lists: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    // Lists taken so far: for one without waits, its entry index and the
+    // `entries[entry].2[start..end]` slice of its host lists there.
+    let mut done_lists: Vec<(This, Option<(usize, usize, usize)>)> =
+        Vec::with_capacity(unique_need);
     for &this in lists.iter().filter(|this| !this.is_null()) {
-        if let Some((_, taken)) = done_lists.iter().find(|(other, _)| *other == this) {
+        if let Some(&(_, taken)) = done_lists.iter().find(|(other, _)| *other == this) {
             match taken {
-                Some((entry, at)) if entry + 1 == entries.len() => {
-                    entries[*entry].2.extend_from_slice(at);
+                Some((entry, start, end)) if entry + 1 == entries.len() => {
+                    entries[entry].2.extend_from_within(start..end);
                 }
                 _ => {
                     static WARNED: Once = Once::new();
@@ -301,7 +414,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Staged {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { TitleList::at_mut(this) };
-        let Some(last) = swap_host(list) else {
+        let Some(last) = swap_host(list, &mut batch) else {
             continue;
         };
         taking(
@@ -313,7 +426,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Staged {
             gate,
             blocks,
             draw,
-        } = strip(list, true);
+        } = strip(list, true, &mut batch);
         let waitless = gate.is_empty() && parts.iter().all(|part| part.waits.is_empty());
         let earlier = parts.into_iter().map(|part| {
             let detached = Detached {
@@ -328,7 +441,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Staged {
             blocks,
             draw: Some(draw),
         };
-        let mut at = Vec::new();
+        let entry_idx = entries.len() - 1;
+        let start = entries[entry_idx].2.len();
         for (waits, detached) in earlier.chain(std::iter::once((gate, final_part))) {
             if !waits.is_empty() {
                 entries.push((waits, Vec::new(), Vec::new()));
@@ -337,10 +451,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Staged {
                 unreachable!("the entries start with one")
             };
             runs.push(hosts.len());
-            at.push(hosts.len());
             hosts.push(detached);
         }
-        done_lists.push((this, waitless.then(|| (entries.len() - 1, at))));
+        let end = entries[entry_idx].2.len();
+        done_lists.push((this, waitless.then_some((entry_idx, start, end))));
     }
     // The first entry is empty when the first list starts with a wait.
     entries.retain(|(_, hosts, _)| !hosts.is_empty());
@@ -495,6 +609,13 @@ pub(super) mod pool_access {
         }
     }
 
+    pub(in super::super) fn park_compute(hosts: Vec<HostList>) {
+        let mut pool = idle();
+        for host in hosts {
+            pool.lists[1].push(Parked { host, kept: 0 });
+        }
+    }
+
     pub(in super::super) fn empty() {
         let mut pool = idle();
         pool.lists[0].clear();
@@ -504,6 +625,16 @@ pub(super) mod pool_access {
 
     pub(in super::super) fn cleared_count() -> usize {
         cleared_states().len()
+    }
+
+    pub(in super::super) fn seed_cleared(count: usize) {
+        let mut keep = cleared_states();
+        for _ in 0..count {
+            if keep.len() >= MOST_IDLE {
+                break;
+            }
+            keep.push(DrawState::default());
+        }
     }
 
     pub(in super::super) fn carries_state(taken: &Detached) -> bool {

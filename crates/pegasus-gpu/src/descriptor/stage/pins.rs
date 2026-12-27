@@ -376,3 +376,92 @@ fn views_of_nothing_are_the_titles_null_views() {
     assert!(of_nothing(&View::Shader(0, Default::default())));
     assert!(!of_nothing(&View::Shader(8, Default::default())));
 }
+
+#[test]
+fn entry_fits_single_64_byte_cache_line() {
+    assert_eq!(std::mem::size_of::<super::entries::Entry>(), 64);
+    assert_eq!(std::mem::align_of::<super::entries::Entry>(), 64);
+}
+
+#[test]
+fn read_only_find_skips_empty_shard_and_non_making_placed_entry_without_locking() {
+    use super::bind::{SHARD_NONEMPTY, SHARDS, shard_index};
+
+    let mut life = ListLife::default();
+    life.start();
+
+    // 1. Empty shard fast-path: `find()` returns `None` without locking or allocating a WordMap.
+    let gen_word = 2u32 << 30 | 91;
+    let empty_idx = (0x9100u32..0x9300)
+        .find(|&view_index| {
+            let key = record_key(view_index, gen_word);
+            let s = shard_index(key);
+            !SHARD_NONEMPTY[s].load(Acquire) && SHARDS[s].lock().unwrap().is_none()
+        })
+        .expect("at least one untouched shard exists");
+    let shard_i = shard_index(record_key(empty_idx, gen_word));
+    let bare_rec = SlotRecord {
+        view_index: empty_idx,
+        generation_word: gen_word,
+        carried_words: [0; 5],
+    };
+    std::thread::scope(|scope| {
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _hold = SHARDS[shard_i].lock().unwrap();
+            locked_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+        assert!(find(&bare_rec, &life).is_none());
+        assert!(quick_resolve(&bare_rec).is_none());
+        done_tx.send(()).unwrap();
+    });
+    assert!(
+        SHARDS[shard_i].lock().unwrap().is_none(),
+        "read-only find must never initialize an empty shard map"
+    );
+    assert!(!SHARD_NONEMPTY[shard_i].load(Acquire));
+
+    // 2. Non-making placed entry: `find()` must never lock `entry.kept` on a miss.
+    {
+        let _guard = PLACED_TABLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = record_key(empty_idx, gen_word);
+        let (entry_no, entry_gen) = named(key, PLACE + 0x2_0000).expect("placed entry");
+        let blank = SlotRecord {
+            view_index: empty_idx,
+            generation_word: gen_word,
+            carried_words: [0; 5],
+        };
+        let carried_rec = SlotRecord {
+            carried_words: entry_words(&blank, entry_no, entry_gen),
+            ..blank
+        };
+        let entry_ref = PLACED_TABLE.made(entry_no).expect("placed entry page made");
+        assert_eq!(entry_ref.key.load(Acquire), 0);
+        std::thread::scope(|scope| {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _hold = entry_ref.kept.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                done_rx.recv().unwrap();
+            });
+            locked_rx.recv().unwrap();
+            assert!(find(&carried_rec, &life).is_none());
+            assert!(quick_resolve(&carried_rec).is_none());
+            done_tx.send(()).unwrap();
+        });
+
+        // 3. Once the placed entry ends, `find()` falls through to `take_placed(..., false)`
+        //    and still skips the empty shard without initializing it.
+        entries_left(PLACE + 0x2_0000, PLACE + 0x2_0001);
+        assert!(find(&carried_rec, &life).is_none());
+        assert!(SHARDS[shard_i].lock().unwrap().is_none());
+    }
+
+    life.finish();
+}

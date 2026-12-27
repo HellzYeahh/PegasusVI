@@ -73,6 +73,12 @@ pub(super) struct Kept {
 pub(super) const SHARD_COUNT: usize = 64;
 pub(super) type Shard = Mutex<Option<WordMap<Arc<Kept>>>>;
 pub(super) static SHARDS: [Shard; SHARD_COUNT] = [const { Mutex::new(None) }; SHARD_COUNT];
+/// Lock-free non-empty hint per kept-by-address shard: set `true` (`Release`) on
+/// insert and cleared `false` (`Release`) only when the shard map becomes empty
+/// while its shard lock is held, letting read-only lookups and sweeps skip empty
+/// shards with zero locks.
+pub(super) static SHARD_NONEMPTY: [AtomicBool; SHARD_COUNT] =
+    [const { AtomicBool::new(false) }; SHARD_COUNT];
 
 /// Range index of the kept-by-address views that have a range, by record
 /// key. Changed only with the view's shard locked (shard first, then this);
@@ -80,8 +86,14 @@ pub(super) static SHARDS: [Shard; SHARD_COUNT] = [const { Mutex::new(None) }; SH
 /// dropped after this lock is released and after it was retired.
 pub(super) static RANGED_PLACED: Mutex<Option<RangeIndex<u64, Arc<Kept>>>> = Mutex::new(None);
 
+#[inline(always)]
+pub(super) fn shard_index(key: u64) -> usize {
+    (WordHasher::one(key) >> 40) as usize % SHARD_COUNT
+}
+
+#[cfg(test)]
 pub(super) fn shard_of(key: u64) -> &'static Shard {
-    &SHARDS[(WordHasher::one(key) >> 40) as usize % SHARD_COUNT]
+    &SHARDS[shard_index(key)]
 }
 
 /// The slot a record names, found with no lookup.
@@ -94,46 +106,119 @@ pub(crate) struct QuickSlot {
     pub(crate) from_record: bool,
 }
 
+/// Result of a single-pass [`quick_resolve`] lookup on a `SlotRecord`, keeping
+/// the already-resolved table entry or carried slot so a miss on `seen.ready`
+/// can resolve the [`TakenSlot`] without re-decoding `carried`/`carried_entry`
+/// or re-walking `TABLE`/`PLACED_TABLE`.
+pub(crate) struct QuickResolved {
+    pub(crate) quick: QuickSlot,
+    source: QuickSource,
+}
+
+enum QuickSource {
+    Table {
+        entry: &'static Entry,
+        gen_word: u32,
+    },
+    Placed {
+        entry: &'static Entry,
+        gen_word: u32,
+    },
+    Carried(Carried),
+}
+
+impl QuickResolved {
+    /// Resolves the [`TakenSlot`] for `rec` without making anything, reusing the
+    /// table entry or carried slot decoded by [`quick_resolve`].
+    #[inline]
+    pub(crate) fn into_taken(self, rec: &SlotRecord, live: &super::ListLife) -> Option<TakenSlot> {
+        debug_assert!(
+            live.number() != 0,
+            "staged view found for a list that is not live"
+        );
+        match self.source {
+            QuickSource::Table { entry, gen_word } => {
+                let shared = answering(entry, gen_word, None)?;
+                Some(TakenSlot {
+                    target: Target::Shared(shared),
+                    found_by: FoundBy::Table,
+                    made_now: false,
+                })
+            }
+            QuickSource::Carried(own_slot) => take_carried(&own_slot)
+                .or_else(|| take_placed(rec.view_index, rec.generation_word, false).into_staged()),
+            QuickSource::Placed { entry, gen_word } => {
+                find_placed_entry(entry, gen_word, rec).into_staged()
+            }
+        }
+    }
+}
+
+/// Single-decode equivalent of [`quick`] returning both [`QuickSlot`] and the
+/// resolved table entry / carried slot so a caller that needs the [`TakenSlot`]
+/// on a miss does not re-decode `carried_entry` or re-walk `PLACED_TABLE`.
+#[inline(always)]
+pub(crate) fn quick_resolve(rec: &SlotRecord) -> Option<QuickResolved> {
+    let kind = rec.generation_word >> KIND_SHIFT;
+    if kind == 0 {
+        let entry = TABLE.made(rec.view_index)?;
+        let entry_key = entry.key.load(Acquire);
+        if !answers(entry_key, rec.generation_word) {
+            return None;
+        }
+        return Some(QuickResolved {
+            quick: QuickSlot {
+                texture: key_texture(entry_key),
+                heap_index: key_index(entry_key),
+                from_record: false,
+            },
+            source: QuickSource::Table {
+                entry,
+                gen_word: rec.generation_word,
+            },
+        });
+    }
+    if kind == PLACED
+        && let Some(own_slot) = carried(rec)
+    {
+        return Some(QuickResolved {
+            quick: QuickSlot {
+                heap_index: own_slot.index,
+                texture: false,
+                from_record: true,
+            },
+            source: QuickSource::Carried(own_slot),
+        });
+    }
+    if kind == PLACED || kind == MIP {
+        let (number, entry_gen) = carried_entry(rec)?;
+        let entry = PLACED_TABLE.made(number)?;
+        let entry_key = entry.key.load(Acquire);
+        if !answers(entry_key, entry_gen) {
+            return None;
+        }
+        return Some(QuickResolved {
+            quick: QuickSlot {
+                texture: key_texture(entry_key),
+                heap_index: key_index(entry_key),
+                from_record: false,
+            },
+            source: QuickSource::Placed {
+                entry,
+                gen_word: entry_gen,
+            },
+        });
+    }
+    None
+}
+
 /// The slot `rec` names when it carries a per-frame slot its set still
 /// owns, or when the entry its key leads to answers for it: one load each.
 /// A list that named the slot before names it again; a first use asks
 /// [`take`].
 #[inline(always)]
 pub(crate) fn quick(rec: &SlotRecord) -> Option<QuickSlot> {
-    let kind = rec.generation_word >> KIND_SHIFT;
-    if kind == 0 {
-        let entry_key = TABLE.made(rec.view_index)?.key.load(Acquire);
-        if !answers(entry_key, rec.generation_word) {
-            return None;
-        }
-        return Some(QuickSlot {
-            texture: key_texture(entry_key),
-            heap_index: key_index(entry_key),
-            from_record: false,
-        });
-    }
-    if kind == PLACED
-        && let Some(own_slot) = carried(rec)
-    {
-        return Some(QuickSlot {
-            heap_index: own_slot.index,
-            texture: false,
-            from_record: true,
-        });
-    }
-    if kind == PLACED || kind == MIP {
-        let (number, entry_gen) = carried_entry(rec)?;
-        let entry_key = PLACED_TABLE.made(number)?.key.load(Acquire);
-        if !answers(entry_key, entry_gen) {
-            return None;
-        }
-        return Some(QuickSlot {
-            texture: key_texture(entry_key),
-            heap_index: key_index(entry_key),
-            from_record: false,
-        });
-    }
-    None
+    quick_resolve(rec).map(|resolved| resolved.quick)
 }
 
 /// Which lookup produced a staged slot.
@@ -567,6 +652,27 @@ fn take_table(entry_no: u32, gen_word: u32) -> ListEntry {
     }
 }
 
+/// Read-only lock-free probe of a resolved placed entry (`make == false`).
+/// Never locks `entry_ref.kept`; falls back to [`take_placed`] only if the
+/// entry's generation ended.
+#[inline]
+fn find_placed_entry(entry_ref: &Entry, gen_word: u32, rec: &SlotRecord) -> ListEntry {
+    let words = record_key(rec.view_index, rec.generation_word);
+    if let Some(shared) = answering(entry_ref, gen_word, Some(words)) {
+        note_use(&entry_ref.used, use_frame());
+        return ListEntry::InStaging(TakenSlot {
+            target: Target::Shared(shared),
+            found_by: FoundBy::Table,
+            made_now: false,
+        });
+    }
+    if entry_ref.generation.load(Acquire) != gen_word {
+        tally(Tally::EntriesFoundEnded);
+        return take_placed(rec.view_index, rec.generation_word, false);
+    }
+    ListEntry::NullSlot
+}
+
 /// The staged view of placed record `rec` that carries no live per-frame
 /// slot: the view of the placed entry it carries, found or (with `make`)
 /// made; by the record's words ([`take_placed`]) if it carries no entry or
@@ -576,6 +682,9 @@ fn take_entry(rec: &SlotRecord, make: bool) -> ListEntry {
     let Some((number, gen_word, entry_ref)) = entry else {
         return take_placed(rec.view_index, rec.generation_word, make);
     };
+    if !make {
+        return find_placed_entry(entry_ref, gen_word, rec);
+    }
     let words = record_key(rec.view_index, rec.generation_word);
     let now = use_frame();
     let held = match look_up(entry_ref, gen_word, Some(words), now) {
@@ -686,8 +795,40 @@ fn make_per_frame(
 /// The kept-by-address view of record key `key`, found or with `make` made.
 /// The shard stays locked through the making, so the view is made once.
 fn take_by_address(key: u64, entry_no: u32, gen_word: u32, make: bool) -> ListEntry {
+    let idx = shard_index(key);
+    if !make && !SHARD_NONEMPTY[idx].load(Acquire) {
+        return ListEntry::NullSlot;
+    }
     let now = use_frame();
-    let mut shard = lock(shard_of(key));
+    let mut shard = lock(&SHARDS[idx]);
+    if !make {
+        let Some(map) = shard.as_mut() else {
+            return ListEntry::NullSlot;
+        };
+        let Some(present) = map.get(&key) else {
+            return ListEntry::NullSlot;
+        };
+        if !present.met.load(Acquire) {
+            note_use(&present.used, now);
+            return ListEntry::InStaging(TakenSlot::of_kept(present, FoundBy::ByAddress, false));
+        }
+        // A change has met it since: take it out of the map and the range
+        // index, and let it end.
+        let superseded = map.remove(&key);
+        if map.is_empty() {
+            SHARD_NONEMPTY[idx].store(false, Release);
+        }
+        let unfiled = lock(&RANGED_PLACED)
+            .as_mut()
+            .and_then(|index| index.remove(key));
+        drop(shard);
+        if let Some(superseded) = superseded {
+            retire(Retired::Kept(superseded));
+        }
+        drop(unfiled);
+        tally(Tally::FoundFlagged);
+        return ListEntry::NullSlot;
+    }
     let map = shard.get_or_insert_with(WordMap::default);
     if let Some(present) = map.get(&key) {
         if !present.met.load(Acquire) {
@@ -697,6 +838,9 @@ fn take_by_address(key: u64, entry_no: u32, gen_word: u32, make: bool) -> ListEn
         // A change has met it since: take it out of the map and the range
         // index, and let it end.
         let superseded = map.remove(&key);
+        if map.is_empty() {
+            SHARD_NONEMPTY[idx].store(false, Release);
+        }
         let unfiled = lock(&RANGED_PLACED)
             .as_mut()
             .and_then(|index| index.remove(key));
@@ -742,6 +886,7 @@ fn take_by_address(key: u64, entry_no: u32, gen_word: u32, make: bool) -> ListEn
     if let Some(displaced) = map.insert(key, Arc::clone(&fresh)) {
         retire(Retired::Kept(displaced));
     }
+    SHARD_NONEMPTY[idx].store(true, Release);
     ListEntry::InStaging(TakenSlot::of_kept(&fresh, FoundBy::ByAddress, true))
 }
 

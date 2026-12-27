@@ -48,6 +48,7 @@ pub(super) fn answers(key: u64, generation: u32) -> bool {
 }
 
 #[derive(Default)]
+#[repr(align(64))]
 pub(super) struct Entry {
     /// What the entry answers ([`pack_key`]).
     pub(super) key: AtomicU64,
@@ -63,6 +64,8 @@ pub(super) struct Entry {
     /// The kept view; made and let go only with this lock held.
     pub(super) kept: Mutex<Option<Arc<Kept>>>,
 }
+
+const _: () = assert!(std::mem::size_of::<Entry>() == 64);
 
 pub(super) struct EntryPage {
     /// Count of entries on this page currently holding `Some(Arc<Kept>)`,

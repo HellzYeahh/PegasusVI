@@ -600,7 +600,11 @@ pub(super) extern "system" fn allocate_upload(this: This, size: u32, alignment: 
     let start = {
         let mut slabs = list.blocks.lock().unwrap_or_else(|e| e.into_inner());
         match bump_alloc_in_slabs(&mut slabs, size_usize, align) {
-            Some(ptr) => ptr,
+            Some(ptr) => {
+                list.has_blocks
+                    .store(true, std::sync::atomic::Ordering::Release);
+                ptr
+            }
             None => return std::ptr::null_mut(),
         }
     };

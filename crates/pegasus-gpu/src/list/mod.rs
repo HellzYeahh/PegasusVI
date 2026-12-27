@@ -31,9 +31,9 @@ use std::cell::UnsafeCell;
 use std::mem::offset_of;
 use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 #[cfg(any(debug_assertions, test))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, Ordering::Relaxed};
 
 use crate::draw::State as DrawState;
 use crate::host::HostList;
@@ -276,12 +276,10 @@ impl SingleWriterDrawState {
             }
             let owner = self.recording_owner.load(Ordering::Acquire);
             if owner == 0 {
-                if let Err(actual) = self.recording_owner.compare_exchange(
-                    0,
-                    me,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
+                if let Err(actual) =
+                    self.recording_owner
+                        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+                {
                     self.active_borrower.store(0, Ordering::Release);
                     panic!(
                         "TitleList::draw raced claiming open recording owner (caller_tid={me}, owner_tid={actual})"
@@ -386,6 +384,9 @@ struct TitleList {
     console: Console,
     /// Blocks handed out by [`draws::allocate_upload`], kept until reset.
     blocks: Mutex<Vec<Vec<u8>>>,
+    /// Lock-free dirty flag set when `blocks` becomes non-empty so `strip`
+    /// and `reset` skip locking `blocks` when no upload blocks were allocated.
+    has_blocks: AtomicBool,
     /// The host list the calls record into now; none without a host GPU.
     host: Option<HostList>,
     /// The draw state the title has set (Pass 29C-1 lockless single-writer cell).
@@ -765,6 +766,7 @@ fn make_list(
         kind: list_type,
         console: Console::zeroed(),
         blocks: Mutex::new(Vec::new()),
+        has_blocks: AtomicBool::new(false),
         host,
         draw: SingleWriterDrawState::new(draw),
         split: Split::uncut(),
@@ -855,7 +857,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // SAFETY: one of our lists, which the title neither records nor
     // submits while it resets it.
     let list = unsafe { TitleList::at_mut(this) };
-    unpoisoned(list.blocks.lock()).clear();
+    if list.has_blocks.swap(false, Ordering::AcqRel) {
+        unpoisoned(list.blocks.lock()).clear();
+    }
     // Parts of a recording that was cut and never submitted go too (a
     // submission takes the parts it runs).
     crate::dlssfg::forget_recording(this);
@@ -1086,6 +1090,7 @@ fn test_list(list_type: u32, host: Option<HostList>) -> Box<TitleList> {
         kind: list_type,
         console: Console::zeroed(),
         blocks: Mutex::new(Vec::new()),
+        has_blocks: AtomicBool::new(false),
         host,
         draw: SingleWriterDrawState::new(DrawState::default()),
         split: Split::uncut(),

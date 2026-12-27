@@ -393,19 +393,22 @@ impl State {
             return Some(Keeps::WithList);
         };
         if let Some(r) = crate::descriptor::record_from_words(raw)
-            && let Some(quick) = stage::quick(&r)
-            && quick.heap_index == slot_word
+            && let Some(resolved) = stage::quick_resolve(&r)
+            && resolved.quick.heap_index == slot_word
             && let Some(num) = stage::numbered(slot_word)
         {
             if self.tables.seen.listed.test(num)
-                && let Some(keeps) = self.tables.seen.ready(list, num, class, quick.texture)
+                && let Some(keeps) =
+                    self.tables
+                        .seen
+                        .ready(list, num, class, resolved.quick.texture)
             {
                 #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !quick.texture);
+                self.repeat_checked(list, &r, !resolved.quick.texture);
                 sighted(Sight::SeenAgain);
                 return Some(keeps);
             }
-            if let Some(found) = stage::find(&r, &self.staged_hold)
+            if let Some(found) = resolved.into_taken(&r, &self.staged_hold)
                 && found.heap_index() == slot_word
             {
                 let made = readable(list, class, found.shown_view(), Some(&found))?;

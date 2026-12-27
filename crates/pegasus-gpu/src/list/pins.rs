@@ -160,6 +160,20 @@ mod adapter {
             }
         }
 
+        pub(super) fn open_compute() -> Self {
+            let (recording, log) = mock_host_list();
+            Self {
+                list: title_list(2, Some(recording)),
+                log,
+            }
+        }
+
+        pub(super) fn has_blocks(&self) -> bool {
+            self.list
+                .has_blocks
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
         pub(super) fn this(&mut self) -> This {
             std::ptr::from_mut::<TitleList>(&mut *self.list).cast()
         }
@@ -257,12 +271,25 @@ mod adapter {
         pool_access::park(hosts);
     }
 
+    pub(super) fn seed_idle_compute(hosts: Vec<HostList>) {
+        pool_access::park_compute(hosts);
+    }
+
     pub(super) fn drain_idle() {
         pool_access::empty();
     }
 
     pub(super) fn spare_states() -> usize {
         pool_access::cleared_count()
+    }
+
+    pub(super) fn seed_cleared(count: usize) {
+        pool_access::seed_cleared(count);
+    }
+
+    pub(super) fn reset_list(this: This) -> HRESULT {
+        // Non-null sentinel allocator pointer: `reset` only checks `allocator.is_null()`.
+        reset(this, 1 as This, std::ptr::null())
     }
 
     pub(super) type Taken = Vec<Detached>;
@@ -1054,6 +1081,111 @@ fn detach_skips_null_lists() {
     let (_, empty) = adapter::detach_all(&[std::ptr::null(), std::ptr::null()]);
     assert!(empty.is_empty());
     assert!(adapter::detach_in_parts(&[std::ptr::null()]).is_empty());
+}
+
+#[test]
+fn detach_and_detach_parts_batch_pool_reuse_and_has_blocks_fast_path() {
+    let _one = adapter::serial();
+    static WORDS: Words = Words::new();
+    adapter::drain_idle();
+
+    // 1. `has_blocks` tracks upload mutations cleanly across `detach` and `reset`.
+    let mut gfx1 = Mocked::open();
+    let mut gfx2 = Mocked::open();
+    let mut cmp1 = Mocked::open_compute();
+    let (gfx1_this, gfx2_this, cmp1_this) = (gfx1.this(), gfx2.this(), cmp1.this());
+    assert!(!gfx1.has_blocks());
+    assert!(!gfx2.has_blocks());
+    assert!(!cmp1.has_blocks());
+
+    assert!(!adapter::upload(gfx1_this, 64, 16).is_null());
+    assert!(gfx1.has_blocks());
+    assert_eq!(gfx1.uploads(), 1);
+
+    // Seed exact spares (2 graphics + 1 compute) and 3 cleared draw states.
+    adapter::seed_idle((0..2).map(|_| adapter::mock().0).collect());
+    adapter::seed_idle_compute(vec![adapter::mock().0]);
+    let states_before = adapter::spare_states();
+    adapter::seed_cleared(3);
+    assert_eq!(adapter::spare_states(), states_before + 3);
+    assert_eq!(adapter::idle_count(), 3);
+
+    let (taken, order) = adapter::detach_all(&[
+        gfx1_this,
+        cmp1_this,
+        std::ptr::null(),
+        gfx1_this,
+        gfx2_this,
+        cmp1_this,
+    ]);
+    assert_eq!(taken.len(), 3, "each unique list detached once");
+    assert_eq!(order, [0, 1, 0, 2, 1]);
+    assert_eq!(
+        adapter::idle_count(),
+        0,
+        "all 3 spares consumed in one batch"
+    );
+    assert_eq!(
+        adapter::spare_states(),
+        states_before,
+        "all 3 cleared states consumed in one batch"
+    );
+    assert_eq!(adapter::carried_uploads(&taken[0]), 1);
+    assert_eq!(adapter::carried_uploads(&taken[1]), 0);
+    assert_eq!(adapter::carried_uploads(&taken[2]), 0);
+    assert!(!gfx1.has_blocks(), "strip clears has_blocks");
+    assert_eq!(gfx1.uploads(), 0);
+    drop(taken);
+
+    // `reset` clears `has_blocks` and drains `blocks` when dirty, and skips locking `blocks`
+    // completely when clean (tested on a hostless list so `FakeList::Reset` is not invoked).
+    let mut bare = adapter::title_list(0, None);
+    let bare_this: This = std::ptr::from_mut(&mut *bare).cast();
+    assert!(!adapter::upload(bare_this, 32, 16).is_null());
+    assert!(bare.has_blocks.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(bare.blocks.lock().unwrap().len(), 1);
+    assert_eq!(adapter::reset_list(bare_this), S_OK);
+    assert!(!bare.has_blocks.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(bare.blocks.lock().unwrap().len(), 0);
+    {
+        let _hold_blocks = bare.blocks.lock().unwrap();
+        assert_eq!(adapter::reset_list(bare_this), S_OK);
+    }
+    assert!(!bare.has_blocks.load(std::sync::atomic::Ordering::Acquire));
+
+    // 2. `detach_parts` duplicates multi-part waitless lists via `extend_from_within`.
+    let mut multi = Mocked::open();
+    let multi_this = multi.this();
+    multi.touch(WORDS.at(0));
+    adapter::end_at_write(multi_this, WORDS.at(1), 7, Some(adapter::mock().0));
+    adapter::seed_idle(vec![adapter::mock().0]);
+    let entries = adapter::detach_in_parts(&[multi_this, multi_this]);
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].0.is_empty());
+    assert_eq!(entries[0].1.len(), 2);
+    assert_eq!(entries[0].2, [0, 1, 0, 1]);
+    drop(entries);
+
+    // 3. Shortfall safety: if only 1 spare exists for 2 lists (and no host GPU makes a second),
+    //    `DetachBatch::drop` returns the unused pre-popped cleared draw state cleanly.
+    let mut a = Mocked::open();
+    let mut b = Mocked::open();
+    let (a_this, b_this) = (a.this(), b.this());
+    adapter::seed_idle(vec![adapter::mock().0]);
+    let before = adapter::spare_states();
+    adapter::seed_cleared(2);
+    let (shortfall_taken, _) = adapter::detach_all(&[a_this, b_this]);
+    assert_eq!(
+        adapter::spare_states(),
+        before + 2 - shortfall_taken.len(),
+        "unconsumed pre-popped cleared draw states must be returned on shortfall"
+    );
+    drop(shortfall_taken);
+    adapter::drain_idle();
+
+    for log in [&gfx1.log, &gfx2.log, &cmp1.log, &multi.log, &a.log, &b.log] {
+        clean(log);
+    }
 }
 
 // ---- upload memory ----

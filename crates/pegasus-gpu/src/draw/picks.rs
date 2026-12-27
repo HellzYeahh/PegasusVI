@@ -82,12 +82,26 @@ pub(super) struct Picked {
 }
 
 /// Ways to find the slots an event names, kept as slots come and go.
-#[derive(Default)]
 pub(super) struct Names {
     /// (entry, slot): a release of a view names the slots of its entry.
     pub(super) by_entry: BTreeSet<(u32, u32)>,
     /// A change of host copies names the slots that watch memory it meets.
     pub(super) by_watch: FastMap<(u64, u64), BTreeSet<u32>>,
+    /// Conservative `[watch_min, watch_max)` bounding envelope of every watched
+    /// range currently in `by_watch`; `(u64::MAX, 0)` when `by_watch` is empty.
+    watch_min: u64,
+    watch_max: u64,
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Self {
+            by_entry: BTreeSet::new(),
+            by_watch: FastMap::default(),
+            watch_min: u64::MAX,
+            watch_max: 0,
+        }
+    }
 }
 
 impl Names {
@@ -95,6 +109,9 @@ impl Names {
         if let Some(key) = picked.entry.map(|entry| (entry, slot)) {
             self.by_entry.insert(key);
         }
+        let (w_start, w_end) = picked.watched;
+        self.watch_min = self.watch_min.min(w_start);
+        self.watch_max = self.watch_max.max(w_end);
         let watchers = self.by_watch.entry(picked.watched).or_default();
         watchers.insert(slot);
     }
@@ -107,6 +124,10 @@ impl Names {
             watchers.remove(&slot);
             if watchers.is_empty() {
                 self.by_watch.remove(&picked.watched);
+                if self.by_watch.is_empty() {
+                    self.watch_min = u64::MAX;
+                    self.watch_max = 0;
+                }
             }
         }
     }
@@ -126,14 +147,19 @@ impl Names {
             slots.extend(of_entry.map(|pair| pair.1));
         }
         let after_releases = slots.len();
-        if !changed.is_empty() {
+        if !changed.is_empty() && !self.by_watch.is_empty() {
             let changed = joined(changed);
-            let met = self
-                .by_watch
-                .iter()
-                .filter(|(watch, _)| meets(&changed, **watch));
-            for (_, watchers) in met {
-                slots.extend(watchers.iter().copied());
+            if let (Some(&(chg_min, _)), Some(&(_, chg_max))) = (changed.first(), changed.last())
+                && chg_max > self.watch_min
+                && chg_min < self.watch_max
+            {
+                let met = self
+                    .by_watch
+                    .iter()
+                    .filter(|(watch, _)| meets(&changed, **watch));
+                for (_, watchers) in met {
+                    slots.extend(watchers.iter().copied());
+                }
             }
         }
         by[NamedBy::Written as usize] = by_writes as u64;
@@ -289,6 +315,8 @@ pub(super) struct HeapPicks {
     kept: FastMap<u32, Picked>,
     pub(super) slot_names: Names,
     pub(super) copies: Copies,
+    /// Reusable `Pass::look_at` buffer recycled across frames to eliminate per-pass allocations.
+    look_at_scratch: Vec<u32>,
 }
 
 /// What a pass looks at: the slots in order, and the counts it began at.
@@ -370,6 +398,22 @@ impl HeapPicks {
         Some(found as usize)
     }
 
+    /// Takes the reusable `look_at` scratch buffer, cleared for the next pass.
+    fn take_scratch(&mut self) -> Vec<u32> {
+        let mut buf = std::mem::take(&mut self.look_at_scratch);
+        buf.clear();
+        buf
+    }
+
+    /// Returns a completed pass's `look_at` buffer for reuse on the next frame,
+    /// returning how many slots the pass examined.
+    fn return_scratch(&mut self, mut buf: Vec<u32>) -> usize {
+        let len = buf.len();
+        buf.clear();
+        self.look_at_scratch = buf;
+        len
+    }
+
     /// Starts a pass over `host`'s buffer slots: the slots it looks at,
     /// sorted and once each. The event counts are read before anything is
     /// looked at, so that an event after them names its slots next time.
@@ -380,7 +424,13 @@ impl HeapPicks {
         );
         let changed = crate::descriptor::stage::changes_in(self.since.0, counts.0);
         let released = crate::descriptor::ended_in(self.since.1, counts.1);
-        let mut slots = host.buffer_changes();
+        let mut slots = self.take_scratch();
+        let changes = host.buffer_changes();
+        if slots.capacity() == 0 && !changes.is_empty() {
+            slots = changes;
+        } else {
+            slots.extend(changes);
+        }
         let mut by = [0u64; NAMED_KINDS];
         let everything = match (changed, released) {
             (Some(changed), Some(released)) if self.passes > 0 => {
@@ -447,9 +497,8 @@ impl HeapPicks {
 /// Per host view heap (by its `HostHeap`'s address): its [`HeapPicks`]. An
 /// entry goes with its heap ([`forget_heap`]): a heap made later at the same
 /// address must not find the old one's slots and copies.
-pub(super) static HEAP_PICKS: std::sync::Mutex<
-    Option<std::collections::HashMap<usize, HeapPicks>>,
-> = std::sync::Mutex::new(None);
+pub(super) static HEAP_PICKS: std::sync::Mutex<Option<FastMap<usize, HeapPicks>>> =
+    std::sync::Mutex::new(None);
 
 /// Forgets a title heap's picks when its `HostHeap` is destroyed
 /// (`crate::descriptor::Heap::drop`).
@@ -464,8 +513,7 @@ fn picks_key(heap: &HostHeap) -> usize {
 
 /// [`HEAP_PICKS`], locked; a thread that panicked holding it left nothing
 /// half done that the next must not see.
-fn heap_picks()
--> std::sync::MutexGuard<'static, Option<std::collections::HashMap<usize, HeapPicks>>> {
+fn heap_picks() -> std::sync::MutexGuard<'static, Option<FastMap<usize, HeapPicks>>> {
     match HEAP_PICKS.lock() {
         Ok(open) => open,
         Err(poisoned) => poisoned.into_inner(),
@@ -631,7 +679,7 @@ fn pick_pass(list: &HostList, heap: &Heap, host: &HostHeap, frame: u64) {
     // Diagnostics: a phase of its own (`crate::vmcalls`).
     let _phase = vmcalls::enter(vmcalls::SubmitPhase::HeapPassing);
     let mut kept = heap_picks();
-    let heaps = kept.get_or_insert_with(std::collections::HashMap::new);
+    let heaps = kept.get_or_insert_with(FastMap::default);
     let picks = heaps.entry(picks_key(host)).or_default();
     let pass = picks.begin(host);
     let mut device_up =
@@ -682,6 +730,7 @@ fn pick_pass(list: &HostList, heap: &Heap, host: &HostHeap, frame: u64) {
     }
     let views = picks.copies.views;
     let batch = picks.copies.batch();
+    let looked_slots = picks.return_scratch(pass.look_at);
     drop(kept);
     list.hold_copy_batch(&batch);
     // Memory that is not write-watched is copied whole at most once a
@@ -694,11 +743,11 @@ fn pick_pass(list: &HostList, heap: &Heap, host: &HostHeap, frame: u64) {
             shadow.refresh(list, *from, span, Ask::sized(askwhy::Who::HeapViews, span));
         }
     }
-    HEAP_PASS_VIEWS[0].fetch_add(pass.look_at.len() as u64, Relaxed);
+    HEAP_PASS_VIEWS[0].fetch_add(looked_slots as u64, Relaxed);
     HEAP_PASS_VIEWS[1].fetch_add(batch.spans.len() as u64, Relaxed);
     HEAP_BUFFER_PASSES.fetch_add(1, Relaxed);
     HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-    say_grown(pass.look_at.len(), views, &batch, started);
+    say_grown(looked_slots, views, &batch, started);
 }
 
 /// What slot `slot`'s view `view` reads: the copy the slot shows
@@ -849,6 +898,91 @@ mod tests {
         assert!(joined(Vec::new()).is_empty());
     }
 
+    #[test]
+    fn names_bounding_envelope_rejects_disjoint_hits_overlap_and_resets_when_emptied() {
+        let mut names = Names::default();
+        assert_eq!((names.watch_min, names.watch_max), (u64::MAX, 0));
+
+        let p1 = Picked {
+            copy: None,
+            watched: (0x1000, 0x2000),
+            entry: Some(1),
+        };
+        let p2 = Picked {
+            copy: None,
+            watched: (0x4000, 0x5000),
+            entry: Some(2),
+        };
+        names.add(10, &p1);
+        names.add(20, &p2);
+        assert_eq!((names.watch_min, names.watch_max), (0x1000, 0x5000));
+
+        // Disjoint below `watch_min` (half-open end touches `0x1000`) -> fast-rejected.
+        let mut slots = Vec::new();
+        let mut by = [0u64; NAMED_KINDS];
+        names.named_by(Vec::new(), vec![(0x100, 0x1000)], &mut slots, &mut by);
+        assert!(slots.is_empty());
+        assert_eq!(by[NamedBy::CopiesChanged as usize], 0);
+
+        // Disjoint at/above `watch_max` -> fast-rejected.
+        names.named_by(Vec::new(), vec![(0x5000, 0x6000)], &mut slots, &mut by);
+        assert!(slots.is_empty());
+        assert_eq!(by[NamedBy::CopiesChanged as usize], 0);
+
+        // Gap inside envelope -> scans `by_watch`, still zero hits.
+        names.named_by(Vec::new(), vec![(0x2000, 0x4000)], &mut slots, &mut by);
+        assert!(slots.is_empty());
+        assert_eq!(by[NamedBy::CopiesChanged as usize], 0);
+
+        // Overlapping changes hit both slots.
+        names.named_by(
+            Vec::new(),
+            vec![(0x1FFF, 0x2001), (0x4500, 0x4600)],
+            &mut slots,
+            &mut by,
+        );
+        slots.sort_unstable();
+        assert_eq!(slots, [10, 20]);
+        assert_eq!(by[NamedBy::CopiesChanged as usize], 2);
+
+        // Removing all watches resets envelope back to `(u64::MAX, 0)`.
+        names.remove(10, &p1);
+        assert_eq!((names.watch_min, names.watch_max), (0x1000, 0x5000));
+        names.remove(20, &p2);
+        assert_eq!((names.watch_min, names.watch_max), (u64::MAX, 0));
+
+        // Adding a higher range afterwards establishes a fresh tight envelope.
+        let p3 = Picked {
+            copy: None,
+            watched: (0x8000, 0x9000),
+            entry: None,
+        };
+        names.add(30, &p3);
+        assert_eq!((names.watch_min, names.watch_max), (0x8000, 0x9000));
+        slots.clear();
+        names.named_by(Vec::new(), vec![(0x1000, 0x8000)], &mut slots, &mut by);
+        assert!(slots.is_empty());
+        names.named_by(Vec::new(), vec![(0x8800, 0x8900)], &mut slots, &mut by);
+        assert_eq!(slots, [30]);
+    }
+
+    #[test]
+    fn heap_picks_reuses_look_at_scratch_buffer_across_passes() {
+        let mut picks = HeapPicks::default();
+        let mut buf = picks.take_scratch();
+        buf.extend(0..128u32);
+        let ptr = buf.as_ptr();
+        let cap = buf.capacity();
+
+        let count = picks.return_scratch(buf);
+        assert_eq!(count, 128);
+
+        let reused = picks.take_scratch();
+        assert!(reused.is_empty());
+        assert_eq!(reused.capacity(), cap);
+        assert_eq!(reused.as_ptr(), ptr);
+    }
+
     /// Whether the picks of the heap at `key` are kept.
     fn has_picks(key: usize) -> bool {
         heap_picks()
@@ -896,7 +1030,7 @@ mod tests {
             .collect();
         for &key in &keys {
             let mut kept = heap_picks();
-            let heaps = kept.get_or_insert_with(std::collections::HashMap::new);
+            let heaps = kept.get_or_insert_with(FastMap::default);
             heaps.entry(key).or_default();
         }
         drop(heaps);

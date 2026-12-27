@@ -42,9 +42,9 @@
 //!     followed by all pure graphics buckets back-to-back with zero compute switches in between.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 #[cfg(test)]
 use std::ffi::OsStr;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
@@ -53,7 +53,8 @@ use pegasus_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, s};
 
-use crate::host::{HostList, root_constants, root_signature_of, root_view};
+use crate::descriptor::stage::WordHasher;
+use crate::host::{FastMap, HostList, root_constants, root_signature_of, root_view};
 use crate::pipeline::host::HostPipeline;
 
 /// Minimum draws in a bucket required to collapse into a `MegaIndirect` `ExecuteIndirect` batch.
@@ -821,14 +822,14 @@ struct SigCacheEntry {
 }
 
 struct MegaSignatureCache {
-    entries: HashMap<MegaSigCacheKey, SigCacheEntry>,
+    entries: FastMap<MegaSigCacheKey, SigCacheEntry>,
     tick: AtomicU64,
 }
 
 impl MegaSignatureCache {
     fn new() -> Self {
         Self {
-            entries: HashMap::with_capacity(64),
+            entries: FastMap::with_capacity_and_hasher(64, Default::default()),
             tick: AtomicU64::new(0),
         }
     }
@@ -880,8 +881,8 @@ impl MegaSignatureCache {
 static SIG_CACHE: RwLock<Option<MegaSignatureCache>> = RwLock::new(None);
 
 thread_local! {
-    static TLS_SIG_CACHE: RefCell<HashMap<MegaSigCacheKey, Option<ID3D12CommandSignature>>> =
-        RefCell::new(HashMap::new());
+    static TLS_SIG_CACHE: RefCell<FastMap<MegaSigCacheKey, Option<ID3D12CommandSignature>>> =
+        RefCell::new(FastMap::default());
 }
 
 #[inline]
@@ -1326,10 +1327,19 @@ impl SmallVbViews {
     }
 }
 
+/// Fast non-cryptographic 64-bit pre-filter hash matching `crate::host::FastMap`.
+#[inline]
+fn fast_key_hash<K: Hash>(key: &K) -> u64 {
+    let mut hasher = WordHasher::default();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// One collapsed (or passthrough) bucket stored inside [`MegaBatchScheduler`]'s flat reusable
 /// arrays, pointing to its draws via an intrusive singly-linked chain in `draw_next`.
 pub(crate) struct MegaBucket<K, M> {
     pub(crate) key: K,
+    key_hash: u64,
     pub(crate) meta: M,
     head: u32,
     tail: u32,
@@ -1390,6 +1400,7 @@ pub(crate) struct MegaBatchScheduler<K, M, D> {
     draws: Vec<D>,
     draw_next: Vec<u32>,
     trailing: TrailingSegment,
+    last_opaque_bucket: usize,
 }
 
 impl<K, M, D> Default for MegaBatchScheduler<K, M, D> {
@@ -1399,11 +1410,12 @@ impl<K, M, D> Default for MegaBatchScheduler<K, M, D> {
             draws: Vec::new(),
             draw_next: Vec::new(),
             trailing: TrailingSegment::None,
+            last_opaque_bucket: 0,
         }
     }
 }
 
-impl<K: Eq, M, D> MegaBatchScheduler<K, M, D> {
+impl<K: Eq + Hash, M, D> MegaBatchScheduler<K, M, D> {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.draws.is_empty()
@@ -1427,6 +1439,7 @@ impl<K: Eq, M, D> MegaBatchScheduler<K, M, D> {
         self.draws.clear();
         self.draw_next.clear();
         self.trailing = TrailingSegment::None;
+        self.last_opaque_bucket = 0;
     }
 
     /// Inserts `draw` under `key`, obeying the strict opaque-reorderable vs translucent-adjacent
@@ -1443,34 +1456,55 @@ impl<K: Eq, M, D> MegaBatchScheduler<K, M, D> {
         self.draw_next.push(NO_INDEX);
 
         if opaque_reorderable {
+            let key_hash = fast_key_hash(&key);
             if let TrailingSegment::OpaqueSpan(span_start) = self.trailing {
-                if let Some(existing) = self.buckets[span_start..]
-                    .iter_mut()
-                    .find(|b| b.key == key && (b.len as usize) < MEGA_MAX_BATCH)
+                if self.last_opaque_bucket >= span_start
+                    && self.last_opaque_bucket < self.buckets.len()
                 {
-                    self.draw_next[existing.tail as usize] = draw_idx;
-                    existing.tail = draw_idx;
-                    existing.len += 1;
-                    return;
+                    let b = &mut self.buckets[self.last_opaque_bucket];
+                    if b.key_hash == key_hash && (b.len as usize) < MEGA_MAX_BATCH && b.key == key {
+                        self.draw_next[b.tail as usize] = draw_idx;
+                        b.tail = draw_idx;
+                        b.len += 1;
+                        return;
+                    }
                 }
+                for idx in span_start..self.buckets.len() {
+                    let existing = &mut self.buckets[idx];
+                    if existing.key_hash == key_hash
+                        && (existing.len as usize) < MEGA_MAX_BATCH
+                        && existing.key == key
+                    {
+                        self.draw_next[existing.tail as usize] = draw_idx;
+                        existing.tail = draw_idx;
+                        existing.len += 1;
+                        self.last_opaque_bucket = idx;
+                        return;
+                    }
+                }
+                let new_idx = self.buckets.len();
                 self.buckets.push(MegaBucket {
                     key,
+                    key_hash,
                     meta: make_meta(),
                     head: draw_idx,
                     tail: draw_idx,
                     len: 1,
                 });
+                self.last_opaque_bucket = new_idx;
                 return;
             }
             let span_start = self.buckets.len();
             self.buckets.push(MegaBucket {
                 key,
+                key_hash,
                 meta: make_meta(),
                 head: draw_idx,
                 tail: draw_idx,
                 len: 1,
             });
             self.trailing = TrailingSegment::OpaqueSpan(span_start);
+            self.last_opaque_bucket = span_start;
         } else {
             if self.trailing == TrailingSegment::OrderedRun
                 && let Some(bucket) = self.buckets.last_mut()
@@ -1484,12 +1518,14 @@ impl<K: Eq, M, D> MegaBatchScheduler<K, M, D> {
             }
             self.buckets.push(MegaBucket {
                 key,
+                key_hash: 0,
                 meta: make_meta(),
                 head: draw_idx,
                 tail: draw_idx,
                 len: 1,
             });
             self.trailing = TrailingSegment::OrderedRun;
+            self.last_opaque_bucket = self.buckets.len();
         }
     }
 
@@ -3695,5 +3731,89 @@ mod tests {
         assert!(!sched.is_pure_opaque_span());
         sched.push(7, true, || (), 60);
         assert!(sched.is_pure_opaque_span());
+    }
+
+    #[test]
+    fn mega_batch_scheduler_mru_hash_prefilter_collision_and_max_batch_split() {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        struct CollideKey {
+            id: u32,
+            hash_bucket: u64,
+        }
+        impl Hash for CollideKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.hash_bucket.hash(state);
+            }
+        }
+
+        let k1 = CollideKey {
+            id: 1,
+            hash_bucket: 42,
+        };
+        let k2 = CollideKey {
+            id: 2,
+            hash_bucket: 42,
+        };
+        let k3 = CollideKey {
+            id: 3,
+            hash_bucket: 99,
+        };
+
+        let mut sched: MegaBatchScheduler<CollideKey, (), u32> = MegaBatchScheduler::default();
+        // 1. Deliberate hash collision: k1 and k2 share identical `key_hash`, must never conflate.
+        sched.push(k1, true, || (), 1);
+        sched.push(k1, true, || (), 2); // MRU hit
+        sched.push(k2, true, || (), 10); // same hash, distinct key -> new bucket
+        sched.push(k2, true, || (), 11); // MRU hit on k2
+        sched.push(k3, true, || (), 20); // distinct hash -> new bucket
+        sched.push(k1, true, || (), 3); // scan finds bucket 0, updates MRU to 0
+        sched.push(k1, true, || (), 4); // MRU hit on bucket 0
+        assert_eq!(sched.bucket_count(), 3);
+        assert_eq!(sched.last_opaque_bucket, 0);
+        assert_eq!(
+            sched
+                .bucket_draws(&sched.buckets()[0])
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            sched
+                .bucket_draws(&sched.buckets()[1])
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert_eq!(
+            sched
+                .bucket_draws(&sched.buckets()[2])
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![20]
+        );
+
+        // 2. `MEGA_MAX_BATCH` split: pushing past 512 draws starts a new bucket and moves MRU.
+        sched.clear();
+        assert_eq!(sched.last_opaque_bucket, 0);
+        for d in 0..(MEGA_MAX_BATCH as u32 + 5) {
+            sched.push(k1, true, || (), d);
+        }
+        assert_eq!(sched.bucket_count(), 2);
+        assert_eq!(sched.buckets()[0].len(), MEGA_MAX_BATCH);
+        assert_eq!(sched.buckets()[1].len(), 5);
+        assert_eq!(sched.last_opaque_bucket, 1);
+
+        // 3. `OrderedRun` barrier prevents opaque draws after it from reusing earlier MRU bucket.
+        sched.push(k2, false, || (), 900);
+        sched.push(k1, true, || (), 901);
+        assert_eq!(sched.bucket_count(), 4);
+        assert_eq!(sched.last_opaque_bucket, 3);
+        assert_eq!(
+            sched
+                .bucket_draws(&sched.buckets()[3])
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![901]
+        );
     }
 }
