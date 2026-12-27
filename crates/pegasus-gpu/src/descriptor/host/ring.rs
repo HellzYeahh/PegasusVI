@@ -774,15 +774,17 @@ mod tests {
         });
 
         assert_eq!(ring.total_free.load(Relaxed), TOTAL - 2);
-        // Verify spillover across all 4 stripes even after arbitrary cursor movement
-        // (each 256-slot stripe yields at least 15 non-wrapping runs of 16 -> >= 60,
-        // far exceeding any single 256-slot stripe's 16-run capacity).
+        // Verify spillover across all 4 stripes even after arbitrary cursor movement:
+        // stripe 0 has 2 reserved slots (254 free -> worst-case cursor split yields
+        // floor(15/16) + floor(239/16) = 14 runs of 16), and stripes 1..3 each have
+        // 256 free slots (worst-case >= 15 runs each) -> exact range [59, 63], far
+        // exceeding any single 256-slot stripe's 16-run capacity.
         let mut drained = Vec::new();
         while let Some(first) = ring.claim(16) {
             drained.push(first);
         }
         assert!(
-            drained.len() >= 15 * 4 && drained.len() <= 15 + 16 * 3,
+            drained.len() >= 14 + 15 * 3 && drained.len() <= 15 + 16 * 3,
             "unexpected drained count: {}",
             drained.len()
         );

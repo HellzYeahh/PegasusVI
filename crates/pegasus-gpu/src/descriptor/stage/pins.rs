@@ -323,8 +323,17 @@ fn changes_are_logged_newest_first() {
 /// Places no other test names placed entries at.
 const PLACE: u64 = 0x6A5E_0000_0000;
 
+/// Serializes tests that directly mutate or assert on generation counters in
+/// the process-global `PLACED_TABLE` so `placed_entry_generations_wrap_to_one`
+/// cannot reclaim a freshly freed slot and wrap its generation back to `1`
+/// mid-test.
+static PLACED_TABLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn placed_entries_end_at_their_place_and_come_back_later() {
+    let _guard = PLACED_TABLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let key = |n: u32| u64::from(2u32 << 30 | 5) << 32 | u64::from(0xE000 + n);
     let (i, generation) = named(key(1), PLACE + 0x40).expect("an entry");
     assert!(generation >= 1);
@@ -351,6 +360,9 @@ fn placed_entries_end_at_their_place_and_come_back_later() {
 
 #[test]
 fn placed_entry_generations_wrap_to_one() {
+    let _guard = PLACED_TABLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let key = u64::from(2u32 << 30 | 6) << 32 | 0xE100;
     let (i, _) = named(key, PLACE + 0x1_0000).expect("an entry");
     let e = PLACED_TABLE.made(i).unwrap();

@@ -113,27 +113,31 @@ if ($LASTEXITCODE -eq 0 -and $sysroot) {
     Add-PathRemap ($sysroot.Trim()) "/rust"
 }
 
-$pegasusFlags = @("-C link-arg=/PDBALTPATH:pegasus.pdb") + $baseFlags.ToArray()
-$runtimeFlags = @("-C link-arg=/PDBALTPATH:pegasus_runtime.pdb") + $baseFlags.ToArray()
-$launcherFlags = @("-C link-arg=/PDBALTPATH:pegasus-launcher.pdb") + $baseFlags.ToArray()
-$trainerFlags = @("-C link-arg=/PDBALTPATH:pegasus_trainer.pdb") + $baseFlags.ToArray()
+# Keep RUSTFLAGS identical across all 4 release targets and tests so Cargo compiles
+# shared workspace dependencies once instead of 4 separate times; pass per-binary
+# /PDBALTPATH strictly to each final link via `cargo rustc -- ...`.
+$sharedRustFlags = ($baseFlags.ToArray() -join " ")
 
-function New-CargoBuildArgs([string]$pkg) {
+function Invoke-CargoReleaseTarget([string]$pkg, [string[]]$targetArgs, [string]$pdbName) {
     $argsList = New-Object System.Collections.Generic.List[string]
-    $argsList.Add("build")
+    $argsList.Add("rustc")
     if ($Offline) {
         $argsList.Add("--offline")
     }
     $argsList.Add("--release")
     $argsList.Add("-p")
     $argsList.Add($pkg)
-    return $argsList
+    foreach ($arg in $targetArgs) {
+        $argsList.Add($arg)
+    }
+    $argsList.Add("--")
+    $argsList.Add("-C")
+    $argsList.Add("link-arg=/PDBALTPATH:$pdbName")
+    & cargo @argsList
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo rustc -p $pkg failed with exit code $LASTEXITCODE"
+    }
 }
-
-$pegasusArgs = New-CargoBuildArgs "pegasus"
-$runtimeArgs = New-CargoBuildArgs "pegasus-runtime"
-$launcherArgs = New-CargoBuildArgs "pegasus-launcher"
-$trainerArgs = New-CargoBuildArgs "pegasus-trainer"
 
 Write-Host "[pegasus-build] mode=$(if ($Native) { 'native' } else { 'portable-x86_64' })"
 Write-Host "[pegasus-build] out=$OutDir"
@@ -141,33 +145,15 @@ Write-Host "[pegasus-build] launcher-out=$portableRoot"
 
 Push-Location $repoRoot
 try {
-    $env:RUSTFLAGS = ($pegasusFlags -join " ")
-    & cargo @pegasusArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build -p pegasus failed with exit code $LASTEXITCODE"
-    }
+    $env:RUSTFLAGS = $sharedRustFlags
 
-    $env:RUSTFLAGS = ($runtimeFlags -join " ")
-    & cargo @runtimeArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build -p pegasus-runtime failed with exit code $LASTEXITCODE"
-    }
-
-    $env:RUSTFLAGS = ($launcherFlags -join " ")
-    & cargo @launcherArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build -p pegasus-launcher failed with exit code $LASTEXITCODE"
-    }
-
-    $env:RUSTFLAGS = ($trainerFlags -join " ")
-    & cargo @trainerArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build -p pegasus-trainer failed with exit code $LASTEXITCODE"
-    }
+    Invoke-CargoReleaseTarget -pkg "pegasus" -targetArgs @("--bin", "pegasus") -pdbName "pegasus.pdb"
+    Invoke-CargoReleaseTarget -pkg "pegasus-runtime" -targetArgs @("--lib") -pdbName "pegasus_runtime.pdb"
+    Invoke-CargoReleaseTarget -pkg "pegasus-launcher" -targetArgs @("--bin", "pegasus-launcher") -pdbName "pegasus-launcher.pdb"
+    Invoke-CargoReleaseTarget -pkg "pegasus-trainer" -targetArgs @("--lib") -pdbName "pegasus_trainer.pdb"
 
     if ($Test) {
         Write-Host "[pegasus-build] Running workspace tests..."
-        $env:RUSTFLAGS = ($pegasusFlags -join " ")
         $testArgs = @("test", "--workspace")
         if ($Offline) { $testArgs = @("test", "--offline", "--workspace") }
         & cargo @testArgs
