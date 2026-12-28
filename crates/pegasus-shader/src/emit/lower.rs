@@ -44,31 +44,33 @@ type TableSlot = (u8, u32);
 type SlotLookupKey = (usize, Site, u8);
 type PendingPhi = (V, usize, usize);
 type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+type FxMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxSet<K> = HashSet<K, FxBuildHasher>;
 #[cfg(all(test, windows))]
 type TypedAccessRecord = (String, [i64; 2], Option<i64>);
 type ConstantReadSpan = (u8, u32, u32, u32);
 type MeetingCounters = [u32; 2];
-type ValuePhiMap = HashMap<Value, Vec<Value>>;
-type ValueSiteMap = HashMap<Value, Vec<Site>>;
-type SiteSetMap = HashMap<Site, HashSet<Site>>;
-type SiteUseListMap = HashMap<Site, Vec<(Site, u8)>>;
-type SiteFlagSet = HashSet<Site>;
+type ValuePhiMap = FxMap<Value, Vec<Value>>;
+type ValueSiteMap = FxMap<Value, Vec<Site>>;
+type SiteSetMap = FxMap<Site, FxSet<Site>>;
+type SiteUseListMap = FxMap<Site, Vec<(Site, u8)>>;
+type SiteFlagSet = FxSet<Site>;
 type BoolCacheKey = (usize, bool, Bool);
-type ParamBindMap = HashMap<Value, (usize, u32)>;
-type DescSourceMap<'a> = HashMap<(Site, bool), &'a Source>;
-type SiteAddrMap = HashMap<Site, Address>;
-type SiteExportMap<'a> = HashMap<Site, &'a Export>;
-type SiteInterpMap<'a> = HashMap<Site, &'a Interp>;
-type HalfOutputMap = HashMap<u8, (bool, Option<u8>)>;
-type DefBlockMap = HashMap<Value, usize>;
-type LiveGuardMap = HashMap<(usize, V), V>;
-type OpenQueryMap = HashMap<u32, rayquery::OpenQuery>;
+type ParamBindMap = FxMap<Value, (usize, u32)>;
+type DescSourceMap<'a> = FxMap<(Site, bool), &'a Source>;
+type SiteAddrMap = FxMap<Site, Address>;
+type SiteExportMap<'a> = FxMap<Site, &'a Export>;
+type SiteInterpMap<'a> = FxMap<Site, &'a Interp>;
+type HalfOutputMap = FxMap<u8, (bool, Option<u8>)>;
+type DefBlockMap = FxMap<Value, usize>;
+type LiveGuardMap = FxMap<(usize, V), V>;
+type OpenQueryMap = FxMap<u32, rayquery::OpenQuery>;
 type LdsMeetPlan = Option<(Vec<bool>, Vec<LdsMeeting>)>;
 type BatchWindow = Option<(u32, u32)>;
 type OptMaskVec = Option<Vec<bool>>;
-type BlockIdxSet = HashSet<usize>;
+type BlockIdxSet = FxSet<usize>;
 /// `(phi_value, pred_index)` incoming edges proven to reach a live read.
-type LiveEdgeSet = HashSet<(Value, usize)>;
+type LiveEdgeSet = FxSet<(Value, usize)>;
 
 type Why = &'static str;
 
@@ -170,10 +172,10 @@ enum Stop {
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _tracy_scope = pegasus_tracy::zone!("shader: lower");
     let invariant = SharedAnalysis::build(parts);
-    let mut missing_phis = HashMap::new();
-    let mut group_ask = HashSet::new();
-    let mut lockstep_loops = HashSet::new();
-    let mut wavewise_ask = HashSet::new();
+    let mut missing_phis = FxMap::default();
+    let mut group_ask = BlockIdxSet::default();
+    let mut lockstep_loops = BlockIdxSet::default();
+    let mut wavewise_ask = BlockIdxSet::default();
     loop {
         // Reset per-attempt live-quad counters so only the committed pass is reported.
         LIVE_QUADS.set([0, 0]);
@@ -381,7 +383,7 @@ struct SharedAnalysis<'a> {
     /// Reachable blocks and inverse ranks stay fixed across lowering retries.
     order: Vec<usize>,
     ranks: Vec<usize>,
-    phi_at: HashMap<Value, (usize, usize)>,
+    phi_at: FxMap<Value, (usize, usize)>,
     readers: ReaderIndex,
     params: ParamBindMap,
     descriptors: DescSourceMap<'a>,
@@ -401,8 +403,8 @@ struct SharedAnalysis<'a> {
 impl<'a> SharedAnalysis<'a> {
     fn build(parts: &'a Parts<'a>) -> Self {
         let program = parts.p;
-        let mut phi_locations = HashMap::new();
-        let mut def_blocks = HashMap::new();
+        let mut phi_locations = FxMap::default();
+        let mut def_blocks = DefBlockMap::default();
         for (blk_idx, blk) in program.blocks.iter().enumerate() {
             for (phi_idx, phi) in blk.phis.iter().enumerate() {
                 phi_locations.insert(phi.value, (blk_idx, phi_idx));
@@ -947,26 +949,26 @@ pub(super) fn computed_with_readers(
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
-    bad: &'a HashMap<Value, Why>,
-    lane_fail: HashMap<Value, Why>,
-    vals: HashMap<Value, Val>,
-    floats: HashMap<Value, V>,
+    bad: &'a FxMap<Value, Why>,
+    lane_fail: FxMap<Value, Why>,
+    vals: FxMap<Value, Val>,
+    floats: FxMap<Value, V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
     /// Cached DXIL `i1` values for lane booleans keyed by `(dxil_block, from_reordered, bool_id)`.
-    bools: HashMap<BoolCacheKey, V>,
+    bools: FxMap<BoolCacheKey, V>,
     /// Reordered lane-predicate DAG built during lowering.
     reordered: crate::structure::ReorderedDag,
-    lane_bits: HashMap<Value, V>,
+    lane_bits: FxMap<Value, V>,
     /// Precomputed phi lookup table borrowed from [`SharedAnalysis`].
-    phi_at: &'a HashMap<Value, Site>,
+    phi_at: &'a FxMap<Value, Site>,
     /// Precomputed def-use and descriptor-load index borrowed from [`SharedAnalysis`].
     readers: &'a ReaderIndex,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
-    stale: HashSet<Value>,
-    mask_phis: HashMap<Value, V>,
+    stale: FxSet<Value>,
+    mask_phis: FxMap<Value, V>,
     pending_masks: Vec<PendingPhi>,
     data_phis: Vec<PendingPhi>,
     read_phis: HashSet<Value>,
@@ -987,16 +989,16 @@ struct Lower<'a> {
     scalar: &'a SiteAddrMap,
     exports: &'a SiteExportMap<'a>,
     interps: &'a SiteInterpMap<'a>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    handles: FxMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
-    strides: HashMap<SlotLookupKey, V>,
+    strides: FxMap<SlotLookupKey, V>,
     /// Cached per-slot view shifts fetched from `SLOT_SHIFTS`.
-    shifts: HashMap<SlotLookupKey, V>,
+    shifts: FxMap<SlotLookupKey, V>,
     /// Cached `(raw_handle, byte_offset)` pairs for descriptor-table constant buffers.
-    constants: HashMap<SlotLookupKey, (V, V)>,
+    constants: FxMap<SlotLookupKey, (V, V)>,
     /// Blocks splitting the edge from one IR block to another.
-    edges: HashMap<(usize, usize), usize>,
+    edges: FxMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
@@ -3940,19 +3942,19 @@ fn free_half_rows(
 /// Vertex or mesh outputs of 16-bit values (see [`Lower::half_outputs`]):
 /// a packed row's partner is the next 16-bit row of the signature that no
 /// output entry names, taken in row order.
-fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Option<u8>)> {
+fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HalfOutputMap {
     let entries = match io {
         StageIo::Vs { outputs, .. } | StageIo::Ms(crate::native::MeshIo { outputs, .. }) => outputs,
-        StageIo::None | StageIo::Cs(_) | StageIo::Ps { .. } => return HashMap::new(),
+        StageIo::None | StageIo::Cs(_) | StageIo::Ps { .. } => return HalfOutputMap::default(),
     };
     let vertices = entries.iter().filter(|e| e.param & 0x80 == 0);
     let mut halves: Vec<_> = vertices.clone().filter(|e| e.fp16).collect();
     if halves.is_empty() {
-        return HashMap::new();
+        return HalfOutputMap::default();
     }
     let mut free = free_half_rows(outputs, vertices.map(|e| e.row));
     halves.sort_by_key(|e| e.row);
-    let mut result = HashMap::with_capacity(halves.len());
+    let mut result = HalfOutputMap::with_capacity_and_hasher(halves.len(), FxBuildHasher::default());
     for entry in halves {
         let partner = if entry.pack2 {
             free.find(|&row| row > entry.row)
@@ -4372,7 +4374,7 @@ mod lowering_contract_tests {
             rts_samplers: vec![],
         };
         let shared = SharedAnalysis::build(&x);
-        let (bad, pending) = (HashMap::new(), HashSet::new());
+        let (bad, pending) = (FxMap::default(), BlockIdxSet::default());
         let mut lower = Lower::new(&x, &shared, &bad, &pending, &pending, &pending);
         let mut mov = p.blocks[0].insts[0].clone();
         let reg = Reg::V(0);
@@ -4539,7 +4541,7 @@ impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
         invariant: &'a SharedAnalysis<'a>,
-        bad: &'a HashMap<Value, Why>,
+        bad: &'a FxMap<Value, Why>,
         group_ask: &'a BlockIdxSet,
         lockstep_loops: &'a BlockIdxSet,
         wavewise_ask: &'a BlockIdxSet,
@@ -4946,21 +4948,21 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
-            lane_fail: HashMap::new(),
-            vals: HashMap::new(),
-            floats: HashMap::new(),
+            lane_fail: FxMap::default(),
+            vals: FxMap::default(),
+            floats: FxMap::default(),
             block: vec![None; blk_len],
             cur: 0,
-            bools: HashMap::new(),
+            bools: FxMap::default(),
             reordered: reordered_dag,
-            lane_bits: HashMap::new(),
+            lane_bits: FxMap::default(),
             phi_at: &invariant.phi_at,
             readers: &invariant.readers,
-            mask_phis: HashMap::new(),
+            mask_phis: FxMap::default(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
-            stale: HashSet::new(),
+            stale: FxSet::default(),
             params: &invariant.params,
             user_data: None,
             user_reads: BTreeMap::new(),
@@ -4974,11 +4976,11 @@ impl<'a> Lower<'a> {
             scalar: &invariant.scalar,
             exports: &invariant.exports,
             interps: &invariant.interps,
-            handles: HashMap::new(),
-            strides: HashMap::new(),
-            shifts: HashMap::default(),
-            constants: HashMap::default(),
-            edges: HashMap::new(),
+            handles: FxMap::default(),
+            strides: FxMap::default(),
+            shifts: FxMap::default(),
+            constants: FxMap::default(),
+            edges: FxMap::default(),
             exported: vec![false; blk_len],
             rpo: &invariant.ranks,
             order: &invariant.order,
@@ -11881,8 +11883,7 @@ impl<'a> Lower<'a> {
                     .find(|&&(reg, _)| reg == *base_register)
                     .map(|&(_, desc)| desc)
                     .ok_or("an immediate sampler missing from RTS0")?;
-                let slot =
-                    self.sampler_slot_entry(LowerSampler::Direct(desc), props.0 & 0x8000 != 0)?;
+                let slot = self.sampler_slot_entry(LowerSampler::Direct(desc), props.0 & 0x8000 != 0)?;
                 Ok(self.s.sampler_handle(self.cur, slot))
             }
             Source::Built { address, .. } => {
@@ -17903,7 +17904,7 @@ impl<'a> Lower<'a> {
             .copied()
             .map(|val_id| (val_id, Vec::new()))
             .collect();
-        let mut reachable = LiveEdgeSet::new();
+        let mut reachable = LiveEdgeSet::default();
         let mut seen_states = PathSetCache::default();
 
         while let Some((phi_val, path_conds)) = stack.pop() {
@@ -20871,10 +20872,7 @@ mod lowering_probe_tests {
             "NVIDIA mesh-paired pixel shader with root CBV must request USER_ZERO, got {:?}",
             nv_mesh.user_data
         );
-        validate_if_possible(
-            &mut nv_mesh.dxil,
-            "NVIDIA mesh PS USER_ZERO DXIL must validate",
-        );
+        validate_if_possible(&mut nv_mesh.dxil, "NVIDIA mesh PS USER_ZERO DXIL must validate");
 
         // 3. AMD/non-NVIDIA (even mesh-paired): must NOT emit `USER_ZERO`, and still validate.
         crate::emit::set_host_nvidia(false);
@@ -21186,10 +21184,7 @@ mod lowering_probe_tests {
         let _host_lock = EmitHostTestGuard::lock();
         let read_psv_waves_and_threads = |dxil: &[u8]| -> ((u32, u32), [u32; 3]) {
             let container = crate::dxbc::Container::parse(dxil).expect("valid DXBC");
-            let psv = container
-                .part(crate::dxbc::FourCC::PSV0)
-                .expect("PSV0")
-                .data;
+            let psv = container.part(crate::dxbc::FourCC::PSV0).expect("PSV0").data;
             let min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
             let max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
             let tx = u32::from_le_bytes(psv[40..44].try_into().unwrap());
@@ -21226,10 +21221,7 @@ mod lowering_probe_tests {
             assert!(!crate::emit::host_needs_wave32_pin());
             let mut nv_cs = run_lower_with(&cs_native, &cs_prog, Vec::new());
             assert_eq!(nv_cs.wave_size, None, "NVIDIA must leave wave_size None");
-            assert_eq!(
-                read_psv_waves_and_threads(&nv_cs.dxil),
-                ((0, u32::MAX), threads)
-            );
+            assert_eq!(read_psv_waves_and_threads(&nv_cs.dxil), ((0, u32::MAX), threads));
             validate_if_possible(&mut nv_cs.dxil, "NVIDIA CS wave_size None");
 
             // AMD (min=32, max=64): no-op, wave_size stays None.
@@ -21239,10 +21231,7 @@ mod lowering_probe_tests {
             assert!(!crate::emit::host_needs_wave32_pin());
             let mut amd_cs = run_lower_with(&cs_native, &cs_prog, Vec::new());
             assert_eq!(amd_cs.wave_size, None, "AMD must leave wave_size None");
-            assert_eq!(
-                read_psv_waves_and_threads(&amd_cs.dxil),
-                ((0, u32::MAX), threads)
-            );
+            assert_eq!(read_psv_waves_and_threads(&amd_cs.dxil), ((0, u32::MAX), threads));
             validate_if_possible(&mut amd_cs.dxil, "AMD CS wave_size None");
 
             // Intel Arc Battlemage (`16..32`) and Alchemist (`8..32`), across both 1M & 2M heaps.
@@ -21264,7 +21253,10 @@ mod lowering_probe_tests {
                         ((32, 32), [64, 1, 1]),
                         "PSV0 must encode WaveSizeMin=32, WaveSizeMax=32 and flattened [64, 1, 1]"
                     );
-                    validate_if_possible(&mut arc_cs.dxil, "Intel Arc pinned WaveSize(32) CS DXIL");
+                    validate_if_possible(
+                        &mut arc_cs.dxil,
+                        "Intel Arc pinned WaveSize(32) CS DXIL",
+                    );
                 }
             }
         }

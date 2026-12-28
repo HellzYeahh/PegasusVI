@@ -9,6 +9,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 mod compiler4;
 pub(crate) mod compiler41;
+mod compiler5;
 pub mod opt;
 pub(super) mod pairs;
 mod pegasus_opt;
@@ -444,6 +445,8 @@ pub(crate) struct Module {
     pub(crate) opt_c4_mask: u32,
     /// Compiler 4.1 optimization bitmask (`PEGASUS_C41_OPT`).
     pub(crate) opt_c41_mask: u32,
+    /// Compiler 5.0 optimization bitmask (`PEGASUS_C5_OPT`).
+    pub(crate) opt_c5_mask: u32,
     /// Host supports SM 6.2 native 16-bit shader ops (`half` / `i16`).
     pub(crate) opt_native_16bit: bool,
     /// Host view-heap null slot limit (`view_heap_limit()`, `0` = unknown/unclamped).

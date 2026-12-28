@@ -292,6 +292,50 @@ thread_local! {
     static P24_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
     static C4_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
     static C41_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    static C5_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Compiler 5.0 optimization bitmask (`PEGASUS_C5_OPT`, default [`C5_ALL`]):
+/// - [`C5_CLASS_CONE_V2`] (`0x01`): Storage-transparent `bitcast f32->i32` refinement and
+///   transitive pole/Inf protection inside `C41_CLASS_CONE`.
+/// - [`C5_BOOL_SELECT_SIMP`] (`0x02`): Vendor-neutral `select.i1` algebraic reduction and
+///   common-arm factoring.
+/// - [`C5_POST_C41_CLEANUP`] (`0x04`): Post-`C41_CLASS_CONE` `FMad`/`FSub`/bitcast/GVN
+///   cleanup rounds once stripped `legacy_mul` guards expose new opportunities.
+/// - [`C5_SCALAR_CBV_LICM`] (`0x08`): Pressure-bounded uniform scalar/pair (`<= 2` lanes)
+///   `cbufferLoadLegacy` LICM in large compute loops.
+pub const C5_CLASS_CONE_V2: u32 = 1 << 0;
+pub const C5_BOOL_SELECT_SIMP: u32 = 1 << 1;
+pub const C5_POST_C41_CLEANUP: u32 = 1 << 2;
+pub const C5_SCALAR_CBV_LICM: u32 = 1 << 3;
+pub const C5_ALL: u32 =
+    C5_CLASS_CONE_V2 | C5_BOOL_SELECT_SIMP | C5_POST_C41_CLEANUP | C5_SCALAR_CBV_LICM;
+
+/// Active Compiler 5.0 optimization bitmask from `PEGASUS_C5_OPT`
+/// (unset defaults to [`C5_ALL`]; `0` disables all Compiler 5.0 passes for exact
+/// Compiler 4.1 A/B ablation; decimal or `0x` hex selects individual passes).
+/// Included in `SWITCHES`.
+#[inline]
+pub fn c5_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = C5_OPT_OVERRIDE.with(Cell::get) {
+        return forced & C5_ALL;
+    }
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| parse_c5_opt(crate::env_var("PEGASUS_C5_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_c5_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            C5_OPT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = C5_OPT_OVERRIDE.with(|slot| slot.replace(Some(mask & C5_ALL)));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// Compiler 4.1 optimization bitmask (`PEGASUS_C41_OPT`, default [`C41_ALL`]):
@@ -485,6 +529,27 @@ fn parse_c4_opt(raw: Option<&str>) -> u32 {
 
 fn parse_c41_opt(raw: Option<&str>) -> u32 {
     parse_u32_setting(raw).map_or(C41_ALL, |mask| mask & C41_ALL)
+}
+
+fn parse_c5_opt(raw: Option<&str>) -> u32 {
+    parse_u32_setting(raw).map_or(C5_ALL, |mask| mask & C5_ALL)
+}
+
+#[test]
+fn c5_opt_kill_switch_parses_defaults_hex_and_override() {
+    assert_eq!(parse_c5_opt(None), C5_ALL);
+    assert_eq!(parse_c5_opt(Some("bad")), C5_ALL);
+    assert_eq!(parse_c5_opt(Some("0")), 0);
+    assert_eq!(
+        parse_c5_opt(Some("0x5")),
+        C5_CLASS_CONE_V2 | C5_POST_C41_CLEANUP
+    );
+    assert_eq!(parse_c5_opt(Some("0xFF")), C5_ALL);
+    assert_eq!(with_c5_opt(0, c5_opt), 0);
+    assert_eq!(
+        with_c5_opt(C5_BOOL_SELECT_SIMP | C5_SCALAR_CBV_LICM, c5_opt),
+        C5_BOOL_SELECT_SIMP | C5_SCALAR_CBV_LICM
+    );
 }
 
 #[test]
@@ -1957,15 +2022,11 @@ fn accc_fspx_fidelityfx_shaders_translate_and_validate_on_1m_and_2m_hosts() {
                 Ok(mut host) => {
                     assert_eq!(host.stage, HwStage::Cs);
                     if let Err(e) = val.validate(&mut host.dxil) {
-                        failures.push(format!(
-                            "{tag} container #{idx} @ {off:#x} dxil.dll failed: {e:?}"
-                        ));
+                        failures.push(format!("{tag} container #{idx} @ {off:#x} dxil.dll failed: {e:?}"));
                     }
                 }
                 Err(e) => {
-                    failures.push(format!(
-                        "{tag} container #{idx} @ {off:#x} translate failed: {e:?}"
-                    ));
+                    failures.push(format!("{tag} container #{idx} @ {off:#x} translate failed: {e:?}"));
                 }
             }
         }

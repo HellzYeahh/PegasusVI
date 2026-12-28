@@ -33,7 +33,8 @@ use super::{
 };
 use crate::emit::container::SigElement;
 use crate::emit::{
-    C41_CLASS_CONE, C41_DEMAND_SELECT, C41_FOLD_MESH_W32, C41_WAVE_SKIP, PixelInputMask,
+    C41_CLASS_CONE, C41_DEMAND_SELECT, C41_FOLD_MESH_W32, C41_WAVE_SKIP, C5_CLASS_CONE_V2,
+    PixelInputMask,
 };
 
 #[cfg(test)]
@@ -531,6 +532,125 @@ impl Module {
             });
         }
 
+        let c5_v2 = self.opt_c5_mask & C5_CLASS_CONE_V2 != 0;
+
+        // Compiler 5.0 (`C5_CLASS_CONE_V2`): identify which live values are actually bit-inspected
+        // rather than merely carried through pure transport (`Phi`, `Select` data arms) into plain
+        // storage payloads or bitcast back to floating-point domain.
+        let mut bit_inspected = vec![false; n];
+        if c5_v2 {
+            let mut inspect_work: Vec<u32> = Vec::new();
+            let mark_inspected = |v: V, inspected: &mut [bool], work: &mut Vec<u32>| {
+                if let V::Inst(id) = v
+                    && !inspected[id as usize]
+                {
+                    inspected[id as usize] = true;
+                    work.push(id);
+                }
+            };
+            for (bi, blk) in self.blocks.iter().enumerate() {
+                if !reached[bi] {
+                    continue;
+                }
+                if let Some(Term::CondBr(c, ..)) = blk.term {
+                    mark_inspected(c, &mut bit_inspected, &mut inspect_work);
+                }
+                for &id in &blk.body {
+                    if !live[id as usize] {
+                        continue;
+                    }
+                    let inst = &self.insts[id as usize];
+                    match &inst.op {
+                        // `Select` condition is non-transparent; data arms propagate only if the
+                        // `Select` result itself reaches a bit-inspecting use.
+                        Op::Select(cond, _, _) => {
+                            mark_inspected(*cond, &mut bit_inspected, &mut inspect_work);
+                        }
+                        // Bitcast returning to float/half/double domain is storage-transparent
+                        // (any downstream float-class observer still reaches through `in_cone`).
+                        Op::Cast(Cast::Bitcast, _)
+                            if matches!(
+                                self.types[inst.ty.0 as usize],
+                                TypeDef::Float | TypeDef::Half | TypeDef::Double
+                            ) => {}
+                        // Plain memory/LDS store payload is transparent; pointer is bit-inspected.
+                        Op::Store(ptr, _) => {
+                            mark_inspected(*ptr, &mut bit_inspected, &mut inspect_work);
+                        }
+                        // Pure cross-lane value transport (`waveReadLaneFirst`, `waveReadLaneAt`,
+                        // `quadReadLaneAt`, `quadOp`): payload arg 1 is transparent; lane/op args are not.
+                        // Plain DXIL storage payloads are transparent; handle/offset/mask/index are not.
+                        Op::Call(fid, args) => {
+                            let fname = self.funcs[*fid as usize].name.as_str();
+                            let code = args.first().and_then(|&v| self.int_k(v)).map(|(_, c)| c);
+                            let payload_range = match code {
+                                Some(140) if fname.starts_with("dx.op.rawBufferStore.") => {
+                                    Some(4..=7)
+                                }
+                                Some(69) if fname.starts_with("dx.op.bufferStore.") => Some(4..=7),
+                                Some(67) if fname.starts_with("dx.op.textureStore.") => Some(5..=8),
+                                Some(5) if fname.starts_with("dx.op.storeOutput.") => Some(4..=4),
+                                Some(171) if fname.starts_with("dx.op.storeVertexOutput.") => {
+                                    Some(4..=4)
+                                }
+                                Some(172) if fname.starts_with("dx.op.storePrimitiveOutput.") => {
+                                    Some(4..=4)
+                                }
+                                Some(117 | 118 | 122 | 123)
+                                    if fname.starts_with("dx.op.waveReadLane")
+                                        || fname.starts_with("dx.op.quadReadLaneAt.")
+                                        || fname.starts_with("dx.op.quadOp.") =>
+                                {
+                                    Some(1..=1)
+                                }
+                                _ => None,
+                            };
+                            for (arg_idx, &arg) in args.iter().enumerate() {
+                                if !payload_range
+                                    .as_ref()
+                                    .is_some_and(|range| range.contains(&arg_idx))
+                                {
+                                    mark_inspected(arg, &mut bit_inspected, &mut inspect_work);
+                                }
+                            }
+                        }
+                        other => {
+                            for_each_operand(other, |v| {
+                                mark_inspected(v, &mut bit_inspected, &mut inspect_work);
+                            });
+                        }
+                    }
+                }
+            }
+            while let Some(id) = inspect_work.pop() {
+                match &self.insts[id as usize].op {
+                    Op::Phi(edges) => {
+                        for &(v, _) in edges {
+                            mark_inspected(v, &mut bit_inspected, &mut inspect_work);
+                        }
+                    }
+                    Op::Select(_, t, f) => {
+                        let (tv, fv) = (*t, *f);
+                        mark_inspected(tv, &mut bit_inspected, &mut inspect_work);
+                        mark_inspected(fv, &mut bit_inspected, &mut inspect_work);
+                    }
+                    Op::Call(fid, args) => {
+                        let fname = self.funcs[*fid as usize].name.as_str();
+                        let code = args.first().and_then(|&v| self.int_k(v)).map(|(_, c)| c);
+                        if matches!(code, Some(117 | 118 | 122 | 123))
+                            && (fname.starts_with("dx.op.waveReadLane")
+                                || fname.starts_with("dx.op.quadReadLaneAt.")
+                                || fname.starts_with("dx.op.quadOp."))
+                            && let Some(&payload) = args.get(1)
+                        {
+                            mark_inspected(payload, &mut bit_inspected, &mut inspect_work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // Identify all live float-class / NaN-sensitive / bitcast observer seeds.
         let mut in_cone = vec![false; n];
         let mut cone_work: Vec<u32> = Vec::new();
@@ -554,12 +674,13 @@ impl Module {
                 let inst = &self.insts[id as usize];
                 match &inst.op {
                     // 1. Float/half bitcast (covers `v_cmp_class_f32`/`f16`, bit inspection,
-                    //    sign/exponent hacks, and raw integer stores of float bits).
+                    //    sign/exponent hacks; under `C5_CLASS_CONE_V2`, skips storage-transparent
+                    //    bitcasts that only transport values to plain stores or back to floats).
                     Op::Cast(Cast::Bitcast, src)
                         if matches!(
                             self.types[self.type_of(*src).0 as usize],
                             TypeDef::Float | TypeDef::Half | TypeDef::Double
-                        ) =>
+                        ) && (!c5_v2 || bit_inspected[id as usize]) =>
                     {
                         seed_val(*src, &mut in_cone, &mut cone_work);
                     }
@@ -603,15 +724,330 @@ impl Module {
             }
         }
 
-        // Backward reachability closure through all transitive SSA dependencies.
+        // Backward reachability closure through SSA dependencies.
+        // Under `C5_CLASS_CONE_V2`, respect value-domain boundaries: float-class/NaN/-0.0
+        // properties flow through float arithmetic, `Phi`, `Select` data arms (NEVER `cond`),
+        // float/bitcast casts, and float/shuffle intrinsics, NOT across `Select` boolean
+        // conditions, memory/texture load coordinates/handles, `UiToFp`/`SiToFp`, `Cmp`,
+        // or integer address/index arithmetic (any bit-inspecting bitcast or FpToInt or
+        // NaN-testing fcmp is already seeded directly by Rules #1-#5!).
         while let Some(id) = cone_work.pop() {
-            for_each_operand(&self.insts[id as usize].op, |v| {
-                seed_val(v, &mut in_cone, &mut cone_work);
-            });
+            if !c5_v2 {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    seed_val(v, &mut in_cone, &mut cone_work);
+                });
+                continue;
+            }
+            let inst = &self.insts[id as usize];
+            let is_fp = matches!(
+                self.types[inst.ty.0 as usize],
+                TypeDef::Float | TypeDef::Half | TypeDef::Double
+            );
+            match &inst.op {
+                Op::Phi(edges) => {
+                    for &(v, _) in edges {
+                        seed_val(v, &mut in_cone, &mut cone_work);
+                    }
+                }
+                Op::Select(_, t, f) => {
+                    let (tv, fv) = (*t, *f);
+                    seed_val(tv, &mut in_cone, &mut cone_work);
+                    seed_val(fv, &mut in_cone, &mut cone_work);
+                }
+                Op::Bin(_, a, b) if is_fp => {
+                    let (av, bv) = (*a, *b);
+                    seed_val(av, &mut in_cone, &mut cone_work);
+                    seed_val(bv, &mut in_cone, &mut cone_work);
+                }
+                Op::Cast(Cast::FpExt | Cast::FpTrunc | Cast::Bitcast, src) => {
+                    let sv = *src;
+                    seed_val(sv, &mut in_cone, &mut cone_work);
+                }
+                Op::Call(fid, args) => {
+                    let fname = self.funcs[*fid as usize].name.as_str();
+                    let code = args.first().and_then(|&v| self.int_k(v)).map(|(_, c)| c);
+                    if fname.starts_with("dx.op.unary.") {
+                        if let Some(&arg) = args.get(1) {
+                            // `Saturate(legacy_mul(a, b))` is bit-identical to `Saturate(fmul(a, b))`
+                            // across all IEEE-754 inputs (`NaN`, `±Inf`, `±0.0` all clamp to `+0.0`).
+                            // For any non-direct expression (e.g. `Saturate(lm + 0.5)`), keep walking!
+                            let direct_legacy = code == Some(7)
+                                && matches!(arg, V::Inst(aid) if match_legacy_mul_select(self, aid).is_some());
+                            if !direct_legacy {
+                                seed_val(arg, &mut in_cone, &mut cone_work);
+                            }
+                        }
+                    } else if (fname.starts_with("dx.op.binary.") && is_fp)
+                        || fname.starts_with("dx.op.tertiary.")
+                        || fname.starts_with("dx.op.dot")
+                        || fname == "dx.op.legacyF32ToF16"
+                        || fname == "dx.op.legacyF16ToF32"
+                        || fname.starts_with("dx.op.deriv")
+                    {
+                        for &arg in args.iter().skip(1) {
+                            seed_val(arg, &mut in_cone, &mut cone_work);
+                        }
+                    } else if matches!(code, Some(117 | 118 | 122 | 123))
+                        && (fname.starts_with("dx.op.waveReadLane")
+                            || fname.starts_with("dx.op.quadReadLaneAt.")
+                            || fname.starts_with("dx.op.quadOp."))
+                        && let Some(&payload) = args.get(1)
+                    {
+                        seed_val(payload, &mut in_cone, &mut cone_work);
+                    }
+                }
+                _ => {}
+            }
         }
 
-        // Detect direct pole/singularity producers (`SDiv`, `Rcp`, `Rsq`, `Log`, `Tan`) that
-        // could inject `±Inf`/`NaN` directly into `0.0 * Inf`, protecting against fireflies.
+        // Compiler 5.0 (`C5_CLASS_CONE_V2`): transitive forward pole/Inf/NaN dataflow so
+        // `0.0 * x` guards stay protected across intermediate arithmetic, `Select`, `Phi`,
+        // `FMad`, or `Bitcast`, stopping at guaranteed finite barriers (`Saturate`, `UiToFp`,
+        // `SiToFp`, two-sided finite `FMin`/`FMax` clamps) and never falsely flagging
+        // provably non-zero finite divisors (`x / 255.0`, `1.0 / max(y, 1e-6)`) or clamped
+        // `rsqrt(max(dot, 1e-6))` / `log(max(x, 1e-6))` as poles.
+        let mut may_carry_pole = vec![false; n];
+        let const_fp_val = |m: &Module, v: V| -> Option<f64> {
+            let V::Const(ci) = v else { return None };
+            match m.consts[ci as usize].1 {
+                super::Const::Float(bits) => {
+                    let f = f32::from_bits(bits);
+                    f.is_finite().then_some(f64::from(f))
+                }
+                super::Const::Half(bits) => {
+                    let exp = (bits >> 10) & 0x1F;
+                    if exp == 31 {
+                        return None;
+                    }
+                    let sign = if (bits & 0x8000) != 0 { -1.0 } else { 1.0 };
+                    let mant = f64::from(bits & 0x03FF);
+                    let val = if exp == 0 {
+                        sign * (mant / 1024.0) * 2.0f64.powi(-14)
+                    } else {
+                        sign * (1.0 + mant / 1024.0) * 2.0f64.powi(i32::from(exp) - 15)
+                    };
+                    Some(val)
+                }
+                _ => None,
+            }
+        };
+        let is_finite_fp_const = |m: &Module, v: V| -> bool { const_fp_val(m, v).is_some() };
+        let is_strictly_pos_finite_const =
+            |m: &Module, v: V| -> bool { const_fp_val(m, v).is_some_and(|x| x >= 1.0e-30) };
+        let is_nonzero_finite_const =
+            |m: &Module, v: V| -> bool { const_fp_val(m, v).is_some_and(|x| x.abs() >= 1.0e-30) };
+        let is_clamped_minmax = |m: &Module, fid: u32, args: &[V]| -> bool {
+            let fname = m.funcs[fid as usize].name.as_str();
+            let code = args.first().and_then(|&a| m.int_k(a)).map(|(_, c)| c);
+            if !fname.starts_with("dx.op.binary.") || args.len() != 3 {
+                return false;
+            }
+            let opp_code = match code {
+                Some(35) => 36u64, // FMax(FMin(x, hi), lo)
+                Some(36) => 35u64, // FMin(FMax(x, lo), hi)
+                _ => return false,
+            };
+            let inner_v = if is_finite_fp_const(m, args[1]) {
+                args[2]
+            } else if is_finite_fp_const(m, args[2]) {
+                args[1]
+            } else {
+                return false;
+            };
+            let V::Inst(iid) = inner_v else { return false };
+            if let Op::Call(ifid, iargs) = &m.insts[iid as usize].op
+                && iargs.len() == 3
+                && m.funcs[*ifid as usize].name.starts_with("dx.op.binary.")
+                && iargs.first().and_then(|&a| m.int_k(a)).map(|(_, c)| c) == Some(opp_code)
+            {
+                return is_finite_fp_const(m, iargs[1]) || is_finite_fp_const(m, iargs[2]);
+            }
+            false
+        };
+        let val_may_pole = |m: &Module, poles: &[bool], v: V| -> bool {
+            match v {
+                V::Inst(id) => poles[id as usize],
+                V::Const(ci) => {
+                    let (cty, cval) = &m.consts[ci as usize];
+                    match cval {
+                        super::Const::Float(bits) => (bits & 0x7F80_0000) == 0x7F80_0000,
+                        super::Const::Half(bits) => (bits & 0x7C00) == 0x7C00,
+                        super::Const::Undef => matches!(
+                            m.types[cty.0 as usize],
+                            TypeDef::Float | TypeDef::Half | TypeDef::Double
+                        ),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        };
+        let is_nonneg_finite = |m: &Module, poles: &[bool], v: V| -> bool {
+            if const_fp_val(m, v).is_some_and(|x| x >= 0.0) {
+                return true;
+            }
+            let V::Inst(id) = v else { return false };
+            if poles[id as usize] {
+                return false;
+            }
+            match &m.insts[id as usize].op {
+                Op::Bin(Bin::Mul, a, b) => a == b,
+                Op::Call(fid, args) => {
+                    let fname = m.funcs[*fid as usize].name.as_str();
+                    let code = args.first().and_then(|&a| m.int_k(a)).map(|(_, c)| c);
+                    if fname.starts_with("dx.op.unary.") && matches!(code, Some(6 | 7)) {
+                        // FAbs(6) of non-pole or Saturate(7)
+                        true
+                    } else if fname.starts_with("dx.op.binary.")
+                        && code == Some(35)
+                        && args.len() == 3
+                    {
+                        // FMax(x, c >= 0) of non-pole
+                        const_fp_val(m, args[1]).is_some_and(|x| x >= 0.0)
+                            || const_fp_val(m, args[2]).is_some_and(|x| x >= 0.0)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        };
+        let is_provably_pos_finite = |m: &Module, poles: &[bool], v: V| -> bool {
+            if is_strictly_pos_finite_const(m, v) {
+                return true;
+            }
+            let V::Inst(id) = v else { return false };
+            if poles[id as usize] {
+                return false;
+            }
+            match &m.insts[id as usize].op {
+                Op::Call(fid, args)
+                    if args.len() == 3
+                        && m.funcs[*fid as usize].name.starts_with("dx.op.binary.")
+                        && args.first().and_then(|&a| m.int_k(a)).map(|(_, c)| c) == Some(35) =>
+                {
+                    // FMax(x, +eps) where x is non-pole -> strictly in [+eps, MAX_FINITE]
+                    (is_strictly_pos_finite_const(m, args[1]) && !val_may_pole(m, poles, args[2]))
+                        || (is_strictly_pos_finite_const(m, args[2])
+                            && !val_may_pole(m, poles, args[1]))
+                }
+                Op::Bin(Bin::Add, a, b) => {
+                    (is_strictly_pos_finite_const(m, *a) && is_nonneg_finite(m, poles, *b))
+                        || (is_strictly_pos_finite_const(m, *b) && is_nonneg_finite(m, poles, *a))
+                }
+                Op::Call(fid, args)
+                    if args.len() == 4
+                        && m.funcs[*fid as usize].name.starts_with("dx.op.tertiary.")
+                        && args.first().and_then(|&a| m.int_k(a)).map(|(_, c)| c) == Some(46) =>
+                {
+                    // FMad(x, x, +eps) -> x^2 + eps >= eps > 0
+                    args[1] == args[2]
+                        && !val_may_pole(m, poles, args[1])
+                        && is_strictly_pos_finite_const(m, args[3])
+                }
+                _ => false,
+            }
+        };
+        if c5_v2 {
+            let rpo = self.dominator_tree().order;
+            for _ in 0..16 {
+                let mut grew = false;
+                for &bi in &rpo {
+                    let blk = &self.blocks[bi];
+                    for &id in blk.phis.iter().chain(&blk.body) {
+                        if !live[id as usize] || may_carry_pole[id as usize] {
+                            continue;
+                        }
+                        let inst = &self.insts[id as usize];
+                        let is_fp = matches!(
+                            self.types[inst.ty.0 as usize],
+                            TypeDef::Float | TypeDef::Half | TypeDef::Double
+                        );
+                        let is_pole = match &inst.op {
+                            // Guaranteed finite barriers: never carry a pole.
+                            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => false,
+                            Op::Bin(Bin::SDiv, num, denom) if is_fp => {
+                                if is_nonzero_finite_const(self, *denom)
+                                    || is_provably_pos_finite(self, &may_carry_pole, *denom)
+                                {
+                                    val_may_pole(self, &may_carry_pole, *num)
+                                } else {
+                                    true
+                                }
+                            }
+                            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if is_fp => {
+                                val_may_pole(self, &may_carry_pole, *a)
+                                    || val_may_pole(self, &may_carry_pole, *b)
+                            }
+                            Op::Select(_, t, f) => {
+                                val_may_pole(self, &may_carry_pole, *t)
+                                    || val_may_pole(self, &may_carry_pole, *f)
+                            }
+                            Op::Phi(edges) => edges
+                                .iter()
+                                .any(|&(v, _)| val_may_pole(self, &may_carry_pole, v)),
+                            Op::Cast(Cast::FpExt | Cast::FpTrunc | Cast::Bitcast, src) => {
+                                val_may_pole(self, &may_carry_pole, *src)
+                            }
+                            Op::Call(fid, args) => {
+                                let fname = self.funcs[*fid as usize].name.as_str();
+                                let code = args.first().and_then(|&a| self.int_k(a)).map(|(_, c)| c);
+                                if fname.starts_with("dx.op.unary.") {
+                                    match code {
+                                        // `Saturate` clamps `±Inf`/`NaN` to `[0, 1]` on D3D12.
+                                        Some(7) => false,
+                                        // Tan(14) always has poles; Log(23)/Rsqrt(25) only when
+                                        // argument is not provably strictly positive & finite.
+                                        Some(14) => true,
+                                        Some(23 | 25) => !args.get(1).is_some_and(|&a| {
+                                            is_provably_pos_finite(self, &may_carry_pole, a)
+                                        }),
+                                        _ => args
+                                            .iter()
+                                            .skip(1)
+                                            .any(|&a| val_may_pole(self, &may_carry_pole, a)),
+                                    }
+                                } else if fname.starts_with("dx.op.binary.") && is_fp {
+                                    match code {
+                                        // Two-sided finite `clamp(x, lo, hi)` kills `±Inf` and `NaN`;
+                                        // single-sided `FMax`/`FMin` propagates conservatively.
+                                        Some(35 | 36) => {
+                                            !is_clamped_minmax(self, *fid, args)
+                                                && args
+                                                    .iter()
+                                                    .skip(1)
+                                                    .any(|&a| val_may_pole(self, &may_carry_pole, a))
+                                        }
+                                        // `FMod` / unknown float binary intrinsics may create poles.
+                                        _ => true,
+                                    }
+                                } else if fname.starts_with("dx.op.tertiary.")
+                                    || fname.starts_with("dx.op.dot")
+                                    || fname == "dx.op.legacyF32ToF16"
+                                    || fname == "dx.op.legacyF16ToF32"
+                                {
+                                    args.iter()
+                                        .skip(1)
+                                        .any(|&a| val_may_pole(self, &may_carry_pole, a))
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if is_pole {
+                            may_carry_pole[id as usize] = true;
+                            grew = true;
+                        }
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+        }
+
+        // Legacy 1-hop pole/singularity detector preserved verbatim when `C5_CLASS_CONE_V2` is off.
         let is_pole_val = |m: &Module, v: V| -> bool {
             let V::Inst(id) = v else { return false };
             match &m.insts[id as usize].op {
@@ -637,13 +1073,19 @@ impl Module {
             if !live[sel_id as usize] || in_cone[sel_id as usize] {
                 continue;
             }
-            // Keep the guard if either multiplicand directly originates from a pole/singularity
+            // Keep the guard if either multiplicand originates from a pole/singularity
             // (zero-firefly protection on `0.0 * rcp(0.0)` / `0.0 * rsq(0.0)` / `0.0 * log(0.0)`).
             if let V::Inst(mul_id) = mul_v
                 && let Op::Bin(Bin::Mul, a, b) = self.insts[mul_id as usize].op
-                && (is_pole_val(self, a) || is_pole_val(self, b))
             {
-                continue;
+                let pole_hit = if c5_v2 {
+                    val_may_pole(self, &may_carry_pole, a) || val_may_pole(self, &may_carry_pole, b)
+                } else {
+                    is_pole_val(self, a) || is_pole_val(self, b)
+                };
+                if pole_hit {
+                    continue;
+                }
             }
             repl[sel_id as usize] = Some(mul_v);
             changed = true;
@@ -1423,11 +1865,7 @@ impl Module {
                         }
                         // Check strict side-effect & memory-ordering eligibility.
                         let eligible = match &self.insts[id as usize].op {
-                            Op::Bin(..)
-                            | Op::Cast(..)
-                            | Op::Cmp(..)
-                            | Op::Select(..)
-                            | Op::Extract(..) => true,
+                            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
                             Op::Call(fid, _) => {
                                 let full = self.funcs[*fid as usize].name.as_str();
                                 let op = full.strip_prefix("dx.op.").unwrap_or(full);
@@ -2173,8 +2611,7 @@ impl Module {
         let host_flat_id = if let Some(&(_, id)) = flat_defs.iter().find(|&&(bi, _)| bi == 0) {
             id
         } else {
-            let fn_flat =
-                self.declare_dx_op("flattenedThreadIdInGroup.i32", Attr::ReadNone, ty_i32, &[]);
+            let fn_flat = self.declare_dx_op("flattenedThreadIdInGroup.i32", Attr::ReadNone, ty_i32, &[]);
             let op_flat = self.i32(96);
             let id = self.insts.len() as u32;
             self.insts.push(Inst {
@@ -2208,8 +2645,7 @@ impl Module {
         let orig_counts_body = std::mem::take(&mut self.blocks[counts_blk].body);
         let old_counts_term = self.blocks[counts_blk].term.take();
         let mut pre_body = Vec::with_capacity(counts_pos + 1);
-        let mut tail_body =
-            Vec::with_capacity(orig_counts_body.len().saturating_sub(counts_pos + 1));
+        let mut tail_body = Vec::with_capacity(orig_counts_body.len().saturating_sub(counts_pos + 1));
         for (pos, id) in orig_counts_body.into_iter().enumerate() {
             if pos <= counts_pos {
                 if !moved_set.contains(&id) {
@@ -2469,8 +2905,7 @@ impl Module {
                             new_body.push(not_c);
                             new_body.push(ct);
                             new_body.push(ncf);
-                            self.insts[id as usize].op =
-                                Op::Bin(Bin::Or, V::Inst(ct), V::Inst(ncf));
+                            self.insts[id as usize].op = Op::Bin(Bin::Or, V::Inst(ct), V::Inst(ncf));
                             new_body.push(id);
                         }
                     }
@@ -2640,11 +3075,19 @@ impl Module {
         }
 
         let ty_i32 = self.int(32);
-        let fn_read_first =
-            self.declare_dx_op("waveReadLaneFirst.i32", Attr::NoUnwind, ty_i32, &[ty_i32]);
+        let fn_read_first = self.declare_dx_op(
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            ty_i32,
+            &[ty_i32],
+        );
         let op_read_first = self.i32(118);
-        let fn_bin_i32 =
-            self.declare_dx_op("binary.i32", Attr::ReadNone, ty_i32, &[ty_i32, ty_i32]);
+        let fn_bin_i32 = self.declare_dx_op(
+            "binary.i32",
+            Attr::ReadNone,
+            ty_i32,
+            &[ty_i32, ty_i32],
+        );
         let op_umin = self.i32(40);
         let view_limit = self.opt_view_heap_limit;
         let view_limit_v = (view_limit != 0).then(|| self.i32(view_limit));
@@ -2668,11 +3111,7 @@ impl Module {
                     let idx_v = args[1];
                     let is_sampler = self.int_k(args[2]).is_some_and(|(_, s)| s != 0);
                     if let Some((a, b)) = is_umin_call(self, idx_v) {
-                        let (raw, limit) = if matches!(b, V::Const(_)) {
-                            (a, b)
-                        } else {
-                            (b, a)
-                        };
+                        let (raw, limit) = if matches!(b, V::Const(_)) { (a, b) } else { (b, a) };
                         if !matches!(raw, V::Const(_)) && !is_read_first(self, raw) {
                             let rf_id = self.insts.len() as u32;
                             self.insts.push(Inst {
@@ -2972,7 +3411,9 @@ mod tests {
         let k128 = sh.m.i32(128);
         let m15 = sh.m.i8(15);
         let undef = sh.m.undef(sh.t.i32);
-        let res_i32 = sh.m.named_struct("dx.types.ResRet.i32", vec![sh.t.i32; 5]);
+        let res_i32 = sh
+            .m
+            .named_struct("dx.types.ResRet.i32", vec![sh.t.i32; 5]);
         let hdr = sh.op(
             b0,
             "rawBufferLoad.i32",
@@ -3102,18 +3543,20 @@ mod tests {
         sh.m.opt_c41_mask = C41_CLASS_CONE;
         sh.m.opt_c4_mask = 0;
         sh.m.opt_p24_mask = 0;
-        sh.outputs = vec![SigElement {
-            name: "SV_Target".into(),
-            index: 0,
-            kind: 16,
-            comp: 9,
-            interp: 0,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 0xF,
-            half: false,
-        }];
+        sh.outputs = vec![
+            SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            },
+        ];
         let b0 = sh.entry;
         let srv = sh.root_srv_handle(0);
         let c0 = sh.m.i32(0);
@@ -3161,10 +3604,7 @@ mod tests {
         let pole_mul = emit_legacy_mul(&mut sh.m, b0, a, rcp);
 
         let void_ty = sh.t.void;
-        for (col, val) in [clean_mul, exp_f, nan_out, pole_mul]
-            .into_iter()
-            .enumerate()
-        {
+        for (col, val) in [clean_mul, exp_f, nan_out, pole_mul].into_iter().enumerate() {
             let col_v = sh.m.i8(col as u8);
             sh.op(
                 b0,
@@ -3217,7 +3657,9 @@ mod tests {
         let m15 = sh.m.i8(15);
         let undef = sh.m.undef(sh.t.i32);
 
-        let res_i32 = sh.m.named_struct("dx.types.ResRet.i32", vec![sh.t.i32; 5]);
+        let res_i32 = sh
+            .m
+            .named_struct("dx.types.ResRet.i32", vec![sh.t.i32; 5]);
         let ld = sh.op(
             b_entry,
             "rawBufferLoad.i32",
@@ -3572,15 +4014,16 @@ mod tests {
 
         // Zero `select i1` remaining!
         let ty_i1 = sh.t.i1;
-        let i1_sels =
-            sh.m.blocks
-                .iter()
-                .flat_map(|b| &b.body)
-                .filter(|&&id| {
-                    sh.m.insts[id as usize].ty == ty_i1
-                        && matches!(sh.m.insts[id as usize].op, Op::Select(..))
-                })
-                .count();
+        let i1_sels = sh
+            .m
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&id| {
+                sh.m.insts[id as usize].ty == ty_i1
+                    && matches!(sh.m.insts[id as usize].op, Op::Select(..))
+            })
+            .count();
         assert_eq!(i1_sels, 0, "all select i1 chains must be lowered");
 
         // `waveReadLaneFirst.i32` MUST precede `UMin` feeding `createHandleFromHeap`!

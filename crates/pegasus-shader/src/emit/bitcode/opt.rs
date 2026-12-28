@@ -691,9 +691,10 @@ impl Module {
                 let transformed = self.pegasus_optimise_round(passes);
                 let c4_round = self.c4_optimise_round(passes);
                 let c41_round = self.c41_optimise_round(passes);
+                let c5_round = self.c5_optimise_round(passes);
                 let pruned = passes & FOLD != 0 && self.prune();
                 let cfg_simp = passes & FOLD != 0 && self.c4_simplify_cfg();
-                if !(merged || transformed || c4_round || c41_round || pruned || cfg_simp) {
+                if !(merged || transformed || c4_round || c41_round || c5_round || pruned || cfg_simp) {
                     break;
                 }
             }
@@ -702,9 +703,30 @@ impl Module {
             let reachable = self.reached();
             self.drop_dead(&reachable);
             if self.c41_post_initial_dce(passes) {
-                let _ = self.merge(passes & (FOLD | REUSE));
-                let reachable_cc = self.reached();
-                self.drop_dead(&reachable_cc);
+                if self.opt_c5_mask & crate::emit::C5_POST_C41_CLEANUP != 0 {
+                    let reachable_cc = self.reached();
+                    self.drop_dead(&reachable_cc);
+                    for _ in 0..2 {
+                        let mut c = false;
+                        c |= self.c4_optimise_round(passes & (FOLD | REUSE | FIXED));
+                        if self.opt_c5_mask & crate::emit::C5_BOOL_SELECT_SIMP != 0
+                            && passes & FOLD != 0
+                        {
+                            c |= self.c5_simplify_bool_selects();
+                        }
+                        c |= self.pegasus_optimise_round(passes & FOLD);
+                        c |= self.merge(passes & (FOLD | REUSE));
+                        if !c {
+                            break;
+                        }
+                        let reachable_loop = self.reached();
+                        self.drop_dead(&reachable_loop);
+                    }
+                } else {
+                    let _ = self.merge(passes & (FOLD | REUSE));
+                    let reachable_cc = self.reached();
+                    self.drop_dead(&reachable_cc);
+                }
             }
             if self.c4_post_dce_cfg(passes) {
                 let reachable2 = self.reached();

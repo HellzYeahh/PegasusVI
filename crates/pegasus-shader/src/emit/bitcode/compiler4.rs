@@ -25,7 +25,9 @@ use super::{
     Attr, Bin, Cast, Const, FastMap, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, opt,
     pred, rewrite_operands, successors,
 };
-use crate::emit::{C4_CFG_ICACHE, C4_F16_WAVE_ATOMIC, C4_GVN_LICM, C4_LIVE_COMPRESS};
+use crate::emit::{
+    C4_CFG_ICACHE, C4_F16_WAVE_ATOMIC, C4_GVN_LICM, C4_LIVE_COMPRESS, C5_SCALAR_CBV_LICM,
+};
 
 /// Maximum sibling-hoisted CBVs per dominator LCA in Pass C4-1.
 const MAX_C4_LCA_CBUF: usize = 10;
@@ -42,6 +44,12 @@ const MAX_C4_LOOP_CBUF: usize = 10;
 const MAX_C4_LOOP_PHIS_FOR_CBUF_LICM: usize = 16;
 /// Maximum loop body instruction count for multi-lane CBV LICM.
 const MAX_C4_LOOP_BODY_FOR_CBUF_LICM: usize = 256;
+/// Maximum loop-header `Phi` count for Compiler 5.0 uniform scalar/pair (`<= 2` lanes) CBV LICM.
+const MAX_C5_SCALAR_LOOP_PHIS: usize = 48;
+/// Maximum loop body instruction count for Compiler 5.0 uniform scalar/pair CBV LICM.
+const MAX_C5_SCALAR_LOOP_BODY: usize = 8192;
+/// Pressure-bounded budget for Compiler 5.0 scalar/pair (`<= 2` lanes) CBV LICM per preheader.
+const MAX_C5_SCALAR_LOOP_CBUF: usize = 24;
 /// Live-value threshold triggering high-pressure rematerialization across stalls.
 const C4_HIGH_PRESSURE_LIVE: usize = 48;
 /// Minimum block peak live count for DAG min-register-pressure scheduling (Pass C4-2C).
@@ -569,16 +577,18 @@ impl Module {
                 if redirectable.is_empty() {
                     continue;
                 }
-                let all_redirected =
-                    redirectable.len() == uniq_preds.len() && !preds[bi].contains(&bi);
+                let all_redirected = redirectable.len() == uniq_preds.len()
+                    && !preds[bi].contains(&bi);
 
                 // Update `dst` Phis before mutating terminators.
                 if dst_has_phis {
                     let dst_phis = self.blocks[dst].phis.clone();
                     for pid in dst_phis {
                         if let Op::Phi(edges) = &mut self.insts[pid as usize].op {
-                            let val_from_bi =
-                                edges.iter().find(|&&(_, from)| from == bi).map(|&(v, _)| v);
+                            let val_from_bi = edges
+                                .iter()
+                                .find(|&&(_, from)| from == bi)
+                                .map(|&(v, _)| v);
                             let Some(val) = val_from_bi else {
                                 continue;
                             };
@@ -833,12 +843,10 @@ impl Module {
                     return fact_b.min(m.deep_u32_bound(v, d.min(4), sf));
                 }
                 let derived = match &m.insts[id as usize].op {
-                    Op::Bin(Bin::Add, a, b) => {
-                        go(m, *a, ub32, sf, d - 1).saturating_add(go(m, *b, ub32, sf, d - 1))
-                    }
-                    Op::Bin(Bin::Mul, a, b) => {
-                        go(m, *a, ub32, sf, d - 1).saturating_mul(go(m, *b, ub32, sf, d - 1))
-                    }
+                    Op::Bin(Bin::Add, a, b) => go(m, *a, ub32, sf, d - 1)
+                        .saturating_add(go(m, *b, ub32, sf, d - 1)),
+                    Op::Bin(Bin::Mul, a, b) => go(m, *a, ub32, sf, d - 1)
+                        .saturating_mul(go(m, *b, ub32, sf, d - 1)),
                     Op::Bin(Bin::Shl, a, b) => match m.int_k(*b) {
                         Some((_, s)) if s < 32 => {
                             let ba = go(m, *a, ub32, sf, d - 1);
@@ -1103,14 +1111,10 @@ impl Module {
                     Op::Cmp(p, lhs, rhs) if p >= 32 => {
                         if let Some((fx, fbits, fk1)) = eq_fact {
                             let norm = match (lhs, m.int_k(rhs), rhs, m.int_k(lhs)) {
-                                (V::Inst(x), Some((bits, k2)), _, _)
-                                    if x == fx && bits == fbits =>
-                                {
+                                (V::Inst(x), Some((bits, k2)), _, _) if x == fx && bits == fbits => {
                                     Some((p, k2))
                                 }
-                                (_, _, V::Inst(x), Some((bits, k2)))
-                                    if x == fx && bits == fbits =>
-                                {
+                                (_, _, V::Inst(x), Some((bits, k2))) if x == fx && bits == fbits => {
                                     flip_icmp_pred(p).map(|fp| (fp, k2))
                                 }
                                 _ => None,
@@ -1423,7 +1427,8 @@ impl Module {
                                     Bin::Add | Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr
                                 )
                             {
-                                let comm = matches!(op1, Bin::Add | Bin::And | Bin::Or | Bin::Xor);
+                                let comm =
+                                    matches!(op1, Bin::Add | Bin::And | Bin::Or | Bin::Xor);
                                 let factored = if a1 == a2 {
                                     Some((a1, b1, b2, true))
                                 } else if b1 == b2 {
@@ -1487,7 +1492,8 @@ impl Module {
                             && dst_bits <= 32
                         {
                             let mask = (1u64 << mid_bits) - 1;
-                            if dst_bits == 32 && self.deep_u32_bound(x, 6, shifts_fn) <= mask as u32
+                            if dst_bits == 32
+                                && self.deep_u32_bound(x, 6, shifts_fn) <= mask as u32
                             {
                                 repl[id as usize] = Some(x);
                             } else {
@@ -1589,7 +1595,10 @@ impl Module {
                                     continue;
                                 }
                                 if let (V::Inst(ai), V::Inst(bi_id)) = (a, b)
-                                    && let (Op::Bin(Bin::And, x1, m1v), Op::Bin(Bin::And, x2, m2v)) = (
+                                    && let (
+                                        Op::Bin(Bin::And, x1, m1v),
+                                        Op::Bin(Bin::And, x2, m2v),
+                                    ) = (
                                         self.insts[ai as usize].op.clone(),
                                         self.insts[bi_id as usize].op.clone(),
                                     )
@@ -1883,7 +1892,8 @@ impl Module {
                                         None
                                     }
                                 };
-                                if let Some((ma, mb, acc)) = try_mul(a, b).or_else(|| try_mul(b, a))
+                                if let Some((ma, mb, acc)) =
+                                    try_mul(a, b).or_else(|| try_mul(b, a))
                                 {
                                     fmad_rewrites.push((id, is_half, ma, mb, acc));
                                     continue;
@@ -1913,8 +1923,7 @@ impl Module {
                                 }
                                 if let Some(inner) = is_fneg_of(self, args[1]) {
                                     let op_code = args[0];
-                                    self.insts[id as usize].op =
-                                        Op::Call(fid, vec![op_code, inner]);
+                                    self.insts[id as usize].op = Op::Call(fid, vec![op_code, inner]);
                                     changed = true;
                                     continue;
                                 }
@@ -1948,27 +1957,24 @@ impl Module {
                                 // Collapse nested `UMin(UMin(x, K1), K2) -> UMin(x, min(K1, K2))`
                                 // and `UMax(UMax(x, K1), K2) -> UMax(x, max(K1, K2))`!
                                 if is_binary_i32[fid as usize] && (c == 39 || c == 40) {
-                                    let (inner_v, k2) =
-                                        match (self.int_k(args[2]), self.int_k(args[1])) {
-                                            (Some((32, k)), _) => (args[1], Some(k as u32)),
-                                            (_, Some((32, k))) => (args[2], Some(k as u32)),
-                                            _ => (args[1], None),
-                                        };
+                                    let (inner_v, k2) = match (self.int_k(args[2]), self.int_k(args[1])) {
+                                        (Some((32, k)), _) => (args[1], Some(k as u32)),
+                                        (_, Some((32, k))) => (args[2], Some(k as u32)),
+                                        _ => (args[1], None),
+                                    };
                                     if let (Some(k2), V::Inst(iid)) = (k2, inner_v)
                                         && let Op::Call(sf, sargs) = &self.insts[iid as usize].op
                                         && *sf == fid
                                         && sargs.len() == 3
                                         && self.int_k(sargs[0]).is_some_and(|(_, sc)| sc == c)
                                     {
-                                        let inner_pair =
-                                            match (self.int_k(sargs[2]), self.int_k(sargs[1])) {
-                                                (Some((32, k1)), _) => Some((sargs[1], k1 as u32)),
-                                                (_, Some((32, k1))) => Some((sargs[2], k1 as u32)),
-                                                _ => None,
-                                            };
+                                        let inner_pair = match (self.int_k(sargs[2]), self.int_k(sargs[1])) {
+                                            (Some((32, k1)), _) => Some((sargs[1], k1 as u32)),
+                                            (_, Some((32, k1))) => Some((sargs[2], k1 as u32)),
+                                            _ => None,
+                                        };
                                         if let Some((x, k1)) = inner_pair {
-                                            let merged_k =
-                                                if c == 40 { k1.min(k2) } else { k1.max(k2) };
+                                            let merged_k = if c == 40 { k1.min(k2) } else { k1.max(k2) };
                                             let op_code = args[0];
                                             let mkv = self.i32(merged_k);
                                             self.insts[id as usize].op =
@@ -2219,6 +2225,7 @@ impl Module {
         let mut inst_block = vec![usize::MAX; n];
         let mut inst_pos = vec![0usize; n];
         let mut ext_count = vec![0u8; n];
+        let mut ext_lane_mask = vec![0u8; n];
         for &bi in &dl.order {
             for &id in &self.blocks[bi].phis {
                 inst_block[id as usize] = bi;
@@ -2226,8 +2233,10 @@ impl Module {
             for (pos, &id) in self.blocks[bi].body.iter().enumerate() {
                 inst_block[id as usize] = bi;
                 inst_pos[id as usize] = pos;
-                if let Op::Extract(V::Inst(src), _) = self.insts[id as usize].op {
+                if let Op::Extract(V::Inst(src), lane) = self.insts[id as usize].op {
                     ext_count[src as usize] = ext_count[src as usize].saturating_add(1);
+                    let bit = if lane < 4 { 1u8 << lane } else { 0x10u8 };
+                    ext_lane_mask[src as usize] |= bit;
                 }
             }
         }
@@ -2329,10 +2338,7 @@ impl Module {
                             }
                         }
                     });
-                    if !matches!(
-                        self.types[self.insts[id as usize].ty.0 as usize],
-                        TypeDef::Void
-                    ) {
+                    if !matches!(self.types[self.insts[id as usize].ty.0 as usize], TypeDef::Void) {
                         blk_def[bi][(id as usize) >> 6] |= 1u64 << (id & 63);
                     }
                 }
@@ -2434,8 +2440,10 @@ impl Module {
                 }
             }
 
-            let mut ordered: Vec<(SibKey, Vec<(u32, usize)>)> =
-                groups.into_iter().filter(|(_, g)| g.len() >= 2).collect();
+            let mut ordered: Vec<(SibKey, Vec<(u32, usize)>)> = groups
+                .into_iter()
+                .filter(|(_, g)| g.len() >= 2)
+                .collect();
             ordered.sort_by_key(|(_, g)| g[0].0);
 
             let mut repl: Vec<Option<V>> = vec![None; n];
@@ -2481,10 +2489,7 @@ impl Module {
                         if bi == lca {
                             any_in_lca = true;
                         }
-                        if dl
-                            .dom_path_dist(self, lca, bi, inst_pos[oid as usize])
-                            .is_some()
-                        {
+                        if dl.dom_path_dist(self, lca, bi, inst_pos[oid as usize]).is_some() {
                             eligible_idx.push(idx);
                         }
                     }
@@ -2703,8 +2708,10 @@ impl Module {
 
         // --- Sub-pass 1C: Zero-Regression Smart LICM (Outermost Preheaders Only!) ---
         if !dl.loops.is_empty() {
+            let c5_scalar_cbv = self.opt_c5_mask & C5_SCALAR_CBV_LICM != 0;
             let mut hoisted_raw_at = vec![0usize; nb];
             let mut hoisted_cbuf_at = vec![0usize; nb];
+            let mut hoisted_scalar_cbuf_at = vec![0usize; nb];
 
             for (hdr, members) in &dl.loops {
                 if *hdr == 0 {
@@ -2819,13 +2826,29 @@ impl Module {
                     });
                 }
 
+                // Weight scalar/pair CBVs by downstream in-loop uses of their extracted lanes
+                // so the highest-reuse uniform constants win the preheader budget first.
+                let mut cbuf_ext_loop_uses = vec![0u32; n];
+                if c5_scalar_cbv {
+                    for &(_, id) in &loop_insts {
+                        if let Op::Extract(V::Inst(src), _) = self.insts[id as usize].op {
+                            cbuf_ext_loop_uses[src as usize] = cbuf_ext_loop_uses[src as usize]
+                                .saturating_add(loop_uses[id as usize].max(1));
+                        }
+                    }
+                }
+
                 let hdr_phis = self.blocks[*hdr].phis.len();
                 let allow_cbuf_licm = hdr_phis <= MAX_C4_LOOP_PHIS_FOR_CBUF_LICM;
                 let compact_loop = loop_insts.len() <= MAX_C4_LOOP_BODY_FOR_CBUF_LICM;
                 let allow_raw_licm = hdr_phis <= 24;
+                let allow_c5_scalar_cbuf = c5_scalar_cbv
+                    && hdr_phis <= MAX_C5_SCALAR_LOOP_PHIS
+                    && loop_insts.len() <= MAX_C5_SCALAR_LOOP_BODY;
 
                 let mut raw_cands: Vec<(u32, u32)> = Vec::new();
                 let mut cbuf_cands: Vec<(u32, u32)> = Vec::new();
+                let mut scalar_cbuf_cands: Vec<(u32, u8, u32)> = Vec::new();
                 for &(bi, id) in &loop_insts {
                     if !inv[id as usize] {
                         continue;
@@ -2836,16 +2859,28 @@ impl Module {
                     }
                     if allow_raw_licm && is_ro_raw(self, id) {
                         raw_cands.push((loop_uses[id as usize], id));
-                    } else if allow_cbuf_licm
-                        && (compact_loop || ext_count[id as usize] <= 1)
-                        && matches!(&self.insts[id as usize].op, Op::Call(f, _) if is_cbuf_fn[*f as usize])
+                    } else if matches!(&self.insts[id as usize].op, Op::Call(f, _) if is_cbuf_fn[*f as usize])
                     {
-                        cbuf_cands.push((loop_uses[id as usize], id));
+                        if allow_cbuf_licm && (compact_loop || ext_count[id as usize] <= 1) {
+                            cbuf_cands.push((loop_uses[id as usize], id));
+                        } else if allow_c5_scalar_cbuf {
+                            let mask = ext_lane_mask[id as usize];
+                            let distinct_lanes = (mask & 0x0F).count_ones() as u8;
+                            if (mask & 0x10) == 0 && (1..=2).contains(&distinct_lanes) {
+                                let score = cbuf_ext_loop_uses[id as usize].max(loop_uses[id as usize]);
+                                scalar_cbuf_cands.push((score, distinct_lanes, id));
+                            }
+                        }
                     }
                 }
 
                 raw_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 cbuf_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                scalar_cbuf_cands.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
 
                 let mut selected = vec![false; n];
                 let rem_raw = MAX_C4_LOOP_RAW.saturating_sub(hoisted_raw_at[pre]);
@@ -2857,6 +2892,16 @@ impl Module {
                 for &(_, cid) in cbuf_cands.iter().take(rem_cbuf) {
                     selected[cid as usize] = true;
                     hoisted_cbuf_at[pre] += 1;
+                }
+                if allow_c5_scalar_cbuf {
+                    let rem_scalar =
+                        MAX_C5_SCALAR_LOOP_CBUF.saturating_sub(hoisted_scalar_cbuf_at[pre]);
+                    for &(_, _, cid) in scalar_cbuf_cands.iter().take(rem_scalar) {
+                        if !selected[cid as usize] {
+                            selected[cid as usize] = true;
+                            hoisted_scalar_cbuf_at[pre] += 1;
+                        }
+                    }
                 }
 
                 for &(_, id) in &loop_insts {
@@ -3001,10 +3046,7 @@ impl Module {
                             }
                         }
                     });
-                    if !matches!(
-                        self.types[self.insts[id as usize].ty.0 as usize],
-                        TypeDef::Void
-                    ) {
+                    if !matches!(self.types[self.insts[id as usize].ty.0 as usize], TypeDef::Void) {
                         blk_def[bi][(id as usize) >> 6] |= 1u64 << (id & 63);
                     }
                 }
@@ -3120,11 +3162,12 @@ impl Module {
                     let mut newly_extended: Vec<u32> = Vec::new();
                     for_each_operand(&self.insts[id as usize].op, |v| {
                         if let V::Inst(op_id) = v {
-                            let already_live =
-                                (live_in[lca][(op_id as usize) >> 6] & (1u64 << (op_id & 63))) != 0
-                                    || use_sites[op_id as usize]
-                                        .iter()
-                                        .any(|&(ub, uid)| uid != id && dl.dominates(lca, ub));
+                            let already_live = (live_in[lca][(op_id as usize) >> 6]
+                                & (1u64 << (op_id & 63)))
+                                != 0
+                                || use_sites[op_id as usize]
+                                    .iter()
+                                    .any(|&(ub, uid)| uid != id && dl.dominates(lca, ub));
                             if !already_live && !newly_extended.contains(&op_id) {
                                 newly_extended.push(op_id);
                             }
@@ -3146,9 +3189,10 @@ impl Module {
                         self.blocks[def_blk].body.retain(|&y| y != x);
                         inst_blk[x as usize] = lca;
                     }
-                    let first_pos = self.blocks[lca].body.iter().position(|&uid| {
-                        all_trans_users.iter().any(|&(ub, u)| ub == lca && u == uid)
-                    });
+                    let first_pos = self.blocks[lca]
+                        .body
+                        .iter()
+                        .position(|&uid| all_trans_users.iter().any(|&(ub, u)| ub == lca && u == uid));
                     if let Some(pos) = first_pos {
                         self.blocks[lca]
                             .body
@@ -3653,10 +3697,7 @@ impl Module {
                         }
                     }
                 });
-                if !matches!(
-                    self.types[self.insts[id as usize].ty.0 as usize],
-                    TypeDef::Void
-                ) {
+                if !matches!(self.types[self.insts[id as usize].ty.0 as usize], TypeDef::Void) {
                     blk_def[bi][(id as usize) >> 6] |= 1u64 << (id & 63);
                 }
             }
@@ -3957,10 +3998,7 @@ impl Module {
                         }
                     }
                 });
-                if !matches!(
-                    self.types[self.insts[id as usize].ty.0 as usize],
-                    TypeDef::Void
-                ) {
+                if !matches!(self.types[self.insts[id as usize].ty.0 as usize], TypeDef::Void) {
                     blk_def[bi][(id as usize) >> 6] |= 1u64 << (id & 63);
                 }
             }
@@ -4103,10 +4141,7 @@ impl Module {
             let mut inst_def_slot: Vec<Option<usize>> = vec![None; m];
 
             for (i, &id) in body.iter().enumerate() {
-                if matches!(
-                    self.types[self.insts[id as usize].ty.0 as usize],
-                    TypeDef::Void
-                ) {
+                if matches!(self.types[self.insts[id as usize].ty.0 as usize], TypeDef::Void) {
                     is_void[i] = true;
                 } else {
                     let s = slot_to_local_def.len();
@@ -4415,8 +4450,7 @@ impl Module {
                         // and `legacyF16ToF32(ZExt(Trunc(x: i32 -> i16) -> i32)) -> legacyF16ToF32(x)`
                         Op::Cast(Cast::ZExt, V::Inst(bc_id)) => {
                             if self.opt_native_16bit
-                                && let Op::Cast(Cast::Bitcast, h_val) =
-                                    self.insts[bc_id as usize].op
+                                && let Op::Cast(Cast::Bitcast, h_val) = self.insts[bc_id as usize].op
                                 && self.types[self.type_of(h_val).0 as usize] == TypeDef::Half
                             {
                                 self.insts[id as usize].op = Op::Cast(Cast::FpExt, h_val);
@@ -4434,7 +4468,9 @@ impl Module {
                         }
                         // `legacyF16ToF32(And(x, m)) -> legacyF16ToF32(x)` when `(m & 0xFFFF) == 0xFFFF`
                         Op::Bin(Bin::And, x, mv)
-                            if self.int_k(mv).is_some_and(|(_, m)| (m & 0xFFFF) == 0xFFFF) =>
+                            if self
+                                .int_k(mv)
+                                .is_some_and(|(_, m)| (m & 0xFFFF) == 0xFFFF) =>
                         {
                             self.insts[id as usize].op = Op::Call(lf16_fid, vec![op_code, x]);
                             changed = true;
@@ -4716,7 +4752,8 @@ impl Module {
                         continue;
                     }
                     let check_arg = |v: V| -> bool {
-                        is_half_leaf(self, v) || matches!(v, V::Inst(sid) if in_web[sid as usize])
+                        is_half_leaf(self, v)
+                            || matches!(v, V::Inst(sid) if in_web[sid as usize])
                     };
                     let inputs_ok = match &self.insts[id as usize].op {
                         Op::Call(fid, args) if unary_f32_fn == Some(*fid) => check_arg(args[1]),
@@ -4766,7 +4803,12 @@ impl Module {
                             let code = self.int_k(args[0]).unwrap().1 as u32;
                             let av = convert_arg(self, args[1]);
                             let f16_id = *fn_u16.get_or_insert_with(|| {
-                                self.declare_dx_op("unary.f16", Attr::ReadNone, half_ty, &[half_ty])
+                                self.declare_dx_op(
+                                    "unary.f16",
+                                    Attr::ReadNone,
+                                    half_ty,
+                                    &[half_ty],
+                                )
                             });
                             let op_v = self.i32(code);
                             self.insts[id as usize].ty = half_ty;
@@ -5084,12 +5126,8 @@ impl Module {
 
         #[derive(Clone, Copy)]
         enum AtomicReduction {
-            AddConstOne {
-                ret_used: bool,
-            },
-            AddGeneral {
-                ret_used: bool,
-            },
+            AddConstOne { ret_used: bool },
+            AddGeneral { ret_used: bool },
             /// Bitwise `And=0`, `Or=1`, `Xor=2` (unused return value only).
             BitOp(u8),
             /// `Min=2`, `Max=3` with `unsigned: 0/1` (unused return value only).
@@ -5324,7 +5362,12 @@ impl Module {
                     let prefix_id = match red {
                         AtomicReduction::AddConstOne { .. } => {
                             let pf_fid = *fn_prefix_bit_cnt.get_or_insert_with(|| {
-                                self.declare_dx_op("wavePrefixOp", Attr::NoUnwind, ty_i32, &[ty_i1])
+                                self.declare_dx_op(
+                                    "wavePrefixOp",
+                                    Attr::NoUnwind,
+                                    ty_i32,
+                                    &[ty_i1],
+                                )
                             });
                             let op_pf = self.i32(136);
                             let id = self.insts.len() as u32;
@@ -5741,7 +5784,8 @@ impl Module {
                             }
                             if !seen_cbuf_exact.insert((*fid, args[1], args[2])) {
                                 f.cbuf_dup_same_type += 1;
-                            } else if let Some(&prev_fid) = seen_cbuf_anyty.get(&(args[1], args[2]))
+                            } else if let Some(&prev_fid) =
+                                seen_cbuf_anyty.get(&(args[1], args[2]))
                             {
                                 if prev_fid != *fid {
                                     f.cbuf_dup_xtype += 1;
@@ -5752,8 +5796,7 @@ impl Module {
                             let ulist = &users[id as usize];
                             if ulist.len() >= 2
                                 && ulist.iter().all(|&u| {
-                                    u != u32::MAX
-                                        && matches!(self.insts[u as usize].op, Op::Extract(..))
+                                    u != u32::MAX && matches!(self.insts[u as usize].op, Op::Extract(..))
                                 })
                             {
                                 f.multi_lane_cbuf_count += 1;
@@ -5769,8 +5812,7 @@ impl Module {
                                         if eb != bi {
                                             any_diff_blk = true;
                                         }
-                                        if eb == usize::MAX || dl.loop_depth[eb] > dl.loop_depth[bi]
-                                        {
+                                        if eb == usize::MAX || dl.loop_depth[eb] > dl.loop_depth[bi] {
                                             all_in_sub = false;
                                             break;
                                         }
@@ -5830,7 +5872,9 @@ impl Module {
                         }
                     }
                     Op::Bin(Bin::Add, a, b) if *ty == TypeDef::Float => {
-                        let is_mul = |v: V| matches!(v, V::Inst(mid) if matches!(self.insts[mid as usize].op, Op::Bin(Bin::Mul, _, _)) && users[mid as usize].len() == 1);
+                        let is_mul = |v: V| {
+                            matches!(v, V::Inst(mid) if matches!(self.insts[mid as usize].op, Op::Bin(Bin::Mul, _, _)) && users[mid as usize].len() == 1)
+                        };
                         if is_mul(*a) || is_mul(*b) {
                             f.mul_add_fmad += 1;
                         }
@@ -5839,7 +5883,9 @@ impl Module {
                         }
                     }
                     Op::Bin(Bin::Sub, a, b) if *ty == TypeDef::Float => {
-                        let is_mul = |v: V| matches!(v, V::Inst(mid) if matches!(self.insts[mid as usize].op, Op::Bin(Bin::Mul, _, _)) && users[mid as usize].len() == 1);
+                        let is_mul = |v: V| {
+                            matches!(v, V::Inst(mid) if matches!(self.insts[mid as usize].op, Op::Bin(Bin::Mul, _, _)) && users[mid as usize].len() == 1)
+                        };
                         if is_mul(*a) || is_mul(*b) {
                             f.mul_sub_fmad += 1;
                         }
@@ -5989,6 +6035,8 @@ mod tests {
         let mut sh = Shader::new(false);
         sh.threads = Some([64, 1, 1]);
         sh.m.opt_c4_mask = C4_CFG_ICACHE;
+        sh.m.opt_c41_mask = 0;
+        sh.m.opt_c5_mask = 0;
         sh.m.fast_math = 0x18;
         let b0 = sh.entry;
         let h_srv = sh.root_srv_handle(0);
@@ -6075,10 +6123,7 @@ mod tests {
                     && sh.m.types[sh.m.insts[id as usize].ty.0 as usize] == TypeDef::Float
             })
             .count();
-        assert_eq!(
-            f32_selects, 1,
-            "0x3F7 dynamic legacy_mul Select MUST stay intact"
-        );
+        assert_eq!(f32_selects, 1, "0x3F7 dynamic legacy_mul Select MUST stay intact");
         let i32_selects = sh.m.blocks[0]
             .body
             .iter()
@@ -6184,15 +6229,16 @@ mod tests {
         sh.m.terminate(b_exit, Term::Ret);
 
         sh.m.optimise(opt::MODULE);
-        let total_cbufs: usize =
-            sh.m.blocks
-                .iter()
-                .flat_map(|b| b.body.iter())
-                .filter(|&&id| {
-                    matches!(&sh.m.insts[id as usize].op, Op::Call(f, _)
+        let total_cbufs: usize = sh
+            .m
+            .blocks
+            .iter()
+            .flat_map(|b| b.body.iter())
+            .filter(|&&id| {
+                matches!(&sh.m.insts[id as usize].op, Op::Call(f, _)
                     if sh.m.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy."))
-                })
-                .count();
+            })
+            .count();
         assert_eq!(
             total_cbufs, 2,
             "sibling CBV row 0 must deduplicate from 2->1 (total 2 CBV loads: row 0 + row 1)"
@@ -6205,10 +6251,7 @@ mod tests {
                     if sh.m.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy."))
             })
             .count();
-        assert_eq!(
-            loop_cbufs, 0,
-            "loop-invariant CBV row 1 must hoist out of loop"
-        );
+        assert_eq!(loop_cbufs, 0, "loop-invariant CBV row 1 must hoist out of loop");
         let dxil = with_c4_opt(C4_GVN_LICM, || sh.finish());
         validate_shader(dxil);
     }
@@ -6469,15 +6512,10 @@ mod tests {
         sh.m.terminate(b_m, Term::Ret);
 
         sh.m.optimise(opt::MODULE);
-        let has_fpext =
-            sh.m.blocks
-                .iter()
-                .flat_map(|b| &b.body)
-                .any(|&id| matches!(sh.m.insts[id as usize].op, Op::Cast(Cast::FpExt, _)));
-        assert!(
-            !has_fpext,
-            "half fcmp narrowing must eliminate both FpExt ops"
-        );
+        let has_fpext = sh.m.blocks.iter().flat_map(|b| &b.body).any(|&id| {
+            matches!(sh.m.insts[id as usize].op, Op::Cast(Cast::FpExt, _))
+        });
+        assert!(!has_fpext, "half fcmp narrowing must eliminate both FpExt ops");
         let has_sel_i1 = sh.m.blocks.iter().flat_map(|b| &b.body).any(|&id| {
             matches!(sh.m.insts[id as usize].op, Op::Select(..))
                 && sh.m.types[sh.m.insts[id as usize].ty.0 as usize] == TypeDef::Int(1)
@@ -6556,15 +6594,9 @@ mod tests {
         let next_active = sh.m.select(b_latch, done, no, active_phi);
         sh.m.terminate(b_latch, Term::Br(b_hdr));
 
-        let V::Inst(iv_id) = iv_phi else {
-            unreachable!()
-        };
-        let V::Inst(act_id) = active_phi else {
-            unreachable!()
-        };
-        let V::Inst(cnt_id) = cont_phi else {
-            unreachable!()
-        };
+        let V::Inst(iv_id) = iv_phi else { unreachable!() };
+        let V::Inst(act_id) = active_phi else { unreachable!() };
+        let V::Inst(cnt_id) = cont_phi else { unreachable!() };
         sh.m.insts[iv_id as usize].op = Op::Phi(vec![(init_iv, b0), (next_iv, b_latch)]);
         sh.m.insts[act_id as usize].op = Op::Phi(vec![(init_active, b0), (next_active, b_latch)]);
         sh.m.insts[cnt_id as usize].op = Op::Phi(vec![(init_active, b0), (keep_going, b_latch)]);
@@ -6582,10 +6614,9 @@ mod tests {
         sh.m.optimise(opt::MODULE);
 
         // The induction counter Phi MUST survive in `b_hdr` with a genuine `Add(_, 32)` backedge!
-        let has_i32_phi = sh.m.blocks[b_hdr]
-            .phis
-            .iter()
-            .any(|&pid| sh.m.types[sh.m.insts[pid as usize].ty.0 as usize] == TypeDef::Int(32));
+        let has_i32_phi = sh.m.blocks[b_hdr].phis.iter().any(|&pid| {
+            sh.m.types[sh.m.insts[pid as usize].ty.0 as usize] == TypeDef::Int(32)
+        });
         assert!(
             has_i32_phi,
             "induction counter i32 Phi must NOT collapse when backedge is guarded by !(done && active)"
@@ -6691,9 +6722,7 @@ mod tests {
                 if let Some((_, k)) = m.int_k(v) {
                     return k as u32;
                 }
-                let V::Inst(id) = v else {
-                    panic!("unexpected {v:?}")
-                };
+                let V::Inst(id) = v else { panic!("unexpected {v:?}") };
                 match m.insts[id as usize].op {
                     Op::Cmp(p, a, b) => {
                         let av = go(m, a, r0_v, r1_v, vr0, vr1) as u64;
@@ -6723,23 +6752,11 @@ mod tests {
         };
 
         // Case 1 truth table:
-        assert_eq!(
-            eval(stores[0], 7, 0),
-            22,
-            "!(7 == 7) is false -> must pick 22"
-        );
-        assert_eq!(
-            eval(stores[0], 9, 0),
-            11,
-            "!(9 == 7) is true -> must pick 11"
-        );
+        assert_eq!(eval(stores[0], 7, 0), 22, "!(7 == 7) is false -> must pick 22");
+        assert_eq!(eval(stores[0], 9, 0), 11, "!(9 == 7) is true -> must pick 11");
         // Case 2 truth table:
         assert_eq!(eval(stores[1], 9, 7), 22, "r1 == 7 -> false -> 22");
-        assert_eq!(
-            eval(stores[1], 3, 0),
-            22,
-            "r1 != 7, !(3 < 7) is false -> 22"
-        );
+        assert_eq!(eval(stores[1], 3, 0), 22, "r1 != 7, !(3 < 7) is false -> 22");
         assert_eq!(eval(stores[1], 9, 0), 11, "r1 != 7, !(9 < 7) is true -> 11");
         assert_eq!(eval(stores[1], 7, 0), 11, "r1 != 7, !(7 < 7) is true -> 11");
 

@@ -372,9 +372,9 @@ impl PromotionPlan {
 
 /// Resolves the fixed `(table_slot, table_dword)` of a single `Source::Loaded`, returning
 /// `None` if not a static 32B-aligned table entry.
-fn fixed_table_entry(
+fn fixed_table_entry<S: std::hash::BuildHasher>(
     x: &Parts<'_>,
-    scalar: &HashMap<Site, Address>,
+    scalar: &HashMap<Site, Address, S>,
     load: &Site,
     first: u8,
 ) -> Option<(u8, u32)> {
@@ -443,9 +443,9 @@ fn load_dwords_read_as_numbers(x: &Parts<'_>, readers: &ReaderIndex, load: Site)
 
 /// Analyzes a stage's descriptor table accesses and selects up to [`MAX_PROMOTED_CBVS`]
 /// Tier-1 Root CBVs and up to [`MAX_PROMOTED_VIEWS`] Tier-2 compact texture SRVs/UAVs.
-pub(super) fn analyze_promotions(
+pub(super) fn analyze_promotions<S: std::hash::BuildHasher>(
     x: &Parts<'_>,
-    scalar: &HashMap<Site, Address>,
+    scalar: &HashMap<Site, Address, S>,
     half_entries: &HashSet<(u8, u32)>,
     readers: &ReaderIndex,
     ordered_views: bool,

@@ -447,10 +447,10 @@ fn is_pure_uniform_valu(name: &str) -> bool {
 ///
 /// A value in the returned set is mathematically proven identical across ALL threads in
 /// the mesh threadgroup (all waves, not merely one Wave32/Wave64).
-fn compute_group_uniform(
+fn compute_group_uniform<S: std::hash::BuildHasher>(
     p: &Program,
     io: &Io,
-    params: &HashMap<Value, (usize, u32)>,
+    params: &HashMap<Value, (usize, u32), S>,
     all_lanes: &[bool],
     order: &[usize],
     reachable: &[bool],
@@ -1266,12 +1266,12 @@ fn match_prim_guard_block(
 /// threadgroup-uniform dynamic vertex/primitive counts can be proven; returns `None`
 /// to fall back unchanged to the fixed-max prologue + pre-cull path.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn analyze(
+pub(super) fn analyze<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher, S3: std::hash::BuildHasher>(
     p: &Program,
     io: &Io,
-    params: &HashMap<Value, (usize, u32)>,
-    exports: &HashMap<Site, &Export>,
-    bad: &HashMap<Value, &'static str>,
+    params: &HashMap<Value, (usize, u32), S1>,
+    exports: &HashMap<Site, &Export, S2>,
+    bad: &HashMap<Value, &'static str, S3>,
     all_lanes: &[bool],
     ms: &MeshIo,
 ) -> Option<DynamicMeshPlan> {

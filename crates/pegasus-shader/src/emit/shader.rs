@@ -380,6 +380,7 @@ impl Shader {
         m.opt_p24_mask = super::p24_opt();
         m.opt_c4_mask = super::c4_opt();
         m.opt_c41_mask = super::c41_opt();
+        m.opt_c5_mask = super::c5_opt();
         m.opt_native_16bit = super::host_native_16bit();
         m.opt_view_heap_limit = view_heap_limit();
         m.opt_wide_raw_loads = super::host_float_bits() != 0;
@@ -1744,13 +1745,17 @@ thread_local! {
 pub(crate) fn capturing_threads<T>(f: impl FnOnce() -> T) -> (T, Option<[u32; 3]>) {
     LAST_THREADS.with(|c| *c.borrow_mut() = Some(None));
     let out = f();
-    let threads = LAST_THREADS.with(|c| c.borrow_mut().take()).flatten();
+    let threads = LAST_THREADS
+        .with(|c| c.borrow_mut().take())
+        .flatten();
     (out, threads)
 }
 
 #[cfg(test)]
 #[allow(dead_code)]
-pub(crate) fn capturing_c4_forensics<T>(f: impl FnOnce() -> T) -> (T, super::bitcode::C4Forensics) {
+pub(crate) fn capturing_c4_forensics<T>(
+    f: impl FnOnce() -> T,
+) -> (T, super::bitcode::C4Forensics) {
     LAST_C4_FORENSICS.with(|c| *c.borrow_mut() = Some(Default::default()));
     let out = f();
     let diag = LAST_C4_FORENSICS
