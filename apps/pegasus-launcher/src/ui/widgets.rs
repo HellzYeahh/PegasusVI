@@ -599,6 +599,34 @@ impl<'a> DrawCtx<'a> {
         self.draw_text(label, r, &self.text.body_center, fg);
     }
 
+    /// Highlighted Forge Gold-accented secondary button (used for prominent optional installs
+    /// such as 1-click DirectStorage 1.4.0 without competing with the solid-gold primary CTA).
+    pub fn draw_accent_button(
+        &mut self,
+        r: D2D_RECT_F,
+        label: &str,
+        action: ActionId,
+        enabled: bool,
+    ) {
+        let (enabled, fx) = self.control(r, action, enabled, false);
+        let (bg, border, fg) = if !enabled {
+            (theme::CARD_INSET, theme::BORDER_SUBTLE, theme::TEXT_MUTED)
+        } else {
+            (
+                mix(
+                    mix(theme::GOLD_WASH, theme::rgb(0x38, 0x2D, 0x18), fx.hover),
+                    theme::GOLD_DIM,
+                    fx.press * 0.65,
+                ),
+                mix(theme::GOLD, theme::GOLD_BRIGHT, fx.hover.max(fx.press)),
+                mix(theme::GOLD_BRIGHT, theme::TEXT_PRIMARY, fx.hover * 0.4),
+            )
+        };
+        self.fill_rounded(r, theme::BUTTON_RADIUS, bg);
+        self.stroke_rounded(r, theme::BUTTON_RADIUS, border, 1.0);
+        self.draw_text(label, r, &self.text.body_center, fg);
+    }
+
     /// Smooth pill toggle switch (optional locked state with tiny vector padlock).
     pub fn draw_toggle(&mut self, x: f32, cy: f32, on: bool, action: ActionId, enabled: bool) {
         let w = 48.0;

@@ -126,6 +126,7 @@ pub fn hand_out_loaded(tex: &LoadedPlacement) -> u64 {
         cpu_reads_level0: false,
         starts_at_first: false,
         content_name: None,
+        name_hash: 0,
     };
     let state = LoadedState {
         field_named: false,

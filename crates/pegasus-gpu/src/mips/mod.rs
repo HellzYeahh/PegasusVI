@@ -68,7 +68,12 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Resource};
 
-pub use changes::{cpu_image, hand_out, issued, reads_pending, release, set_levels, wants_reads};
+pub(crate) use changes::{HyperionCheckPair, JobGateGuard, hyperion_filled};
+pub use changes::{
+    begin_residency_job, cpu_image, finish_residency_job, hand_out, issued, reads_pending, release,
+    set_levels, wants_reads,
+};
+pub(crate) use detile::{Piece, content_hash, copyable, layers};
 pub use handle::{HANDLE, is_handle};
 pub(crate) use handle::{RECORD_BITS, from_record, to_record};
 pub use landing::{BufferClaim, ReadTarget, destination, landed, not_read, read_into};
@@ -81,7 +86,9 @@ pub use loaded::{
     placed_row_prefix,
 };
 pub(crate) use report::{line, remade};
-pub(crate) use stock::{stock_telemetry, store_check, store_idle_bytes};
+pub(crate) use stock::{
+    kept_check as kept_check_active, stock_telemetry, store_check, store_idle_bytes,
+};
 
 use crate::{descriptor::View, texevents::RegistryTexture};
 use changes::HandleState;
@@ -126,6 +133,9 @@ pub struct RangeAsk {
     /// What names the content apart from the first level; none when the
     /// front end found no file record for the texinfo.
     pub content_name: Option<ContentName>,
+    /// Global 64-bit texture identity hash (`rt.texinfo_name_hash`, matching
+    /// `ETPF` `entry_hash` in `.pgtx` packs); `0` when unknown.
+    pub name_hash: u64,
 }
 
 /// A mip texture's content apart from its first level: the hash of its mip

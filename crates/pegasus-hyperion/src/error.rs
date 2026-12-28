@@ -49,6 +49,17 @@ pub enum HyperionError {
     )]
     GpuOnlyGDeflatePayload,
 
+    #[error(
+        "cannot CPU-decode GPU-only Zstd payload without DirectStorage codec; submit via DirectStorage or decode via DsCodec"
+    )]
+    GpuOnlyZstdPayload,
+
+    #[error("DirectStorage compression codec error: {message}")]
+    DsCodec { message: String },
+
+    #[error("invalid retail .ttpf archive {path}: {reason}")]
+    InvalidTtpf { path: PathBuf, reason: String },
+
     #[error("zlib compression/decompression failed: {reason}")]
     Zlib { reason: &'static str },
 

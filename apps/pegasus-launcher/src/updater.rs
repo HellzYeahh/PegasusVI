@@ -24,7 +24,7 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows_core::{PCWSTR, w};
 
-use crate::crypto::sha256_file;
+use crate::crypto::{sha256_bytes, sha256_file};
 use crate::json::{self, JsonValue};
 use crate::runtime::{
     format_timestamp_compact, format_timestamp_display, path_is_unsafe_reparse, str_to_wide_null,
@@ -42,7 +42,21 @@ pub const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "api.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
+    "api.nuget.org",
 ];
+pub const DIRECTSTORAGE_VERSION: &str = "1.4.0";
+pub const DIRECTSTORAGE_NUPKG_NAME: &str = "microsoft.direct3d.directstorage.1.4.0.nupkg";
+pub const DIRECTSTORAGE_NUPKG_URL: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.directstorage/1.4.0/microsoft.direct3d.directstorage.1.4.0.nupkg";
+pub const DIRECTSTORAGE_NUPKG_SIZE: u64 = 4_521_454;
+pub const DIRECTSTORAGE_NUPKG_SHA256: &str =
+    "0838e7f71b14acfbd1ac7ecc5e943f6c95e4f4e679e8a67f8ff6e7c102414321";
+pub const DIRECTSTORAGE_DLL_ENTRY: &str = "native/bin/x64/dstorage.dll";
+pub const DIRECTSTORAGE_DLL_SHA256: &str =
+    "7f8d110fff4aaba15ba50135daf0584faa098942dc24f5853abfc66bd617e19d";
+pub const DIRECTSTORAGE_CORE_DLL_ENTRY: &str = "native/bin/x64/dstoragecore.dll";
+pub const DIRECTSTORAGE_CORE_DLL_SHA256: &str =
+    "7a5d3c9b5dee9ac9ac10af6761f5bb46b498f57c45b87bfa50aaf95210490cd8";
+const MAX_DIRECTSTORAGE_NUPKG: u64 = 16 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const SNAPSHOT_ADDED_MANIFEST: &str = ".pegasus-added-files.txt";
 fn user_agent() -> String {
@@ -1152,6 +1166,270 @@ where
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DirectStoragePin<'a> {
+    nupkg_sha256: &'a str,
+    dstorage_sha256: &'a str,
+    dstoragecore_sha256: &'a str,
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn ensure_safe_replace_target(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && !path_is_unsafe_reparse(path, &meta),
+                "Refusing to replace non-regular or reparse file: {}",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_staged_dll(path: &Path, bytes: &[u8], expected_sha256: &str) -> Result<()> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("staging {}", path.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    let actual = sha256_file(path)?;
+    ensure!(
+        actual.eq_ignore_ascii_case(expected_sha256),
+        "Staged DLL integrity mismatch for {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Atomically swaps `tmp_a -> dest_a` and `tmp_b -> dest_b` on the same volume with
+/// rollback safety if either rename fails (e.g., if one DLL is locked).
+fn atomic_replace_dll_pair(
+    tmp_a: &Path,
+    dest_a: &Path,
+    bak_a: &Path,
+    tmp_b: &Path,
+    dest_b: &Path,
+    bak_b: &Path,
+) -> Result<()> {
+    let _ = fs::remove_file(bak_a);
+    let _ = fs::remove_file(bak_b);
+
+    let had_a = dest_a.exists();
+    if had_a {
+        fs::rename(dest_a, bak_a)
+            .with_context(|| format!("backing up existing {}", dest_a.display()))?;
+    }
+    if let Err(err) = fs::rename(tmp_a, dest_a) {
+        if had_a {
+            let _ = fs::rename(bak_a, dest_a);
+        }
+        return Err(err).with_context(|| format!("installing {}", dest_a.display()));
+    }
+
+    let had_b = dest_b.exists();
+    if had_b && let Err(err) = fs::rename(dest_b, bak_b) {
+        let _ = fs::remove_file(dest_a);
+        if had_a {
+            let _ = fs::rename(bak_a, dest_a);
+        }
+        return Err(err).with_context(|| format!("backing up existing {}", dest_b.display()));
+    }
+    if let Err(err) = fs::rename(tmp_b, dest_b) {
+        if had_b {
+            let _ = fs::rename(bak_b, dest_b);
+        }
+        let _ = fs::remove_file(dest_a);
+        if had_a {
+            let _ = fs::rename(bak_a, dest_a);
+        }
+        return Err(err).with_context(|| format!("installing {}", dest_b.display()));
+    }
+
+    if had_a {
+        let _ = fs::remove_file(bak_a);
+    }
+    if had_b {
+        let _ = fs::remove_file(bak_b);
+    }
+    Ok(())
+}
+
+fn verify_and_install_directstorage_nupkg(
+    runtime_root: &Path,
+    nupkg_path: &Path,
+    pin: DirectStoragePin<'_>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&str, f32),
+) -> Result<DownloadApplyResult> {
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "DirectStorage installation cancelled by user"
+    );
+
+    on_progress(
+        &format!("Verifying DirectStorage {DIRECTSTORAGE_VERSION} .nupkg SHA-256..."),
+        0.76,
+    );
+    let actual_nupkg_sha = sha256_file(nupkg_path)?;
+    if !actual_nupkg_sha.eq_ignore_ascii_case(pin.nupkg_sha256) {
+        bail!(
+            "DirectStorage .nupkg SHA-256 verification FAILED!\nExpected: {}\nActual  : {actual_nupkg_sha}",
+            pin.nupkg_sha256
+        );
+    }
+
+    on_progress("Extracting signed x64 DirectStorage DLLs...", 0.82);
+    let mut nupkg_file =
+        File::open(nupkg_path).with_context(|| format!("opening {}", nupkg_path.display()))?;
+    let members = zip_extract::extract_selected_zip_members(
+        &mut nupkg_file,
+        &[DIRECTSTORAGE_DLL_ENTRY, DIRECTSTORAGE_CORE_DLL_ENTRY],
+        cancel,
+    )
+    .context("extracting DirectStorage x64 binaries from .nupkg")?;
+    drop(nupkg_file);
+
+    let dstorage_bytes = &members[0].1;
+    let dstoragecore_bytes = &members[1].1;
+
+    on_progress(
+        "Verifying SHA-256 of dstorage.dll & dstoragecore.dll...",
+        0.89,
+    );
+    let ds_sha = sha256_bytes(dstorage_bytes)?;
+    if !ds_sha.eq_ignore_ascii_case(pin.dstorage_sha256) {
+        bail!(
+            "dstorage.dll SHA-256 mismatch!\nExpected: {}\nActual  : {ds_sha}",
+            pin.dstorage_sha256
+        );
+    }
+    let core_sha = sha256_bytes(dstoragecore_bytes)?;
+    if !core_sha.eq_ignore_ascii_case(pin.dstoragecore_sha256) {
+        bail!(
+            "dstoragecore.dll SHA-256 mismatch!\nExpected: {}\nActual  : {core_sha}",
+            pin.dstoragecore_sha256
+        );
+    }
+
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "DirectStorage installation cancelled by user"
+    );
+
+    let bin_dir = runtime_root.join("bin");
+    fs::create_dir_all(&bin_dir)
+        .with_context(|| format!("creating bin directory {}", bin_dir.display()))?;
+    ensure!(
+        is_safe_regular_dir(&bin_dir),
+        "Refusing to install DirectStorage into unsafe or reparse bin\\ directory"
+    );
+
+    let dest_ds = bin_dir.join("dstorage.dll");
+    let dest_core = bin_dir.join("dstoragecore.dll");
+    ensure_safe_replace_target(&dest_ds)?;
+    ensure_safe_replace_target(&dest_core)?;
+
+    let pid = std::process::id();
+    let tmp_ds = bin_dir.join(format!(".dstorage.dll.tmp.{pid}"));
+    let tmp_core = bin_dir.join(format!(".dstoragecore.dll.tmp.{pid}"));
+    let bak_ds = bin_dir.join(format!(".dstorage.dll.bak.{pid}"));
+    let bak_core = bin_dir.join(format!(".dstoragecore.dll.bak.{pid}"));
+    let _guard_tmp_ds = TempFileGuard(tmp_ds.clone());
+    let _guard_tmp_core = TempFileGuard(tmp_core.clone());
+
+    on_progress(
+        &format!("Atomically installing DirectStorage {DIRECTSTORAGE_VERSION} into bin\\..."),
+        0.94,
+    );
+    write_staged_dll(&tmp_ds, dstorage_bytes, pin.dstorage_sha256)?;
+    write_staged_dll(&tmp_core, dstoragecore_bytes, pin.dstoragecore_sha256)?;
+    atomic_replace_dll_pair(&tmp_ds, &dest_ds, &bak_ds, &tmp_core, &dest_core, &bak_core)?;
+
+    on_progress(
+        &format!("DirectStorage {DIRECTSTORAGE_VERSION} verified & installed!"),
+        1.0,
+    );
+    Ok(DownloadApplyResult {
+        asset_name: DIRECTSTORAGE_NUPKG_NAME.to_owned(),
+        sha256: actual_nupkg_sha,
+        files_extracted: 2,
+        snapshot_id: None,
+        self_updated: false,
+    })
+}
+
+/// Strictly on-demand 1-click installer for official Microsoft DirectStorage `1.4.0`
+/// from `api.nuget.org` with pinned SHA-256 verification of the `.nupkg` archive AND
+/// both extracted signed x64 binaries (`dstorage.dll`, `dstoragecore.dll`).
+pub fn install_directstorage_1_4<F>(
+    runtime_root: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<DownloadApplyResult>
+where
+    F: FnMut(&str, f32),
+{
+    let staging_dir = rollback_root(runtime_root).join("_staging");
+    fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("creating staging dir {}", staging_dir.display()))?;
+    let part_path = staging_dir.join(format!("{DIRECTSTORAGE_NUPKG_NAME}.part"));
+    let _part_cleanup = TempFileGuard(part_path.clone());
+
+    on_progress(
+        &format!("Downloading Microsoft DirectStorage {DIRECTSTORAGE_VERSION} (NuGet)..."),
+        0.02,
+    );
+    {
+        let mut out = File::create(&part_path)
+            .with_context(|| format!("creating staging file {}", part_path.display()))?;
+        winhttp_get_stream(
+            DIRECTSTORAGE_NUPKG_URL,
+            &mut out,
+            RequestPolicy::Pinned {
+                max_bytes: MAX_DIRECTSTORAGE_NUPKG,
+            },
+            cancel,
+            |got, hdr_total| {
+                let denom = if hdr_total > 0 {
+                    hdr_total
+                } else {
+                    DIRECTSTORAGE_NUPKG_SIZE
+                };
+                let frac = 0.02 + (got as f32 / denom.max(1) as f32).clamp(0.0, 1.0) * 0.70;
+                on_progress(
+                    &format!(
+                        "Downloading DirectStorage {DIRECTSTORAGE_VERSION} ({:.2} / {:.2} MiB)...",
+                        got as f64 / (1024.0 * 1024.0),
+                        denom as f64 / (1024.0 * 1024.0)
+                    ),
+                    frac,
+                );
+            },
+        )?;
+        out.sync_all()?;
+    }
+
+    let pin = DirectStoragePin {
+        nupkg_sha256: DIRECTSTORAGE_NUPKG_SHA256,
+        dstorage_sha256: DIRECTSTORAGE_DLL_SHA256,
+        dstoragecore_sha256: DIRECTSTORAGE_CORE_DLL_SHA256,
+    };
+    verify_and_install_directstorage_nupkg(runtime_root, &part_path, pin, cancel, &mut on_progress)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1498,6 +1776,189 @@ mod tests {
         assert!(!root.join("bin/extra/new_helper.dll").exists());
         assert!(!root.join("bin/extra").exists());
         assert!(!root.join(SNAPSHOT_ADDED_MANIFEST).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nuget_directstorage_url_allowlist_and_synthetic_nupkg_verification() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // 1. Official pinned NuGet URL passes strict HTTPS:443 host validation; lookalikes fail.
+        assert!(validate_allowed_https_url(DIRECTSTORAGE_NUPKG_URL).is_ok());
+        assert!(validate_allowed_https_url("http://api.nuget.org/v3-flatcontainer/x").is_err());
+        assert!(
+            validate_allowed_https_url("https://api.nuget.org:8443/v3-flatcontainer/x").is_err()
+        );
+        assert!(validate_allowed_https_url("https://api.nuget.org.evil.invalid/x.nupkg").is_err());
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pegasus_launcher_ds14_test_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let rt = root.join("runtime");
+        fs::create_dir_all(rt.join("bin")).unwrap();
+
+        // Pre-seed old binaries to prove atomic replacement preserves old files on failure.
+        fs::write(rt.join("bin/dstorage.dll"), b"OLD_DSTORAGE").unwrap();
+        fs::write(rt.join("bin/dstoragecore.dll"), b"OLD_DSTORAGECORE").unwrap();
+
+        let new_ds = b"MZ_SYNTHETIC_DSTORAGE_1_4_0_PAYLOAD_BYTES_A".repeat(64);
+        let new_core = b"MZ_SYNTHETIC_DSTORAGECORE_1_4_0_PAYLOAD_BYTES_B".repeat(96);
+        let ds_sha = sha256_bytes(&new_ds).unwrap();
+        let core_sha = sha256_bytes(&new_core).unwrap();
+
+        let good_zip = zip_extract::tests::build_test_zip(&[
+            ("[Content_Types].xml", b"<Types/>", false),
+            (
+                "Microsoft.Direct3D.DirectStorage.nuspec",
+                b"<package/>",
+                true,
+            ),
+            ("native/bin/arm64/dstorage.dll", b"ARM64_IGNORED", false),
+            (DIRECTSTORAGE_DLL_ENTRY, &new_ds, true),
+            (DIRECTSTORAGE_CORE_DLL_ENTRY, &new_core, false),
+        ]);
+        let good_nupkg_path = root.join("good.nupkg");
+        fs::write(&good_nupkg_path, &good_zip).unwrap();
+        let good_nupkg_sha = sha256_bytes(&good_zip).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 2. Wrong .nupkg SHA-256 is rejected before extraction; old bin\ untouched.
+        let bad_nupkg_pin = DirectStoragePin {
+            nupkg_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            dstorage_sha256: &ds_sha,
+            dstoragecore_sha256: &core_sha,
+        };
+        assert!(
+            verify_and_install_directstorage_nupkg(
+                &rt,
+                &good_nupkg_path,
+                bad_nupkg_pin,
+                &cancel,
+                &mut |_, _| {}
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(rt.join("bin/dstorage.dll")).unwrap(),
+            b"OLD_DSTORAGE"
+        );
+
+        // 3. Wrong inner dstorage.dll SHA-256 is rejected before writing to bin\.
+        let bad_dll_pin = DirectStoragePin {
+            nupkg_sha256: &good_nupkg_sha,
+            dstorage_sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            dstoragecore_sha256: &core_sha,
+        };
+        assert!(
+            verify_and_install_directstorage_nupkg(
+                &rt,
+                &good_nupkg_path,
+                bad_dll_pin,
+                &cancel,
+                &mut |_, _| {}
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(rt.join("bin/dstorage.dll")).unwrap(),
+            b"OLD_DSTORAGE"
+        );
+        assert_eq!(
+            fs::read(rt.join("bin/dstoragecore.dll")).unwrap(),
+            b"OLD_DSTORAGECORE"
+        );
+
+        // 4. Wrong inner dstoragecore.dll SHA-256 is rejected before writing to bin\.
+        let bad_core_pin = DirectStoragePin {
+            nupkg_sha256: &good_nupkg_sha,
+            dstorage_sha256: &ds_sha,
+            dstoragecore_sha256: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        };
+        assert!(
+            verify_and_install_directstorage_nupkg(
+                &rt,
+                &good_nupkg_path,
+                bad_core_pin,
+                &cancel,
+                &mut |_, _| {}
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(rt.join("bin/dstorage.dll")).unwrap(),
+            b"OLD_DSTORAGE"
+        );
+
+        // 5. Zip-Slip traversal entry anywhere inside the .nupkg is strictly rejected.
+        let evil_zip = zip_extract::tests::build_test_zip(&[
+            ("../escape.dll", b"BAD", false),
+            (DIRECTSTORAGE_DLL_ENTRY, &new_ds, false),
+            (DIRECTSTORAGE_CORE_DLL_ENTRY, &new_core, false),
+        ]);
+        let evil_path = root.join("evil.nupkg");
+        fs::write(&evil_path, &evil_zip).unwrap();
+        let evil_sha = sha256_bytes(&evil_zip).unwrap();
+        let evil_pin = DirectStoragePin {
+            nupkg_sha256: &evil_sha,
+            dstorage_sha256: &ds_sha,
+            dstoragecore_sha256: &core_sha,
+        };
+        assert!(
+            verify_and_install_directstorage_nupkg(
+                &rt,
+                &evil_path,
+                evil_pin,
+                &cancel,
+                &mut |_, _| {}
+            )
+            .is_err()
+        );
+        assert!(!root.join("escape.dll").exists());
+        assert_eq!(
+            fs::read(rt.join("bin/dstorage.dll")).unwrap(),
+            b"OLD_DSTORAGE"
+        );
+
+        // 6. Valid pinned .nupkg installs ONLY dstorage.dll + dstoragecore.dll into bin\.
+        let good_pin = DirectStoragePin {
+            nupkg_sha256: &good_nupkg_sha,
+            dstorage_sha256: &ds_sha,
+            dstoragecore_sha256: &core_sha,
+        };
+        let mut saw_100 = false;
+        let res = verify_and_install_directstorage_nupkg(
+            &rt,
+            &good_nupkg_path,
+            good_pin,
+            &cancel,
+            &mut |_, p| {
+                if p >= 0.99 {
+                    saw_100 = true;
+                }
+            },
+        )
+        .unwrap();
+        assert!(saw_100);
+        assert_eq!(res.files_extracted, 2);
+        assert_eq!(res.sha256, good_nupkg_sha);
+        assert_eq!(fs::read(rt.join("bin/dstorage.dll")).unwrap(), new_ds);
+        assert_eq!(fs::read(rt.join("bin/dstoragecore.dll")).unwrap(), new_core);
+        // Must NOT extract nuspec, Content_Types, or arm64 binaries, and must leave no temp files.
+        let bin_names: Vec<String> = fs::read_dir(rt.join("bin"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            bin_names.len(),
+            2,
+            "unexpected files in bin/: {bin_names:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

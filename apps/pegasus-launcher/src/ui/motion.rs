@@ -48,6 +48,7 @@ enum Page {
     Setup,
     Review,
     Files(usize),
+    NativeBakePrompt,
 }
 
 struct Control {
@@ -94,7 +95,9 @@ impl Motion {
     pub fn begin(&mut self, state: &LauncherState, now: Instant) {
         self.now = now;
         self.active = false;
-        let page = if !state.setup.visible() {
+        let page = if state.hyperion.native_bake_prompt.is_some() {
+            Page::NativeBakePrompt
+        } else if !state.setup.visible() {
             Page::Tab(state.active_tab)
         } else if let Some(n) = state.setup.file_page {
             Page::Files(n)
@@ -109,8 +112,8 @@ impl Motion {
         } else if self.page.as_ref() != Some(&page) {
             self.entrance = Tween::at(0.0, now);
             self.down = None;
-            // The six sidebar controls stay fixed across tab changes.
-            if state.setup.visible()
+            // The sidebar controls stay fixed across tab changes.
+            if state.has_modal()
                 || !matches!(self.page, Some(Page::Tab(_)))
                 || self.hover.is_some_and(|slot| slot >= Tab::ALL.len())
             {

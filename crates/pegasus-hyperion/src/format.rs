@@ -38,6 +38,8 @@ pub const FLAG_HAS_ZLIB_ENTRIES: u32 = 1 << 1;
 pub const FLAG_HAS_GDEFLATE_ENTRIES: u32 = 1 << 2;
 /// Header flag: uncompressed/decoded mip rows are aligned to D3D12 256-byte row pitch.
 pub const FLAG_PC_ROW_PITCH_256B: u32 = 1 << 3;
+/// Header flag: at least one entry uses DirectStorage 1.4.0 `Zstd` payload compression.
+pub const FLAG_HAS_ZSTD_ENTRIES: u32 = 1 << 4;
 
 /// Compression codec stored in each [`PgtxEntry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +51,8 @@ pub enum PgtxCodec {
     Zlib = 1,
     /// DirectStorage GPU-decompressible GDeflate stream (`DSTORAGE_COMPRESSION_FORMAT_GDEFLATE`).
     GDeflate = 2,
+    /// DirectStorage 1.4.0 GPU-decompressible Zstd stream (`DSTORAGE_COMPRESSION_FORMAT_ZSTD`).
+    Zstd = 3,
 }
 
 impl PgtxCodec {
@@ -58,6 +62,7 @@ impl PgtxCodec {
             0 => Ok(Self::Uncompressed),
             1 => Ok(Self::Zlib),
             2 => Ok(Self::GDeflate),
+            3 => Ok(Self::Zstd),
             other => Err(HyperionError::UnsupportedCodec { tag: other }),
         }
     }
@@ -69,6 +74,7 @@ impl PgtxCodec {
             Self::Uncompressed => "uncompressed",
             Self::Zlib => "zlib",
             Self::GDeflate => "gdeflate",
+            Self::Zstd => "zstd",
         }
     }
 
@@ -78,7 +84,53 @@ impl PgtxCodec {
             "uncompressed" | "raw" | "none" => Some(Self::Uncompressed),
             "zlib" | "deflate" => Some(Self::Zlib),
             "gdeflate" => Some(Self::GDeflate),
+            "zstd" | "zstandard" => Some(Self::Zstd),
             _ => None,
+        }
+    }
+}
+
+/// Compression speed/ratio preset matching Microsoft DirectStorage `DSTORAGE_COMPRESSION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(i32)]
+pub enum CompressionLevel {
+    /// Fastest compression, lower ratio (`DSTORAGE_COMPRESSION_FASTEST = -1`).
+    Fastest = -1,
+    /// Balanced speed and ratio (`DSTORAGE_COMPRESSION_DEFAULT = 0`).
+    #[default]
+    Default = 0,
+    /// Slowest compression, highest ratio (`DSTORAGE_COMPRESSION_BEST_RATIO = 1`).
+    BestRatio = 1,
+}
+
+impl CompressionLevel {
+    /// Canonical lowercase CLI/JSON identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fastest => "fastest",
+            Self::Default => "default",
+            Self::BestRatio => "best",
+        }
+    }
+
+    /// Parses a CLI/JSON level name case-insensitively.
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fastest" | "fast" => Some(Self::Fastest),
+            "default" | "normal" | "balanced" => Some(Self::Default),
+            "best" | "best_ratio" | "best-ratio" | "max" => Some(Self::BestRatio),
+            _ => None,
+        }
+    }
+
+    /// Maps this preset to an RFC 1950 `zlib-rs` deflate compression level.
+    #[must_use]
+    pub const fn zlib_level(self) -> i32 {
+        match self {
+            Self::Fastest => 1,
+            Self::Default => 6,
+            Self::BestRatio => 9,
         }
     }
 }
@@ -583,11 +635,21 @@ pub fn repack_linear_rows(
     Ok(dst)
 }
 
-/// Compresses `plain` into an RFC 1950 zlib stream using SIMD-accelerated `zlib-rs`.
+/// Compresses `plain` into an RFC 1950 zlib stream using SIMD-accelerated `zlib-rs`
+/// at the default compression level.
 pub fn compress_zlib(plain: &[u8]) -> Result<Vec<u8>> {
+    compress_zlib_level(plain, CompressionLevel::Default)
+}
+
+/// Compresses `plain` into an RFC 1950 zlib stream at the requested [`CompressionLevel`].
+pub fn compress_zlib_level(plain: &[u8], level: CompressionLevel) -> Result<Vec<u8>> {
     let bound = zlib_rs::compress_bound(plain.len()).max(64);
     let mut buf = vec![0u8; bound];
-    let (compressed, rc) = zlib_rs::compress_slice(&mut buf, plain, zlib_rs::DeflateConfig::new(6));
+    let (compressed, rc) = zlib_rs::compress_slice(
+        &mut buf,
+        plain,
+        zlib_rs::DeflateConfig::new(level.zlib_level()),
+    );
     if rc != zlib_rs::ReturnCode::Ok {
         return Err(HyperionError::Zlib {
             reason: "compress_slice failed",

@@ -221,17 +221,50 @@ pub(super) struct Placements {
     /// handle's entry until a drain has sent their copies
     /// (see [`handle_shows`] and [`handle_sent`]).
     pub(super) waiting: BTreeMap<u64, Vec<Entry>>,
+    /// Slots whose mirror hit `NoTexture::HandleUnfilled` for a mip handle
+    /// before its first `handle_shows`; drained and remade by `Host::mips_send`
+    /// once the handle's texture lands so bindless slots never stay null.
+    pub(super) awaiting_handle: BTreeMap<u64, Vec<u64>>,
+    pub(super) slot_awaiting: BTreeMap<u64, u64>,
     /// Where the check carries on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(super) cursor: u64,
 }
 
 impl Placements {
+    /// Removes `slot` from any pending `HandleUnfilled` wake list.
+    pub(super) fn forget_awaiting(&mut self, slot: u64) {
+        let Some(handle) = self.slot_awaiting.remove(&slot) else {
+            return;
+        };
+        if let Some(list) = self.awaiting_handle.get_mut(&handle) {
+            list.retain(|&other| other != slot);
+            if list.is_empty() {
+                self.awaiting_handle.remove(&handle);
+            }
+        }
+    }
+
+    /// Registers `slot` to be remade once mip `handle` lands its first texture.
+    fn await_handle(&mut self, slot: u64, handle: u64) {
+        self.forget_awaiting(slot);
+        self.slot_awaiting.insert(slot, handle);
+        let list = self.awaiting_handle.entry(handle).or_default();
+        if !list.contains(&slot) {
+            list.push(slot);
+        }
+    }
+
     /// Slot `slot` is made from `view`, of the texture `found` has, or
     /// shows nothing of the registry.
     pub(super) fn show(&mut self, slot: u64, view: &View, found: &RegistryAnswer) {
         self.forget_slot(slot);
         let Ok((shown_texture, _)) = &found.texture else {
+            if matches!(found.texture, Err(NoTexture::HandleUnfilled))
+                && let Some(placement) = Placement::any(view)
+            {
+                self.await_handle(slot, placement.start());
+            }
             return;
         };
         let Some(placement) = Placement::any(view) else {
@@ -248,8 +281,9 @@ impl Placements {
         showing.push((slot, Arc::clone(shown_texture)));
     }
 
-    /// Slot `slot` shows nothing of the registry, released or not.
-    pub(super) fn forget_slot(&mut self, slot: u64) {
+    /// Slot `slot` shows no active/lingering registry texture (preserves any
+    /// `HandleUnfilled` wake registration just noted by [`Self::show`]).
+    pub(super) fn forget_shown_only(&mut self, slot: u64) {
         self.lingering.remove(&slot);
         let Some(Shown { address: start, .. }) = self.by_handle.remove(&slot) else {
             return;
@@ -261,6 +295,12 @@ impl Placements {
         if list.is_empty() {
             self.by_address.remove(&start);
         }
+    }
+
+    /// Slot `slot` shows nothing of the registry, released or awaiting a handle.
+    pub(super) fn forget_slot(&mut self, slot: u64) {
+        self.forget_shown_only(slot);
+        self.forget_awaiting(slot);
     }
 
     /// Puts `entry` at `start`; an entry it replaces lets go of its texture.
@@ -798,6 +838,18 @@ impl Placements {
     /// address; those made from a view keep it as a lingering view. Returns
     /// every such slot with its texture, to be unbound at the next drain.
     fn unshow_range(&mut self, from: u64, to: u64) -> Vec<(u64, Arc<RegistryTexture>)> {
+        let awaiting_addrs: Vec<u64> = self
+            .awaiting_handle
+            .range(from..to)
+            .map(|(&start, _)| start)
+            .collect();
+        for start in awaiting_addrs {
+            if let Some(slots) = self.awaiting_handle.remove(&start) {
+                for slot in slots {
+                    self.slot_awaiting.remove(&slot);
+                }
+            }
+        }
         let addresses: Vec<u64> = self
             .by_address
             .range(from..to)
@@ -980,11 +1032,23 @@ pub(crate) fn handle_sent(handle: u64, sent: &Arc<RegistryTexture>) {
 }
 
 /// The slots whose host slot shows a texture of the entry at `start` (a mip
-/// handle's, `crate::mips`).
+/// handle's, `crate::mips`), plus any slots that hit `NoTexture::HandleUnfilled`
+/// while awaiting that handle's first texture.
 pub(crate) fn slots_showing(start: u64) -> Vec<u64> {
-    with_placements(|book| match book.by_address.get(&start) {
-        Some(showing) => showing.iter().map(|&(slot, _)| slot).collect(),
-        None => Vec::new(),
+    with_placements(|book| {
+        let mut slots: Vec<u64> = match book.by_address.get(&start) {
+            Some(showing) => showing.iter().map(|&(slot, _)| slot).collect(),
+            None => Vec::new(),
+        };
+        if let Some(awaiting) = book.awaiting_handle.remove(&start) {
+            for slot in awaiting {
+                book.slot_awaiting.remove(&slot);
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+        slots
     })
 }
 
@@ -1034,4 +1098,61 @@ pub(super) fn registry_size() -> (usize, usize) {
 #[cfg(feature = "diagnostics")]
 pub(super) fn handles_waiting() -> usize {
     with_placements(|book| book.waiting.values().map(Vec::len).sum())
+}
+
+#[cfg(test)]
+mod unfilled_wake_tests {
+    use super::*;
+
+    fn placed_view_for_handle(handle: u64) -> View {
+        let mut tex = [0u32; 14];
+        tex[0] = 3;
+        tex[4] = 64;
+        tex[6] = 64;
+        tex[7] = 1 | (3 << 16);
+        tex[8] = 28;
+        tex[9] = 1;
+        let mut words = [0u32; 16];
+        words[0] = 28;
+        words[1] = 4; // Texture2D
+        words[5] = 3;
+        words[10] = handle as u32;
+        words[11] = (handle >> 32) as u32;
+        View::Placed(false, tex, words)
+    }
+
+    #[test]
+    fn unfilled_handle_slot_wakes_on_slots_showing_and_cleans_up_on_release() {
+        let handle = crate::mips::HANDLE | 0x0001_0000_0000_0042;
+        let slot = 0x7000_1234u64;
+        let view = placed_view_for_handle(handle);
+        let mut book = Placements::default();
+
+        // Mirror hits HandleUnfilled: slot must be registered in awaiting_handle.
+        let ans = find(&book, &view);
+        assert!(matches!(ans.texture, Err(NoTexture::HandleUnfilled)));
+        book.show(slot, &view, &ans);
+        assert_eq!(book.slot_awaiting.get(&slot), Some(&handle));
+        assert_eq!(
+            book.awaiting_handle.get(&handle).map(Vec::as_slice),
+            Some(&[slot][..])
+        );
+
+        // `forget_shown_only` (called by `unshown`) preserves the pending wake registration.
+        book.forget_shown_only(slot);
+        assert_eq!(book.slot_awaiting.get(&slot), Some(&handle));
+
+        // `unshow_range` (called on `handle_released`) clears pending wakes with zero leak.
+        let _ = book.unshow_range(handle, handle + 1);
+        assert!(book.slot_awaiting.is_empty());
+        assert!(book.awaiting_handle.is_empty());
+
+        // Re-register and verify `forget_slot` (called on `not_shown` / `slot_freed`) clears it.
+        let ans2 = find(&book, &view);
+        book.show(slot, &view, &ans2);
+        assert_eq!(book.slot_awaiting.get(&slot), Some(&handle));
+        book.forget_slot(slot);
+        assert!(book.slot_awaiting.is_empty());
+        assert!(book.awaiting_handle.is_empty());
+    }
 }

@@ -7,22 +7,27 @@
 //! with zero disk I/O or runtime overhead.
 
 pub mod baker;
+pub mod ds_codec;
 pub mod error;
 pub mod format;
 pub mod manifest;
 pub mod reader;
 pub mod source;
+pub mod ttpf;
 
 pub use baker::{
     BakeConfig, BakeControl, BakePhase, BakeProgressEvent, BakeReport, VerifyReport,
-    bake_archive_from_inputs, bake_directory, verify_directory,
+    bake_archive_from_inputs, bake_archive_from_inputs_with_level, bake_directory,
+    bake_ttpf_archive_streaming, verify_directory, verify_directory_filtered,
 };
+pub use ds_codec::{DsCodecInstance, DsCodecModule, DsCodecSupport, probe_ds_codec_support};
 pub use error::{HyperionError, Result};
 pub use format::{
-    D3D12_ROW_PITCH_ALIGN, FLAG_DIRECTSTORAGE_ALIGNED_64B, FLAG_HAS_GDEFLATE_ENTRIES,
-    FLAG_HAS_ZLIB_ENTRIES, FLAG_PC_ROW_PITCH_256B, PGTX_ALIGN, PGTX_ENTRY_SIZE, PGTX_HEADER_SIZE,
-    PGTX_MAGIC, PGTX_VERSION, PcMipLayout, PgtxCodec, PgtxEntry, PgtxHeader, PgtxKey,
-    PgtxLayoutKind, archive_id_from_name, compute_pc_mip_layout,
+    CompressionLevel, D3D12_ROW_PITCH_ALIGN, FLAG_DIRECTSTORAGE_ALIGNED_64B,
+    FLAG_HAS_GDEFLATE_ENTRIES, FLAG_HAS_ZLIB_ENTRIES, FLAG_HAS_ZSTD_ENTRIES,
+    FLAG_PC_ROW_PITCH_256B, PGTX_ALIGN, PGTX_ENTRY_SIZE, PGTX_HEADER_SIZE, PGTX_MAGIC,
+    PGTX_VERSION, PcMipLayout, PgtxCodec, PgtxEntry, PgtxHeader, PgtxKey, PgtxLayoutKind,
+    archive_id_from_name, compute_pc_mip_layout,
 };
 pub use manifest::{
     ArchiveBakeStatus, ArchiveManifestEntry, HyperionManifest, MANIFEST_FILENAME, hash_file_blake3,
@@ -30,8 +35,12 @@ pub use manifest::{
 };
 pub use reader::{PackStore, PgtxPack};
 pub use source::{
-    BakeTextureInput, DiscoveredArchive, SYNTHETIC_BUNDLE_MAGIC, SourceContainerKind,
-    SourceEncoding, discover_game_archives, read_synthetic_bundle, write_synthetic_bundle,
+    BakeScope, BakeTextureInput, DiscoveredArchive, SYNTHETIC_BUNDLE_MAGIC, SourceContainerKind,
+    SourceEncoding, discover_game_archives, discover_game_archives_filtered, read_synthetic_bundle,
+    write_synthetic_bundle,
+};
+pub use ttpf::{
+    DetiledEtpfMip, EtpfStorageLayout, EtpfTexture, Rds5Chunk, Rds5ChunkReader, TtpfArchive,
 };
 
 #[cfg(test)]
@@ -400,6 +409,9 @@ mod hyperion_tests {
             game_dir: game_dir.clone(),
             out_dir: packs_dir.clone(),
             codec: PgtxCodec::Uncompressed,
+            level: CompressionLevel::Default,
+            scope: BakeScope::All,
+            archive_filter: None,
             jobs: 2,
             resume: true,
             align_row_pitch_256: true,
@@ -450,11 +462,52 @@ mod hyperion_tests {
         assert!(store.corrupt_files().is_empty());
         let id_b = archive_id_from_name("zone_b.ptxs");
         assert!(store.lookup(PgtxKey::new(id_b, 0xBB02, 0)).is_some());
+        assert!(store.lookup_by_hash(0xBB02, 0, 0).is_some());
+        assert!(store.lookup_by_hash(0xCC03, 0, 0).is_some());
+        assert!(store.lookup_by_hash(0xDEAD, 0, 0).is_none());
+
+        // Filtered store skips shadowed archive_id (mod VFS precedence).
+        let mut skip = std::collections::HashSet::new();
+        skip.insert(id_b);
+        let filtered = PackStore::open_optional_filtered(&packs_dir, &skip);
+        assert_eq!(filtered.pack_count(), 2);
+        assert!(filtered.lookup_by_hash(0xBB02, 0, 0).is_none());
+        assert!(filtered.lookup_by_hash(0xAA01, 0, 0).is_some());
 
         let absent = PackStore::open_optional(&dir.0.join("does_not_exist"));
         assert!(absent.is_empty());
         assert_eq!(absent.pack_count(), 0);
         assert!(absent.lookup(PgtxKey::new(id_b, 0xBB02, 0)).is_none());
+        assert!(absent.lookup_by_hash(0xBB02, 0, 0).is_none());
+    }
+
+    #[test]
+    fn zstd_codec_metadata_and_bake_scope_filters() {
+        assert_eq!(PgtxCodec::from_u8(3).unwrap(), PgtxCodec::Zstd);
+        assert_eq!(PgtxCodec::Zstd.as_str(), "zstd");
+        assert_eq!(PgtxCodec::parse_name("ZSTD"), Some(PgtxCodec::Zstd));
+        assert_eq!(
+            CompressionLevel::parse_name("fastest"),
+            Some(CompressionLevel::Fastest)
+        );
+        assert_eq!(
+            CompressionLevel::parse_name("best"),
+            Some(CompressionLevel::BestRatio)
+        );
+        assert_eq!(CompressionLevel::Default as i32, 0);
+        assert_eq!(FLAG_HAS_ZSTD_ENTRIES, 1 << 4);
+
+        assert!(BakeScope::All.matches_archive("data/ttdb/terrain/ttdb_terrain_0_7.ttpf"));
+        assert!(!BakeScope::CityCore.matches_archive("data/ttdb/terrain/ttdb_terrain_0_7.ttpf"));
+        assert!(
+            !BakeScope::CityCore
+                .matches_archive("pack/story000/data/ttdb/terrain/ttdb_terrain_image_based.ttpf")
+        );
+        assert!(BakeScope::CityCore.matches_archive("data/ttdb/maps/ttdb_maps_0_7.ttpf"));
+        assert!(BakeScope::HotDriving.matches_archive("data/ttdb/vehicles/ttdb_vehicles.ttpf"));
+        assert!(BakeScope::HotDriving.matches_archive("data/ttdb/lighting/lighting.ttpf"));
+        assert!(!BakeScope::HotDriving.matches_archive("data/ttdb/props/ttdb_props_0_3.ttpf"));
+        assert!(!BakeScope::HotDriving.matches_archive("data/ttdb/terrain/ttdb_terrain_0_7.ttpf"));
     }
 
     #[test]

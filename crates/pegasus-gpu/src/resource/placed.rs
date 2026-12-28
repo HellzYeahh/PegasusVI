@@ -72,6 +72,13 @@ pub(crate) fn placed_host_texture(raw: &[u32; 14]) -> Option<ID3D12Resource> {
     super::host_texture(&read_words(raw), COPY_DEST, std::ptr::null(), None, 0).map(|made| made.0)
 }
 
+/// A host texture in `D3D12_RESOURCE_STATE_COMMON` (`0`) for DirectStorage GPU DMA
+/// (`DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION` requires `COMMON` initial state).
+pub(crate) fn placed_host_texture_common(raw: &[u32; 14]) -> Option<ID3D12Resource> {
+    const COMMON: u32 = 0;
+    super::host_texture(&read_words(raw), COMMON, std::ptr::null(), None, 0).map(|made| made.0)
+}
+
 /// The bytes of title memory the texture `raw` describes takes where the
 /// title placed it; `None` for a buffer and for a description of no size.
 pub(crate) fn placed_bytes(raw: &[u32; 14]) -> Option<u64> {

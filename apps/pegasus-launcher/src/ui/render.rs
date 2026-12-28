@@ -3,6 +3,7 @@
 //! Used identically by both the live Win32 `ID2D1HwndRenderTarget` and the zero-popup
 //! `--render-preview` `CreateWicBitmapRenderTarget` PNG exporter.
 
+use pegasus_hyperion::{BakeScope, CompressionLevel, PgtxCodec};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget,
@@ -13,6 +14,7 @@ use crate::crash_doctor::DiagnosisSeverity;
 use crate::diagnostics::DossierKind;
 use crate::hardware::{GpuVendor, VramTier};
 use crate::health::{HealthStatus, XessFiles};
+use crate::hyperion::{DiskSpaceEstimate, PackBadge};
 use crate::runtime::format_bytes;
 use crate::settings_io::{
     ConsoleProfile, FrameGenPreset, HudMode, InquisitorSensitivity, MENU_TRANSPARENCIES, Provider,
@@ -23,7 +25,7 @@ use crate::shaders::prepare::{Control, Outcome};
 use crate::theme;
 use crate::ui::motion::Motion;
 use crate::ui::widgets::{DrawCtx, TextStyles, mix, rect, rect_wh};
-use crate::ui::{ActionId, HitBox, LauncherState, Tab, ToastTone};
+use crate::ui::{ActionId, HitBox, LauncherState, NativeBakePrompt, Tab, ToastTone};
 use crate::updater;
 use crate::updater::dlss_packs::Pack;
 
@@ -58,6 +60,13 @@ pub(super) fn draw_launcher(
     ctx.fill_rect(rect_wh(0.0, 0.0, width, height), theme::BG_OBSIDIAN);
 
     // Modal surfaces own the entire hit list, including the keyboard launch shortcut.
+    if let Some(prompt) = state.hyperion.native_bake_prompt.as_ref() {
+        draw_native_bake_prompt(&mut ctx, state, prompt, width, height);
+        ctx.fade_in(rect_wh(0.0, 0.0, width, height));
+        ctx.motion.finish(ctx.hits.len());
+        return 0.0;
+    }
+
     if state.setup.visible() {
         super::setup::draw(&mut ctx, state, width, height);
         ctx.fade_in(rect_wh(0.0, 0.0, width, height));
@@ -416,7 +425,13 @@ fn draw_toast_bar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, heig
         ToastTone::Error => theme::CRIMSON,
     };
     ctx.fill_circle(x0 + 26.0, y0 + theme::TOAST_H * 0.5, 4.5, dot_col);
-    let status = state.prepare.active().then(|| state.prepare_status());
+    let status = if state.prepare.active() {
+        Some(state.prepare_status())
+    } else if state.hyperion.is_busy() {
+        Some(state.hyperion.status_line.clone())
+    } else {
+        None
+    };
     ctx.draw_text(
         status.as_deref().unwrap_or(&state.toast_text),
         rect_wh(x0 + 40.0, y0, width - x0 - 282.0, theme::TOAST_H),
@@ -509,10 +524,261 @@ fn console_profile_items(selected: ConsoleProfile) -> [(&'static str, ActionId, 
 
 const PLAY_HERO_HEIGHT: f32 = 146.0;
 const PLAY_SECTION_GAP: f32 = 14.0;
-const QUICK_HEIGHT: f32 = 440.0;
+const QUICK_HEIGHT: f32 = 456.0;
 const CONSOLE_PRESET_BOX_H: f32 = 124.0;
 const PROVIDER_HEIGHT: f32 = 96.0;
 const PRESET_LABEL_WIDTH: f32 = 70.0;
+pub(super) const HYPERION_CARD_SCROLL_Y: f32 = 480.0;
+
+/// Computes responsive horizontal button rects for the 4 inline Play hero buttons so they
+/// always fit strictly inside `max_w` with zero overlap across `960..1920` viewports.
+fn play_hero_action_rects(x: f32, y: f32, max_w: f32) -> [D2D_RECT_F; 4] {
+    const IDEAL: [f32; 4] = [118.0, 128.0, 118.0, 148.0];
+    const SUM_IDEAL: f32 = 512.0;
+    let gap = if max_w >= 540.0 { 8.0 } else { 6.0 };
+    let total_gaps = gap * 3.0;
+    let avail = (max_w - total_gaps).max(160.0);
+    let widths = if avail >= SUM_IDEAL {
+        IDEAL
+    } else {
+        let scale = avail / SUM_IDEAL;
+        let w0 = (IDEAL[0] * scale).floor();
+        let w1 = (IDEAL[1] * scale).floor();
+        let w2 = (IDEAL[2] * scale).floor();
+        let w3 = (avail - w0 - w1 - w2).max(40.0);
+        [w0, w1, w2, w3]
+    };
+
+    let mut cur_x = x;
+    std::array::from_fn(|i| {
+        let r = rect_wh(cur_x, y, widths[i], 26.0);
+        cur_x += widths[i] + gap;
+        r
+    })
+}
+
+fn draw_native_bake_prompt(
+    ctx: &mut DrawCtx<'_>,
+    state: &LauncherState,
+    prompt: &NativeBakePrompt,
+    width: f32,
+    height: f32,
+) {
+    let w = (width - 48.0).min(680.0);
+    let h = (height - 40.0).min(474.0);
+    let x = ((width - w) / 2.0).round();
+    let y = ((height - h) / 2.0).round();
+    let left = x + 28.0;
+    let right = x + w - 28.0;
+    let iw = (right - left).max(260.0);
+    let bottom = y + h - 24.0;
+
+    ctx.draw_card(rect_wh(x, y, w, h), true);
+
+    let heading_x = left + 64.0 + 10.0 * ctx.motion.remaining();
+    ctx.draw_logo(left, y + 20.0, 48.0);
+    ctx.draw_text(
+        "PROJECT HYPERION",
+        rect_wh(heading_x, y + 18.0, 190.0, 18.0),
+        &ctx.text.section_hdr,
+        theme::GOLD_BRIGHT,
+    );
+    ctx.draw_text(
+        "Native Render Bake",
+        rect_wh(
+            heading_x,
+            y + 36.0,
+            (right - 146.0 - heading_x).max(160.0),
+            30.0,
+        ),
+        &ctx.text.page_title,
+        theme::TEXT_PRIMARY,
+    );
+    ctx.draw_pill(
+        rect_wh(right - 134.0, y + 31.0, 134.0, 25.0),
+        "CONFIRM BAKE",
+        theme::GOLD_WASH,
+        theme::GOLD_DIM,
+        theme::GOLD_BRIGHT,
+    );
+
+    ctx.line(left, y + 79.5, right, y + 79.5, theme::BORDER_SUBTLE, 1.0);
+
+    ctx.draw_text(
+        "You are about to start Native Render Bake. This converts retail Xbox texture archives into native PC format using recommended default settings.",
+        rect_wh(left, y + 92.0, iw, 40.0),
+        &ctx.text.body_wrap,
+        theme::TEXT_PRIMARY,
+    );
+
+    // Summary inset card (4 rows)
+    let box_y = y + 140.0;
+    let row_h = 44.0;
+    let box_h = row_h * 4.0 + 12.0;
+    let summary_r = rect_wh(left, box_y, iw, box_h);
+    ctx.fill_rounded(summary_r, 8.0, theme::CARD_INSET);
+    ctx.stroke_rounded(summary_r, 8.0, theme::BORDER_SUBTLE, 1.0);
+
+    let size_text = if prompt.total_archives == 0 {
+        "0 B (no texture archives found in game folder)".to_owned()
+    } else if prompt.remaining_archives == 0 {
+        format!(
+            "0 B additional (all {} packs already built — will verify)",
+            prompt.total_archives
+        )
+    } else {
+        format!(
+            "{} ({} of {} packs remaining)",
+            DiskSpaceEstimate::format_bytes(prompt.estimated_bytes),
+            prompt.remaining_archives,
+            prompt.total_archives
+        )
+    };
+    let size_col = if prompt.total_archives > 0 && prompt.remaining_archives == 0 {
+        theme::EMERALD
+    } else {
+        theme::GOLD_BRIGHT
+    };
+
+    let (disk_text, disk_col) = match prompt.available_disk_bytes {
+        Some(avail) if prompt.sufficient_space => (
+            format!("{} free", DiskSpaceEstimate::format_bytes(avail)),
+            theme::EMERALD,
+        ),
+        Some(avail) => (
+            format!(
+                "{} free — Low disk space warning",
+                DiskSpaceEstimate::format_bytes(avail)
+            ),
+            theme::CRIMSON,
+        ),
+        None => ("Unable to query free space".to_owned(), theme::AMBER),
+    };
+
+    let scope_lbl = match prompt.scope {
+        BakeScope::All => "All Packs",
+        BakeScope::CityCore => "City Core",
+        BakeScope::HotDriving => "Hot Driving",
+    };
+    let codec_lbl = match prompt.codec {
+        PgtxCodec::Zstd if prompt.dstorage_gpu => "DirectStorage 1.4.0 GPU Zstd",
+        PgtxCodec::Zstd => "Zstd",
+        PgtxCodec::GDeflate if prompt.dstorage_gpu => "DirectStorage GPU GDeflate",
+        PgtxCodec::GDeflate => "GDeflate",
+        PgtxCodec::Zlib => "Zlib (No DLL)",
+        PgtxCodec::Uncompressed => "Raw DMA",
+    };
+    let level_lbl = match prompt.level {
+        CompressionLevel::Fastest => "Fastest",
+        CompressionLevel::Default => "Default",
+        CompressionLevel::BestRatio => "Best Ratio",
+    };
+    let settings_text = format!("{scope_lbl} · {codec_lbl} · {level_lbl}");
+
+    let label_x = left + 16.0;
+    let label_w = 170.0;
+    let val_x = label_x + label_w + 10.0;
+    let val_w = (right - 16.0 - val_x).max(160.0);
+    let displayed_dir = state.displayed_native_bake_packs_dir(prompt);
+    let folder_text = super::setup::path_label(&displayed_dir, val_w);
+
+    let summary_rows = [
+        ("ESTIMATED BAKE SIZE", size_text, size_col, false),
+        ("AVAILABLE DISK SPACE", disk_text, disk_col, false),
+        (
+            "DEFAULT SETTINGS",
+            settings_text,
+            theme::TEXT_PRIMARY,
+            false,
+        ),
+        ("OUTPUT FOLDER", folder_text, theme::TEXT_SECONDARY, true),
+    ];
+
+    for (i, (label, val, col, is_mono)) in summary_rows.into_iter().enumerate() {
+        let ry = box_y + 6.0 + i as f32 * row_h;
+        if i > 0 {
+            ctx.line(left + 14.0, ry, right - 14.0, ry, theme::BORDER_SUBTLE, 1.0);
+        }
+        ctx.draw_text(
+            label,
+            rect_wh(label_x, ry, label_w, row_h),
+            &ctx.text.section_hdr,
+            theme::GOLD,
+        );
+        ctx.draw_text(
+            &val,
+            rect_wh(val_x, ry, val_w, row_h),
+            if is_mono {
+                &ctx.text.mono_line
+            } else {
+                &ctx.text.body_semi
+            },
+            col,
+        );
+    }
+
+    // Reassuring note (or low-space warning + reassuring note)
+    let note_y = summary_r.bottom + 14.0;
+    let (dot_col, note_text, note_col) = if !prompt.sufficient_space {
+        (
+            theme::AMBER,
+            "Low disk space detected on the target drive — you may want to free space or change Pack Folder in Shaders. Original game files are never modified; pause or cancel anytime.",
+            theme::AMBER,
+        )
+    } else {
+        (
+            theme::EMERALD,
+            "Original game files are never modified. You can pause or cancel anytime and resume later.",
+            theme::TEXT_SECONDARY,
+        )
+    };
+    ctx.fill_circle(left + 6.0, note_y + 10.0, 4.0, dot_col);
+    ctx.draw_text(
+        note_text,
+        rect(left + 20.0, note_y, right, bottom - 56.0),
+        &ctx.text.body_wrap,
+        note_col,
+    );
+
+    // Bottom divider & action buttons
+    ctx.line(
+        left,
+        bottom - 52.5,
+        right,
+        bottom - 52.5,
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+    let button_y = bottom - 40.0;
+    let cancel_r = rect_wh(left, button_y, 136.0, 40.0);
+    let continue_r = rect_wh(right - 180.0, button_y, 180.0, 40.0);
+    ctx.draw_button(
+        cancel_r,
+        "Cancel",
+        ActionId::CancelNativeRenderBake,
+        true,
+        false,
+    );
+    ctx.draw_text(
+        "Enter to continue · Esc to cancel",
+        rect(
+            cancel_r.right + 12.0,
+            button_y,
+            continue_r.left - 12.0,
+            bottom,
+        ),
+        &ctx.text.caption_center,
+        theme::TEXT_MUTED,
+    );
+    let can_confirm = !state.game_running && state.config.title_exe().is_some();
+    ctx.draw_gold_button(
+        continue_r,
+        "Continue",
+        ActionId::ConfirmNativeRenderBake,
+        can_confirm,
+        false,
+    );
+}
 
 const DIAG_HERO_H: f32 = 84.0;
 const DIAG_MID_H: f32 = 280.0;
@@ -749,7 +1015,7 @@ fn draw_play_tab(
     let hero_r = rect_wh(x, y, w, hero_h);
     ctx.draw_card(hero_r, true);
 
-    let cta_w = 248.0;
+    let cta_w = if w < 740.0 { 216.0 } else { 248.0 };
     let cta_x = hero_r.right - 22.0 - cta_w;
     let left_w = (cta_x - (hero_r.left + 22.0) - 20.0).max(260.0);
 
@@ -786,27 +1052,34 @@ fn draw_play_tab(
         title_col,
     );
 
-    // Hero inline action buttons
+    // Hero inline action buttons (all 4 adapt cleanly inside `left_w` across 960..1920)
+    let hero_btns = play_hero_action_rects(hero_r.left + 22.0, hero_r.top + 78.0, left_w);
     ctx.draw_button(
-        rect_wh(hero_r.left + 22.0, hero_r.top + 78.0, 128.0, 26.0),
+        hero_btns[0],
         "Locate Game...",
         ActionId::LocateGame,
         true,
         false,
     );
     ctx.draw_button(
-        rect_wh(hero_r.left + 160.0, hero_r.top + 78.0, 134.0, 26.0),
+        hero_btns[1],
         "Open Runtime Dir",
         ActionId::OpenRuntimeFolder,
         true,
         false,
     );
     ctx.draw_button(
-        rect_wh(hero_r.left + 304.0, hero_r.top + 78.0, 124.0, 26.0),
+        hero_btns[2],
         "Edit settings.ini",
         ActionId::OpenSettingsIni,
         true,
         false,
+    );
+    ctx.draw_accent_button(
+        hero_btns[3],
+        "Native Render Bake",
+        ActionId::PromptNativeRenderBake,
+        true,
     );
 
     let play = state.prefer_play();
@@ -1011,18 +1284,18 @@ fn draw_play_tab(
     );
 
     // RIGHT COLUMN: Hardware Telemetry & Readiness + Launch & Overlay Preferences
-    let hw_h = 204.0;
+    let hw_h = 222.0;
     let hw_r = rect_wh(right_x, y, right_col_w, hw_h);
     ctx.draw_card(hw_r, false);
 
     ctx.draw_text(
         "SYSTEM READINESS",
-        rect_wh(hw_r.left + 18.0, hw_r.top + 12.0, right_col_w - 36.0, 16.0),
+        rect_wh(hw_r.left + 18.0, hw_r.top + 10.0, right_col_w - 36.0, 16.0),
         &ctx.text.section_hdr,
         theme::GOLD,
     );
 
-    let mut hy = hw_r.top + 32.0;
+    let mut hy = hw_r.top + 30.0;
     let row_w = right_col_w - 36.0;
     let draw_kv = |ctx: &DrawCtx<'_>, yy: f32, k: &str, v: &str, vcol| {
         ctx.draw_text(
@@ -1046,7 +1319,7 @@ fn draw_play_tab(
         &state.hardware.gpu_name,
         theme::TEXT_PRIMARY,
     );
-    hy += 20.0;
+    hy += 19.0;
     draw_kv(
         ctx,
         hy,
@@ -1062,7 +1335,7 @@ fn draw_play_tab(
         ),
         theme::GOLD_BRIGHT,
     );
-    hy += 20.0;
+    hy += 19.0;
     draw_kv(
         ctx,
         hy,
@@ -1078,7 +1351,7 @@ fn draw_play_tab(
         ),
         theme::TEXT_PRIMARY,
     );
-    hy += 20.0;
+    hy += 19.0;
     draw_kv(
         ctx,
         hy,
@@ -1090,7 +1363,7 @@ fn draw_play_tab(
         ),
         theme::TEXT_SECONDARY,
     );
-    hy += 20.0;
+    hy += 19.0;
     let (sh_txt, sh_col) = match state.shaders.freshness {
         _ if state.prepare.active() => ("In progress".to_owned(), theme::GOLD_BRIGHT),
         _ if play && state.prepare.outcome == Some(Outcome::Ready) => {
@@ -1107,7 +1380,80 @@ fn draw_play_tab(
         CacheFreshness::ColdMissing => ("Cold · Prepare Game".to_owned(), theme::AMBER),
     };
     draw_kv(ctx, hy, "Shader Cache", &sh_txt, sh_col);
-    hy += 20.0;
+    hy += 19.0;
+
+    // Compact clickable single-line Texture Packs (Project Hyperion) indicator -> opens Tab::Shaders
+    let (tp_txt, tp_col) = if state.hyperion.running {
+        if let Some(ref f) = state.hyperion.last_frame
+            && f.archives_total > 0
+        {
+            (
+                format!(
+                    "{} · {}/{}",
+                    if state.hyperion.paused {
+                        "Paused"
+                    } else {
+                        "Baking"
+                    },
+                    f.archives_done,
+                    f.archives_total
+                ),
+                theme::GOLD_BRIGHT,
+            )
+        } else {
+            ("Baking packs…".to_owned(), theme::GOLD_BRIGHT)
+        }
+    } else if state.hyperion.installing_ds {
+        ("Installing DS 1.4.0…".to_owned(), theme::GOLD_BRIGHT)
+    } else {
+        let hs = &state.hyperion.status;
+        match hs.badge {
+            PackBadge::Absent => ("Optional · Instant Play".to_owned(), theme::TEXT_SECONDARY),
+            PackBadge::Ready => (
+                format!("Ready · {}/{} packs", hs.ready_archives, hs.total_archives),
+                theme::EMERALD,
+            ),
+            PackBadge::Partial => (
+                format!("Partial · {}/{}", hs.ready_archives, hs.total_archives),
+                theme::GOLD_BRIGHT,
+            ),
+            PackBadge::Stale => (
+                format!("Stale · {}/{} packs", hs.ready_archives, hs.total_archives),
+                theme::AMBER,
+            ),
+            PackBadge::Corrupt => (
+                format!("Rebuild · {} corrupt", hs.corrupt_archives),
+                theme::CRIMSON,
+            ),
+        }
+    };
+    let tp_row = rect_wh(hw_r.left + 12.0, hy - 1.0, row_w + 12.0, 19.0);
+    let (_, tp_fx) = ctx.control(tp_row, ActionId::SelectTab(Tab::Shaders), true, false);
+    if tp_fx.hover > 0.0 || tp_fx.press > 0.0 {
+        ctx.fill_rounded(
+            tp_row,
+            4.0,
+            mix(
+                mix(theme::CARD_BG, theme::HOVER_BG, tp_fx.hover),
+                theme::GOLD_WASH,
+                tp_fx.press * 0.5,
+            ),
+        );
+    }
+    ctx.draw_text(
+        "Texture Packs",
+        rect_wh(hw_r.left + 18.0, hy, 112.0, 17.0),
+        &ctx.text.caption,
+        mix(theme::TEXT_MUTED, theme::GOLD_BRIGHT, tp_fx.hover),
+    );
+    ctx.draw_text(
+        &tp_txt,
+        rect_wh(hw_r.left + 130.0, hy, row_w - 112.0, 17.0),
+        &ctx.text.body_right,
+        tp_col,
+    );
+    hy += 21.0;
+
     let health_col = if state.health.missing_count > 0 {
         theme::CRIMSON
     } else if state.health.warn_count > 0 {
@@ -1693,7 +2039,553 @@ fn draw_shaders_tab(
         theme::TEXT_SECONDARY,
     );
 
-    y + pw_h
+    y += pw_h + 18.0;
+
+    draw_hyperion_card(ctx, state, x, y, w)
+}
+
+const HYPERION_CARD_H: f32 = 442.0;
+
+fn draw_hyperion_card(ctx: &mut DrawCtx<'_>, state: &LauncherState, x: f32, y: f32, w: f32) -> f32 {
+    let hyp = &state.hyperion;
+    let hs = &hyp.status;
+    let hr = rect_wh(x, y, w, HYPERION_CARD_H);
+    ctx.draw_card(hr, true);
+
+    let left = x + 20.0;
+    let iw = w - 40.0;
+    let right = x + w - 20.0;
+
+    // Header + Status Pill
+    ctx.draw_text(
+        "NATIVE PC TEXTURE PACKS  /  PROJECT HYPERION",
+        rect_wh(left, y + 15.0, iw - 230.0, 16.0),
+        &ctx.text.section_hdr,
+        theme::GOLD,
+    );
+    let (pbg, pbd, pfg) = match hs.badge {
+        PackBadge::Absent => (
+            theme::SLATE_PILL_BG,
+            theme::SLATE_PILL_BORDER,
+            theme::TEXT_SECONDARY,
+        ),
+        PackBadge::Partial => (theme::GOLD_WASH, theme::GOLD_DIM, theme::GOLD_BRIGHT),
+        PackBadge::Ready => (theme::EMERALD_BG, theme::EMERALD_BORDER, theme::EMERALD),
+        PackBadge::Stale => (theme::AMBER_BG, theme::AMBER_BORDER, theme::AMBER),
+        PackBadge::Corrupt => (theme::CRIMSON_BG, theme::CRIMSON_BORDER, theme::CRIMSON),
+    };
+    ctx.draw_pill(
+        rect_wh(right - 216.0, y + 12.0, 216.0, 24.0),
+        hs.badge.label(),
+        pbg,
+        pbd,
+        pfg,
+    );
+
+    ctx.draw_text(
+        "Optional pre-detiled PC texture packs for faster GPU streaming. Zero-bake instant play stays default; pause or resume anytime.",
+        rect_wh(left, y + 37.0, iw, 18.0),
+        &ctx.text.caption,
+        theme::TEXT_SECONDARY,
+    );
+
+    // 3 Inset Metric Tiles (mirroring Shader Cache overview)
+    let tile_gap = 14.0;
+    let tile_w = (iw - tile_gap * 2.0) / 3.0;
+    let tile_y = y + 62.0;
+    let tile_h = 84.0;
+
+    let tile1_val = if hs.total_archives > 0 {
+        format!("{} / {}", hs.ready_archives, hs.total_archives)
+    } else {
+        "0 (Optional)".to_owned()
+    };
+    let tile1_sub = if hs.total_entries > 0 {
+        format!("{} mips indexed", format_thousands(hs.total_entries))
+    } else {
+        "Zero-bake instant play".to_owned()
+    };
+    let tile1_col = if hs.badge == PackBadge::Ready {
+        theme::EMERALD
+    } else if hs.badge == PackBadge::Corrupt {
+        theme::CRIMSON
+    } else {
+        theme::GOLD_BRIGHT
+    };
+
+    let tile2_val = if hs.disk.existing_pack_bytes > 0 {
+        DiskSpaceEstimate::format_bytes(hs.disk.existing_pack_bytes)
+    } else if hs.disk.estimated_required_bytes > 0 {
+        format!(
+            "~{} req",
+            DiskSpaceEstimate::format_bytes(hs.disk.estimated_required_bytes)
+        )
+    } else {
+        "0 B used".to_owned()
+    };
+    let free_str = hs
+        .disk
+        .available_disk_bytes
+        .map(DiskSpaceEstimate::format_bytes)
+        .unwrap_or_else(|| "Unknown".to_owned());
+    let tile2_sub = if !hs.disk.sufficient_space {
+        format!(
+            "Need ~{} · only {} free!",
+            DiskSpaceEstimate::format_bytes(hs.disk.estimated_required_bytes),
+            free_str
+        )
+    } else if hs.disk.estimated_required_bytes > 0 {
+        format!(
+            "Need ~{} · {} free",
+            DiskSpaceEstimate::format_bytes(hs.disk.estimated_required_bytes),
+            free_str
+        )
+    } else {
+        format!("{free_str} free on target drive")
+    };
+    let tile2_col = if !hs.disk.sufficient_space {
+        theme::CRIMSON
+    } else {
+        theme::TEXT_PRIMARY
+    };
+
+    let (tile3_val, tile3_sub, tile3_col) = if hs.is_ds_1_4_ready() {
+        let sub = if hs.dstorage_probed && hs.ds_gdeflate_ready && hs.ds_zstd_ready {
+            "GDeflate + Zstd GPU decode ready"
+        } else {
+            "DS 1.4.0 GPU DMA ready (bin\\)"
+        };
+        (
+            "DS 1.4.0 GPU DMA".to_owned(),
+            sub.to_owned(),
+            theme::EMERALD,
+        )
+    } else if hs.dstorage_ready && hs.dstorage_probed && hs.ds_gdeflate_ready && !hs.ds_zstd_ready {
+        (
+            "DS Legacy GPU".to_owned(),
+            "GDeflate ready · update to DS 1.4.0".to_owned(),
+            theme::AMBER,
+        )
+    } else {
+        (
+            "Async + ReBAR".to_owned(),
+            "Install DS 1.4.0 for GPU decode".to_owned(),
+            theme::GOLD_BRIGHT,
+        )
+    };
+
+    let tiles = [
+        (
+            "BAKED PACKS",
+            tile1_val,
+            tile1_sub,
+            tile1_col,
+            theme::TEXT_SECONDARY,
+        ),
+        (
+            "PACK STORAGE & FREE SPACE",
+            tile2_val,
+            tile2_sub,
+            tile2_col,
+            if !hs.disk.sufficient_space {
+                theme::AMBER
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        ),
+        (
+            "GPU STREAMING ENGINE",
+            tile3_val,
+            tile3_sub,
+            tile3_col,
+            theme::TEXT_SECONDARY,
+        ),
+    ];
+
+    for (i, (label, val, sub, val_col, sub_col)) in tiles.iter().enumerate() {
+        let tr = rect_wh(
+            left + i as f32 * (tile_w + tile_gap),
+            tile_y,
+            tile_w,
+            tile_h,
+        );
+        ctx.fill_rounded(tr, 8.0, theme::CARD_INSET);
+        ctx.stroke_rounded(tr, 8.0, theme::BORDER_SUBTLE, 1.0);
+        ctx.draw_text(
+            label,
+            rect_wh(tr.left + 14.0, tr.top + 10.0, tile_w - 28.0, 14.0),
+            &ctx.text.section_hdr,
+            theme::TEXT_MUTED,
+        );
+        ctx.draw_text(
+            val,
+            rect_wh(tr.left + 14.0, tr.top + 28.0, tile_w - 28.0, 28.0),
+            &ctx.text.metric_val,
+            *val_col,
+        );
+        ctx.draw_text(
+            sub,
+            rect_wh(tr.left + 14.0, tr.top + 59.0, tile_w - 28.0, 16.0),
+            &ctx.text.caption,
+            *sub_col,
+        );
+    }
+
+    // Row 1: Format (Codec) selector
+    let row1_y = y + 158.0;
+    let label_w = 82.0;
+    let ctrl_x = left + label_w + 4.0;
+    let ctrl_w = iw - label_w - 4.0;
+    ctx.draw_text(
+        "Format",
+        rect_wh(left, row1_y, label_w, 30.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    let compact_codec = ctrl_w < 740.0;
+    let codec_items = [
+        (
+            if compact_codec {
+                "GDeflate (GPU)"
+            } else {
+                "GDeflate (GPU ~61G)"
+            },
+            ActionId::HyperionSetCodec(PgtxCodec::GDeflate),
+            hyp.selected_codec == PgtxCodec::GDeflate,
+        ),
+        (
+            if compact_codec {
+                "Zstd (GPU)"
+            } else {
+                "Zstd (GPU ~55G)"
+            },
+            ActionId::HyperionSetCodec(PgtxCodec::Zstd),
+            hyp.selected_codec == PgtxCodec::Zstd,
+        ),
+        (
+            if compact_codec {
+                "Zlib (No DLL)"
+            } else {
+                "Zlib (~62G, No DLL)"
+            },
+            ActionId::HyperionSetCodec(PgtxCodec::Zlib),
+            hyp.selected_codec == PgtxCodec::Zlib,
+        ),
+        (
+            if compact_codec {
+                "Raw DMA"
+            } else {
+                "Raw (~155G)"
+            },
+            ActionId::HyperionSetCodec(PgtxCodec::Uncompressed),
+            hyp.selected_codec == PgtxCodec::Uncompressed,
+        ),
+    ];
+    ctx.draw_segmented(rect_wh(ctrl_x, row1_y, ctrl_w, 30.0), &codec_items);
+
+    // Row 2: Scope selector
+    let row2_y = y + 196.0;
+    ctx.draw_text(
+        "Scope",
+        rect_wh(left, row2_y, label_w, 30.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    let scope_items = [
+        (
+            "All 57 Packs",
+            ActionId::HyperionSetScope(BakeScope::All),
+            hyp.selected_scope == BakeScope::All,
+        ),
+        (
+            "City Core (47)",
+            ActionId::HyperionSetScope(BakeScope::CityCore),
+            hyp.selected_scope == BakeScope::CityCore,
+        ),
+        (
+            "Hot Driving",
+            ActionId::HyperionSetScope(BakeScope::HotDriving),
+            hyp.selected_scope == BakeScope::HotDriving,
+        ),
+    ];
+    ctx.draw_segmented(rect_wh(ctrl_x, row2_y, ctrl_w, 30.0), &scope_items);
+
+    // Row 3: Pack Folder readout + Change Folder / Default / Open Folder buttons
+    let row3_y = y + 234.0;
+    ctx.draw_text(
+        "Pack Folder",
+        rect_wh(left, row3_y, label_w, 32.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    let open_w = 96.0;
+    let def_w = 72.0;
+    let pick_w = 112.0;
+    let open_x = right - open_w;
+    let def_x = open_x - 8.0 - def_w;
+    let pick_x = def_x - 8.0 - pick_w;
+    let path_w = (pick_x - ctrl_x - 10.0).max(160.0);
+    let path_r = rect_wh(ctrl_x, row3_y, path_w, 32.0);
+    ctx.fill_rounded(path_r, 6.0, theme::CARD_INSET);
+    ctx.stroke_rounded(path_r, 6.0, theme::BORDER_SUBTLE, 1.0);
+    let displayed_dir = state.displayed_hyperion_packs_dir();
+    let dir_label = if state.config.configured_hyperion_packs_dir().is_some() {
+        format!("Custom: {}", displayed_dir.display())
+    } else {
+        displayed_dir.display().to_string()
+    };
+    ctx.draw_text(
+        &dir_label,
+        rect_wh(path_r.left + 10.0, path_r.top, path_w - 20.0, 32.0),
+        &ctx.text.mono_line,
+        theme::TEXT_SECONDARY,
+    );
+    ctx.draw_button(
+        rect_wh(pick_x, row3_y, pick_w, 32.0),
+        "Change Folder",
+        ActionId::HyperionPickFolder,
+        !hyp.is_busy(),
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(def_x, row3_y, def_w, 32.0),
+        "Default",
+        ActionId::HyperionResetFolder,
+        state.config.configured_hyperion_packs_dir().is_some() && !hyp.is_busy(),
+        false,
+    );
+    ctx.draw_button(
+        rect_wh(open_x, row3_y, open_w, 32.0),
+        "Open Folder",
+        ActionId::HyperionOpenFolder,
+        true,
+        false,
+    );
+
+    // Progress inset box
+    let prog_y = y + 276.0;
+    let prog_r = rect_wh(left, prog_y, iw, 94.0);
+    ctx.fill_rounded(prog_r, 8.0, theme::CARD_INSET);
+    ctx.stroke_rounded(prog_r, 8.0, theme::BORDER_SUBTLE, 1.0);
+
+    let (bar_fraction, detail_text, detail_col) = if hyp.installing_ds {
+        (
+            Some(hyp.ds_progress.clamp(0.0, 1.0)),
+            "Downloading official Microsoft DirectStorage 1.4.0 NuGet & verifying SHA-256 checksums.".to_owned(),
+            theme::GOLD_BRIGHT,
+        )
+    } else if hyp.running {
+        (
+            hyp.last_frame.as_ref().and_then(|f| f.fraction()),
+            "Pause and cancel finish the active pack cleanly. Completed packs stay usable immediately.".to_owned(),
+            theme::TEXT_SECONDARY,
+        )
+    } else if hyp.verifying {
+        (
+            None,
+            "Verifying .pgtx headers, entry tables, and source archive digests…".to_owned(),
+            theme::GOLD_BRIGHT,
+        )
+    } else if !hs.disk.sufficient_space {
+        (
+            None,
+            "Not enough free space on target drive. Pick another folder, choose Zstd/City Core, or free disk space.".to_owned(),
+            theme::AMBER,
+        )
+    } else if hyp.selected_codec_needs_dstorage() && !hyp.selected_codec_supported() {
+        let hint = if hs.dstorage_ready && hs.dstorage_probed && !hs.ds_zstd_ready {
+            "Installed dstorage.dll does not expose Zstd — click 'Install DirectStorage 1.4.0' or choose GDeflate / Zlib."
+        } else {
+            "GDeflate & Zstd require DirectStorage 1.4.0 — click 'Install DirectStorage 1.4.0' or switch to Zlib (No DLL)."
+        };
+        (None, hint.to_owned(), theme::AMBER)
+    } else if state.game_running {
+        (
+            None,
+            "Close the running game before building or clearing texture packs.".to_owned(),
+            theme::TEXT_SECONDARY,
+        )
+    } else if state.config.title_exe().is_none() {
+        (
+            None,
+            "Locate game_scarlett_master.exe on the Play tab first to scan and bake texture packs."
+                .to_owned(),
+            theme::AMBER,
+        )
+    } else {
+        let frac = if hs.total_archives > 0 && hs.ready_archives > 0 {
+            Some((hs.ready_archives as f32 / hs.total_archives as f32).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        let scope_name = match hyp.selected_scope {
+            BakeScope::All => "All packs",
+            BakeScope::CityCore => "City Core",
+            BakeScope::HotDriving => "Hot Driving",
+        };
+        let detail = if hs.disk.estimated_required_bytes > 0 {
+            format!(
+                "Format: {} · Scope: {} · Est. {} remaining · Play anytime with zero or partial packs.",
+                hyp.selected_codec.as_str(),
+                scope_name,
+                DiskSpaceEstimate::format_bytes(hs.disk.estimated_required_bytes)
+            )
+        } else if hs.badge == PackBadge::Ready {
+            format!(
+                "Format: {} · Scope: {} · All selected packs up to date · Play anytime.",
+                hyp.selected_codec.as_str(),
+                scope_name,
+            )
+        } else {
+            format!(
+                "Format: {} · Scope: {} · Optional — zero-bake instant play stays active.",
+                hyp.selected_codec.as_str(),
+                scope_name,
+            )
+        };
+        (frac, detail, theme::TEXT_SECONDARY)
+    };
+
+    ctx.draw_text(
+        &hyp.status_line,
+        rect_wh(left + 16.0, prog_y + 12.0, iw - 110.0, 20.0),
+        &ctx.text.body_semi,
+        theme::TEXT_PRIMARY,
+    );
+    if let Some(frac) = bar_fraction {
+        ctx.draw_text(
+            &format!("{:.0}%", (frac * 100.0).floor()),
+            rect_wh(right - 92.0, prog_y + 12.0, 76.0, 20.0),
+            &ctx.text.body_right,
+            theme::GOLD_BRIGHT,
+        );
+    }
+    ctx.draw_progress_bar(
+        rect_wh(left + 16.0, prog_y + 42.0, iw - 32.0, 12.0),
+        bar_fraction.unwrap_or(0.0),
+    );
+    ctx.draw_text(
+        &detail_text,
+        rect_wh(left + 16.0, prog_y + 64.0, iw - 32.0, 18.0),
+        &ctx.text.caption,
+        detail_col,
+    );
+
+    // Action Button Row
+    let by = y + 384.0;
+    let cta_w = 186.0;
+    if hyp.running {
+        let half = (cta_w - 8.0) * 0.5;
+        ctx.draw_button(
+            rect_wh(left, by, half, 38.0),
+            if hyp.paused { "Resume" } else { "Pause" },
+            ActionId::HyperionPauseResume,
+            true,
+            false,
+        );
+        ctx.draw_button(
+            rect_wh(left + half + 8.0, by, half, 38.0),
+            "Cancel",
+            ActionId::HyperionCancel,
+            true,
+            true,
+        );
+    } else if hyp.verifying {
+        ctx.draw_button(
+            rect_wh(left, by, 98.0, 38.0),
+            "Verifying…",
+            ActionId::HyperionStartBake,
+            false,
+            false,
+        );
+        ctx.draw_button(
+            rect_wh(left + 106.0, by, 80.0, 38.0),
+            "Cancel",
+            ActionId::HyperionCancel,
+            true,
+            true,
+        );
+    } else {
+        let cta_label = match hs.badge {
+            PackBadge::Absent => "BAKE TEXTURE PACKS",
+            PackBadge::Partial | PackBadge::Stale | PackBadge::Corrupt | PackBadge::Ready => {
+                "RESUME BAKE"
+            }
+        };
+        let can_bake = state.config.title_exe().is_some()
+            && hs.disk.sufficient_space
+            && hyp.selected_codec_supported()
+            && !hyp.installing_ds;
+        ctx.draw_gold_button(
+            rect_wh(left, by, cta_w, 38.0),
+            cta_label,
+            ActionId::HyperionStartBake,
+            can_bake,
+            false,
+        );
+    }
+
+    let ds_x = left + cta_w + 8.0;
+    let ds_w = 186.0;
+    if hyp.installing_ds {
+        ctx.draw_button(
+            rect_wh(ds_x, by, ds_w, 38.0),
+            "Cancel DS Install",
+            ActionId::HyperionCancel,
+            true,
+            true,
+        );
+    } else if hs.is_ds_1_4_ready() {
+        ctx.draw_pill(
+            rect_wh(ds_x, by + 4.0, ds_w, 30.0),
+            "DS 1.4.0 INSTALLED",
+            theme::EMERALD_BG,
+            theme::EMERALD_BORDER,
+            theme::EMERALD,
+        );
+    } else {
+        ctx.draw_accent_button(
+            rect_wh(ds_x, by, ds_w, 38.0),
+            "Install DirectStorage 1.4.0",
+            ActionId::HyperionInstallDirectStorage,
+            !hyp.is_busy(),
+        );
+    }
+
+    let verify_x = ds_x + ds_w + 8.0;
+    let verify_w = 74.0;
+    ctx.draw_button(
+        rect_wh(verify_x, by, verify_w, 38.0),
+        "Verify",
+        ActionId::HyperionVerify,
+        state.config.title_exe().is_some() && !hyp.is_busy(),
+        false,
+    );
+
+    let refresh_x = verify_x + verify_w + 8.0;
+    let refresh_w = 78.0;
+    ctx.draw_button(
+        rect_wh(refresh_x, by, refresh_w, 38.0),
+        "Refresh",
+        ActionId::HyperionRefresh,
+        true,
+        false,
+    );
+
+    let clear_w = 164.0;
+    ctx.draw_button(
+        rect_wh(right - clear_w, by, clear_w, 38.0),
+        if hyp.confirm_clear {
+            "Confirm Clear Packs?"
+        } else {
+            "Clear Packs"
+        },
+        ActionId::HyperionClearPacks,
+        hyp.can_clear() && !hyp.is_busy(),
+        true,
+    );
+
+    y + HYPERION_CARD_H
 }
 
 // =================================================================================================
@@ -3452,6 +4344,33 @@ mod tests {
                 assert!(
                     pill_w >= 130.0,
                     "window={window} pill_w={pill_w} too narrow for Xbox Series S"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn play_hero_four_buttons_fit_strictly_inside_left_w_across_all_widths() {
+        for window in [960.0f32, 1056.0, 1080.0, 1280.0, 1440.0, 1920.0] {
+            let w = (window - theme::SIDEBAR_W - 2.0 * theme::CONTENT_PAD).max(520.0);
+            let cta_w = if w < 740.0 { 216.0 } else { 248.0 };
+            let hero_left = theme::SIDEBAR_W + theme::CONTENT_PAD;
+            let cta_x = hero_left + w - 22.0 - cta_w;
+            let left_w = (cta_x - (hero_left + 22.0) - 20.0).max(260.0);
+            let rects = play_hero_action_rects(hero_left + 22.0, 150.0, left_w);
+            assert!(rects[0].left >= hero_left + 22.0);
+            assert!(
+                rects[3].right <= hero_left + 22.0 + left_w + 0.01,
+                "window={window} right={} > limit={}",
+                rects[3].right,
+                hero_left + 22.0 + left_w
+            );
+            assert!(rects[3].right <= cta_x - 19.99);
+            for i in 0..3 {
+                assert!(
+                    rects[i].right + 5.99 <= rects[i + 1].left,
+                    "window={window} buttons {i} and {} overlap or lack gap",
+                    i + 1
                 );
             }
         }

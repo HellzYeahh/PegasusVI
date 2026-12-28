@@ -31,7 +31,7 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// The handles, buffers and queued ops are process-wide: one test at a time,
 /// starting with nothing queued.
-fn serial() -> MutexGuard<'static, ()> {
+pub(super) fn serial() -> MutexGuard<'static, ()> {
     let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let _ = take_queued();
     guard
@@ -81,6 +81,7 @@ fn range(kind: RangeKind, desc: [u32; 14], first: u32, size: u64) -> RangeAsk {
         cpu_reads_level0: false,
         starts_at_first: false,
         content_name: None,
+        name_hash: 0,
     }
 }
 

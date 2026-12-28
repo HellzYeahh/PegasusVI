@@ -127,6 +127,7 @@ pub fn handle_is_unsafe_reparse(file: &File, meta: &fs::Metadata) -> bool {
 pub struct LauncherConfig {
     pub setup: SetupStatus,
     pub game_dir: Option<PathBuf>,
+    pub hyperion_packs_dir: Option<PathBuf>,
     pub skip_intro: bool,
     pub d3d12_debug: bool,
     pub extra_args: String,
@@ -138,6 +139,7 @@ impl Default for LauncherConfig {
         Self {
             setup: SetupStatus::New,
             game_dir: None,
+            hyperion_packs_dir: None,
             skip_intro: true,
             d3d12_debug: false,
             extra_args: String::new(),
@@ -166,6 +168,9 @@ impl LauncherConfig {
                 let val = v.trim();
                 match key.as_str() {
                     "game_dir" if !val.is_empty() => cfg.game_dir = Some(PathBuf::from(val)),
+                    "hyperion_packs_dir" if !val.is_empty() => {
+                        cfg.hyperion_packs_dir = Some(PathBuf::from(val));
+                    }
                     "skip_intro" => {
                         cfg.skip_intro = matches!(
                             val.to_ascii_lowercase().as_str(),
@@ -204,10 +209,15 @@ impl LauncherConfig {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let packs_str = self
+            .configured_hyperion_packs_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let body = format!(
             "; PegasusVI Native Launcher configuration\r\n\
              [launcher]\r\n\
              game_dir = {game_str}\r\n\
+             hyperion_packs_dir = {packs_str}\r\n\
              skip_intro = {}\r\n\
              d3d12_debug = {}\r\n\
              extra_args = {}\r\n\
@@ -238,6 +248,13 @@ impl LauncherConfig {
     pub fn title_exe(&self) -> Option<PathBuf> {
         let p = self.game_dir.as_ref()?.join("game_scarlett_master.exe");
         p.is_file().then_some(p)
+    }
+
+    /// Returns the custom Hyperion `.pgtx` packs directory when configured and non-empty.
+    pub fn configured_hyperion_packs_dir(&self) -> Option<&Path> {
+        self.hyperion_packs_dir
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
     }
 }
 
@@ -866,9 +883,16 @@ fn spawn_silent_exit_watcher(
     }
 }
 
+fn apply_hyperion_packs_env(cmd: &mut Command, cfg: &LauncherConfig) {
+    if let Some(dir) = cfg.configured_hyperion_packs_dir() {
+        cmd.env("PEGASUS_HYPERION_PACKS_DIR", dir);
+    }
+}
+
 /// The launcher tracks this child until exit so preparation cannot overlap Play.
 pub fn launch_game(runtime_root: &Path, cfg: &LauncherConfig, qs: &QuickSettings) -> Result<Child> {
     let (mut cmd, title_exe) = runtime_command(runtime_root, cfg)?;
+    apply_hyperion_packs_env(&mut cmd, cfg);
     let logs_dir = runtime_root.join("logs");
     let _ = fs::create_dir_all(runtime_root.join("cache"));
     let _ = fs::create_dir_all(runtime_root.join("data"));
@@ -1346,6 +1370,55 @@ mod tests {
             .unwrap()
         );
         assert_eq!(file_len_or_zero(&logs.join("crashes.log")), cur_logs_len);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hyperion_packs_dir_persists_and_propagates_to_game_env() {
+        let base =
+            std::env::temp_dir().join(format!("pegasus-hyperion-packs-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let custom = base.join("NVMePacks");
+        let cfg = LauncherConfig {
+            hyperion_packs_dir: Some(custom.clone()),
+            ..Default::default()
+        };
+        cfg.save(&base).unwrap();
+
+        let reloaded = LauncherConfig::load(&base);
+        assert_eq!(
+            reloaded.configured_hyperion_packs_dir(),
+            Some(custom.as_path())
+        );
+
+        let mut cmd = Command::new("pegasus.exe");
+        apply_hyperion_packs_env(&mut cmd, &reloaded);
+        let has_env = cmd.get_envs().any(|(k, v)| {
+            k == OsStr::new("PEGASUS_HYPERION_PACKS_DIR") && v == Some(custom.as_os_str())
+        });
+        assert!(has_env, "PEGASUS_HYPERION_PACKS_DIR should be propagated");
+
+        // Clearing back to None omits the env var and reloads as None.
+        let cleared = LauncherConfig {
+            hyperion_packs_dir: Some(PathBuf::new()),
+            ..Default::default()
+        };
+        cleared.save(&base).unwrap();
+        let reloaded_empty = LauncherConfig::load(&base);
+        assert_eq!(reloaded_empty.hyperion_packs_dir, None);
+        assert_eq!(reloaded_empty.configured_hyperion_packs_dir(), None);
+
+        let mut cmd2 = Command::new("pegasus.exe");
+        apply_hyperion_packs_env(&mut cmd2, &reloaded_empty);
+        assert!(
+            !cmd2
+                .get_envs()
+                .any(|(k, _)| k == OsStr::new("PEGASUS_HYPERION_PACKS_DIR")),
+            "empty hyperion_packs_dir must not set PEGASUS_HYPERION_PACKS_DIR"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

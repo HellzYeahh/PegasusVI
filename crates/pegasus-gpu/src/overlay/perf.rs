@@ -285,6 +285,7 @@ mod telemetry {
         pub(super) vram_target: Option<u64>,
         pub(super) vram_budget: Option<u64>,
         pub(super) resident_hud: Option<(String, bool)>,
+        pub(super) hyperion_hud: Option<(String, bool)>,
         pub(super) shared_used: Option<u64>,
         pub(super) shared_budget: Option<u64>,
         pub(super) pools: Vec<(String, u64, [u8; 3], bool)>,
@@ -734,6 +735,7 @@ mod telemetry {
                 vram_target,
                 vram_budget,
                 resident_hud: crate::resident::hud_status(),
+                hyperion_hud: crate::hyperion_dstorage::hud_line(),
                 shared_used,
                 shared_budget,
                 pools,
@@ -1547,6 +1549,18 @@ mod telemetry {
                 },
             ));
         }
+        if let Some((ref status, alert)) = snap.hyperion_hud {
+            rows.push(kv_row(
+                cols,
+                "HYPERION",
+                status.as_str(),
+                if alert {
+                    Shade::Rgb(ALERT_CRIMSON)
+                } else {
+                    Shade::Active
+                },
+            ));
+        }
         rows.push(dim_kv_row(
             cols,
             "SHARED",
@@ -1780,6 +1794,18 @@ mod telemetry {
                     },
                 ));
             }
+            if let Some((ref status, alert)) = snap.hyperion_hud {
+                rows.push(kv_row(
+                    cols,
+                    "HYPERION",
+                    status.as_str(),
+                    if alert {
+                        Shade::Rgb(ALERT_CRIMSON)
+                    } else {
+                        Shade::Active
+                    },
+                ));
+            }
             push_vram_pools(&mut rows, cols, snap, budget, used);
             if let (Some(su), Some(sb)) = (snap.shared_used, snap.shared_budget)
                 && su >= (1 << 27)
@@ -1925,6 +1951,7 @@ mod telemetry {
                 vram_target: Some(gib(28.3)),
                 vram_budget: Some(gib(30.2)),
                 resident_hud: None,
+                hyperion_hud: None,
                 shared_used: Some(gib(0.2)),
                 shared_budget: Some(gib(15.6)),
                 pools: vec![

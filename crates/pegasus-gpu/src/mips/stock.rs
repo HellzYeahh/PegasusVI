@@ -545,7 +545,7 @@ pub(super) fn census() -> (usize, u64, usize) {
 /// compared with what filled the stored texture (hashes made at the fill
 /// and carried through the card copies of kept levels). The stored texture
 /// is shown regardless.
-pub(super) fn kept_check() -> bool {
+pub(crate) fn kept_check() -> bool {
     #[cfg(feature = "diagnostics")]
     {
         static ON: OnceLock<bool> = OnceLock::new();

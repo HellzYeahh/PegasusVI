@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use super::detile::{Read, Target, Wants, detile_read, layout_from};
 use super::report::{Doubt, Tally, doubt, tally};
 use super::stock::{Check, compare, kept_check};
-use super::{Layer, RangeKind, changes, is_handle, with_layer};
+use super::{HyperionCheckPair, Layer, RangeKind, changes, is_handle, with_layer};
 
 /// Minimum pooled buffer size (4 KiB, `1 << 12`).
 const POOL_MIN_SHIFT: u32 = 12;
@@ -248,6 +248,17 @@ impl Coverage {
     }
 }
 
+/// Verification probe for a stock read issued solely under `PEGASUS_HYPERION_CHECK=1`.
+struct HyperionProbe {
+    pair: Arc<Mutex<HyperionCheckPair>>,
+    levels: (u32, u32),
+    first: u32,
+    form: Arc<crate::texevents::LevelShape>,
+    texture: Arc<crate::texevents::RegistryTexture>,
+    key: [u32; 14],
+    was_shifted: bool,
+}
+
 /// A transient buffer.
 pub(super) struct Pending {
     owner_handle: u64,
@@ -261,6 +272,8 @@ pub(super) struct Pending {
     any_failed: bool,
     /// Set for a read made only to compare with a stored texture.
     probe: Option<Box<Check>>,
+    /// Set for a read made only to compare with a Hyperion `.pgtx` load.
+    hyperion_probe: Option<Box<HyperionProbe>>,
 }
 
 /// Buffers that exist; while 0, [`destination`] never takes the lock.
@@ -285,7 +298,7 @@ pub fn read_into(id: u64, from: u64, count: u64) -> *mut u8 {
     tally(Tally::Reads, 1);
     tally(Tally::ReadBytes, len);
     with_layer(|layer| {
-        let (change, check) = claim(layer, handle, offset, len);
+        let (change, check, hyperion_probe) = claim(layer, handle, offset, len);
         let scratch = HeapBytes::acquire(len as usize);
         let ptr = scratch.ptr;
         let pending = Pending {
@@ -296,6 +309,7 @@ pub fn read_into(id: u64, from: u64, count: u64) -> *mut u8 {
             coverage: Coverage::default(),
             any_failed: false,
             probe: check,
+            hyperion_probe,
         };
         layer.pending.insert(ptr as usize, pending);
         OPEN_BUFFERS.fetch_add(1, Relaxed);
@@ -309,14 +323,14 @@ fn claim(
     handle: u64,
     offset: u64,
     len: u64,
-) -> (Option<u64>, Option<Box<Check>>) {
+) -> (Option<u64>, Option<Box<Check>>, Option<Box<HyperionProbe>>) {
     let held = match layer.mip(handle) {
         Ok(found) => found,
         Err(reason) => {
             doubt(reason, || {
                 format!("read_into({handle:#x}, {offset:#x}, {len:#x})")
             });
-            return (None, None);
+            return (None, None, None);
         }
     };
     let size = held.range.size;
@@ -332,11 +346,30 @@ fn claim(
         doubt(Doubt::NoChange, || {
             format!("read_into({handle:#x}, {offset:#x}, {len:#x}) with nothing waiting")
         });
-        return (None, None);
+        return (None, None, None);
     };
+    if change.is_hyperion() {
+        let probe = match (
+            crate::hyperion_dstorage::check_mode(),
+            change.hyperion_check_pair(),
+            change.texture.clone(),
+        ) {
+            (true, Some(pair), Some((shape, hosted))) => Some(Box::new(HyperionProbe {
+                pair,
+                levels: change.brings,
+                first: change.first,
+                form: shape,
+                texture: hosted,
+                key,
+                was_shifted: shifted,
+            })),
+            _ => None,
+        };
+        return (None, None, probe);
+    }
     if !change.found() {
         change.outstanding += 1;
-        return (Some(change.number), None);
+        return (Some(change.number), None, None);
     }
     // Answered from the store: read only to compare, and the change does
     // not wait for it.
@@ -361,7 +394,7 @@ fn claim(
             None
         }
     };
-    (None, check)
+    (None, check, None)
 }
 
 /// Where the storage queue should write `[at, at + len)`, asked at enqueue
@@ -430,6 +463,11 @@ enum Next {
         Box<Check>,
         Option<(u32, Option<pegasus_formats::texture::Layout>)>,
     ),
+    /// Detile only to compare with a Hyperion `.pgtx` load (`PEGASUS_HYPERION_CHECK=1`).
+    CompareHyperion(
+        Box<HyperionProbe>,
+        Option<(u32, Option<pegasus_formats::texture::Layout>)>,
+    ),
 }
 
 /// A storage request into `into` ended, well or not (`pegasus_hle`
@@ -488,6 +526,30 @@ fn settle_claim(claim: &BufferClaim, ok: bool) {
             );
             // Nothing is uploaded: the stored texture stays as it is.
             compare(&check, owner, &made.hashes);
+        }
+        Next::CompareHyperion(probe, given) => {
+            let image = image(given);
+            let read = Read {
+                offset: buffer.image_at,
+                bytes,
+                image: image.as_ref(),
+            };
+            let to = Target {
+                shape: &probe.form,
+                hosted: &probe.texture,
+                levels: probe.levels,
+            };
+            let made = detile_read(
+                to,
+                read,
+                Wants {
+                    level0: false,
+                    hashes: true,
+                    bytes_to: Tally::DetiledBytes,
+                },
+            );
+            let mut pair = probe.pair.lock().unwrap_or_else(|e| e.into_inner());
+            pair.record_stock(owner, &made.hashes);
         }
         Next::Fill {
             change,
@@ -595,6 +657,14 @@ fn arrive(layer: &mut Layer, hold: &BufferClaim, ok: bool) -> Option<(Pending, N
         let given = (check.was_shifted && check.first > 0)
             .then(|| (check.first, layout_from(&check.key, check.first)));
         return Some((buffer, Next::Compare(check, given)));
+    }
+    if let Some(probe) = buffer.hyperion_probe.take() {
+        if buffer.any_failed {
+            return None;
+        }
+        let given = (probe.was_shifted && probe.first > 0)
+            .then(|| (probe.first, layout_from(&probe.key, probe.first)));
+        return Some((buffer, Next::CompareHyperion(probe, given)));
     }
     let held = layer.table.get(owner).ok()?;
     let number = buffer.serves?;

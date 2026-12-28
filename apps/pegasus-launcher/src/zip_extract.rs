@@ -814,6 +814,104 @@ where
     Ok(report)
 }
 
+const MAX_SELECTED_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads and CRC-32 verifies ONLY the explicitly requested archive members from a ZIP/NuPkg
+/// without writing anything to disk.
+///
+/// Security invariants:
+/// - Validates EVERY entry path in the archive via [`validate_zip_rel_path`] before decoding,
+///   rejecting any archive containing Zip-Slip traversal, drive prefixes, absolute paths, NULs,
+///   or Windows reserved device names.
+/// - Rejects duplicate matches for any requested member, unsupported compression methods,
+///   members exceeding 64 MiB, or missing requested members.
+pub fn extract_selected_zip_members<R: Read + Seek>(
+    reader: &mut R,
+    wanted_entries: &[&str],
+    cancel: &AtomicBool,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let entries = list_zip_entries(reader)?;
+
+    // Pre-validate every member path across the entire archive before reading any payload.
+    let mut normalized_entries: Vec<(&ZipEntryInfo, String)> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let rel = validate_zip_rel_path(&entry.name)?;
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        normalized_entries.push((entry, norm));
+    }
+
+    let mut results = Vec::with_capacity(wanted_entries.len());
+    for &wanted in wanted_entries {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("ZIP extraction cancelled");
+        }
+        let wanted_norm = validate_zip_rel_path(wanted)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut matches = normalized_entries
+            .iter()
+            .filter(|(e, norm)| !e.is_dir && norm.eq_ignore_ascii_case(&wanted_norm));
+        let Some(&(entry, _)) = matches.next() else {
+            bail!("Required archive entry missing: {wanted}");
+        };
+        ensure!(
+            matches.next().is_none(),
+            "Duplicate archive entry found for: {wanted}"
+        );
+        ensure!(
+            entry.uncompressed_size <= MAX_SELECTED_MEMBER_BYTES
+                && entry.compressed_size <= MAX_SELECTED_MEMBER_BYTES,
+            "Archive entry '{wanted}' exceeds size limit"
+        );
+
+        reader.seek(SeekFrom::Start(entry.local_header_offset))?;
+        let mut lfh = [0u8; 30];
+        reader.read_exact(&mut lfh)?;
+        if read_u32_le(&lfh, 0)? != SIG_LOCAL_HEADER {
+            bail!("invalid Local File Header for {}", entry.name);
+        }
+        let lfh_name_len = u64::from(read_u16_le(&lfh, 26)?);
+        let lfh_extra_len = u64::from(read_u16_le(&lfh, 28)?);
+        let data_off = entry.local_header_offset + 30 + lfh_name_len + lfh_extra_len;
+        reader.seek(SeekFrom::Start(data_off))?;
+
+        let mut raw = vec![0u8; entry.compressed_size as usize];
+        reader.read_exact(&mut raw)?;
+
+        let decoded = match entry.method {
+            METHOD_STORE => {
+                ensure!(
+                    raw.len() as u64 == entry.uncompressed_size,
+                    "Stored entry size mismatch for {}",
+                    entry.name
+                );
+                raw
+            }
+            METHOD_DEFLATE => {
+                inflate_raw_deflate(&raw, entry.uncompressed_size as usize)
+                    .with_context(|| format!("inflating {}", entry.name))?
+                    .0
+            }
+            other => bail!(
+                "unsupported ZIP compression method {other} for {}",
+                entry.name
+            ),
+        };
+
+        let actual_crc = zlib_rs::crc32::crc32(0, &decoded);
+        ensure!(
+            actual_crc == entry.crc32,
+            "CRC-32 mismatch for {} (expected {:08x}, got {:08x})",
+            entry.name,
+            entry.crc32,
+            actual_crc
+        );
+        results.push((wanted.to_owned(), decoded));
+    }
+
+    Ok(results)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

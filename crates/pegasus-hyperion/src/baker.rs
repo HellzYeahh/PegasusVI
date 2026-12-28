@@ -1,8 +1,10 @@
 //! Clean-room parallel, resumable `.pgtx` texture pack baker powered by
-//! `pegasus-formats` (AVX2/BMI2 BCPack decoder + GFX10.3 texture untiler) and `zlib-rs`.
+//! `pegasus-formats` (AVX2/BMI2 BCPack decoder + GFX10.3 texture untiler),
+//! `zlib-rs`, and DirectStorage `1.4.0` `GDeflate`/`Zstd` compression codecs.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,12 +12,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use pegasus_formats::bcpack::{self, Tables};
 use pegasus_formats::texture::{Desc, Dimension, Layout, Swizzle};
 
+use crate::ds_codec::{DsCodecInstance, DsCodecModule};
 use crate::error::{HyperionError, Result};
 use crate::format::{
-    FLAG_DIRECTSTORAGE_ALIGNED_64B, FLAG_HAS_GDEFLATE_ENTRIES, FLAG_HAS_ZLIB_ENTRIES,
-    FLAG_PC_ROW_PITCH_256B, PGTX_ALIGN, PGTX_ENTRY_SIZE, PGTX_HEADER_SIZE, PGTX_MAGIC,
-    PGTX_VERSION, PgtxCodec, PgtxEntry, PgtxHeader, PgtxKey, align_up_64, build_hash_table,
-    compress_zlib, compute_pc_mip_layout, decompress_zlib_exact, repack_linear_rows,
+    CompressionLevel, FLAG_DIRECTSTORAGE_ALIGNED_64B, FLAG_HAS_GDEFLATE_ENTRIES,
+    FLAG_HAS_ZLIB_ENTRIES, FLAG_HAS_ZSTD_ENTRIES, FLAG_PC_ROW_PITCH_256B, PGTX_ALIGN,
+    PGTX_ENTRY_SIZE, PGTX_HEADER_SIZE, PGTX_MAGIC, PGTX_VERSION, PgtxCodec, PgtxEntry, PgtxHeader,
+    PgtxKey, align_up_64, build_hash_table, compress_zlib_level, compute_pc_mip_layout,
+    decompress_zlib_exact, repack_linear_rows,
 };
 use crate::manifest::{
     ArchiveBakeStatus, ArchiveManifestEntry, HyperionManifest, hash_file_blake3, hex_decode_32,
@@ -23,9 +27,17 @@ use crate::manifest::{
 };
 use crate::reader::PgtxPack;
 use crate::source::{
-    BakeTextureInput, DiscoveredArchive, SourceEncoding, discover_game_archives,
-    extract_archive_inputs,
+    BakeScope, BakeTextureInput, DiscoveredArchive, SourceContainerKind, SourceEncoding,
+    discover_game_archives_filtered, extract_archive_inputs,
 };
+use crate::ttpf::{DEFAULT_CHUNK_CACHE_BYTES, TtpfArchive, extract_texture_mips_from_chunks};
+
+/// Maximum number of textures decoded & compressed per bounded-RAM `.ttpf` streaming batch.
+const TTPF_BATCH_MAX_TEXTURES: usize = 64;
+/// Soft logical-byte working-set cap per `.ttpf` batch so giant 4K arrays never balloon RAM.
+const TTPF_BATCH_MAX_LOGICAL_BYTES: u64 = 48 * 1024 * 1024;
+/// Buffered streaming I/O block size for writing/copying payload files (`4 MiB`).
+const STREAM_IO_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 /// Cooperative pause/resume/cancel controller shared between the baker and CLI/Launcher.
 #[derive(Debug, Default)]
@@ -128,6 +140,7 @@ pub struct BakeProgressEvent {
     pub textures_total: usize,
     pub bytes_written: u64,
     pub skipped_up_to_date: usize,
+    pub skipped_unsupported: usize,
     pub current_archive: String,
     pub paused: bool,
 }
@@ -138,6 +151,9 @@ pub struct BakeConfig {
     pub game_dir: PathBuf,
     pub out_dir: PathBuf,
     pub codec: PgtxCodec,
+    pub level: CompressionLevel,
+    pub scope: BakeScope,
+    pub archive_filter: Option<String>,
     pub jobs: usize,
     pub resume: bool,
     pub align_row_pitch_256: bool,
@@ -160,6 +176,7 @@ pub struct BakeReport {
     pub archives_baked: usize,
     pub archives_skipped: usize,
     pub textures_baked: usize,
+    pub skipped_unsupported: usize,
     pub bytes_written: u64,
     pub manifest_path: PathBuf,
 }
@@ -186,7 +203,7 @@ impl VerifyReport {
     }
 }
 
-/// Intermediate result of converting one [`BakeTextureInput`] into PC layout + target codec.
+/// Intermediate result of converting one texture mip into PC layout + target codec.
 struct BakedMip {
     key: PgtxKey,
     dxgi_format: u32,
@@ -202,13 +219,37 @@ struct BakedMip {
     payload: Vec<u8>,
 }
 
+fn encode_pc_payload(
+    linear_pc: Vec<u8>,
+    target_codec: PgtxCodec,
+    level: CompressionLevel,
+    ds_codec: &mut Option<DsCodecInstance>,
+) -> Result<(PgtxCodec, Vec<u8>)> {
+    match target_codec {
+        PgtxCodec::Uncompressed => Ok((PgtxCodec::Uncompressed, linear_pc)),
+        PgtxCodec::Zlib => Ok((PgtxCodec::Zlib, compress_zlib_level(&linear_pc, level)?)),
+        PgtxCodec::GDeflate | PgtxCodec::Zstd => {
+            let codec = ds_codec.as_mut().ok_or_else(|| HyperionError::DsCodec {
+                message: format!(
+                    "target codec '{}' requires DirectStorage 1.4.0 dstorage.dll",
+                    target_codec.as_str()
+                ),
+            })?;
+            let encoded = codec.compress(&linear_pc, level)?;
+            Ok((target_codec, encoded))
+        }
+    }
+}
+
 /// Converts a single Xbox/raw texture mip input into ready-to-DMA PC layout bytes.
 fn process_single_mip(
     archive_id: u64,
     input: &BakeTextureInput,
     target_codec: PgtxCodec,
+    level: CompressionLevel,
     align_row_pitch_256: bool,
     bcpack_tables: &Tables,
+    ds_codec: &mut Option<DsCodecInstance>,
 ) -> Result<BakedMip> {
     let pc = compute_pc_mip_layout(
         input.dxgi_format,
@@ -223,19 +264,7 @@ fn process_single_mip(
         _ => {
             let linear_pc = decode_and_detile_to_pc(input, &pc, bcpack_tables)?;
             debug_assert_eq!(linear_pc.len(), pc.total_bytes as usize);
-            match target_codec {
-                PgtxCodec::Uncompressed => (PgtxCodec::Uncompressed, linear_pc),
-                PgtxCodec::Zlib => (PgtxCodec::Zlib, compress_zlib(&linear_pc)?),
-                PgtxCodec::GDeflate => {
-                    // Clean-room offline baker does not bundle proprietary GDeflate compressor;
-                    // only pre-encoded GDeflate streams carry the GDeflate tag, while CPU-baked
-                    // streams degrade cleanly to Zlib or Uncompressed unless pre-encoded.
-                    return Err(HyperionError::InvalidTextureInput {
-                        reason: "target codec 'gdeflate' requires PreEncodedGDeflate source input"
-                            .into(),
-                    });
-                }
-            }
+            encode_pc_payload(linear_pc, target_codec, level, ds_codec)?
         }
     };
 
@@ -381,6 +410,28 @@ fn detile_surface_to_pc(
     Ok(dst)
 }
 
+fn codec_flag(codec: PgtxCodec) -> u32 {
+    match codec {
+        PgtxCodec::Uncompressed => 0,
+        PgtxCodec::Zlib => FLAG_HAS_ZLIB_ENTRIES,
+        PgtxCodec::GDeflate => FLAG_HAS_GDEFLATE_ENTRIES,
+        PgtxCodec::Zstd => FLAG_HAS_ZSTD_ENTRIES,
+    }
+}
+
+fn load_ds_module_if_needed(
+    target_codec: PgtxCodec,
+    has_non_preencoded: bool,
+) -> Result<Option<Arc<DsCodecModule>>> {
+    if !has_non_preencoded || !matches!(target_codec, PgtxCodec::GDeflate | PgtxCodec::Zstd) {
+        return Ok(None);
+    }
+    let module = DsCodecModule::load()?;
+    // Probe one codec up front so an unsupported format fails fast before spawning workers.
+    let _probe = module.create_codec(target_codec, 1)?;
+    Ok(Some(module))
+}
+
 /// Bakes `inputs` in parallel into a single 64-byte-aligned `.pgtx` archive at `output_path`
 /// using crash-safe atomic temp-file publish.
 ///
@@ -396,6 +447,32 @@ pub fn bake_archive_from_inputs(
     jobs: usize,
     control: &BakeControl,
 ) -> Result<(u64, u32)> {
+    bake_archive_from_inputs_with_level(
+        archive_id,
+        source_blake3,
+        inputs,
+        output_path,
+        target_codec,
+        CompressionLevel::Default,
+        align_row_pitch_256,
+        jobs,
+        control,
+    )
+}
+
+/// Like [`bake_archive_from_inputs`], with an explicit [`CompressionLevel`].
+#[allow(clippy::too_many_arguments)]
+pub fn bake_archive_from_inputs_with_level(
+    archive_id: u64,
+    source_blake3: [u8; 32],
+    inputs: &[BakeTextureInput],
+    output_path: &Path,
+    target_codec: PgtxCodec,
+    level: CompressionLevel,
+    align_row_pitch_256: bool,
+    jobs: usize,
+    control: &BakeControl,
+) -> Result<(u64, u32)> {
     control.check_point()?;
     let tables = Arc::new(
         Tables::builtin().map_err(|err| HyperionError::BcPackDecode {
@@ -403,6 +480,11 @@ pub fn bake_archive_from_inputs(
             message: format!("failed to load builtin BCPack tables: {err}"),
         })?,
     );
+
+    let needs_ds = inputs
+        .iter()
+        .any(|i| !matches!(i.encoding, SourceEncoding::PreEncodedGDeflate));
+    let ds_module = load_ds_module_if_needed(target_codec, needs_ds)?;
 
     let worker_count = jobs.max(1).min(inputs.len().max(1));
     let next_idx = AtomicUsize::new(0);
@@ -416,7 +498,21 @@ pub fn bake_archive_from_inputs(
             let results = &results;
             let first_err = &first_err;
             let tables = Arc::clone(&tables);
+            let ds_module = ds_module.as_ref().map(Arc::clone);
             scope.spawn(move || {
+                let mut ds_codec = match ds_module {
+                    Some(ref m) => match m.create_codec(target_codec, 1) {
+                        Ok(inst) => Some(inst),
+                        Err(err) => {
+                            let mut slot = first_err.lock().expect("err lock");
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            return;
+                        }
+                    },
+                    None => None,
+                };
                 loop {
                     if first_err.lock().expect("err lock").is_some() {
                         break;
@@ -436,8 +532,10 @@ pub fn bake_archive_from_inputs(
                         archive_id,
                         &inputs[idx],
                         target_codec,
+                        level,
                         align_row_pitch_256,
                         &tables,
+                        &mut ds_codec,
                     ) {
                         Ok(baked) => {
                             results.lock().expect("results lock")[idx] = Some(baked);
@@ -475,7 +573,6 @@ pub fn bake_archive_from_inputs(
     let entries_byte_len = u64::from(entry_count) * PGTX_ENTRY_SIZE as u64;
     let hash_table_offset = align_up_64(entries_offset + entries_byte_len);
 
-    // Build placeholder entries first so we know exact bucket_count & payload_offset.
     let mut entries: Vec<PgtxEntry> = Vec::with_capacity(baked.len());
     let mut flags = FLAG_DIRECTSTORAGE_ALIGNED_64B;
     if align_row_pitch_256 {
@@ -483,11 +580,7 @@ pub fn bake_archive_from_inputs(
     }
 
     for item in &baked {
-        match item.codec {
-            PgtxCodec::Zlib => flags |= FLAG_HAS_ZLIB_ENTRIES,
-            PgtxCodec::GDeflate => flags |= FLAG_HAS_GDEFLATE_ENTRIES,
-            PgtxCodec::Uncompressed => {}
-        }
+        flags |= codec_flag(item.codec);
         entries.push(PgtxEntry {
             archive_id: item.key.archive_id,
             entry_hash: item.key.entry_hash,
@@ -546,7 +639,6 @@ pub fn bake_archive_from_inputs(
     };
     header.header_blake3 = header.compute_index_digest(&entries_bytes, &buckets_bytes);
 
-    // Write atomically to sibling temp file, sync_all(), and rename over output_path.
     let parent = output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -562,7 +654,7 @@ pub fn bake_archive_from_inputs(
     let tmp_path = parent.join(format!(".{leaf}.tmp.{}", std::process::id()));
 
     let write_result = (|| -> std::io::Result<()> {
-        let mut out = File::create(&tmp_path)?;
+        let mut out = BufWriter::with_capacity(STREAM_IO_BUF_BYTES, File::create(&tmp_path)?);
         let mut written = 0u64;
 
         out.write_all(&header.to_bytes())?;
@@ -584,7 +676,8 @@ pub fn bake_archive_from_inputs(
         }
         write_zero_pad(&mut out, &mut written, total_file_size)?;
         debug_assert_eq!(written, total_file_size);
-        out.sync_all()?;
+        out.flush()?;
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         Ok(())
     })();
 
@@ -600,7 +693,501 @@ pub fn bake_archive_from_inputs(
     Ok((total_file_size, entry_count))
 }
 
-fn write_zero_pad(out: &mut File, written: &mut u64, target: u64) -> std::io::Result<()> {
+/// Streaming, bounded-RAM parallel baker for a retail `.ttpf` (`RDS5` + `ETPF` v`0x027A`) pack.
+///
+/// Streams encoded payloads into a sibling `.payload.tmp` file in bounded texture batches while
+/// retaining only lightweight 64-byte [`PgtxEntry`] metadata in RAM, then assembles the final
+/// verified atomic `.pgtx` archive.
+///
+/// Returns `(pack_size_bytes, mip_entry_count, textures_baked, skipped_unsupported)`.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_ttpf_archive_streaming(
+    archive: &DiscoveredArchive,
+    source_blake3: [u8; 32],
+    output_path: &Path,
+    target_codec: PgtxCodec,
+    level: CompressionLevel,
+    align_row_pitch_256: bool,
+    jobs: usize,
+    control: &BakeControl,
+    mut on_batch_progress: impl FnMut(usize, usize, u64, usize),
+) -> Result<(u64, u32, usize, usize)> {
+    control.check_point()?;
+    let tables = Arc::new(
+        Tables::builtin().map_err(|err| HyperionError::BcPackDecode {
+            bc_format: 0,
+            message: format!("failed to load builtin BCPack tables: {err}"),
+        })?,
+    );
+    let ttpf = TtpfArchive::open(&archive.path, &tables)?;
+    let total_textures = ttpf.textures().len();
+    let skipped_unsupported = ttpf.skipped_unsupported();
+
+    let ds_module = load_ds_module_if_needed(target_codec, total_textures > 0)?;
+
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| HyperionError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let leaf = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pack.pgtx");
+    let pid = std::process::id();
+    let payload_tmp_path = parent.join(format!(".{leaf}.payload.tmp.{pid}"));
+    let final_tmp_path = parent.join(format!(".{leaf}.tmp.{pid}"));
+
+    let cleanup = || {
+        let _ = fs::remove_file(&payload_tmp_path);
+        let _ = fs::remove_file(&final_tmp_path);
+    };
+
+    let result = (|| -> Result<(u64, u32, usize, usize)> {
+        let mut payload_writer = BufWriter::with_capacity(
+            STREAM_IO_BUF_BYTES,
+            File::create(&payload_tmp_path).map_err(|source| HyperionError::Io {
+                path: payload_tmp_path.clone(),
+                source,
+            })?,
+        );
+        let mut rel_payload_cursor = 0u64;
+        let mut entries: Vec<PgtxEntry> = Vec::with_capacity(total_textures.saturating_mul(6));
+        let mut flags = FLAG_DIRECTSTORAGE_ALIGNED_64B;
+        if align_row_pitch_256 {
+            flags |= FLAG_PC_ROW_PITCH_256B;
+        }
+
+        // Bounded LRU decoded-RDS5 chunk cache across batches (`<= 64 MiB` target).
+        let mut chunk_cache: HashMap<usize, (u64, Arc<Vec<u8>>)> = HashMap::new();
+        let mut chunk_cache_bytes = 0usize;
+        let mut cache_tick = 0u64;
+
+        let worker_count = jobs.max(1);
+        let textures = ttpf.textures();
+        let mut tex_cursor = 0usize;
+        let mut textures_baked = 0usize;
+
+        while tex_cursor < total_textures {
+            control.check_point()?;
+
+            // Partition next bounded batch by texture count and logical byte budget.
+            let batch_start = tex_cursor;
+            let mut batch_logical_bytes = 0u64;
+            while tex_cursor < total_textures
+                && (tex_cursor - batch_start) < TTPF_BATCH_MAX_TEXTURES
+            {
+                let next_sz = textures[tex_cursor].layout.size;
+                if tex_cursor > batch_start
+                    && batch_logical_bytes.saturating_add(next_sz) > TTPF_BATCH_MAX_LOGICAL_BYTES
+                {
+                    break;
+                }
+                batch_logical_bytes = batch_logical_bytes.saturating_add(next_sz);
+                tex_cursor += 1;
+            }
+            let batch = &textures[batch_start..tex_cursor];
+
+            // Step A: Collect all RDS5 chunk indices touched by this batch.
+            let mut needed_chunks = BTreeSet::new();
+            for tex in batch {
+                for (span_start, span_end) in tex.logical_spans() {
+                    let range = ttpf.chunk_range_for_span(span_start, span_end)?;
+                    for c_idx in range {
+                        needed_chunks.insert(c_idx);
+                    }
+                }
+            }
+
+            // Step B: Decode any chunks not yet cached in parallel across worker threads.
+            let missing_chunks: Vec<usize> = needed_chunks
+                .iter()
+                .copied()
+                .filter(|c_idx| !chunk_cache.contains_key(c_idx))
+                .collect();
+
+            if !missing_chunks.is_empty() {
+                let decode_workers = worker_count.min(missing_chunks.len());
+                let next_c = AtomicUsize::new(0);
+                let decoded_slots: Mutex<Vec<Option<Arc<Vec<u8>>>>> =
+                    Mutex::new((0..missing_chunks.len()).map(|_| None).collect());
+                let first_err: Mutex<Option<HyperionError>> = Mutex::new(None);
+
+                std::thread::scope(|scope| {
+                    for _ in 0..decode_workers {
+                        let next_c = &next_c;
+                        let decoded_slots = &decoded_slots;
+                        let first_err = &first_err;
+                        let ttpf = &ttpf;
+                        let tables = Arc::clone(&tables);
+                        let missing_chunks = &missing_chunks;
+                        scope.spawn(move || {
+                            loop {
+                                if first_err.lock().expect("err lock").is_some() {
+                                    break;
+                                }
+                                if let Err(err) = control.check_point() {
+                                    let mut slot = first_err.lock().expect("err lock");
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    break;
+                                }
+                                let idx = next_c.fetch_add(1, Ordering::Relaxed);
+                                if idx >= missing_chunks.len() {
+                                    break;
+                                }
+                                match ttpf.decode_chunk(missing_chunks[idx], &tables) {
+                                    Ok(buf) => {
+                                        decoded_slots.lock().expect("slots lock")[idx] =
+                                            Some(Arc::new(buf));
+                                    }
+                                    Err(err) => {
+                                        let mut slot = first_err.lock().expect("err lock");
+                                        if slot.is_none() {
+                                            *slot = Some(err);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                if let Some(err) = first_err.into_inner().expect("err lock") {
+                    return Err(err);
+                }
+
+                let decoded_vec = decoded_slots.into_inner().expect("slots lock");
+                cache_tick = cache_tick.wrapping_add(1);
+                for (c_idx, buf_opt) in missing_chunks.into_iter().zip(decoded_vec) {
+                    let buf = buf_opt.expect("missing chunk decoded");
+                    chunk_cache_bytes += buf.len();
+                    chunk_cache.insert(c_idx, (cache_tick, buf));
+                }
+            }
+
+            // Refresh timestamps for all chunks used by this batch and assemble read-only view.
+            cache_tick = cache_tick.wrapping_add(1);
+            let mut batch_chunks: HashMap<usize, Arc<Vec<u8>>> =
+                HashMap::with_capacity(needed_chunks.len());
+            for &c_idx in &needed_chunks {
+                if let Some((t, buf)) = chunk_cache.get_mut(&c_idx) {
+                    *t = cache_tick;
+                    batch_chunks.insert(c_idx, Arc::clone(buf));
+                }
+            }
+
+            // Evict least-recently-used chunks not needed by the current batch if over 64 MiB.
+            while chunk_cache_bytes > DEFAULT_CHUNK_CACHE_BYTES {
+                let oldest = chunk_cache
+                    .iter()
+                    .filter(|(k, _)| !needed_chunks.contains(k))
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(&k, _)| k);
+                let Some(evict_key) = oldest else {
+                    break;
+                };
+                if let Some((_, old_buf)) = chunk_cache.remove(&evict_key) {
+                    chunk_cache_bytes = chunk_cache_bytes.saturating_sub(old_buf.len());
+                }
+            }
+
+            // Step C: Detile & compress all textures in the batch in parallel across workers.
+            let tex_workers = worker_count.min(batch.len());
+            let next_t = AtomicUsize::new(0);
+            let batch_results: Mutex<Vec<Option<Vec<BakedMip>>>> =
+                Mutex::new((0..batch.len()).map(|_| None).collect());
+            let first_err: Mutex<Option<HyperionError>> = Mutex::new(None);
+
+            std::thread::scope(|scope| {
+                for _ in 0..tex_workers {
+                    let next_t = &next_t;
+                    let batch_results = &batch_results;
+                    let first_err = &first_err;
+                    let ttpf = &ttpf;
+                    let batch_chunks = &batch_chunks;
+                    let ds_module = ds_module.as_ref().map(Arc::clone);
+                    let archive_id = archive.archive_id;
+                    scope.spawn(move || {
+                        let mut ds_codec = match ds_module {
+                            Some(ref m) => match m.create_codec(target_codec, 1) {
+                                Ok(inst) => Some(inst),
+                                Err(err) => {
+                                    let mut slot = first_err.lock().expect("err lock");
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    return;
+                                }
+                            },
+                            None => None,
+                        };
+                        loop {
+                            if first_err.lock().expect("err lock").is_some() {
+                                break;
+                            }
+                            if let Err(err) = control.check_point() {
+                                let mut slot = first_err.lock().expect("err lock");
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                            let idx = next_t.fetch_add(1, Ordering::Relaxed);
+                            if idx >= batch.len() {
+                                break;
+                            }
+                            let tex = &batch[idx];
+                            let extracted = match extract_texture_mips_from_chunks(
+                                tex,
+                                ttpf.chunks(),
+                                batch_chunks,
+                                ttpf.path(),
+                                ttpf.uncompressed_size(),
+                                align_row_pitch_256,
+                            ) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    let mut slot = first_err.lock().expect("err lock");
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    break;
+                                }
+                            };
+                            let mut baked_for_tex = Vec::with_capacity(extracted.len());
+                            for mip in extracted {
+                                match encode_pc_payload(
+                                    mip.bytes,
+                                    target_codec,
+                                    level,
+                                    &mut ds_codec,
+                                ) {
+                                    Ok((codec_used, payload)) => {
+                                        baked_for_tex.push(BakedMip {
+                                            key: PgtxKey::with_slice(
+                                                archive_id,
+                                                mip.entry_hash,
+                                                mip.mip_level,
+                                                mip.array_slice,
+                                            ),
+                                            dxgi_format: mip.pc_layout.dxgi_format,
+                                            width: mip.pc_layout.width,
+                                            height: mip.pc_layout.height,
+                                            depth: mip.pc_layout.depth,
+                                            row_pitch: mip.pc_layout.row_pitch,
+                                            slice_pitch: mip.pc_layout.slice_pitch,
+                                            row_count: mip.pc_layout.row_count,
+                                            uncompressed_size: mip.pc_layout.total_bytes,
+                                            codec: codec_used,
+                                            layout_kind: mip.pc_layout.layout_kind as u8,
+                                            payload,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let mut slot = first_err.lock().expect("err lock");
+                                        if slot.is_none() {
+                                            *slot = Some(err);
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                            batch_results.lock().expect("batch results")[idx] = Some(baked_for_tex);
+                        }
+                    });
+                }
+            });
+
+            if let Some(err) = first_err.into_inner().expect("err lock") {
+                return Err(err);
+            }
+
+            // Step D: Stream batch payloads sequentially to `.payload.tmp` on 64B boundaries.
+            let finished = batch_results.into_inner().expect("batch results");
+            for tex_mips_opt in finished {
+                let tex_mips = tex_mips_opt.expect("every texture in batch finished");
+                for item in tex_mips {
+                    let aligned_rel = align_up_64(rel_payload_cursor);
+                    write_zero_pad(&mut payload_writer, &mut rel_payload_cursor, aligned_rel)
+                        .map_err(|source| HyperionError::Io {
+                            path: payload_tmp_path.clone(),
+                            source,
+                        })?;
+                    payload_writer.write_all(&item.payload).map_err(|source| {
+                        HyperionError::Io {
+                            path: payload_tmp_path.clone(),
+                            source,
+                        }
+                    })?;
+                    rel_payload_cursor += item.payload.len() as u64;
+                    flags |= codec_flag(item.codec);
+                    entries.push(PgtxEntry {
+                        archive_id: item.key.archive_id,
+                        entry_hash: item.key.entry_hash,
+                        payload_offset: aligned_rel,
+                        compressed_size: item.payload.len() as u32,
+                        uncompressed_size: item.uncompressed_size,
+                        dxgi_format: item.dxgi_format,
+                        width: item.width,
+                        height: item.height,
+                        row_pitch: item.row_pitch,
+                        slice_pitch: item.slice_pitch,
+                        row_count: item.row_count,
+                        mip_level: item.key.mip_level,
+                        array_slice: item.key.array_slice,
+                        depth: item.depth,
+                        codec: item.codec as u8,
+                        layout_kind: item.layout_kind,
+                    });
+                }
+                textures_baked += 1;
+            }
+
+            on_batch_progress(
+                textures_baked,
+                total_textures,
+                rel_payload_cursor,
+                skipped_unsupported,
+            );
+        }
+
+        // Pad `.payload.tmp` to a 64-byte boundary and close writer before assembly.
+        let payload_aligned_len = align_up_64(rel_payload_cursor);
+        write_zero_pad(
+            &mut payload_writer,
+            &mut rel_payload_cursor,
+            payload_aligned_len,
+        )
+        .map_err(|source| HyperionError::Io {
+            path: payload_tmp_path.clone(),
+            source,
+        })?;
+        payload_writer.flush().map_err(|source| HyperionError::Io {
+            path: payload_tmp_path.clone(),
+            source,
+        })?;
+        drop(payload_writer);
+        // Release decoded RDS5 chunks before final disk assembly to keep peak RAM minimal.
+        chunk_cache.clear();
+        drop(ttpf);
+
+        control.check_point()?;
+
+        // Sort entries canonically; skip duplicate keys if any retail shard contains duplicate hashes.
+        entries.sort_by_key(|e| e.key());
+        entries.dedup_by_key(|e| e.key());
+
+        let entry_count = entries.len() as u32;
+        let entries_offset = PGTX_HEADER_SIZE as u64;
+        let entries_byte_len = u64::from(entry_count) * PGTX_ENTRY_SIZE as u64;
+        let hash_table_offset = align_up_64(entries_offset + entries_byte_len);
+
+        let buckets = build_hash_table(&entries)?;
+        let bucket_count = buckets.len() as u32;
+        let buckets_byte_len = u64::from(bucket_count) * size_of::<u32>() as u64;
+        let payload_offset = align_up_64(hash_table_offset + buckets_byte_len);
+
+        // Shift every entry's relative payload offset to its final absolute `.pgtx` file offset.
+        for entry in &mut entries {
+            entry.payload_offset += payload_offset;
+        }
+        let total_file_size = align_up_64(payload_offset + payload_aligned_len);
+
+        let mut entries_bytes = Vec::with_capacity(entries_byte_len as usize);
+        for entry in &entries {
+            entries_bytes.extend_from_slice(&entry.to_bytes());
+        }
+        let mut buckets_bytes = Vec::with_capacity(buckets_byte_len as usize);
+        for &slot in &buckets {
+            buckets_bytes.extend_from_slice(&slot.to_le_bytes());
+        }
+
+        let mut header = PgtxHeader {
+            magic: PGTX_MAGIC,
+            version: PGTX_VERSION,
+            flags,
+            archive_id: archive.archive_id,
+            entry_count,
+            bucket_count,
+            entries_offset,
+            hash_table_offset,
+            payload_offset,
+            total_file_size,
+            source_blake3,
+            header_blake3: [0u8; 32],
+        };
+        header.header_blake3 = header.compute_index_digest(&entries_bytes, &buckets_bytes);
+
+        let assemble_res = (|| -> std::io::Result<()> {
+            let mut out =
+                BufWriter::with_capacity(STREAM_IO_BUF_BYTES, File::create(&final_tmp_path)?);
+            let mut written = 0u64;
+
+            out.write_all(&header.to_bytes())?;
+            written += PGTX_HEADER_SIZE as u64;
+
+            write_zero_pad(&mut out, &mut written, entries_offset)?;
+            out.write_all(&entries_bytes)?;
+            written += entries_bytes.len() as u64;
+
+            write_zero_pad(&mut out, &mut written, hash_table_offset)?;
+            out.write_all(&buckets_bytes)?;
+            written += buckets_bytes.len() as u64;
+
+            write_zero_pad(&mut out, &mut written, payload_offset)?;
+
+            // Stream-copy `.payload.tmp` using a fixed 4 MiB buffer (zero whole-file RAM copy).
+            let mut src =
+                BufReader::with_capacity(STREAM_IO_BUF_BYTES, File::open(&payload_tmp_path)?);
+            let mut copy_buf = vec![0u8; STREAM_IO_BUF_BYTES];
+            loop {
+                let n = src.read(&mut copy_buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&copy_buf[..n])?;
+                written += n as u64;
+            }
+            drop(src);
+
+            write_zero_pad(&mut out, &mut written, total_file_size)?;
+            debug_assert_eq!(written, total_file_size);
+            out.flush()?;
+            out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            Ok(())
+        })();
+
+        let _ = fs::remove_file(&payload_tmp_path);
+        if let Err(source) = assemble_res {
+            let _ = fs::remove_file(&final_tmp_path);
+            return Err(HyperionError::Io {
+                path: final_tmp_path.clone(),
+                source,
+            });
+        }
+
+        replace_file_atomic(&final_tmp_path, output_path)?;
+        Ok((
+            total_file_size,
+            entry_count,
+            textures_baked,
+            skipped_unsupported,
+        ))
+    })();
+
+    if result.is_err() {
+        cleanup();
+    }
+    result
+}
+
+fn write_zero_pad<W: Write>(out: &mut W, written: &mut u64, target: u64) -> std::io::Result<()> {
     debug_assert!(target >= *written);
     let mut rem = (target - *written) as usize;
     let zeros = [0u8; PGTX_ALIGN as usize];
@@ -614,15 +1201,16 @@ fn write_zero_pad(out: &mut File, written: &mut u64, target: u64) -> std::io::Re
 }
 
 /// Checks whether an existing `.pgtx` pack for `archive` is complete, verified against
-/// `source_digest`, and has an intact header/index BLAKE3 checksum.
+/// `source_digest`, matches `expected_codec`, and has an intact header/index BLAKE3 checksum.
 fn existing_pack_is_valid(
     out_dir: &Path,
     manifest: &HyperionManifest,
     archive: &DiscoveredArchive,
     source_digest: &[u8; 32],
+    expected_codec: PgtxCodec,
 ) -> Option<(u64, u32)> {
     let entry = manifest.find_archive(&archive.archive_name)?;
-    if entry.status != ArchiveBakeStatus::Complete {
+    if entry.status != ArchiveBakeStatus::Complete || entry.codec != expected_codec {
         return None;
     }
     let recorded_digest = hex_decode_32(&entry.source_blake3_hex)?;
@@ -642,7 +1230,18 @@ fn existing_pack_is_valid(
 
 /// Verifies all archives in `game_dir` against existing packs in `out_dir` without writing anything.
 pub fn verify_directory(game_dir: &Path, out_dir: &Path) -> Result<VerifyReport> {
-    let archives = discover_game_archives(game_dir)?;
+    verify_directory_filtered(game_dir, out_dir, BakeScope::All, None)
+}
+
+/// Verifies archives in `game_dir` matching `(scope, archive_filter)` against existing packs in
+/// `out_dir` without writing anything.
+pub fn verify_directory_filtered(
+    game_dir: &Path,
+    out_dir: &Path,
+    scope: BakeScope,
+    archive_filter: Option<&str>,
+) -> Result<VerifyReport> {
+    let archives = discover_game_archives_filtered(game_dir, scope, archive_filter)?;
     let manifest = HyperionManifest::load_optional(out_dir)?;
 
     let mut report = VerifyReport {
@@ -703,11 +1302,16 @@ pub fn bake_directory(
         textures_total: 0,
         bytes_written: 0,
         skipped_up_to_date: 0,
+        skipped_unsupported: 0,
         current_archive: String::new(),
         paused: control.is_paused(),
     });
 
-    let archives = discover_game_archives(&config.game_dir)?;
+    let archives = discover_game_archives_filtered(
+        &config.game_dir,
+        config.scope,
+        config.archive_filter.as_deref(),
+    )?;
     fs::create_dir_all(&config.out_dir).map_err(|source| HyperionError::Io {
         path: config.out_dir.clone(),
         source,
@@ -725,6 +1329,7 @@ pub fn bake_directory(
     let mut archives_baked = 0usize;
     let mut archives_skipped = 0usize;
     let mut textures_baked = 0usize;
+    let mut total_skipped_unsupported = 0usize;
     let mut bytes_written = 0u64;
 
     for (idx, archive) in archives.iter().enumerate() {
@@ -733,8 +1338,13 @@ pub fn bake_directory(
         let source_hex = hex_encode_32(&source_digest);
 
         if config.resume
-            && let Some((pack_size, entry_count)) =
-                existing_pack_is_valid(&config.out_dir, &manifest, archive, &source_digest)
+            && let Some((pack_size, entry_count)) = existing_pack_is_valid(
+                &config.out_dir,
+                &manifest,
+                archive,
+                &source_digest,
+                config.codec,
+            )
         {
             archives_skipped += 1;
             on_progress(&BakeProgressEvent {
@@ -745,10 +1355,10 @@ pub fn bake_directory(
                 textures_total: textures_baked,
                 bytes_written,
                 skipped_up_to_date: archives_skipped,
+                skipped_unsupported: total_skipped_unsupported,
                 current_archive: archive.archive_name.clone(),
                 paused: control.is_paused(),
             });
-            // Keep manifest entry normalized with verified sizes.
             manifest.upsert_archive(ArchiveManifestEntry {
                 archive_name: archive.archive_name.clone(),
                 archive_id: archive.archive_id,
@@ -788,26 +1398,63 @@ pub fn bake_directory(
             textures_total: textures_baked,
             bytes_written,
             skipped_up_to_date: archives_skipped,
+            skipped_unsupported: total_skipped_unsupported,
             current_archive: archive.archive_name.clone(),
             paused: control.is_paused(),
         });
 
-        let inputs = extract_archive_inputs(archive)?;
-        let bake_res = bake_archive_from_inputs(
-            archive.archive_id,
-            source_digest,
-            &inputs,
-            &pack_path,
-            config.codec,
-            config.align_row_pitch_256,
-            config.jobs,
-            control,
-        );
+        let bake_res: Result<(u64, u32, usize, usize)> = match archive.kind {
+            SourceContainerKind::Ttpf => {
+                let base_textures = textures_baked;
+                let base_bytes = bytes_written;
+                let base_skipped_unsup = total_skipped_unsupported;
+                bake_ttpf_archive_streaming(
+                    archive,
+                    source_digest,
+                    &pack_path,
+                    config.codec,
+                    config.level,
+                    config.align_row_pitch_256,
+                    config.jobs,
+                    control,
+                    |batch_done, batch_total, batch_bytes, batch_skipped_unsup| {
+                        on_progress(&BakeProgressEvent {
+                            phase: BakePhase::Bake,
+                            archives_done: idx,
+                            archives_total: archives.len(),
+                            textures_done: base_textures + batch_done,
+                            textures_total: base_textures + batch_total,
+                            bytes_written: base_bytes + batch_bytes,
+                            skipped_up_to_date: archives_skipped,
+                            skipped_unsupported: base_skipped_unsup + batch_skipped_unsup,
+                            current_archive: archive.archive_name.clone(),
+                            paused: control.is_paused(),
+                        });
+                    },
+                )
+            }
+            SourceContainerKind::SyntheticBundle => {
+                let inputs = extract_archive_inputs(archive)?;
+                bake_archive_from_inputs_with_level(
+                    archive.archive_id,
+                    source_digest,
+                    &inputs,
+                    &pack_path,
+                    config.codec,
+                    config.level,
+                    config.align_row_pitch_256,
+                    config.jobs,
+                    control,
+                )
+                .map(|(pack_size, entry_count)| (pack_size, entry_count, entry_count as usize, 0))
+            }
+        };
 
         match bake_res {
-            Ok((pack_size, entry_count)) => {
+            Ok((pack_size, entry_count, arch_textures, arch_skipped_unsup)) => {
                 archives_baked += 1;
-                textures_baked += entry_count as usize;
+                textures_baked += arch_textures;
+                total_skipped_unsupported += arch_skipped_unsup;
                 bytes_written += pack_size;
                 manifest.upsert_archive(ArchiveManifestEntry {
                     archive_name: archive.archive_name.clone(),
@@ -830,6 +1477,7 @@ pub fn bake_directory(
                     textures_total: textures_baked,
                     bytes_written,
                     skipped_up_to_date: archives_skipped,
+                    skipped_unsupported: total_skipped_unsupported,
                     current_archive: archive.archive_name.clone(),
                     paused: control.is_paused(),
                 });
@@ -866,6 +1514,7 @@ pub fn bake_directory(
         textures_total: textures_baked,
         bytes_written,
         skipped_up_to_date: archives_skipped,
+        skipped_unsupported: total_skipped_unsupported,
         current_archive: String::new(),
         paused: false,
     });
@@ -875,6 +1524,7 @@ pub fn bake_directory(
         archives_baked,
         archives_skipped,
         textures_baked,
+        skipped_unsupported: total_skipped_unsupported,
         bytes_written,
         manifest_path,
     })

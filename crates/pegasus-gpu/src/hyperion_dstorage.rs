@@ -23,29 +23,45 @@
 
 #![allow(non_snake_case)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
-use pegasus_hyperion::{PackStore, PgtxCodec, PgtxEntry, PgtxKey, PgtxPack};
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Resource};
+use pegasus_hyperion::{
+    DsCodecInstance, DsCodecModule, PackStore, PgtxCodec, PgtxEntry, PgtxKey, PgtxPack,
+    archive_id_from_name,
+};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FENCE_FLAG_NONE, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Device, ID3D12Fence,
+    ID3D12Resource,
+};
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, FALSE, FreeLibrary, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS,
     FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, ReadFile,
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LoadLibraryExW, LoadLibraryW,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, INFINITE, ResetEvent, WaitForSingleObject,
+};
 
 use crate::bar_memory;
+use crate::mips::{
+    DrainStep, HyperionCheckPair, JobGateGuard, Piece, content_hash, copyable, layers,
+};
+use crate::texevents::{self, FirstNeed, LevelShape, RegistryTexture};
 
 /// Exact Windows PC DirectStorage (`dstorage.h`) binary COM ABI definitions.
 pub mod abi {
@@ -126,6 +142,13 @@ pub mod abi {
         0x4826,
         [0xB1, 0x0A, 0xF6, 0x4F, 0x4E, 0xD9, 0x27, 0xC1],
     );
+    /// `IDStorageFactory1` IID (`1e0da17e-b6d9-4c17-91b0-e57ae9bda12e`, DirectStorage `1.4.0`).
+    pub const IID_IDSTORAGE_FACTORY1: Guid = Guid::from_parts(
+        0x1E0D_A17E,
+        0xB6D9,
+        0x4C17,
+        [0x91, 0xB0, 0xE5, 0x7A, 0xE9, 0xBD, 0xA1, 0x2E],
+    );
     /// `IDStorageFile` IID (`5de95e7b-955a-4868-a73c-243b29f4b8da`).
     pub const IID_IDSTORAGE_FILE: Guid = Guid::from_parts(
         0x5DE9_5E7B,
@@ -171,6 +194,19 @@ pub mod abi {
         pub priority: i8,
         pub name: *const c_char,
         pub device: *mut c_void,
+    }
+
+    /// `DSTORAGE_QUEUE_DESC1` binary layout (`40` bytes on x64 Windows, DirectStorage `1.4.0`).
+    #[derive(Debug, Clone, Copy)]
+    #[repr(C)]
+    pub struct DStorageQueueDesc1 {
+        pub source_type: u64,
+        pub capacity: u16,
+        pub priority: i8,
+        pub name: *const c_char,
+        pub device: *mut c_void,
+        pub compression_format: u8,
+        pub uses_gacl_shuffle_transform: i32,
     }
 
     /// `DSTORAGE_QUEUE_INFO` binary layout (`40` bytes on x64 Windows).
@@ -346,6 +382,18 @@ pub mod abi {
         pub tiles: DStorageDestinationTiles,
     }
 
+    /// Maximum Windows path length (`MAX_PATH = 260`) used by `DSTORAGE_ERROR_PARAMETERS_REQUEST`.
+    pub const DSTORAGE_MAX_PATH: usize = 260;
+    /// Maximum stored request name length (`DSTORAGE_REQUEST_MAX_NAME = 64`).
+    pub const DSTORAGE_REQUEST_MAX_NAME: usize = 64;
+
+    /// `DSTORAGE_COMMAND_TYPE` discriminants (`INT32`).
+    pub const DSTORAGE_COMMAND_TYPE_NONE: i32 = -1;
+    pub const DSTORAGE_COMMAND_TYPE_REQUEST: i32 = 0;
+    pub const DSTORAGE_COMMAND_TYPE_STATUS: i32 = 1;
+    pub const DSTORAGE_COMMAND_TYPE_SIGNAL: i32 = 2;
+    pub const DSTORAGE_COMMAND_TYPE_EVENT: i32 = 3;
+
     /// `DSTORAGE_REQUEST` binary layout (`104` bytes = `0x68` on x64 Windows).
     #[derive(Clone, Copy)]
     #[repr(C)]
@@ -358,6 +406,65 @@ pub mod abi {
         pub name: *const c_char,
     }
 
+    /// `DSTORAGE_ERROR_PARAMETERS_REQUEST` binary layout (`688` bytes on x64 Windows).
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub struct DStorageErrorParametersRequest {
+        pub filename: [u16; DSTORAGE_MAX_PATH],
+        pub request_name: [c_char; DSTORAGE_REQUEST_MAX_NAME],
+        pub request: DStorageRequest,
+    }
+
+    /// `DSTORAGE_ERROR_PARAMETERS_STATUS` binary layout (`16` bytes on x64 Windows).
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub struct DStorageErrorParametersStatus {
+        pub status_array: *mut IDStorageStatusArray,
+        pub index: u32,
+    }
+
+    /// `DSTORAGE_ERROR_PARAMETERS_SIGNAL` binary layout (`16` bytes on x64 Windows).
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub struct DStorageErrorParametersSignal {
+        pub fence: *mut c_void,
+        pub value: u64,
+    }
+
+    /// `DSTORAGE_ERROR_PARAMETERS_EVENT` binary layout (`8` bytes on x64 Windows).
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub struct DStorageErrorParametersEvent {
+        pub handle: HANDLE,
+    }
+
+    /// Union payload inside `DSTORAGE_ERROR_FIRST_FAILURE` (`688` bytes on x64 Windows).
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub union DStorageErrorFirstFailurePayload {
+        pub request: DStorageErrorParametersRequest,
+        pub status: DStorageErrorParametersStatus,
+        pub signal: DStorageErrorParametersSignal,
+        pub event: DStorageErrorParametersEvent,
+    }
+
+    /// `DSTORAGE_ERROR_FIRST_FAILURE` binary layout (`696` bytes on x64 Windows).
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub struct DStorageErrorFirstFailure {
+        pub hresult: HRESULT,
+        pub command_type: i32,
+        pub payload: DStorageErrorFirstFailurePayload,
+    }
+
+    /// `DSTORAGE_ERROR_RECORD` binary layout (`704` bytes on x64 Windows).
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    pub struct DStorageErrorRecord {
+        pub failure_count: u32,
+        pub first_failure: DStorageErrorFirstFailure,
+    }
+
     // Compile-time ABI size and field-offset locks against MSVC x64 `dstorage.h`.
     const _: () = {
         assert!(size_of::<DStorageQueueDesc>() == 32);
@@ -366,6 +473,15 @@ pub mod abi {
         assert!(std::mem::offset_of!(DStorageQueueDesc, priority) == 10);
         assert!(std::mem::offset_of!(DStorageQueueDesc, name) == 16);
         assert!(std::mem::offset_of!(DStorageQueueDesc, device) == 24);
+
+        assert!(size_of::<DStorageQueueDesc1>() == 40);
+        assert!(std::mem::offset_of!(DStorageQueueDesc1, source_type) == 0);
+        assert!(std::mem::offset_of!(DStorageQueueDesc1, capacity) == 8);
+        assert!(std::mem::offset_of!(DStorageQueueDesc1, priority) == 10);
+        assert!(std::mem::offset_of!(DStorageQueueDesc1, name) == 16);
+        assert!(std::mem::offset_of!(DStorageQueueDesc1, device) == 24);
+        assert!(std::mem::offset_of!(DStorageQueueDesc1, compression_format) == 32);
+        assert!(std::mem::offset_of!(DStorageQueueDesc1, uses_gacl_shuffle_transform) == 36);
 
         assert!(size_of::<DStorageQueueInfo>() == 40);
         assert!(size_of::<DStorageRequestOptions>() == 16);
@@ -401,6 +517,22 @@ pub mod abi {
         assert!(std::mem::offset_of!(DStorageRequest, uncompressed_size) == 80);
         assert!(std::mem::offset_of!(DStorageRequest, cancellation_tag) == 88);
         assert!(std::mem::offset_of!(DStorageRequest, name) == 96);
+
+        assert!(size_of::<DStorageErrorParametersRequest>() == 688);
+        assert!(std::mem::offset_of!(DStorageErrorParametersRequest, filename) == 0);
+        assert!(std::mem::offset_of!(DStorageErrorParametersRequest, request_name) == 520);
+        assert!(std::mem::offset_of!(DStorageErrorParametersRequest, request) == 584);
+        assert!(size_of::<DStorageErrorParametersStatus>() == 16);
+        assert!(size_of::<DStorageErrorParametersSignal>() == 16);
+        assert!(size_of::<DStorageErrorParametersEvent>() == 8);
+        assert!(size_of::<DStorageErrorFirstFailurePayload>() == 688);
+        assert!(size_of::<DStorageErrorFirstFailure>() == 696);
+        assert!(std::mem::offset_of!(DStorageErrorFirstFailure, hresult) == 0);
+        assert!(std::mem::offset_of!(DStorageErrorFirstFailure, command_type) == 4);
+        assert!(std::mem::offset_of!(DStorageErrorFirstFailure, payload) == 8);
+        assert!(size_of::<DStorageErrorRecord>() == 704);
+        assert!(std::mem::offset_of!(DStorageErrorRecord, failure_count) == 0);
+        assert!(std::mem::offset_of!(DStorageErrorRecord, first_failure) == 8);
     };
 
     // --- Raw nano-COM interface wrappers and vtables ---
@@ -443,6 +575,23 @@ pub mod abi {
         pub set_debug_flags: unsafe extern "system" fn(this: *mut IDStorageFactory, flags: u32),
         pub set_staging_buffer_size:
             unsafe extern "system" fn(this: *mut IDStorageFactory, size: u32) -> HRESULT,
+    }
+
+    #[repr(C)]
+    pub struct IDStorageFactory1 {
+        pub vtbl: *const IDStorageFactory1Vtbl,
+    }
+
+    #[repr(C)]
+    pub struct IDStorageFactory1Vtbl {
+        pub base: IDStorageFactoryVtbl,
+        // IDStorageFactory1 (slot 8, DirectStorage 1.4.0)
+        pub create_queue1: unsafe extern "system" fn(
+            this: *mut IDStorageFactory1,
+            desc: *const DStorageQueueDesc1,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT,
     }
 
     #[repr(C)]
@@ -521,7 +670,7 @@ pub mod abi {
         pub close: unsafe extern "system" fn(this: *mut IDStorageQueue1),
         pub get_error_event: unsafe extern "system" fn(this: *mut IDStorageQueue1) -> HANDLE,
         pub retrieve_error_record:
-            unsafe extern "system" fn(this: *mut IDStorageQueue1, record: *mut c_void),
+            unsafe extern "system" fn(this: *mut IDStorageQueue1, record: *mut DStorageErrorRecord),
         pub query:
             unsafe extern "system" fn(this: *mut IDStorageQueue1, info: *mut DStorageQueueInfo),
         // IDStorageQueue1 (slot 12)
@@ -610,13 +759,17 @@ pub struct HyperionStatus {
     pub rebar_gpu_upload_available: bool,
     pub staging_buffer_bytes: u32,
     pub gdeflate: GDeflateSupport,
+    pub zstd: GDeflateSupport,
     pub pack_count: usize,
     pub total_entries: u64,
     pub requests_submitted: u64,
     pub bytes_streamed: u64,
     pub dstorage_hits: u64,
     pub fallback_hits: u64,
+    pub misses: u64,
     pub errors: u64,
+    pub check_ok: u64,
+    pub check_mismatches: u64,
 }
 
 #[derive(Default)]
@@ -625,7 +778,10 @@ struct HyperionCounters {
     bytes_streamed: AtomicU64,
     dstorage_hits: AtomicU64,
     fallback_hits: AtomicU64,
+    misses: AtomicU64,
     errors: AtomicU64,
+    check_ok: AtomicU64,
+    check_mismatches: AtomicU64,
 }
 
 /// Maps a `.pgtx` entry codec to the Windows `DSTORAGE_COMPRESSION_FORMAT` discriminant.
@@ -635,6 +791,7 @@ pub const fn dstorage_compression_for_codec(codec: PgtxCodec) -> Option<u8> {
     match codec {
         PgtxCodec::Uncompressed => Some(DSTORAGE_COMPRESSION_FORMAT_NONE),
         PgtxCodec::GDeflate => Some(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE),
+        PgtxCodec::Zstd => Some(DSTORAGE_COMPRESSION_FORMAT_ZSTD),
         PgtxCodec::Zlib => None,
     }
 }
@@ -761,9 +918,11 @@ pub fn build_buffer_request(
 // Dynamic `dstorage.dll` COM Runtime
 // ---------------------------------------------------------------------------
 
-/// Owned Win32 `HMODULE` for `dstorage.dll` plus resolved `DStorageGetFactory`.
+/// Owned Win32 `HMODULE` for `dstorage.dll` (plus optional pre-loaded sibling `dstoragecore.dll`)
+/// and resolved `DStorageGetFactory`.
 struct DynamicDStorageModule {
     module: windows_sys::Win32::Foundation::HMODULE,
+    core_module: Option<windows_sys::Win32::Foundation::HMODULE>,
     get_factory: FnDStorageGetFactory,
 }
 
@@ -774,9 +933,17 @@ unsafe impl Sync for DynamicDStorageModule {}
 impl Drop for DynamicDStorageModule {
     fn drop(&mut self) {
         if !self.module.is_null() {
-            // SAFETY: Valid module handle returned by `LoadLibraryW`.
+            // SAFETY: Valid module handle returned by `LoadLibraryW` / `LoadLibraryExW`.
             unsafe {
                 FreeLibrary(self.module);
+            }
+        }
+        if let Some(core) = self.core_module
+            && !core.is_null()
+        {
+            // SAFETY: Valid sibling `dstoragecore.dll` module handle.
+            unsafe {
+                FreeLibrary(core);
             }
         }
     }
@@ -790,13 +957,23 @@ fn to_wide_nul(path: &OsStr) -> Vec<u16> {
 
 /// Attempts to dynamically load `dstorage.dll` without requiring any link-time SDK import.
 fn load_dstorage_dll() -> Option<DynamicDStorageModule> {
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
-    if let Some(custom) = pegasus_core::env::var_os("PEGASUS_DSTORAGE_DLL") {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+    if let Some(custom) = pegasus_core::env::var_os("PEGASUS_DSTORAGE_DLL")
+        && !custom.is_empty()
+    {
         candidates.push(PathBuf::from(custom));
     }
     if let Ok(bin_dir) = pegasus_core::runtime_bin_dir() {
         let local = bin_dir.join("dstorage.dll");
-        if local.is_file() {
+        if local.is_file() && !candidates.contains(&local) {
+            candidates.push(local);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let local = dir.join("dstorage.dll");
+        if local.is_file() && !candidates.contains(&local) {
             candidates.push(local);
         }
     }
@@ -804,10 +981,54 @@ fn load_dstorage_dll() -> Option<DynamicDStorageModule> {
     candidates.push(PathBuf::from("dstorage.dll"));
 
     for candidate in candidates {
+        // Pre-load sibling `dstoragecore.dll` if present beside `dstorage.dll`, because
+        // `dstorage.dll` loads `dstoragecore.dll` dynamically when creating factory/codecs.
+        let core_module = candidate
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|dir| dir.join("dstoragecore.dll"))
+            .filter(|p| p.is_file())
+            .map(|p| {
+                let core_wide = to_wide_nul(p.as_os_str());
+                // SAFETY: `core_wide` is NUL-terminated UTF-16.
+                unsafe {
+                    LoadLibraryExW(
+                        core_wide.as_ptr(),
+                        ptr::null_mut(),
+                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                    )
+                }
+            })
+            .filter(|h| !h.is_null());
+
         let wide = to_wide_nul(candidate.as_os_str());
-        // SAFETY: `wide` is NUL-terminated UTF-16.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        // Include DLL directory so sibling `dstoragecore.dll` resolves cleanly from custom paths.
+        let module = if candidate.is_absolute() {
+            // SAFETY: `wide` is NUL-terminated UTF-16.
+            let h = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+            };
+            if !h.is_null() {
+                h
+            } else {
+                // SAFETY: Fallback to standard LoadLibraryW.
+                unsafe { LoadLibraryW(wide.as_ptr()) }
+            }
+        } else {
+            // SAFETY: `wide` is NUL-terminated UTF-16.
+            unsafe { LoadLibraryW(wide.as_ptr()) }
+        };
         if module.is_null() {
+            if let Some(core) = core_module {
+                // SAFETY: Release pre-loaded sibling handle on failure.
+                unsafe {
+                    FreeLibrary(core);
+                }
+            }
             continue;
         }
         let proc_name = c"DStorageGetFactory";
@@ -817,6 +1038,9 @@ fn load_dstorage_dll() -> Option<DynamicDStorageModule> {
             // SAFETY: Release library that does not export `DStorageGetFactory`.
             unsafe {
                 FreeLibrary(module);
+                if let Some(core) = core_module {
+                    FreeLibrary(core);
+                }
             }
             continue;
         };
@@ -828,6 +1052,7 @@ fn load_dstorage_dll() -> Option<DynamicDStorageModule> {
         );
         return Some(DynamicDStorageModule {
             module,
+            core_module,
             get_factory,
         });
     }
@@ -840,21 +1065,30 @@ pub fn probe_dstorage_dll_available() -> bool {
     load_dstorage_dll().is_some()
 }
 
-/// Safe RAII wrapper around live Windows PC DirectStorage COM objects.
+/// Safe RAII wrapper around live Windows PC DirectStorage COM objects (1.0–1.4.0).
 pub struct DirectStorageRuntime {
     _module: Option<DynamicDStorageModule>,
     factory: *mut IDStorageFactory,
     queue: *mut IDStorageQueue1,
     queue2: *mut IDStorageQueue2,
+    zstd_queue: *mut IDStorageQueue1,
+    zstd_queue2: *mut IDStorageQueue2,
     status_array: *mut IDStorageStatusArray,
     status_capacity: u32,
+    status_slot_mask: AtomicU64,
     staging_buffer_bytes: u32,
     gdeflate: GDeflateSupport,
+    zstd: GDeflateSupport,
+    fence: Option<ID3D12Fence>,
+    fence_seq: AtomicU64,
+    zstd_fence: Option<ID3D12Fence>,
+    zstd_fence_seq: AtomicU64,
+    submit_lock: Mutex<()>,
     open_files: Mutex<HashMap<PathBuf, *mut IDStorageFile>>,
 }
 
 // SAFETY: DirectStorage COM interfaces (`IDStorageFactory`, `IDStorageFile`, `IDStorageQueue1/2`,
-// `IDStorageStatusArray`) are free-threaded; mutable maps are mutex-guarded.
+// `IDStorageStatusArray`) are free-threaded; mutable maps and queue submit sequences are mutex-guarded.
 unsafe impl Send for DirectStorageRuntime {}
 unsafe impl Sync for DirectStorageRuntime {}
 
@@ -868,12 +1102,18 @@ impl DirectStorageRuntime {
         let module = load_dstorage_dll()
             .ok_or_else(|| anyhow::anyhow!("dstorage.dll not found on system"))?;
         let get_factory = module.get_factory;
+        // SAFETY: `device` is a live D3D12 device creating unsignaled fences (one per queue).
+        let fence = unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok();
+        let zstd_fence =
+            unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok();
         // SAFETY: `device.as_raw()` is a live COM `ID3D12Device*` kept valid by host D3D12.
         unsafe {
             Self::from_factory_fn(
                 Some(module),
                 get_factory,
                 device.as_raw(),
+                fence,
+                zstd_fence,
                 queue_capacity,
                 staging_bytes,
             )
@@ -889,6 +1129,8 @@ impl DirectStorageRuntime {
         module: Option<DynamicDStorageModule>,
         get_factory: FnDStorageGetFactory,
         d3d12_device_raw: *mut c_void,
+        fence: Option<ID3D12Fence>,
+        zstd_fence: Option<ID3D12Fence>,
         queue_capacity: u16,
         staging_bytes: u32,
     ) -> anyhow::Result<Self> {
@@ -948,16 +1190,92 @@ impl DirectStorageRuntime {
         let q2_hr = unsafe {
             ((*(*queue).vtbl).query_interface)(queue, &IID_IDSTORAGE_QUEUE2, &mut queue2_raw)
         };
-        let (queue2, gdeflate) = if q2_hr >= 0 && !queue2_raw.is_null() {
+        let (queue2, gdeflate, fallback_zstd) = if q2_hr >= 0 && !queue2_raw.is_null() {
             let q2 = queue2_raw.cast::<IDStorageQueue2>();
             // SAFETY: Live `IDStorageQueue2` interface.
-            let support_bits = unsafe {
+            let gdef_bits = unsafe {
                 ((*(*q2).vtbl).get_compression_support)(q2, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE)
             };
-            (q2, GDeflateSupport::from_flags(support_bits))
+            let zstd_bits = unsafe {
+                ((*(*q2).vtbl).get_compression_support)(q2, DSTORAGE_COMPRESSION_FORMAT_ZSTD)
+            };
+            (
+                q2,
+                GDeflateSupport::from_flags(gdef_bits),
+                GDeflateSupport::from_flags(zstd_bits),
+            )
         } else {
-            (ptr::null_mut(), GDeflateSupport::default())
+            (
+                ptr::null_mut(),
+                GDeflateSupport::default(),
+                GDeflateSupport::default(),
+            )
         };
+
+        // DirectStorage 1.4.0+: Zstd requests require a queue created via IDStorageFactory1::CreateQueue1.
+        let mut zstd_queue: *mut IDStorageQueue1 = ptr::null_mut();
+        let mut zstd_queue2: *mut IDStorageQueue2 = ptr::null_mut();
+        let mut zstd = fallback_zstd;
+
+        let mut factory1_raw: *mut c_void = ptr::null_mut();
+        // SAFETY: QueryInterface for optional IDStorageFactory1 on live `factory`.
+        let f1_hr = unsafe {
+            ((*(*factory).vtbl).query_interface)(
+                factory,
+                &IID_IDSTORAGE_FACTORY1,
+                &mut factory1_raw,
+            )
+        };
+        if f1_hr >= 0 && !factory1_raw.is_null() {
+            let factory1 = factory1_raw.cast::<IDStorageFactory1>();
+            let zstd_name = c"PegasusVI-Hyperion-Zstd";
+            let qdesc1 = DStorageQueueDesc1 {
+                source_type: DSTORAGE_REQUEST_SOURCE_FILE,
+                capacity: clamped_cap,
+                priority: DSTORAGE_PRIORITY_HIGH,
+                name: zstd_name.as_ptr(),
+                device: d3d12_device_raw,
+                compression_format: DSTORAGE_COMPRESSION_FORMAT_ZSTD,
+                uses_gacl_shuffle_transform: 0,
+            };
+            let mut zq_raw: *mut c_void = ptr::null_mut();
+            // SAFETY: Live `factory1` and valid `DStorageQueueDesc1`.
+            let zhr = unsafe {
+                ((*(*factory1).vtbl).create_queue1)(
+                    factory1,
+                    &qdesc1,
+                    &IID_IDSTORAGE_QUEUE1,
+                    &mut zq_raw,
+                )
+            };
+            if zhr >= 0 && !zq_raw.is_null() {
+                zstd_queue = zq_raw.cast::<IDStorageQueue1>();
+                let mut zq2_raw: *mut c_void = ptr::null_mut();
+                // SAFETY: QueryInterface on live `zstd_queue`.
+                let zq2_hr = unsafe {
+                    ((*(*zstd_queue).vtbl).query_interface)(
+                        zstd_queue,
+                        &IID_IDSTORAGE_QUEUE2,
+                        &mut zq2_raw,
+                    )
+                };
+                if zq2_hr >= 0 && !zq2_raw.is_null() {
+                    zstd_queue2 = zq2_raw.cast::<IDStorageQueue2>();
+                    // SAFETY: Live `IDStorageQueue2` interface.
+                    let zstd_bits = unsafe {
+                        ((*(*zstd_queue2).vtbl).get_compression_support)(
+                            zstd_queue2,
+                            DSTORAGE_COMPRESSION_FORMAT_ZSTD,
+                        )
+                    };
+                    zstd = GDeflateSupport::from_flags(zstd_bits);
+                }
+            }
+            // SAFETY: Release temporary `IDStorageFactory1` reference.
+            unsafe {
+                ((*(*factory1).vtbl).base.release)(factory1.cast());
+            }
+        }
 
         // Allocate a status array (64 slots) for batched completion status polling.
         let status_capacity = 64u32;
@@ -984,10 +1302,19 @@ impl DirectStorageRuntime {
             factory,
             queue,
             queue2,
+            zstd_queue,
+            zstd_queue2,
             status_array,
             status_capacity,
+            status_slot_mask: AtomicU64::new(0),
             staging_buffer_bytes: clamped_staging,
             gdeflate,
+            zstd,
+            fence,
+            fence_seq: AtomicU64::new(0),
+            zstd_fence,
+            zstd_fence_seq: AtomicU64::new(0),
+            submit_lock: Mutex::new(()),
             open_files: Mutex::new(HashMap::new()),
         })
     }
@@ -1002,6 +1329,75 @@ impl DirectStorageRuntime {
     #[must_use]
     pub const fn gdeflate_support(&self) -> GDeflateSupport {
         self.gdeflate
+    }
+
+    /// Reported DirectStorage `1.4.0` Zstd support capability.
+    #[must_use]
+    pub const fn zstd_support(&self) -> GDeflateSupport {
+        self.zstd
+    }
+
+    /// Whether a dedicated DirectStorage `1.4.0` Zstd queue (`CreateQueue1`) was created.
+    #[must_use]
+    pub fn has_zstd_queue(&self) -> bool {
+        !self.zstd_queue.is_null()
+    }
+
+    /// Whether this runtime owns a live D3D12 completion fence for synchronous worker waits.
+    #[must_use]
+    pub const fn has_live_fence(&self) -> bool {
+        self.fence.is_some()
+    }
+
+    /// Selects the DirectStorage queue handling `codec`, or `None` if unsupported on GPU queues.
+    #[must_use]
+    fn queue_for_codec(&self, codec: PgtxCodec) -> Option<*mut IDStorageQueue1> {
+        match codec {
+            PgtxCodec::Uncompressed | PgtxCodec::GDeflate => Some(self.queue),
+            PgtxCodec::Zstd => {
+                (!self.zstd_queue.is_null() && self.zstd_fence.is_some()).then_some(self.zstd_queue)
+            }
+            PgtxCodec::Zlib => None,
+        }
+    }
+
+    /// Acquires an exclusive slot index (`0..status_capacity.min(64)`) in `self.status_array`.
+    fn acquire_status_slot(&self) -> Option<u32> {
+        if self.status_array.is_null() || self.status_capacity == 0 {
+            return None;
+        }
+        let cap = self.status_capacity.min(64);
+        let valid_mask = if cap == 64 {
+            u64::MAX
+        } else {
+            (1u64 << cap) - 1
+        };
+        let mut cur = self.status_slot_mask.load(Ordering::Acquire);
+        loop {
+            let free = (!cur) & valid_mask;
+            if free == 0 {
+                return None;
+            }
+            let slot = free.trailing_zeros();
+            let bit = 1u64 << slot;
+            match self.status_slot_mask.compare_exchange_weak(
+                cur,
+                cur | bit,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(slot),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Releases a previously acquired `self.status_array` slot back to the free bitmask.
+    fn release_status_slot(&self, slot: u32) {
+        if slot < 64 {
+            self.status_slot_mask
+                .fetch_and(!(1u64 << slot), Ordering::Release);
+        }
     }
 
     /// Opens (or returns cached) `IDStorageFile` for `path`.
@@ -1032,16 +1428,179 @@ impl DirectStorageRuntime {
         Ok(file)
     }
 
-    /// Enqueues a single raw `DSTORAGE_REQUEST` onto the GPU DirectStorage queue.
+    /// Enqueues a single raw `DSTORAGE_REQUEST` onto the appropriate GPU DirectStorage queue
+    /// (`zstd_queue` for `DSTORAGE_COMPRESSION_FORMAT_ZSTD`, standard `queue` otherwise).
     ///
     /// # Safety
     /// Any pointers inside `request` (file handle, destination resource, optional name)
     /// must remain valid until the submitted batch completes.
     pub unsafe fn enqueue_request(&self, request: &DStorageRequest) {
-        // SAFETY: Live `self.queue` and caller-validated `request`.
+        let target_queue = if request.options.compression_format == DSTORAGE_COMPRESSION_FORMAT_ZSTD
+            && !self.zstd_queue.is_null()
+        {
+            self.zstd_queue
+        } else {
+            self.queue
+        };
+        // SAFETY: Live queue pointer and caller-validated `request`.
         unsafe {
-            ((*(*self.queue).vtbl).enqueue_request)(self.queue, request);
+            ((*(*target_queue).vtbl).enqueue_request)(target_queue, request);
         }
+    }
+
+    /// Submits a batch of `DSTORAGE_REQUEST`s onto `target_queue`, attaches an `IDStorageStatusArray`
+    /// completion check and per-queue `ID3D12Fence` signal, and blocks until completion.
+    ///
+    /// # Safety
+    /// All resource and file pointers in `requests` must remain live until this function returns.
+    unsafe fn submit_requests_and_wait(
+        &self,
+        target_queue: *mut IDStorageQueue1,
+        requests: &[DStorageRequest],
+    ) -> anyhow::Result<()> {
+        let is_zstd = !self.zstd_queue.is_null() && target_queue == self.zstd_queue;
+        let (fence, fence_seq) = if is_zstd {
+            (
+                self.zstd_fence.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("DirectStorageRuntime has no Zstd D3D12 fence")
+                })?,
+                &self.zstd_fence_seq,
+            )
+        } else {
+            (
+                self.fence.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("DirectStorageRuntime has no D3D12 completion fence")
+                })?,
+                &self.fence_seq,
+            )
+        };
+
+        let (fence_val, status_slot) = {
+            let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            for req in requests {
+                // SAFETY: Live queue and caller-validated requests.
+                unsafe {
+                    ((*(*target_queue).vtbl).enqueue_request)(target_queue, req);
+                }
+            }
+            let slot = if !self.status_array.is_null() {
+                let acquired = self.acquire_status_slot();
+                if let Some(idx) = acquired {
+                    // SAFETY: Live queue, live status_array, and exclusively acquired slot `< status_capacity`.
+                    unsafe {
+                        ((*(*target_queue).vtbl).enqueue_status)(
+                            target_queue,
+                            self.status_array,
+                            idx,
+                        );
+                    }
+                }
+                acquired
+            } else {
+                None
+            };
+            let val = fence_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            // SAFETY: Live queue and per-queue fence.
+            unsafe {
+                ((*(*target_queue).vtbl).enqueue_signal)(target_queue, fence.as_raw(), val);
+                ((*(*target_queue).vtbl).submit)(target_queue);
+            }
+            (val, slot)
+        };
+
+        // SAFETY: Plain query on live D3D12 fence.
+        if unsafe { fence.GetCompletedValue() } < fence_val {
+            // SAFETY: Create unnamed auto-reset Win32 event for fence wait.
+            let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+            if event.is_null() {
+                anyhow::bail!("CreateEventW failed for DirectStorage fence wait");
+            }
+            let win_handle = windows::Win32::Foundation::HANDLE(event);
+            // SAFETY: Live fence and valid Win32 event handle.
+            let set_res = unsafe { fence.SetEventOnCompletion(fence_val, win_handle) };
+            if set_res.is_ok() {
+                // SAFETY: Wait until GPU DirectStorage queue signals `fence_val`.
+                unsafe {
+                    WaitForSingleObject(event, INFINITE);
+                }
+            }
+            // SAFETY: Close owned Win32 event handle.
+            unsafe {
+                CloseHandle(event);
+            }
+            set_res
+                .map_err(|e| anyhow::anyhow!("ID3D12Fence::SetEventOnCompletion failed: {e}"))?;
+        }
+
+        if let Some(slot) = status_slot {
+            // DirectStorage updates CPU-visible status entries right around GPU fence completion;
+            // spin/yield briefly if `GetHResult` is transiently still `E_PENDING`.
+            // SAFETY: Live `status_array` and exclusively owned `slot`.
+            let mut hr =
+                unsafe { ((*(*self.status_array).vtbl).get_hresult)(self.status_array, slot) };
+            if hr == E_PENDING {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                let mut spins = 0u32;
+                while hr == E_PENDING && std::time::Instant::now() < deadline {
+                    if spins < 64 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                    spins = spins.saturating_add(1);
+                    // SAFETY: Live `status_array` and exclusively owned `slot`.
+                    hr = unsafe {
+                        ((*(*self.status_array).vtbl).get_hresult)(self.status_array, slot)
+                    };
+                }
+            }
+            if hr != E_PENDING {
+                self.release_status_slot(slot);
+            }
+
+            if hr < 0 {
+                let mut failure_count = 0u32;
+                let mut command_type = DSTORAGE_COMMAND_TYPE_NONE;
+                let mut first_hr = hr;
+                {
+                    let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    // SAFETY: Live queue.
+                    let err_event =
+                        unsafe { ((*(*target_queue).vtbl).get_error_event)(target_queue) };
+                    // Per `dstorage.h`, call `RetrieveErrorRecord` only when `GetErrorEvent()` is signaled.
+                    if !err_event.is_null()
+                        && unsafe { WaitForSingleObject(err_event, 0) } == WAIT_OBJECT_0
+                    {
+                        let mut record = std::mem::MaybeUninit::<DStorageErrorRecord>::zeroed();
+                        // SAFETY: Live queue and properly sized/aligned `DStorageErrorRecord`.
+                        unsafe {
+                            ((*(*target_queue).vtbl).retrieve_error_record)(
+                                target_queue,
+                                record.as_mut_ptr(),
+                            );
+                        }
+                        // SAFETY: `RetrieveErrorRecord` populated the error record.
+                        let rec = unsafe { record.assume_init() };
+                        failure_count = rec.failure_count;
+                        command_type = rec.first_failure.command_type;
+                        first_hr = rec.first_failure.hresult;
+                    }
+                }
+                tracing::warn!(
+                    hr = format_args!("{hr:#010x}"),
+                    first_hr = format_args!("{first_hr:#010x}"),
+                    failure_count,
+                    command_type,
+                    requests = requests.len(),
+                    "hyperion: DirectStorage status array reported failure"
+                );
+                anyhow::bail!(
+                    "DirectStorage batch failed: hr={hr:#010x} (first_hr={first_hr:#010x}, failure_count={failure_count}, command_type={command_type})"
+                );
+            }
+        }
+
+        Ok(())
     }
 
     /// Enqueues a texture region transfer directly from `.pgtx` pack `pack_path` into
@@ -1274,6 +1833,19 @@ impl Drop for DirectStorageRuntime {
                 ((*(*self.status_array).vtbl).release)(self.status_array);
             }
         }
+        if !self.zstd_queue2.is_null() {
+            // SAFETY: Owned `IDStorageQueue2*` ref from QueryInterface on Zstd queue.
+            unsafe {
+                ((*(*self.zstd_queue2).vtbl).base.release)(self.zstd_queue2.cast());
+            }
+        }
+        if !self.zstd_queue.is_null() {
+            // SAFETY: Owned `IDStorageQueue1*` created via `CreateQueue1`.
+            unsafe {
+                ((*(*self.zstd_queue).vtbl).close)(self.zstd_queue);
+                ((*(*self.zstd_queue).vtbl).release)(self.zstd_queue);
+            }
+        }
         if !self.queue2.is_null() {
             // SAFETY: Owned `IDStorageQueue2*` ref from QueryInterface.
             unsafe {
@@ -1427,7 +1999,8 @@ pub struct HyperionStreamEngine {
     backend: HyperionBackendKind,
     store: PackStore,
     dstorage: Option<DirectStorageRuntime>,
-    overlapped_files: Mutex<HashMap<PathBuf, std::sync::Arc<OverlappedFileHandle>>>,
+    ds_codec: Option<Arc<DsCodecModule>>,
+    overlapped_files: Mutex<HashMap<PathBuf, Arc<OverlappedFileHandle>>>,
     rebar_gpu_upload_available: bool,
     counters: HyperionCounters,
 }
@@ -1440,6 +2013,7 @@ impl HyperionStreamEngine {
             backend: HyperionBackendKind::Disabled,
             store: PackStore::empty(),
             dstorage: None,
+            ds_codec: None,
             overlapped_files: Mutex::new(HashMap::new()),
             rebar_gpu_upload_available: false,
             counters: HyperionCounters::default(),
@@ -1447,18 +2021,23 @@ impl HyperionStreamEngine {
     }
 
     /// Initializes Hyperion optionally from `packs_dir` and host `device`.
-    ///
-    /// - If `packs_dir` is `None`, absent, or contains zero valid `.pgtx` files: returns
-    ///   [`Self::disabled`] immediately (zero-bake instant play preserved with 0 overhead!).
-    /// - If valid `.pgtx` packs exist: probes ReBAR `GPU_UPLOAD` support, tries dynamic
-    ///   `dstorage.dll` (`32 MiB` staging buffer) when a `device` is supplied and fallback
-    ///   is not forced, and otherwise activates [`HyperionBackendKind::OverlappedRebarFallback`].
     #[must_use]
     pub fn init_optional(packs_dir: Option<&Path>, device: Option<&ID3D12Device>) -> Self {
+        Self::init_optional_filtered(packs_dir, device, &HashSet::new())
+    }
+
+    /// Like [`Self::init_optional`], skipping any `.pgtx` pack whose `archive_id` appears in
+    /// `skip_archive_ids` (so modded VFS `.ttpf` files always take precedence over baked packs).
+    #[must_use]
+    pub fn init_optional_filtered(
+        packs_dir: Option<&Path>,
+        device: Option<&ID3D12Device>,
+        skip_archive_ids: &HashSet<u64>,
+    ) -> Self {
         let Some(dir) = packs_dir else {
             return Self::disabled();
         };
-        let store = PackStore::open_optional(dir);
+        let store = PackStore::open_optional_filtered(dir, skip_archive_ids);
         if store.is_empty() {
             return Self::disabled();
         }
@@ -1485,6 +2064,20 @@ impl HyperionStreamEngine {
             None
         };
 
+        // Load `IDStorageCompressionCodec` module only if mounted packs actually contain
+        // GDeflate or Zstd entries (so CPU fallback & `PEGASUS_HYPERION_CHECK=1` can decode them).
+        let needs_ds_codec = store.packs().iter().any(|p| {
+            (p.header().flags
+                & (pegasus_hyperion::FLAG_HAS_GDEFLATE_ENTRIES
+                    | pegasus_hyperion::FLAG_HAS_ZSTD_ENTRIES))
+                != 0
+        });
+        let ds_codec = if needs_ds_codec {
+            DsCodecModule::load().ok()
+        } else {
+            None
+        };
+
         let backend = if dstorage.is_some() {
             HyperionBackendKind::DirectStorageGpu
         } else {
@@ -1496,6 +2089,10 @@ impl HyperionStreamEngine {
             packs = store.pack_count(),
             entries = store.total_entries(),
             rebar_gpu_upload = rebar_ok,
+            ds_zstd_queue = dstorage
+                .as_ref()
+                .is_some_and(DirectStorageRuntime::has_zstd_queue),
+            ds_codec_loaded = ds_codec.is_some(),
             "hyperion: optional PC texture pack engine ready"
         );
 
@@ -1503,6 +2100,7 @@ impl HyperionStreamEngine {
             backend,
             store,
             dstorage,
+            ds_codec,
             overlapped_files: Mutex::new(HashMap::new()),
             rebar_gpu_upload_available: rebar_ok,
             counters: HyperionCounters::default(),
@@ -1542,6 +2140,70 @@ impl HyperionStreamEngine {
         self.store.lookup(key)
     }
 
+    /// O(1) cross-pack lookup by global 64-bit `entry_hash` (`rt.texinfo_name_hash`).
+    #[must_use]
+    pub fn lookup_by_hash(
+        &self,
+        entry_hash: u64,
+        mip_level: u16,
+        array_slice: u16,
+    ) -> Option<(&PgtxPack, &PgtxEntry)> {
+        if !self.is_active() {
+            return None;
+        }
+        self.store
+            .lookup_by_hash(entry_hash, mip_level, array_slice)
+    }
+
+    /// Geometry-aware cross-pack lookup by `entry_hash` that disambiguates multi-pack
+    /// collisions by `(dxgi_format, aligned_width, aligned_height, depth)` and refuses
+    /// ambiguous collisions with differing pixel payloads.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_by_hash_matching(
+        &self,
+        entry_hash: u64,
+        mip_level: u16,
+        array_slice: u16,
+        dxgi_format: u32,
+        aligned_width: u32,
+        aligned_height: u32,
+        depth: u16,
+        block: u32,
+    ) -> Option<(&PgtxPack, &PgtxEntry)> {
+        if !self.is_active() {
+            return None;
+        }
+        self.store.lookup_by_hash_matching(
+            entry_hash,
+            mip_level,
+            array_slice,
+            dxgi_format,
+            aligned_width,
+            aligned_height,
+            depth,
+            block,
+        )
+    }
+
+    /// Records a runtime texture miss against mounted `.pgtx` packs.
+    #[inline]
+    pub fn record_miss(&self) {
+        self.counters.misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a `PEGASUS_HYPERION_CHECK=1` content-hash comparison outcome.
+    #[inline]
+    pub fn record_check(&self, matched: bool) {
+        if matched {
+            self.counters.check_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.counters
+                .check_mismatches
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Current runtime status and telemetry counters.
     #[must_use]
     pub fn status(&self) -> HyperionStatus {
@@ -1557,13 +2219,20 @@ impl HyperionStreamEngine {
                 GDeflateSupport::default,
                 DirectStorageRuntime::gdeflate_support,
             ),
+            zstd: self
+                .dstorage
+                .as_ref()
+                .map_or_else(GDeflateSupport::default, DirectStorageRuntime::zstd_support),
             pack_count: self.store.pack_count(),
             total_entries: self.store.total_entries(),
             requests_submitted: self.counters.requests_submitted.load(Ordering::Relaxed),
             bytes_streamed: self.counters.bytes_streamed.load(Ordering::Relaxed),
             dstorage_hits: self.counters.dstorage_hits.load(Ordering::Relaxed),
             fallback_hits: self.counters.fallback_hits.load(Ordering::Relaxed),
+            misses: self.counters.misses.load(Ordering::Relaxed),
             errors: self.counters.errors.load(Ordering::Relaxed),
+            check_ok: self.counters.check_ok.load(Ordering::Relaxed),
+            check_mismatches: self.counters.check_mismatches.load(Ordering::Relaxed),
         }
     }
 
@@ -1681,9 +2350,30 @@ impl HyperionStreamEngine {
                 }
                 Ok(())
             }
-            PgtxCodec::GDeflate => Err(anyhow::anyhow!(
-                "GDeflate entry requires DirectStorage GPU queue; cannot decode on CPU fallback"
-            )),
+            PgtxCodec::GDeflate | PgtxCodec::Zstd => {
+                let module = self.ds_codec.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{} entry requires DirectStorage dstorage.dll codec; cannot decode on CPU fallback",
+                        codec.as_str()
+                    )
+                })?;
+                let mut compressed = vec![0u8; entry.compressed_size as usize];
+                handle.read_exact_at(entry.payload_offset, &mut compressed)?;
+                let mut inst = module
+                    .create_codec(codec, 1)
+                    .map_err(|e| anyhow::anyhow!("create_codec({}) failed: {e}", codec.as_str()))?;
+                let decoded = inst
+                    .decompress_exact(&compressed, out_len)
+                    .map_err(|e| anyhow::anyhow!("{} decode failed: {e}", codec.as_str()))?;
+                // SAFETY: Caller guarantees `target.write_ptr` has `>= out_len` writable bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(decoded.as_ptr(), target.write_ptr, out_len);
+                }
+                if target.is_rebar_gpu_upload {
+                    bar_memory::flush_wc();
+                }
+                Ok(())
+            }
         };
 
         match read_res {
@@ -1704,21 +2394,706 @@ impl HyperionStreamEngine {
         }
     }
 
-    fn open_overlapped_handle(
-        &self,
-        path: &Path,
-    ) -> anyhow::Result<std::sync::Arc<OverlappedFileHandle>> {
+    fn open_overlapped_handle(&self, path: &Path) -> anyhow::Result<Arc<OverlappedFileHandle>> {
         let mut guard = self
             .overlapped_files
             .lock()
             .expect("overlapped_files lock poisoned");
         if let Some(existing) = guard.get(path) {
-            return Ok(std::sync::Arc::clone(existing));
+            return Ok(Arc::clone(existing));
         }
-        let opened = std::sync::Arc::new(OverlappedFileHandle::open(path)?);
-        guard.insert(path.to_path_buf(), std::sync::Arc::clone(&opened));
+        let opened = Arc::new(OverlappedFileHandle::open(path)?);
+        guard.insert(path.to_path_buf(), Arc::clone(&opened));
         Ok(opened)
     }
+
+    fn read_entry_to_host_vec(
+        &self,
+        pack_path: &Path,
+        entry: &PgtxEntry,
+        codec_cache: &mut HashMap<PgtxCodec, DsCodecInstance>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let handle = self.open_overlapped_handle(pack_path)?;
+        let codec = entry
+            .codec_kind()
+            .map_err(|e| anyhow::anyhow!("invalid entry codec: {e}"))?;
+        let out_len = entry.uncompressed_size as usize;
+        match codec {
+            PgtxCodec::Uncompressed => {
+                let mut buf = vec![0u8; out_len];
+                handle.read_exact_at(entry.payload_offset, &mut buf)?;
+                Ok(buf)
+            }
+            PgtxCodec::Zlib => {
+                let mut compressed = vec![0u8; entry.compressed_size as usize];
+                handle.read_exact_at(entry.payload_offset, &mut compressed)?;
+                pegasus_hyperion::format::decompress_zlib_exact(&compressed, out_len)
+                    .map_err(|e| anyhow::anyhow!("zlib decode failed: {e}"))
+            }
+            PgtxCodec::GDeflate | PgtxCodec::Zstd => {
+                let mut compressed = vec![0u8; entry.compressed_size as usize];
+                handle.read_exact_at(entry.payload_offset, &mut compressed)?;
+                let inst = match codec_cache.entry(codec) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let module = self.ds_codec.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("dstorage.dll codec unavailable for {}", codec.as_str())
+                        })?;
+                        let created = module
+                            .create_codec(codec, 1)
+                            .map_err(|err| anyhow::anyhow!("create_codec failed: {err}"))?;
+                        e.insert(created)
+                    }
+                };
+                inst.decompress_exact(&compressed, out_len)
+                    .map_err(|e| anyhow::anyhow!("{} decode failed: {e}", codec.as_str()))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process-Wide Global Runtime & Async Mip Streaming Intercept
+// ---------------------------------------------------------------------------
+
+const HYPERION_WORKER_THREADS: usize = 3;
+const D3D12_UPLOAD_PLACEMENT_ALIGN: u64 = 512;
+
+/// Fast lock-free flag: `false` when unbaked (`packs/` absent or empty) = 0 overhead on stock!
+static HYPERION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct HyperionWorkItem {
+    handle: u64,
+    change_number: u64,
+    hosted: Arc<RegistryTexture>,
+    plan: HyperionChangePlan,
+    check_pair: Option<Arc<Mutex<HyperionCheckPair>>>,
+    gate_guard: Option<JobGateGuard>,
+}
+
+struct GlobalHyperion {
+    engine: Arc<HyperionStreamEngine>,
+    tx: mpsc::Sender<HyperionWorkItem>,
+}
+
+static GLOBAL_ENGINE: OnceLock<Option<GlobalHyperion>> = OnceLock::new();
+
+/// Single relaxed atomic check indicating whether baked `.pgtx` packs are active.
+#[inline]
+#[must_use]
+pub fn is_global_active() -> bool {
+    HYPERION_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Returns `true` when `PEGASUS_HYPERION_CHECK=1` is active (verifies BLAKE3 parity
+/// against stock Xbox BCPack/detile reads on every Hyperion-served mip change).
+#[must_use]
+pub fn check_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pegasus_core::env::var("PEGASUS_HYPERION_CHECK")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+    })
+}
+
+/// Returns `(check_ok, check_mismatches)` counters recorded under `PEGASUS_HYPERION_CHECK=1`.
+#[must_use]
+pub fn check_telemetry() -> (u64, u64) {
+    let Some(Some(global)) = GLOBAL_ENGINE.get() else {
+        return (0, 0);
+    };
+    let st = global.engine.status();
+    (st.check_ok, st.check_mismatches)
+}
+
+/// Records a `PEGASUS_HYPERION_CHECK=1` comparison outcome on the global engine.
+pub(crate) fn record_global_check(matched: bool) {
+    if let Some(Some(global)) = GLOBAL_ENGINE.get() {
+        global.engine.record_check(matched);
+    }
+}
+
+/// Returns current status of the global Hyperion engine, or `None` if uninitialized / disabled.
+#[must_use]
+pub fn global_status() -> Option<HyperionStatus> {
+    let global = GLOBAL_ENGINE.get()?.as_ref()?;
+    Some(global.engine.status())
+}
+
+/// Optional F2 HUD telemetry row; returns `None` whenever zero `.pgtx` packs are mounted so
+/// unbaked HUD output stays 100% unchanged.
+#[must_use]
+pub(crate) fn hud_line() -> Option<(String, bool)> {
+    if !is_global_active() {
+        return None;
+    }
+    let st = global_status()?;
+    if st.pack_count == 0 {
+        return None;
+    }
+    let tag = match st.backend {
+        HyperionBackendKind::DirectStorageGpu => "DS1.4",
+        HyperionBackendKind::OverlappedRebarFallback => "FB",
+        HyperionBackendKind::Disabled => return None,
+    };
+    let mb = st.bytes_streamed as f64 / (1024.0 * 1024.0);
+    let hits = st.dstorage_hits + st.fallback_hits;
+    Some((
+        format!("{tag} {}P {hits}h {mb:.0}M", st.pack_count),
+        st.errors > 0 || st.check_mismatches > 0,
+    ))
+}
+
+/// Scans `mods/vfs/data/ttdb/` and `mods/vfs/pack/*/data/ttdb/` under `runtime_root` and
+/// returns the `archive_id` set of any modded `.ttpf` overlays so VFS mods always win over baked packs.
+#[must_use]
+pub fn scan_modded_ttpf_archive_ids(runtime_root: &Path) -> HashSet<u64> {
+    let mut skip = HashSet::new();
+    let vfs_root = runtime_root.join("mods").join("vfs");
+    if !vfs_root.is_dir() {
+        return skip;
+    }
+    let mut roots_to_walk = Vec::new();
+    let base_ttdb = vfs_root.join("data").join("ttdb");
+    if base_ttdb.is_dir() {
+        roots_to_walk.push(base_ttdb);
+    }
+    let pack_dir = vfs_root.join("pack");
+    if let Ok(entries) = std::fs::read_dir(&pack_dir) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("data").join("ttdb");
+            if candidate.is_dir() {
+                roots_to_walk.push(candidate);
+            }
+        }
+    }
+    for root in roots_to_walk {
+        collect_ttpf_ids_recursive(&vfs_root, &root, &mut skip);
+    }
+    skip
+}
+
+fn collect_ttpf_ids_recursive(vfs_root: &Path, dir: &Path, out: &mut HashSet<u64>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_ttpf_ids_recursive(vfs_root, &path, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ttpf"))
+            && let Ok(rel) = path.strip_prefix(vfs_root)
+        {
+            let norm = rel.to_string_lossy().replace('\\', "/");
+            out.insert(archive_id_from_name(&norm));
+        }
+    }
+}
+
+/// Initializes the process-wide Hyperion runtime right after D3D12 device creation.
+///
+/// Honors `PEGASUS_HYPERION=0` kill-switch and preserves the zero-bake instant-play invariant:
+/// if `packs/` is absent or empty, spawns zero worker threads and leaves `HYPERION_ACTIVE = false`.
+pub fn init_global(device: &ID3D12Device) {
+    let _ = GLOBAL_ENGINE.get_or_init(|| {
+        if let Ok(flag) = pegasus_core::env::var("PEGASUS_HYPERION")
+            && matches!(
+                flag.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        {
+            tracing::info!("hyperion: disabled via PEGASUS_HYPERION=0");
+            return None;
+        }
+
+        let packs_dir = if let Some(custom) =
+            pegasus_core::env::var_os("PEGASUS_HYPERION_PACKS_DIR")
+            && !custom.is_empty()
+        {
+            Some(PathBuf::from(custom))
+        } else {
+            pegasus_core::Config::load()
+                .ok()
+                .map(|cfg| cfg.cache_dir.join("hyperion").join("packs"))
+        };
+
+        // Zero-bake instant play fast exit before touching any mod tree or COM DLL.
+        let dir = packs_dir.as_ref()?;
+        if !dir.is_dir() {
+            return None;
+        }
+
+        let skip_ids = pegasus_core::runtime_bin_dir()
+            .ok()
+            .map(|root| scan_modded_ttpf_archive_ids(&root))
+            .unwrap_or_default();
+
+        let engine = Arc::new(HyperionStreamEngine::init_optional_filtered(
+            Some(dir),
+            Some(device),
+            &skip_ids,
+        ));
+        if !engine.is_active() {
+            return None;
+        }
+
+        let (tx, rx) = mpsc::channel::<HyperionWorkItem>();
+        let rx = Arc::new(Mutex::new(rx));
+        for worker_idx in 0..HYPERION_WORKER_THREADS {
+            let rx = Arc::clone(&rx);
+            let engine = Arc::clone(&engine);
+            let _ = std::thread::Builder::new()
+                .name(format!("hyperion-stream-{worker_idx}"))
+                .spawn(move || hyperion_worker_loop(&engine, &rx));
+        }
+
+        HYPERION_ACTIVE.store(true, Ordering::Release);
+        Some(GlobalHyperion { engine, tx })
+    });
+}
+
+/// One matched `.pgtx` subresource transfer inside a [`HyperionChangePlan`].
+pub(crate) struct HyperionSubPlan {
+    pub(crate) title_level: u32,
+    pub(crate) slice: u32,
+    pub(crate) subresource: u32,
+    pub(crate) pack_path: PathBuf,
+    pub(crate) entry: PgtxEntry,
+    pub(crate) fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(crate) row_count: u32,
+    pub(crate) row_len: u64,
+    pub(crate) fp_total_bytes: u64,
+    pub(crate) depth: u32,
+}
+
+/// Verified streaming plan covering every subresource of a mip-handle change.
+pub(crate) struct HyperionChangePlan {
+    /// `true` when every subresource can be DMA-loaded directly into a `COMMON`-state
+    /// `RegistryTexture` via DirectStorage `1.4.0` GPU queues (`Path A`).
+    pub(crate) use_direct_gpu: bool,
+    pub(crate) subs: Vec<HyperionSubPlan>,
+    pub(crate) total_upload_bytes: u64,
+}
+
+/// Evaluates whether the global Hyperion engine can serve every subresource of
+/// `(entry_hash, shape, levels)` with exact format & geometry parity.
+///
+/// Never performs disk I/O or takes `LAYER` / `DRAIN` locks.
+pub(crate) fn can_serve_change(
+    entry_hash: u64,
+    shape: &LevelShape,
+    levels: (u32, u32),
+) -> Option<HyperionChangePlan> {
+    if !is_global_active() || entry_hash == 0 || levels.0 >= levels.1 {
+        return None;
+    }
+    let global = GLOBAL_ENGINE.get()?.as_ref()?;
+    let engine = &global.engine;
+    let host_desc = crate::resource::placed_host_desc(shape.host_title())?;
+    let host_fmt = host_desc.Format.0 as u32;
+    let fmt_info = pegasus_formats::texture::format(host_fmt)?;
+    let block = fmt_info.block;
+
+    let (top, first_held) = shape.top_and_first_read();
+    let mip_levels = u32::from(host_desc.MipLevels).max(1);
+    let layer_count = layers(&host_desc);
+    let laid_mips = shape.layout().desc.mips;
+    let end_level = levels.1.min(laid_mips);
+
+    let check = check_mode();
+    let rt = engine.dstorage_runtime();
+    let mut all_direct_gpu = !check && rt.is_some_and(DirectStorageRuntime::has_live_fence);
+    let mut common_ds_queue: Option<*mut IDStorageQueue1> = None;
+
+    let mut subs = Vec::new();
+    let mut upload_cursor = 0u64;
+
+    for title_level in levels.0..end_level {
+        if title_level < top.max(first_held) {
+            continue;
+        }
+        let below_top = title_level - top;
+        if below_top >= mip_levels {
+            continue;
+        }
+        for slice in 0..layer_count {
+            let subresource = below_top + mip_levels * slice;
+            let Some((mut fp, row_count, row_len, fp_total_bytes)) =
+                copyable(&host_desc, subresource)
+            else {
+                engine.record_miss();
+                return None;
+            };
+            let Some((pack, entry)) = engine.lookup_by_hash_matching(
+                entry_hash,
+                title_level as u16,
+                slice as u16,
+                host_fmt,
+                fp.Footprint.Width,
+                fp.Footprint.Height,
+                fp.Footprint.Depth as u16,
+                block,
+            ) else {
+                engine.record_miss();
+                return None;
+            };
+            let Ok(codec) = entry.codec_kind() else {
+                engine.record_miss();
+                return None;
+            };
+
+            // Verify exact DXGI format, aligned dimensions, depth, and row geometry.
+            if entry.dxgi_format != host_fmt
+                || entry.width.next_multiple_of(block) != fp.Footprint.Width
+                || entry.height.next_multiple_of(block) != fp.Footprint.Height
+                || u32::from(entry.depth) != fp.Footprint.Depth
+                || entry.row_count != row_count
+                || u64::from(entry.row_pitch) < row_len
+            {
+                engine.record_miss();
+                return None;
+            }
+
+            // Check whether DirectStorage GPU direct texture-region DMA is legal for this sub.
+            let sub_direct_ok = if let Some(rt) = rt {
+                let target_q = rt.queue_for_codec(codec);
+                let same_q = match (common_ds_queue, target_q) {
+                    (_, None) => false,
+                    (None, Some(q)) => {
+                        common_ds_queue = Some(q);
+                        true
+                    }
+                    (Some(prev), Some(q)) => prev == q,
+                };
+                same_q
+                    && entry.row_pitch == fp.Footprint.RowPitch
+                    && u64::from(entry.uncompressed_size) >= fp_total_bytes
+                    && entry.uncompressed_size <= rt.staging_buffer_bytes()
+                    && (codec != PgtxCodec::Uncompressed
+                        || u64::from(entry.compressed_size) >= fp_total_bytes)
+            } else {
+                false
+            };
+            all_direct_gpu &= sub_direct_ok;
+
+            // Ensure fallback CPU decode is possible whenever Path A cannot run.
+            if !all_direct_gpu
+                && matches!(codec, PgtxCodec::GDeflate | PgtxCodec::Zstd)
+                && engine.ds_codec.is_none()
+            {
+                engine.record_miss();
+                return None;
+            }
+
+            upload_cursor = upload_cursor.next_multiple_of(D3D12_UPLOAD_PLACEMENT_ALIGN);
+            fp.Offset = upload_cursor;
+            upload_cursor += fp_total_bytes;
+
+            subs.push(HyperionSubPlan {
+                title_level,
+                slice,
+                subresource,
+                pack_path: pack.path().to_path_buf(),
+                entry: *entry,
+                fp,
+                row_count,
+                row_len,
+                fp_total_bytes,
+                depth: u32::from(entry.depth),
+            });
+        }
+    }
+
+    if subs.is_empty() {
+        return None;
+    }
+
+    Some(HyperionChangePlan {
+        use_direct_gpu: all_direct_gpu,
+        subs,
+        total_upload_bytes: upload_cursor,
+    })
+}
+
+/// Dispatches an asynchronous Hyperion `.pgtx` load onto the bounded streaming worker pool.
+/// Must be called **outside** the `mips::LAYER` lock.
+///
+/// Returns `Err(gate_guard)` if the global worker pool is unavailable so the caller can
+/// release the job gate after completing the change with an empty fill.
+pub(crate) fn enqueue_change_load(
+    handle: u64,
+    change_number: u64,
+    hosted: Arc<RegistryTexture>,
+    plan: HyperionChangePlan,
+    check_pair: Option<Arc<Mutex<HyperionCheckPair>>>,
+    gate_guard: Option<JobGateGuard>,
+) -> Result<(), Option<JobGateGuard>> {
+    let Some(Some(global)) = GLOBAL_ENGINE.get() else {
+        return Err(gate_guard);
+    };
+    global
+        .tx
+        .send(HyperionWorkItem {
+            handle,
+            change_number,
+            hosted,
+            plan,
+            check_pair,
+            gate_guard,
+        })
+        .map_err(|err| err.0.gate_guard)
+}
+
+fn hyperion_worker_loop(
+    engine: &Arc<HyperionStreamEngine>,
+    rx: &Arc<Mutex<mpsc::Receiver<HyperionWorkItem>>>,
+) {
+    let mut codec_cache: HashMap<PgtxCodec, DsCodecInstance> = HashMap::new();
+    loop {
+        let item = {
+            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.recv()
+        };
+        let Ok(work) = item else {
+            break;
+        };
+        execute_work_item(engine, work, &mut codec_cache);
+    }
+}
+
+fn execute_work_item(
+    engine: &HyperionStreamEngine,
+    work: HyperionWorkItem,
+    codec_cache: &mut HashMap<PgtxCodec, DsCodecInstance>,
+) {
+    let HyperionWorkItem {
+        handle,
+        change_number,
+        hosted,
+        plan,
+        check_pair,
+        gate_guard,
+    } = work;
+
+    if plan.use_direct_gpu
+        && let Some(rt) = engine.dstorage_runtime()
+        && let Some(pieces) = try_direct_gpu_load(engine, rt, &hosted, &plan)
+    {
+        crate::mips::hyperion_filled(handle, change_number, None, pieces, Vec::new());
+        drop(gate_guard);
+        return;
+    }
+
+    // Path B: Overlapped NVMe read + optional Zlib/GDeflate/Zstd decode -> upload memory.
+    let (upload, pieces, hashes) = fallback_upload_load(engine, &hosted, &plan, codec_cache);
+    if let Some(ref pair_arc) = check_pair {
+        let mut pair = pair_arc.lock().unwrap_or_else(|e| e.into_inner());
+        pair.record_hyperion(handle, &hashes);
+    }
+    crate::mips::hyperion_filled(handle, change_number, upload, pieces, hashes);
+    drop(gate_guard);
+}
+
+fn try_direct_gpu_load(
+    engine: &HyperionStreamEngine,
+    rt: &DirectStorageRuntime,
+    hosted: &Arc<RegistryTexture>,
+    plan: &HyperionChangePlan,
+) -> Option<Vec<Piece>> {
+    let resource = hosted.texture(FirstNeed::ReaderThread)?;
+    let mut requests = Vec::with_capacity(plan.subs.len());
+    let mut target_queue: Option<*mut IDStorageQueue1> = None;
+    let mut total_bytes = 0u64;
+
+    for sub in &plan.subs {
+        let codec = sub.entry.codec_kind().ok()?;
+        let comp_fmt = dstorage_compression_for_codec(codec)?;
+        let q = rt.queue_for_codec(codec)?;
+        if let Some(prev) = target_queue {
+            if prev != q {
+                return None;
+            }
+        } else {
+            target_queue = Some(q);
+        }
+        let file = rt.open_pack_file(&sub.pack_path).ok()?;
+        let (src_size, uncomp_size) = if codec == PgtxCodec::Uncompressed {
+            (sub.fp_total_bytes as u32, sub.fp_total_bytes as u32)
+        } else {
+            (sub.entry.compressed_size, sub.entry.uncompressed_size)
+        };
+        let req = DStorageRequest {
+            options: DStorageRequestOptions::new(
+                comp_fmt,
+                DSTORAGE_REQUEST_SOURCE_FILE,
+                DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION,
+            ),
+            source: DStorageSource {
+                file: DStorageSourceFile {
+                    source: file,
+                    offset: sub.entry.payload_offset,
+                    size: src_size,
+                },
+            },
+            destination: DStorageDestination {
+                texture: DStorageDestinationTextureRegion {
+                    resource: resource.as_raw(),
+                    subresource_index: sub.subresource,
+                    region: D3d12Box::full(
+                        sub.fp.Footprint.Width,
+                        sub.fp.Footprint.Height,
+                        sub.depth,
+                    ),
+                },
+            },
+            uncompressed_size: uncomp_size,
+            cancellation_tag: sub.entry.entry_hash,
+            name: ptr::null(),
+        };
+        requests.push(req);
+        total_bytes += sub.fp_total_bytes;
+    }
+
+    let queue = target_queue?;
+    // SAFETY: `resource` (kept alive by `hosted`) and cached `IDStorageFile`s stay alive
+    // throughout `submit_requests_and_wait`.
+    if let Err(err) = unsafe { rt.submit_requests_and_wait(queue, &requests) } {
+        engine.counters.errors.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(error = %err, "hyperion: DirectStorage GPU submit failed; falling back to upload path");
+        return None;
+    }
+
+    let n = requests.len() as u64;
+    engine
+        .counters
+        .requests_submitted
+        .fetch_add(n, Ordering::Relaxed);
+    engine
+        .counters
+        .dstorage_hits
+        .fetch_add(n, Ordering::Relaxed);
+    engine
+        .counters
+        .bytes_streamed
+        .fetch_add(total_bytes, Ordering::Relaxed);
+
+    Some(plan.subs.iter().map(|s| (s.title_level, s.slice)).collect())
+}
+
+fn fallback_upload_load(
+    engine: &HyperionStreamEngine,
+    hosted: &Arc<RegistryTexture>,
+    plan: &HyperionChangePlan,
+    codec_cache: &mut HashMap<PgtxCodec, DsCodecInstance>,
+) -> (Option<DrainStep>, Vec<Piece>, Vec<(Piece, u64)>) {
+    let Some((buffer, base_offset, mapped)) = texevents::upload_memory(plan.total_upload_bytes)
+    else {
+        engine.counters.errors.fetch_add(1, Ordering::Relaxed);
+        return (None, Vec::new(), Vec::new());
+    };
+
+    let want_hashes = check_mode() || crate::mips::kept_check_active();
+    let mut footprints = Vec::with_capacity(plan.subs.len());
+    let mut pieces = Vec::with_capacity(plan.subs.len());
+    let mut hashes = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for sub in &plan.subs {
+        let host_bytes =
+            match engine.read_entry_to_host_vec(&sub.pack_path, &sub.entry, codec_cache) {
+                Ok(b) => b,
+                Err(err) => {
+                    engine.counters.errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        pack = %sub.pack_path.display(),
+                        entry_hash = format_args!("{:#018x}", sub.entry.entry_hash),
+                        mip = sub.title_level,
+                        error = %err,
+                        "hyperion: failed to stream .pgtx entry in fallback upload"
+                    );
+                    continue;
+                }
+            };
+
+        let dst_pitch = sub.fp.Footprint.RowPitch as usize;
+        let src_pitch = sub.entry.row_pitch as usize;
+        let row_len = sub.row_len as usize;
+        let total_rows = (sub.row_count as usize) * (sub.depth as usize);
+        let dst_base = unsafe { mapped.add(sub.fp.Offset as usize) };
+
+        if src_pitch == dst_pitch && host_bytes.len() >= sub.fp_total_bytes as usize {
+            // SAFETY: `mapped` owns `total_upload_bytes` bytes; `fp.Offset + fp_total_bytes <= total_upload_bytes`.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    host_bytes.as_ptr(),
+                    dst_base,
+                    sub.fp_total_bytes as usize,
+                );
+            }
+        } else {
+            for row in 0..total_rows {
+                let src_off = row * src_pitch;
+                let dst_off = row * dst_pitch;
+                if src_off + row_len > host_bytes.len() {
+                    break;
+                }
+                // SAFETY: Row lies strictly inside mapped subresource footprint.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        host_bytes.as_ptr().add(src_off),
+                        dst_base.add(dst_off),
+                        row_len,
+                    );
+                }
+            }
+        }
+
+        if want_hashes {
+            // SAFETY: Subresource footprint was just written into `mapped`.
+            let h = unsafe { content_hash(mapped, &sub.fp, sub.row_count, sub.row_len) };
+            hashes.push(((sub.title_level, sub.slice), h));
+        }
+
+        let mut fp = sub.fp;
+        fp.Offset += base_offset;
+        footprints.push((sub.subresource, fp));
+        pieces.push((sub.title_level, sub.slice));
+        total_bytes += sub.fp_total_bytes;
+    }
+
+    if footprints.is_empty() {
+        return (None, pieces, hashes);
+    }
+
+    let n = footprints.len() as u64;
+    engine
+        .counters
+        .requests_submitted
+        .fetch_add(n, Ordering::Relaxed);
+    engine
+        .counters
+        .fallback_hits
+        .fetch_add(n, Ordering::Relaxed);
+    engine
+        .counters
+        .bytes_streamed
+        .fetch_add(total_bytes, Ordering::Relaxed);
+
+    let step = DrainStep::Upload {
+        into: Arc::clone(hosted),
+        buffer,
+        footprints,
+    };
+    (Some(step), pieces, hashes)
 }
 
 #[cfg(test)]
@@ -1792,6 +3167,30 @@ mod hyperion_dstorage_tests {
         assert_eq!(std::mem::offset_of!(DStorageRequest, uncompressed_size), 80);
         assert_eq!(std::mem::offset_of!(DStorageRequest, cancellation_tag), 88);
         assert_eq!(std::mem::offset_of!(DStorageRequest, name), 96);
+
+        assert_eq!(size_of::<DStorageErrorParametersRequest>(), 688);
+        assert_eq!(
+            std::mem::offset_of!(DStorageErrorParametersRequest, filename),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(DStorageErrorParametersRequest, request_name),
+            520
+        );
+        assert_eq!(
+            std::mem::offset_of!(DStorageErrorParametersRequest, request),
+            584
+        );
+        assert_eq!(size_of::<DStorageErrorFirstFailure>(), 696);
+        assert_eq!(std::mem::offset_of!(DStorageErrorFirstFailure, hresult), 0);
+        assert_eq!(
+            std::mem::offset_of!(DStorageErrorFirstFailure, command_type),
+            4
+        );
+        assert_eq!(std::mem::offset_of!(DStorageErrorFirstFailure, payload), 8);
+        assert_eq!(size_of::<DStorageErrorRecord>(), 704);
+        assert_eq!(std::mem::offset_of!(DStorageErrorRecord, failure_count), 0);
+        assert_eq!(std::mem::offset_of!(DStorageErrorRecord, first_failure), 8);
     }
 
     #[test]
@@ -2194,7 +3593,11 @@ mod hyperion_dstorage_tests {
     unsafe extern "system" fn mock_queue_err_event(_: *mut IDStorageQueue1) -> HANDLE {
         ptr::null_mut()
     }
-    unsafe extern "system" fn mock_queue_err_rec(_: *mut IDStorageQueue1, _: *mut c_void) {}
+    unsafe extern "system" fn mock_queue_err_rec(
+        _: *mut IDStorageQueue1,
+        _: *mut DStorageErrorRecord,
+    ) {
+    }
     unsafe extern "system" fn mock_queue_query(
         _: *mut IDStorageQueue1,
         info: *mut DStorageQueueInfo,
@@ -2255,11 +3658,28 @@ mod hyperion_dstorage_tests {
                 None,
                 mock_get_factory,
                 ptr::null_mut(),
+                None,
+                None,
                 2048,
                 DSTORAGE_STAGING_BUFFER_SIZE_32MB,
             )
             .expect("create mock DirectStorageRuntime")
         };
+
+        // Verify 64-slot lock-free status-slot bitmask acquisition and release.
+        let mut acquired = Vec::with_capacity(64);
+        for expected in 0..64u32 {
+            assert_eq!(rt.acquire_status_slot(), Some(expected));
+            acquired.push(expected);
+        }
+        assert_eq!(rt.acquire_status_slot(), None);
+        rt.release_status_slot(17);
+        assert_eq!(rt.acquire_status_slot(), Some(17));
+        for slot in acquired {
+            rt.release_status_slot(slot);
+        }
+        assert_eq!(rt.acquire_status_slot(), Some(0));
+        rt.release_status_slot(0);
 
         assert_eq!(
             MOCK_STATE.staging_size.load(Ordering::Relaxed),
@@ -2326,5 +3746,66 @@ mod hyperion_dstorage_tests {
         drop(rt);
         assert!(MOCK_STATE.closed_file.load(Ordering::Relaxed));
         assert!(MOCK_STATE.closed_queue.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn zstd_compression_format_and_mod_shadow_scanner_work_cleanly() {
+        assert_eq!(
+            dstorage_compression_for_codec(PgtxCodec::Zstd),
+            Some(DSTORAGE_COMPRESSION_FORMAT_ZSTD)
+        );
+        assert_eq!(
+            dstorage_compression_for_codec(PgtxCodec::GDeflate),
+            Some(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE)
+        );
+        assert_eq!(
+            dstorage_compression_for_codec(PgtxCodec::Uncompressed),
+            Some(DSTORAGE_COMPRESSION_FORMAT_NONE)
+        );
+        assert_eq!(dstorage_compression_for_codec(PgtxCodec::Zlib), None);
+
+        assert_eq!(size_of::<DStorageQueueDesc1>(), 40);
+        assert_eq!(
+            std::mem::offset_of!(DStorageQueueDesc1, compression_format),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(DStorageQueueDesc1, uses_gacl_shuffle_transform),
+            36
+        );
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pegasus-hyperion-modshadow-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mod_a = root
+            .join("mods")
+            .join("vfs")
+            .join("data")
+            .join("ttdb")
+            .join("ui");
+        let mod_b = root
+            .join("mods")
+            .join("vfs")
+            .join("pack")
+            .join("story000")
+            .join("data")
+            .join("ttdb")
+            .join("maps");
+        fs::create_dir_all(&mod_a).unwrap();
+        fs::create_dir_all(&mod_b).unwrap();
+        fs::write(mod_a.join("platform.ttpf"), b"mod").unwrap();
+        fs::write(mod_b.join("ttdb_maps.ttpf"), b"mod").unwrap();
+
+        let ids = scan_modded_ttpf_archive_ids(&root);
+        assert!(ids.contains(&archive_id_from_name("data/ttdb/ui/platform.ttpf")));
+        assert!(ids.contains(&archive_id_from_name(
+            "pack/story000/data/ttdb/maps/ttdb_maps.ttpf"
+        )));
+        assert_eq!(ids.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

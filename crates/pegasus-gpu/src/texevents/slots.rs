@@ -723,14 +723,16 @@ pub(crate) fn flips_took(micros: u64) {
 
 /// The slot `slot`, noted by [`hold`] as showing the texture it judged,
 /// was not made of it (no memory for it, or the view does not fit): it
-/// reads null and shows nothing of the registry.
+/// reads null and shows nothing of the registry (preserving any pending
+/// `HandleUnfilled` wake registration so `Host::mips_send` remakes it once
+/// the handle's first texture lands).
 pub(crate) fn unshown(slot: u64) {
-    with_placements(|r| r.forget_slot(slot));
+    with_placements(|r| r.forget_shown_only(slot));
 }
 
 /// The slot `slot` no longer shows a registry texture.
 pub(crate) fn not_shown(slot: u64) {
-    unshown(slot);
+    with_placements(|r| r.forget_slot(slot));
     not_held(slot);
 }
 

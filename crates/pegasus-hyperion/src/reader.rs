@@ -1,5 +1,6 @@
 //! Verified `.pgtx` archive reader and optional zero-overhead multi-pack runtime store.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -252,8 +253,9 @@ impl PgtxPack {
 
     /// Reads and decodes `entry` into PC linear layout bytes (`Uncompressed` passthrough or `Zlib` inflate).
     ///
-    /// Returns [`HyperionError::GpuOnlyGDeflatePayload`] if the entry uses `PgtxCodec::GDeflate`
-    /// (which should be DMA-submitted via DirectStorage with [`Self::read_entry_raw`] or file offset).
+    /// Returns [`HyperionError::GpuOnlyGDeflatePayload`] for `GDeflate` or
+    /// [`HyperionError::GpuOnlyZstdPayload`] for `Zstd` (which should be submitted via
+    /// DirectStorage or decoded with [`crate::ds_codec::DsCodecInstance`]).
     pub fn read_entry_decoded(&self, entry: &PgtxEntry) -> Result<Vec<u8>> {
         let raw = self.read_entry_raw(entry)?;
         match entry.codec_kind()? {
@@ -268,8 +270,15 @@ impl PgtxPack {
             }
             PgtxCodec::Zlib => decompress_zlib_exact(&raw, entry.uncompressed_size as usize),
             PgtxCodec::GDeflate => Err(HyperionError::GpuOnlyGDeflatePayload),
+            PgtxCodec::Zstd => Err(HyperionError::GpuOnlyZstdPayload),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+enum PackIndexSlot {
+    Single(u16),
+    Multi(Vec<u16>),
 }
 
 /// Optional multi-pack directory store used at runtime.
@@ -281,15 +290,22 @@ impl PgtxPack {
 pub struct PackStore {
     packs: Vec<PgtxPack>,
     corrupt_files: Vec<PathBuf>,
+    hash_to_packs: HashMap<u64, PackIndexSlot>,
+    /// `entry_hash` values present in multiple packs with identical geometry/format
+    /// for at least one `(mip, slice)` but differing pixel payloads (cannot be served
+    /// safely without an explicit `archive_id`).
+    ambiguous_hashes: HashSet<u64>,
 }
 
 impl PackStore {
     /// Returns an empty no-op store (zero allocations, zero disk I/O).
     #[must_use]
-    pub const fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             packs: Vec::new(),
             corrupt_files: Vec::new(),
+            hash_to_packs: HashMap::new(),
+            ambiguous_hashes: HashSet::new(),
         }
     }
 
@@ -299,6 +315,13 @@ impl PackStore {
     /// Corrupt `.pgtx` files are skipped safely, logged, and recorded in [`Self::corrupt_files`].
     #[must_use]
     pub fn open_optional(packs_dir: &Path) -> Self {
+        Self::open_optional_filtered(packs_dir, &HashSet::new())
+    }
+
+    /// Like [`Self::open_optional`], but skips any pack whose `archive_id` appears in
+    /// `skip_archive_ids` (used so modded `.ttpf` VFS overlays always override baked packs).
+    #[must_use]
+    pub fn open_optional_filtered(packs_dir: &Path, skip_archive_ids: &HashSet<u64>) -> Self {
         if !packs_dir.is_dir() {
             return Self::empty();
         }
@@ -321,16 +344,80 @@ impl PackStore {
         let mut corrupt_files = Vec::new();
         for path in paths {
             match PgtxPack::open(&path) {
-                Ok(pack) => packs.push(pack),
+                Ok(pack) => {
+                    if skip_archive_ids.contains(&pack.header.archive_id) {
+                        tracing::info!(
+                            path = %path.display(),
+                            archive_id = format_args!("{:#018x}", pack.header.archive_id),
+                            "hyperion: skipping baked .pgtx pack shadowed by active VFS mod"
+                        );
+                        continue;
+                    }
+                    packs.push(pack);
+                }
                 Err(err) => {
                     tracing::warn!(path = %path.display(), error = %err, "hyperion: skipping corrupt .pgtx pack");
                     corrupt_files.push(path);
                 }
             }
         }
+
+        // Build O(1) cross-pack entry_hash -> pack index map (deduplicated per pack).
+        let mut hash_to_packs: HashMap<u64, PackIndexSlot> = HashMap::new();
+        for (pack_idx, pack) in packs.iter().enumerate() {
+            let Ok(idx_u16) = u16::try_from(pack_idx) else {
+                break;
+            };
+            let mut last_hash: Option<u64> = None;
+            for entry in &pack.entries {
+                if last_hash == Some(entry.entry_hash) {
+                    continue;
+                }
+                last_hash = Some(entry.entry_hash);
+                match hash_to_packs.get_mut(&entry.entry_hash) {
+                    None => {
+                        hash_to_packs.insert(entry.entry_hash, PackIndexSlot::Single(idx_u16));
+                    }
+                    Some(slot) => match slot {
+                        PackIndexSlot::Single(existing) => {
+                            if *existing != idx_u16 {
+                                let prev = *existing;
+                                *slot = PackIndexSlot::Multi(vec![prev, idx_u16]);
+                            }
+                        }
+                        PackIndexSlot::Multi(list) => {
+                            if !list.contains(&idx_u16) {
+                                list.push(idx_u16);
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        // Detect the tiny set of cross-pack `entry_hash` collisions whose geometry matches
+        // across packs but whose payloads differ, so hash-only lookups never serve the wrong pack.
+        let mut ambiguous_hashes: HashSet<u64> = HashSet::new();
+        for (&entry_hash, slot) in &hash_to_packs {
+            let PackIndexSlot::Multi(indices) = slot else {
+                continue;
+            };
+            if is_multi_pack_hash_ambiguous(&packs, indices, entry_hash) {
+                ambiguous_hashes.insert(entry_hash);
+            }
+        }
+        if !ambiguous_hashes.is_empty() {
+            tracing::debug!(
+                ambiguous_hashes = ambiguous_hashes.len(),
+                "hyperion: flagged cross-pack entry_hash collisions with differing payloads for stock fallback"
+            );
+        }
+
         Self {
             packs,
             corrupt_files,
+            hash_to_packs,
+            ambiguous_hashes,
         }
     }
 
@@ -364,6 +451,12 @@ impl PackStore {
         &self.corrupt_files
     }
 
+    /// Number of cross-pack colliding `entry_hash` values guarded against ambiguous hash-only lookup.
+    #[must_use]
+    pub fn ambiguous_hash_count(&self) -> usize {
+        self.ambiguous_hashes.len()
+    }
+
     /// Looks up `key` across all mounted packs whose `archive_id` matches (O(1) per matching pack).
     #[must_use]
     pub fn lookup(&self, key: PgtxKey) -> Option<(&PgtxPack, &PgtxEntry)> {
@@ -378,5 +471,329 @@ impl PackStore {
             }
         }
         None
+    }
+
+    /// O(1) cross-pack lookup by global 64-bit `entry_hash` (`rt.texinfo_name_hash`),
+    /// `mip_level`, and `array_slice` without requiring an `archive_id`.
+    ///
+    /// Returns `None` if `entry_hash` collides across multiple packs with differing payloads.
+    #[must_use]
+    pub fn lookup_by_hash(
+        &self,
+        entry_hash: u64,
+        mip_level: u16,
+        array_slice: u16,
+    ) -> Option<(&PgtxPack, &PgtxEntry)> {
+        if self.packs.is_empty() || entry_hash == 0 {
+            return None;
+        }
+        match self.hash_to_packs.get(&entry_hash)? {
+            PackIndexSlot::Single(pack_idx) => {
+                let pack = self.packs.get(usize::from(*pack_idx))?;
+                let key =
+                    PgtxKey::with_slice(pack.header.archive_id, entry_hash, mip_level, array_slice);
+                pack.lookup(key).map(|entry| (pack, entry))
+            }
+            PackIndexSlot::Multi(indices) => {
+                if self.ambiguous_hashes.contains(&entry_hash) {
+                    return None;
+                }
+                for &pack_idx in indices {
+                    if let Some(pack) = self.packs.get(usize::from(pack_idx)) {
+                        let key = PgtxKey::with_slice(
+                            pack.header.archive_id,
+                            entry_hash,
+                            mip_level,
+                            array_slice,
+                        );
+                        if let Some(entry) = pack.lookup(key) {
+                            return Some((pack, entry));
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Geometry-aware cross-pack lookup by `entry_hash`, `mip_level`, and `array_slice`.
+    ///
+    /// For single-pack hashes (99.98%+ of all textures), runs the same O(1) fast path as
+    /// [`Self::lookup_by_hash`]. For multi-pack hashes, filters candidate packs by exact
+    /// `(dxgi_format, aligned_width, aligned_height, depth)` so collisions with distinct
+    /// formats/dimensions resolve to their exact pack, while refusing ambiguous collisions
+    /// where multiple packs share identical geometry but differing pixel payloads.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn lookup_by_hash_matching(
+        &self,
+        entry_hash: u64,
+        mip_level: u16,
+        array_slice: u16,
+        dxgi_format: u32,
+        aligned_width: u32,
+        aligned_height: u32,
+        depth: u16,
+        block: u32,
+    ) -> Option<(&PgtxPack, &PgtxEntry)> {
+        if self.packs.is_empty() || entry_hash == 0 {
+            return None;
+        }
+        match self.hash_to_packs.get(&entry_hash)? {
+            PackIndexSlot::Single(pack_idx) => {
+                let pack = self.packs.get(usize::from(*pack_idx))?;
+                let key =
+                    PgtxKey::with_slice(pack.header.archive_id, entry_hash, mip_level, array_slice);
+                pack.lookup(key).map(|entry| (pack, entry))
+            }
+            PackIndexSlot::Multi(indices) => {
+                let mut matched: Option<(&PgtxPack, &PgtxEntry)> = None;
+                let mut match_count = 0usize;
+                for &pack_idx in indices {
+                    let Some(pack) = self.packs.get(usize::from(pack_idx)) else {
+                        continue;
+                    };
+                    let key = PgtxKey::with_slice(
+                        pack.header.archive_id,
+                        entry_hash,
+                        mip_level,
+                        array_slice,
+                    );
+                    let Some(entry) = pack.lookup(key) else {
+                        continue;
+                    };
+                    if entry.dxgi_format == dxgi_format
+                        && entry.width.next_multiple_of(block) == aligned_width
+                        && entry.height.next_multiple_of(block) == aligned_height
+                        && entry.depth == depth
+                    {
+                        if matched.is_none() {
+                            matched = Some((pack, entry));
+                        }
+                        match_count += 1;
+                    }
+                }
+                if match_count == 1 {
+                    return matched;
+                }
+                if match_count > 1 && !self.ambiguous_hashes.contains(&entry_hash) {
+                    return matched;
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Checks whether `entry_hash` has two or more packs in `indices` that share the exact same
+/// `(mip_level, array_slice, dxgi_format, width, height, depth)` but have differing payloads.
+fn is_multi_pack_hash_ambiguous(packs: &[PgtxPack], indices: &[u16], entry_hash: u64) -> bool {
+    type GeomKey = (u16, u16, u32, u32, u32, u16);
+    let mut first_seen: HashMap<GeomKey, (&PgtxPack, &PgtxEntry)> = HashMap::new();
+    for &pack_idx in indices {
+        let Some(pack) = packs.get(usize::from(pack_idx)) else {
+            continue;
+        };
+        let start = pack.entries.partition_point(|e| e.entry_hash < entry_hash);
+        for entry in &pack.entries[start..] {
+            if entry.entry_hash != entry_hash {
+                break;
+            }
+            let geom: GeomKey = (
+                entry.mip_level,
+                entry.array_slice,
+                entry.dxgi_format,
+                entry.width,
+                entry.height,
+                entry.depth,
+            );
+            if let Some(&(prev_pack, prev_entry)) = first_seen.get(&geom) {
+                if prev_entry.codec != entry.codec
+                    || prev_entry.compressed_size != entry.compressed_size
+                    || prev_entry.uncompressed_size != entry.uncompressed_size
+                {
+                    return true;
+                }
+                let raw_a = prev_pack.read_entry_raw(prev_entry);
+                let raw_b = pack.read_entry_raw(entry);
+                match (raw_a, raw_b) {
+                    (Ok(a), Ok(b)) if a == b => {}
+                    _ => return true,
+                }
+            } else {
+                first_seen.insert(geom, (pack, entry));
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod multi_pack_collision_tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::{
+        BakeControl, BakeTextureInput, PackStore, PgtxCodec, PgtxKey, SourceEncoding,
+        archive_id_from_name, bake_archive_from_inputs,
+    };
+
+    #[test]
+    fn pack_store_disambiguates_geometry_and_guards_payload_collisions() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus-hyperion-collision-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let aid_a = archive_id_from_name("pack_a.ttpf");
+        let aid_b = archive_id_from_name("pack_b.ttpf");
+        let ctrl = BakeControl::new();
+
+        let same_pixels = vec![0x5Au8; 16 * 16 * 4];
+        let diff_a = vec![0x11u8; 16 * 16 * 4];
+        let diff_b = vec![0xEEu8; 16 * 16 * 4];
+        let small_b = vec![0x33u8; 8 * 8 * 4];
+
+        bake_archive_from_inputs(
+            aid_a,
+            [0xA1; 32],
+            &[
+                // 1. Identical hash, geometry, and pixels across both packs.
+                BakeTextureInput {
+                    entry_hash: 0x1001,
+                    mip_level: 0,
+                    array_slice: 0,
+                    dxgi_format: 28,
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                    src_row_pitch: 64,
+                    encoding: SourceEncoding::LinearRaw,
+                    raw_bytes: same_pixels.clone(),
+                },
+                // 2. Colliding hash with distinct geometry (16x16 in A vs 8x8 in B).
+                BakeTextureInput {
+                    entry_hash: 0x2002,
+                    mip_level: 0,
+                    array_slice: 0,
+                    dxgi_format: 28,
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                    src_row_pitch: 64,
+                    encoding: SourceEncoding::LinearRaw,
+                    raw_bytes: diff_a.clone(),
+                },
+                // 3. Colliding hash with identical geometry but DIFFERENT pixels!
+                BakeTextureInput {
+                    entry_hash: 0x3003,
+                    mip_level: 0,
+                    array_slice: 0,
+                    dxgi_format: 28,
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                    src_row_pitch: 64,
+                    encoding: SourceEncoding::LinearRaw,
+                    raw_bytes: diff_a,
+                },
+            ],
+            &dir.join("a_pack.pgtx"),
+            PgtxCodec::Uncompressed,
+            true,
+            1,
+            &ctrl,
+        )
+        .unwrap();
+
+        bake_archive_from_inputs(
+            aid_b,
+            [0xB2; 32],
+            &[
+                BakeTextureInput {
+                    entry_hash: 0x1001,
+                    mip_level: 0,
+                    array_slice: 0,
+                    dxgi_format: 28,
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                    src_row_pitch: 64,
+                    encoding: SourceEncoding::LinearRaw,
+                    raw_bytes: same_pixels,
+                },
+                BakeTextureInput {
+                    entry_hash: 0x2002,
+                    mip_level: 0,
+                    array_slice: 0,
+                    dxgi_format: 28,
+                    width: 8,
+                    height: 8,
+                    depth: 1,
+                    src_row_pitch: 32,
+                    encoding: SourceEncoding::LinearRaw,
+                    raw_bytes: small_b,
+                },
+                BakeTextureInput {
+                    entry_hash: 0x3003,
+                    mip_level: 0,
+                    array_slice: 0,
+                    dxgi_format: 28,
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                    src_row_pitch: 64,
+                    encoding: SourceEncoding::LinearRaw,
+                    raw_bytes: diff_b,
+                },
+            ],
+            &dir.join("b_pack.pgtx"),
+            PgtxCodec::Uncompressed,
+            true,
+            1,
+            &ctrl,
+        )
+        .unwrap();
+
+        let store = PackStore::open_optional(&dir);
+        assert_eq!(store.pack_count(), 2);
+        assert_eq!(store.ambiguous_hash_count(), 1);
+
+        // Identical duplicate across packs still hits cleanly.
+        assert!(store.lookup_by_hash(0x1001, 0, 0).is_some());
+        assert!(
+            store
+                .lookup_by_hash_matching(0x1001, 0, 0, 28, 16, 16, 1, 1)
+                .is_some()
+        );
+
+        // Distinct-geometry collision resolves to the exact matching pack for BOTH 16x16 and 8x8.
+        let (p_big, _) = store
+            .lookup_by_hash_matching(0x2002, 0, 0, 28, 16, 16, 1, 1)
+            .expect("16x16 pack A");
+        assert_eq!(p_big.header().archive_id, aid_a);
+        let (p_small, _) = store
+            .lookup_by_hash_matching(0x2002, 0, 0, 28, 8, 8, 1, 1)
+            .expect("8x8 pack B");
+        assert_eq!(p_small.header().archive_id, aid_b);
+
+        // Same-geometry payload collision is refused on hash-only lookup, but exact archive_id works.
+        assert!(store.lookup_by_hash(0x3003, 0, 0).is_none());
+        assert!(
+            store
+                .lookup_by_hash_matching(0x3003, 0, 0, 28, 16, 16, 1, 1)
+                .is_none()
+        );
+        let (p_exact_a, e_a) = store.lookup(PgtxKey::new(aid_a, 0x3003, 0)).unwrap();
+        let (p_exact_b, e_b) = store.lookup(PgtxKey::new(aid_b, 0x3003, 0)).unwrap();
+        assert_ne!(
+            p_exact_a.read_entry_decoded(e_a).unwrap(),
+            p_exact_b.read_entry_decoded(e_b).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -106,7 +106,7 @@ impl LevelShape {
         self.shown_bytes
     }
 
-    pub(super) fn host_title(&self) -> &[u32; 14] {
+    pub(crate) fn host_title(&self) -> &[u32; 14] {
         &self.host_title
     }
 

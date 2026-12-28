@@ -18,7 +18,7 @@ use crate::texevents::{self, LevelShape, RegistryTexture};
 pub(super) const ALIGN: u64 = 512;
 
 /// One piece of a texture: (title level, slice).
-pub(super) type Piece = (u32, u32);
+pub(crate) type Piece = (u32, u32);
 
 /// The result of detiling one read.
 pub(super) struct Detiled {
@@ -78,7 +78,7 @@ pub(super) struct Wants {
 ///
 /// # Safety
 /// `mapped` must hold the whole footprint.
-unsafe fn content_hash(
+pub(crate) unsafe fn content_hash(
     mapped: *const u8,
     fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     rows_per_slice: u32,
@@ -130,7 +130,7 @@ pub(super) fn span_of(layout: &Layout, level: u32, slice: u32) -> (u64, u64) {
 }
 
 /// Slices a host description has as array layers (a volume has one).
-pub(super) fn layers(desc: &D3D12_RESOURCE_DESC) -> u32 {
+pub(crate) fn layers(desc: &D3D12_RESOURCE_DESC) -> u32 {
     match desc.Dimension {
         D3D12_RESOURCE_DIMENSION_TEXTURE3D => 1,
         _ => u32::from(desc.DepthOrArraySize).max(1),
@@ -168,7 +168,7 @@ pub(super) fn host_sub(
 
 /// Copyable footprint of subresource `sub`: (footprint, rows, unpadded row
 /// bytes, total bytes).
-pub(super) fn copyable(
+pub(crate) fn copyable(
     desc: &D3D12_RESOURCE_DESC,
     sub: u32,
 ) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {

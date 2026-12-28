@@ -1,11 +1,12 @@
 //! Clean-room Launcher backend for optional native PC texture packs (`.pgtx`)
-//! and Windows DirectStorage streaming readiness.
+//! and Windows DirectStorage `1.4.0` streaming readiness.
 //!
-//! Provides a self-contained status scanner, real disk-space estimator, NDJSON
-//! progress parser for `pegasus.exe bake-packs`, and spawn/pause/resume/cancel
-//! session handle ready for direct wiring into the Shaders/Storage UI tab.
+//! Provides a self-contained status scanner, codec- & scope-aware real disk-space
+//! estimator, NDJSON progress parser for `pegasus.exe bake-packs`, safe pack cleanup,
+//! and spawn/pause/resume/cancel/verify session handle wired into the Shaders tab.
 
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,15 +17,17 @@ use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Context, Result, bail};
 use pegasus_hyperion::{
-    ArchiveBakeStatus, HyperionManifest, PgtxCodec, PgtxPack, discover_game_archives,
+    ArchiveBakeStatus, BakeScope, CompressionLevel, DsCodecModule, HyperionManifest,
+    MANIFEST_FILENAME, PgtxCodec, PgtxPack, discover_game_archives_filtered,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_core::PCWSTR;
 
 use crate::json;
-use crate::runtime::pegasus_exe_path;
+use crate::runtime::{path_is_unsafe_reparse, pegasus_exe_path};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DISK_HEADROOM_BYTES: u64 = 1u64 << 30; // 1 GiB safety reserve
 
 /// User-facing status badge for optional native PC texture packs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,12 +80,35 @@ impl PackBadge {
     }
 }
 
+/// Conservative output-size percentage multiplier relative to source archive bytes for `codec`.
+///
+/// - `GDeflate` / `Zlib`: `~1.08×` (~62 GiB All / ~36 GiB City Core / ~26 GiB Hot Driving)
+/// - `Zstd`: `~0.96×` (~55 GiB All / ~32 GiB City Core)
+/// - `Uncompressed`: `~2.65×` (~155 GiB All / ~110 GiB City Core)
+#[must_use]
+pub const fn codec_size_multiplier_pct(codec: PgtxCodec) -> u64 {
+    match codec {
+        PgtxCodec::GDeflate | PgtxCodec::Zlib => 108,
+        PgtxCodec::Zstd => 96,
+        PgtxCodec::Uncompressed => 265,
+    }
+}
+
+/// Estimates required output disk bytes for `remaining_source_bytes` using `codec`.
+#[must_use]
+pub fn estimate_required_bytes(remaining_source_bytes: u64, codec: PgtxCodec) -> u64 {
+    let pct = codec_size_multiplier_pct(codec);
+    ((u128::from(remaining_source_bytes) * u128::from(pct)).div_ceil(100)) as u64
+}
+
 /// Disk space estimate for optional PC texture pack storage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiskSpaceEstimate {
-    /// Total bytes of discovered source archives in `game_dir`.
+    /// Total bytes of discovered source archives matching the active scope in `game_dir`.
     pub source_bytes: u64,
-    /// Conservative estimated additional disk bytes needed to complete baking.
+    /// Source bytes of archives still needing to be baked/rebuilt in the active scope.
+    pub remaining_source_bytes: u64,
+    /// Conservative estimated additional disk bytes needed to complete baking for the active codec.
     pub estimated_required_bytes: u64,
     /// Bytes already occupied by existing `.pgtx` files in `packs_dir`.
     pub existing_pack_bytes: u64,
@@ -109,6 +135,34 @@ impl DiskSpaceEstimate {
             format!("{bytes} B")
         }
     }
+
+    /// Recomputes `estimated_required_bytes` and `sufficient_space` for a new `codec` without rescanning disk.
+    pub fn update_for_codec(&mut self, codec: PgtxCodec) {
+        self.estimated_required_bytes = estimate_required_bytes(self.remaining_source_bytes, codec);
+        self.sufficient_space = if self.estimated_required_bytes == 0 {
+            true
+        } else {
+            self.available_disk_bytes.is_none_or(|avail| {
+                avail
+                    >= self
+                        .estimated_required_bytes
+                        .saturating_add(DISK_HEADROOM_BYTES)
+            })
+        };
+    }
+}
+
+/// Detected DirectStorage DLL & codec availability for a PegasusVI runtime root.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectStorageStatus {
+    pub dstorage_dll: bool,
+    pub dstorage_core_dll: bool,
+    /// `true` when BOTH `dstorage.dll` and `dstoragecore.dll` exist side-by-side.
+    pub pair_present: bool,
+    /// `true` when live PE probing of `dstorage.dll` succeeded (`DStorageCreateCompressionCodec` loaded).
+    pub probed: bool,
+    pub gpu_gdeflate: bool,
+    pub gpu_zstd: bool,
 }
 
 /// Complete scanned status of optional PC texture packs and DirectStorage DLL availability.
@@ -116,14 +170,50 @@ impl DiskSpaceEstimate {
 pub struct HyperionPackStatus {
     pub badge: PackBadge,
     pub packs_dir: PathBuf,
+    pub dstorage_ready: bool,
     pub dstorage_dll_present: bool,
+    pub dstorage_core_present: bool,
+    pub dstorage_probed: bool,
+    pub ds_gdeflate_ready: bool,
+    pub ds_zstd_ready: bool,
+    pub scope: BakeScope,
     pub total_archives: usize,
     pub ready_archives: usize,
     pub partial_or_pending_archives: usize,
+    pub stale_archives: usize,
     pub corrupt_archives: usize,
     pub total_entries: u64,
     pub disk: DiskSpaceEstimate,
     pub manifest_updated_unix_secs: Option<u64>,
+}
+
+impl HyperionPackStatus {
+    /// Updates disk space estimates cleanly when the user toggles codecs in the UI.
+    pub fn reestimate_disk(&mut self, codec: PgtxCodec) {
+        self.disk.update_for_codec(codec);
+    }
+
+    /// Returns `true` when DirectStorage `1.4.0` (both DLLs + Zstd/GDeflate support when probed) is ready.
+    #[must_use]
+    pub fn is_ds_1_4_ready(&self) -> bool {
+        self.dstorage_ready
+            && (!self.dstorage_probed || (self.ds_gdeflate_ready && self.ds_zstd_ready))
+    }
+}
+
+/// Selects the recommended automatic codec for Native Render Bake based on DirectStorage readiness:
+/// - DirectStorage 1.4.0 GPU `Zstd` (`~55 GiB`, smallest footprint) when available or unprobed pair
+/// - DirectStorage GPU `GDeflate` (`~62 GiB`) when DS pair is ready with GDeflate support
+/// - Cross-vendor zero-DLL `Zlib` (`~62 GiB`) otherwise
+#[must_use]
+pub const fn default_native_bake_codec(status: &HyperionPackStatus) -> PgtxCodec {
+    if status.dstorage_ready && (!status.dstorage_probed || status.ds_zstd_ready) {
+        PgtxCodec::Zstd
+    } else if status.dstorage_ready && (!status.dstorage_probed || status.ds_gdeflate_ready) {
+        PgtxCodec::GDeflate
+    } else {
+        PgtxCodec::Zlib
+    }
 }
 
 /// Default location of optional Hyperion `.pgtx` packs under `runtime_root`.
@@ -132,20 +222,60 @@ pub fn default_packs_dir(runtime_root: &Path) -> PathBuf {
     runtime_root.join("cache").join("hyperion").join("packs")
 }
 
-/// Checks whether `dstorage.dll` is present beside `pegasus.exe` or inside `runtime_root`.
+fn has_pe_mz_magic(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+}
+
+/// Checks whether BOTH `dstorage.dll` AND `dstoragecore.dll` exist in `bin\`, beside `pegasus.exe`,
+/// or in `runtime_root`, and safely probes GPU `GDeflate` + `Zstd` codec instantiation when valid PE DLLs exist.
 #[must_use]
-pub fn detect_dstorage_dll(runtime_root: &Path) -> bool {
-    let exe_dir = pegasus_exe_path(runtime_root)
-        .parent()
-        .map(Path::to_path_buf);
-    if exe_dir
-        .as_ref()
-        .is_some_and(|dir| dir.join("dstorage.dll").is_file())
-    {
-        return true;
+pub fn detect_dstorage_status(runtime_root: &Path) -> DirectStorageStatus {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Some(exe_dir) = pegasus_exe_path(runtime_root).parent() {
+        dirs.push(exe_dir.to_path_buf());
     }
-    runtime_root.join("dstorage.dll").is_file()
-        || runtime_root.join("bin").join("dstorage.dll").is_file()
+    let bin_dir = runtime_root.join("bin");
+    if !dirs.contains(&bin_dir) {
+        dirs.push(bin_dir);
+    }
+    let root_buf = runtime_root.to_path_buf();
+    if !dirs.contains(&root_buf) {
+        dirs.push(root_buf);
+    }
+
+    let mut status = DirectStorageStatus::default();
+    let mut pair_dir: Option<PathBuf> = None;
+
+    for dir in &dirs {
+        let has_ds = dir.join("dstorage.dll").is_file();
+        let has_core = dir.join("dstoragecore.dll").is_file();
+        status.dstorage_dll |= has_ds;
+        status.dstorage_core_dll |= has_core;
+        if has_ds && has_core && pair_dir.is_none() {
+            status.pair_present = true;
+            pair_dir = Some(dir.clone());
+        }
+    }
+
+    if let Some(dir) = pair_dir {
+        let ds_path = dir.join("dstorage.dll");
+        let core_path = dir.join("dstoragecore.dll");
+        // Verify PE MZ magic before calling LoadLibrary so synthetic/truncated files never trigger OS dialogs.
+        if has_pe_mz_magic(&ds_path)
+            && has_pe_mz_magic(&core_path)
+            && let Ok(module) = DsCodecModule::load_from_path(&ds_path)
+        {
+            status.probed = true;
+            status.gpu_gdeflate = module.create_codec(PgtxCodec::GDeflate, 1).is_ok();
+            status.gpu_zstd = module.create_codec(PgtxCodec::Zstd, 1).is_ok();
+        }
+    }
+
+    status
 }
 
 /// Queries available free bytes on the volume containing `path` (or its nearest existing ancestor).
@@ -171,26 +301,30 @@ pub fn query_available_disk_bytes(path: &Path) -> Option<u64> {
     ok.is_ok().then_some(free_avail)
 }
 
-/// Scans `packs_dir` (and optional `game_dir`) to classify optional PC texture pack state
-/// cleanly without mutating disk or reading full texture payloads.
+/// Scans `packs_dir` (and optional `game_dir`) for the selected `(codec, scope)` to classify
+/// optional PC texture pack state cleanly without mutating disk or reading full texture payloads.
 #[must_use]
 pub fn scan_pack_status(
     runtime_root: &Path,
     game_dir: Option<&Path>,
     packs_dir_override: Option<&Path>,
+    codec: PgtxCodec,
+    scope: BakeScope,
 ) -> HyperionPackStatus {
     let packs_dir = packs_dir_override
+        .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_packs_dir(runtime_root));
-    let dstorage_dll_present = detect_dstorage_dll(runtime_root);
+    let ds = detect_dstorage_status(runtime_root);
 
     let discovered = game_dir
         .filter(|d| d.is_dir())
-        .and_then(|d| discover_game_archives(d).ok())
+        .and_then(|d| discover_game_archives_filtered(d, scope, None).ok())
         .unwrap_or_default();
     let manifest = HyperionManifest::load_optional(&packs_dir).ok().flatten();
 
     let source_bytes: u64 = discovered.iter().map(|a| a.size_bytes).sum();
+    let mut remaining_source_bytes = 0u64;
     let mut existing_pack_bytes = 0u64;
     let mut ready_archives = 0usize;
     let mut partial_or_pending_archives = 0usize;
@@ -210,13 +344,16 @@ pub fn scan_pack_status(
 
             if !pack_path.is_file() {
                 partial_or_pending_archives += 1;
+                remaining_source_bytes = remaining_source_bytes.saturating_add(archive.size_bytes);
                 continue;
             }
 
             match PgtxPack::open(&pack_path) {
                 Ok(pack) => {
-                    existing_pack_bytes += pack.header().total_file_size;
-                    total_entries += u64::from(pack.header().entry_count);
+                    existing_pack_bytes =
+                        existing_pack_bytes.saturating_add(pack.header().total_file_size);
+                    total_entries =
+                        total_entries.saturating_add(u64::from(pack.header().entry_count));
 
                     let manifest_size_mismatch =
                         manifest_entry.is_some_and(|e| e.source_size_bytes != archive.size_bytes);
@@ -225,36 +362,53 @@ pub fn scan_pack_status(
 
                     if manifest_size_mismatch {
                         stale_archives += 1;
+                        remaining_source_bytes =
+                            remaining_source_bytes.saturating_add(archive.size_bytes);
                     } else if manifest_incomplete {
                         partial_or_pending_archives += 1;
+                        remaining_source_bytes =
+                            remaining_source_bytes.saturating_add(archive.size_bytes);
                     } else {
                         ready_archives += 1;
                     }
                 }
                 Err(_) => {
                     corrupt_archives += 1;
+                    remaining_source_bytes =
+                        remaining_source_bytes.saturating_add(archive.size_bytes);
                 }
             }
         }
     } else if let Some(ref m) = manifest {
         for entry in &m.archives {
+            if !scope.matches_archive(&entry.archive_name) {
+                continue;
+            }
             let pack_path = packs_dir.join(&entry.pack_file);
             if !pack_path.is_file() {
                 partial_or_pending_archives += 1;
+                remaining_source_bytes =
+                    remaining_source_bytes.saturating_add(entry.source_size_bytes);
                 continue;
             }
             match PgtxPack::open(&pack_path) {
                 Ok(pack) => {
-                    existing_pack_bytes += pack.header().total_file_size;
-                    total_entries += u64::from(pack.header().entry_count);
+                    existing_pack_bytes =
+                        existing_pack_bytes.saturating_add(pack.header().total_file_size);
+                    total_entries =
+                        total_entries.saturating_add(u64::from(pack.header().entry_count));
                     if entry.status == ArchiveBakeStatus::Complete {
                         ready_archives += 1;
                     } else {
                         partial_or_pending_archives += 1;
+                        remaining_source_bytes =
+                            remaining_source_bytes.saturating_add(entry.source_size_bytes);
                     }
                 }
                 Err(_) => {
                     corrupt_archives += 1;
+                    remaining_source_bytes =
+                        remaining_source_bytes.saturating_add(entry.source_size_bytes);
                 }
             }
         }
@@ -263,7 +417,12 @@ pub fn scan_pack_status(
     let total_archives = if !discovered.is_empty() {
         discovered.len()
     } else {
-        manifest.as_ref().map_or(0, |m| m.archives.len())
+        manifest.as_ref().map_or(0, |m| {
+            m.archives
+                .iter()
+                .filter(|e| scope.matches_archive(&e.archive_name))
+                .count()
+        })
     };
 
     let badge = if corrupt_archives > 0 {
@@ -278,35 +437,34 @@ pub fn scan_pack_status(
         PackBadge::Partial
     };
 
-    // Estimate ~1.15x remaining source size (conservative headroom for uncompressed PC row alignment).
-    let remaining_source: u64 = if total_archives > 0 && ready_archives < total_archives {
-        source_bytes.saturating_mul((total_archives - ready_archives) as u64)
-            / (total_archives as u64)
-    } else {
-        0
-    };
-    let estimated_required_bytes = remaining_source.saturating_add(remaining_source / 6);
     let available_disk_bytes = query_available_disk_bytes(&packs_dir);
-    let headroom = 1u64 << 30; // 1 GiB safety reserve
-    let sufficient_space = available_disk_bytes
-        .is_none_or(|avail| avail >= estimated_required_bytes.saturating_add(headroom));
+    let mut disk = DiskSpaceEstimate {
+        source_bytes,
+        remaining_source_bytes,
+        estimated_required_bytes: 0,
+        existing_pack_bytes,
+        available_disk_bytes,
+        sufficient_space: true,
+    };
+    disk.update_for_codec(codec);
 
     HyperionPackStatus {
         badge,
         packs_dir,
-        dstorage_dll_present,
+        dstorage_ready: ds.pair_present,
+        dstorage_dll_present: ds.dstorage_dll,
+        dstorage_core_present: ds.dstorage_core_dll,
+        dstorage_probed: ds.probed,
+        ds_gdeflate_ready: ds.gpu_gdeflate,
+        ds_zstd_ready: ds.gpu_zstd,
+        scope,
         total_archives,
         ready_archives,
         partial_or_pending_archives,
+        stale_archives,
         corrupt_archives,
         total_entries,
-        disk: DiskSpaceEstimate {
-            source_bytes,
-            estimated_required_bytes,
-            existing_pack_bytes,
-            available_disk_bytes,
-            sufficient_space,
-        },
+        disk,
         manifest_updated_unix_secs: manifest.map(|m| m.updated_unix_secs),
     }
 }
@@ -319,6 +477,7 @@ pub enum BakeEventKind {
     Complete,
     Checked,
     Cancelled,
+    Cleaned,
     Error,
 }
 
@@ -333,17 +492,44 @@ pub struct BakeProgressFrame {
     pub textures_total: u64,
     pub bytes_written: u64,
     pub skipped: u64,
+    pub skipped_unsupported: u64,
     pub paused: bool,
+    pub dstorage_gpu: bool,
+    pub codec: Option<PgtxCodec>,
+    pub scope: Option<BakeScope>,
     pub current_archive: String,
     pub message: String,
     /// Present only on `Checked` frames.
     pub check_ready: Option<bool>,
+    /// Present only on `Checked` frames.
+    pub missing_or_stale: Option<u64>,
+    /// Present only on `Checked` frames.
+    pub corrupt: Option<u64>,
+}
+
+fn format_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn archive_basename(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
 impl BakeProgressFrame {
     /// Progress fraction in `[0.0, 1.0]`, or `None` when total archive count is unknown yet.
     #[must_use]
     pub fn fraction(&self) -> Option<f32> {
+        if self.event == BakeEventKind::Complete {
+            return Some(1.0);
+        }
         (self.archives_total > 0)
             .then(|| (self.archives_done as f32 / self.archives_total as f32).clamp(0.0, 1.0))
     }
@@ -356,6 +542,7 @@ impl BakeProgressFrame {
             BakeEventKind::Complete
                 | BakeEventKind::Checked
                 | BakeEventKind::Cancelled
+                | BakeEventKind::Cleaned
                 | BakeEventKind::Error
         )
     }
@@ -365,16 +552,26 @@ impl BakeProgressFrame {
     pub fn status_line(&self) -> String {
         match self.event {
             BakeEventKind::Complete => format!(
-                "Ready · {} packs ({} skipped, {})",
+                "Ready · {} packs · {} mips · {} ({} skipped)",
                 self.archives_done,
+                format_thousands(self.textures_done),
+                DiskSpaceEstimate::format_bytes(self.bytes_written),
                 self.skipped,
-                DiskSpaceEstimate::format_bytes(self.bytes_written)
             ),
             BakeEventKind::Checked => {
                 if self.check_ready == Some(true) {
                     format!(
-                        "Verified · {}/{} packs ready",
-                        self.archives_done, self.archives_total
+                        "Verified · {}/{} packs ready ({} mips)",
+                        self.archives_done,
+                        self.archives_total,
+                        format_thousands(self.textures_done),
+                    )
+                } else if self.corrupt.unwrap_or(0) > 0 {
+                    format!(
+                        "Rebuild needed · {}/{} ready · {} corrupt",
+                        self.archives_done,
+                        self.archives_total,
+                        self.corrupt.unwrap_or(0),
                     )
                 } else {
                     format!(
@@ -386,25 +583,37 @@ impl BakeProgressFrame {
             BakeEventKind::Cancelled => {
                 "Cancelled · Finished packs saved, resume anytime".to_owned()
             }
+            BakeEventKind::Cleaned => format!(
+                "Cleared · {} file(s) removed ({} freed)",
+                self.archives_done,
+                DiskSpaceEstimate::format_bytes(self.bytes_written),
+            ),
             BakeEventKind::Error => format!("Texture pack error · {}", self.message),
             BakeEventKind::Paused => format!(
-                "Paused · {}/{} packs",
-                self.archives_done, self.archives_total
+                "Paused · {}/{} packs · {}",
+                self.archives_done,
+                self.archives_total,
+                DiskSpaceEstimate::format_bytes(self.bytes_written),
             ),
             BakeEventKind::Progress => {
                 if self.archives_total == 0 {
-                    "Scanning game archives…".to_owned()
+                    "Scanning game texture archives…".to_owned()
                 } else if self.current_archive.is_empty() {
                     format!(
-                        "Building packs · {}/{} ({})",
+                        "Building packs · {}/{} · {} mips · {}",
                         self.archives_done,
                         self.archives_total,
+                        format_thousands(self.textures_done),
                         DiskSpaceEstimate::format_bytes(self.bytes_written)
                     )
                 } else {
                     format!(
-                        "Building {} · {}/{}",
-                        self.current_archive, self.archives_done, self.archives_total
+                        "Building {} · {}/{} · {} mips · {}",
+                        archive_basename(&self.current_archive),
+                        self.archives_done,
+                        self.archives_total,
+                        format_thousands(self.textures_done),
+                        DiskSpaceEstimate::format_bytes(self.bytes_written)
                     )
                 }
             }
@@ -426,6 +635,7 @@ pub fn parse_progress_line(line: &str) -> Option<BakeProgressFrame> {
         "complete" => BakeEventKind::Complete,
         "checked" => BakeEventKind::Checked,
         "cancelled" => BakeEventKind::Cancelled,
+        "cleaned" => BakeEventKind::Cleaned,
         "error" => BakeEventKind::Error,
         _ => return None,
     };
@@ -438,10 +648,30 @@ pub fn parse_progress_line(line: &str) -> Option<BakeProgressFrame> {
         textures_total: val.get("textures_total")?.as_u64()?,
         bytes_written: val.get("bytes_written")?.as_u64()?,
         skipped: val.get("skipped")?.as_u64()?,
+        skipped_unsupported: val
+            .get("skipped_unsupported")
+            .and_then(json::JsonValue::as_u64)
+            .unwrap_or(0),
         paused: val.get("paused")?.as_bool()?,
+        dstorage_gpu: val
+            .get("dstorage_gpu")
+            .and_then(json::JsonValue::as_bool)
+            .unwrap_or(false),
+        codec: val
+            .get("codec")
+            .and_then(json::JsonValue::as_str)
+            .and_then(PgtxCodec::parse_name),
+        scope: val
+            .get("scope")
+            .and_then(json::JsonValue::as_str)
+            .and_then(BakeScope::parse_name),
         current_archive: val.get("current_archive")?.as_str()?.to_owned(),
         message: val.get("message")?.as_str()?.to_owned(),
         check_ready: val.get("ready").and_then(json::JsonValue::as_bool),
+        missing_or_stale: val
+            .get("missing_or_stale")
+            .and_then(json::JsonValue::as_u64),
+        corrupt: val.get("corrupt").and_then(json::JsonValue::as_u64),
     })
 }
 
@@ -472,35 +702,83 @@ pub struct BakeSessionHandle {
     running: Arc<AtomicBool>,
 }
 
+fn configure_bake_command(runtime_root: &Path, exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(runtime_root)
+        .env("PEGASUS_CACHE_DIR", runtime_root.join("cache"))
+        .env("PEGASUS_DATA_DIR", runtime_root.join("data"))
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 impl BakeSessionHandle {
     /// Spawns `pegasus.exe bake-packs` in a hidden window with piped stdin control and NDJSON stdout stream.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         runtime_root: &Path,
         game_dir: &Path,
         out_dir: &Path,
         codec: PgtxCodec,
+        scope: BakeScope,
+        level: CompressionLevel,
         resume: bool,
     ) -> Result<Self> {
         let exe = pegasus_exe_path(runtime_root);
         if !exe.is_file() {
             bail!("pegasus.exe not found at {}", exe.display());
         }
-        let mut cmd = Command::new(&exe);
-        cmd.arg("bake-packs")
+        let mut cmd = configure_bake_command(runtime_root, &exe);
+        cmd.env("PEGASUS_GAME_DIR", game_dir)
+            .arg("bake-packs")
             .arg("--game-dir")
             .arg(game_dir)
             .arg("--out-dir")
             .arg(out_dir)
             .arg("--codec")
-            .arg(codec.as_str());
+            .arg(codec.as_str())
+            .arg("--scope")
+            .arg(scope.as_str())
+            .arg("--level")
+            .arg(level.as_str());
         if resume {
             cmd.arg("--resume");
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
+            .stderr(Stdio::null());
 
+        Self::from_command(cmd, &exe)
+    }
+
+    /// Spawns `pegasus.exe bake-packs --check` in a hidden window emitting NDJSON verification status.
+    pub fn spawn_verify(
+        runtime_root: &Path,
+        game_dir: &Path,
+        out_dir: &Path,
+        scope: BakeScope,
+    ) -> Result<Self> {
+        let exe = pegasus_exe_path(runtime_root);
+        if !exe.is_file() {
+            bail!("pegasus.exe not found at {}", exe.display());
+        }
+        let mut cmd = configure_bake_command(runtime_root, &exe);
+        cmd.env("PEGASUS_GAME_DIR", game_dir)
+            .arg("bake-packs")
+            .arg("--game-dir")
+            .arg(game_dir)
+            .arg("--out-dir")
+            .arg(out_dir)
+            .arg("--scope")
+            .arg(scope.as_str())
+            .arg("--check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        Self::from_command(cmd, &exe)
+    }
+
+    fn from_command(mut cmd: Command, exe: &Path) -> Result<Self> {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to launch {}", exe.display()))?;
@@ -582,6 +860,132 @@ impl Drop for BakeSessionHandle {
     }
 }
 
+/// Safely removes only `.pgtx` files, temporary `.pgtx.tmp.*` artifacts, and `hyperion-packs.json`
+/// inside `out_dir`, refusing symlinks/junctions, subdirectories, or foreign files.
+fn clean_packs_dir_safe(out_dir: &Path) -> Result<(usize, u64)> {
+    if !out_dir.exists() {
+        return Ok((0, 0));
+    }
+    let meta = fs::symlink_metadata(out_dir)?;
+    if !meta.is_dir() || path_is_unsafe_reparse(out_dir, &meta) {
+        bail!(
+            "Refusing to clear {}: path is not a regular directory",
+            out_dir.display()
+        );
+    }
+
+    let mut targets: Vec<(PathBuf, u64)> = Vec::new();
+    let mut saw_hyperion_artifact = false;
+
+    for entry_res in fs::read_dir(out_dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)?;
+        if entry_meta.is_dir() || path_is_unsafe_reparse(&path, &entry_meta) {
+            bail!(
+                "Refusing to clear {}: contains unexpected directory or link '{}'",
+                out_dir.display(),
+                path.display()
+            );
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_pgtx = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pgtx"));
+        let is_manifest = name_str.eq_ignore_ascii_case(MANIFEST_FILENAME);
+        let is_temp_pgtx = name_str.starts_with('.')
+            && (name_str.contains(".pgtx.tmp.") || name_str.contains(".pgtx.payload.tmp."));
+
+        if is_pgtx || is_manifest || is_temp_pgtx {
+            if is_pgtx || is_manifest {
+                saw_hyperion_artifact = true;
+            }
+            targets.push((path, entry_meta.len()));
+        } else {
+            bail!(
+                "Refusing to clear {}: contains non-Hyperion file '{}'",
+                out_dir.display(),
+                name_str
+            );
+        }
+    }
+
+    if targets.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let dir_name_looks_like_packs = out_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            let l = n.to_ascii_lowercase();
+            l.contains("pack") || l.contains("hyperion")
+        });
+    if !saw_hyperion_artifact && !dir_name_looks_like_packs {
+        bail!(
+            "Refusing to clear {}: directory does not appear to be a Hyperion packs directory",
+            out_dir.display()
+        );
+    }
+
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
+    for (path, len) in targets {
+        fs::remove_file(&path)?;
+        removed_files += 1;
+        freed_bytes = freed_bytes.saturating_add(len);
+    }
+    Ok((removed_files, freed_bytes))
+}
+
+/// Clears baked `.pgtx` texture packs and `hyperion-packs.json` inside `out_dir` cleanly.
+///
+/// Invokes `pegasus.exe bake-packs --out-dir <dir> --clean` whenever a runnable `pegasus.exe`
+/// binary is present, falling back to [`clean_packs_dir_safe`] only when `pegasus.exe` is absent.
+pub fn clear_packs(runtime_root: &Path, out_dir: &Path) -> Result<(usize, u64)> {
+    let exe = pegasus_exe_path(runtime_root);
+    if exe.is_file() && has_pe_mz_magic(&exe) {
+        let output = configure_bake_command(runtime_root, &exe)
+            .arg("bake-packs")
+            .arg("--out-dir")
+            .arg(out_dir)
+            .arg("--clean")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| format!("failed to run {} bake-packs --clean", exe.display()))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines().rev() {
+            if let Some(frame) = parse_progress_line(line) {
+                match frame.event {
+                    BakeEventKind::Cleaned => {
+                        return Ok((frame.archives_done as usize, frame.bytes_written));
+                    }
+                    BakeEventKind::Error => {
+                        bail!("{}", frame.message);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if output.status.success() {
+            return Ok((0, 0));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "pegasus bake-packs --clean failed (exit {:?}): {}",
+            output.status.code(),
+            stderr.trim()
+        );
+    }
+
+    clean_packs_dir_safe(out_dir)
+}
+
 #[cfg(test)]
 mod hyperion_launcher_tests {
     use std::fs;
@@ -595,7 +999,7 @@ mod hyperion_launcher_tests {
     use super::*;
 
     #[test]
-    fn pack_status_scanner_classifies_absent_partial_ready_and_corrupt_badges() {
+    fn pack_status_scanner_classifies_absent_partial_ready_corrupt_and_ds_pair() {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "pegasus-launcher-hyperion-{}-{}",
@@ -605,7 +1009,7 @@ mod hyperion_launcher_tests {
         let runtime_dir = root.join("runtime");
         let game_dir = root.join("game");
         let packs_dir = default_packs_dir(&runtime_dir);
-        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::create_dir_all(runtime_dir.join("bin")).unwrap();
         fs::create_dir_all(&game_dir).unwrap();
 
         let mk = |h: u64| BakeTextureInput {
@@ -623,29 +1027,72 @@ mod hyperion_launcher_tests {
         write_synthetic_bundle(&game_dir.join("a.ptxs"), &[mk(1)]).unwrap();
         write_synthetic_bundle(&game_dir.join("b.ptxs"), &[mk(2)]).unwrap();
 
-        // 1. Before bake -> Absent (instant play), free disk space queried cleanly.
-        let s_absent = scan_pack_status(&runtime_dir, Some(&game_dir), None);
+        // 1. Before bake -> Absent (instant play), free disk space queried cleanly, DS absent.
+        let s_absent = scan_pack_status(
+            &runtime_dir,
+            Some(&game_dir),
+            None,
+            PgtxCodec::Zlib,
+            BakeScope::All,
+        );
         assert_eq!(s_absent.badge, PackBadge::Absent);
         assert_eq!(s_absent.total_archives, 2);
         assert_eq!(s_absent.ready_archives, 0);
+        assert!(!s_absent.dstorage_ready);
         assert!(!s_absent.dstorage_dll_present);
         assert!(s_absent.disk.available_disk_bytes.is_some());
+
+        // Single dstorage.dll without dstoragecore.dll must NOT mark dstorage_ready.
+        fs::write(runtime_dir.join("bin/dstorage.dll"), b"FAKE_NOT_PE").unwrap();
+        let s_half_ds = scan_pack_status(
+            &runtime_dir,
+            Some(&game_dir),
+            None,
+            PgtxCodec::Zlib,
+            BakeScope::All,
+        );
+        assert!(s_half_ds.dstorage_dll_present);
+        assert!(!s_half_ds.dstorage_core_present);
+        assert!(!s_half_ds.dstorage_ready);
+
+        // Adding sibling dstoragecore.dll marks dstorage_ready true cleanly.
+        fs::write(runtime_dir.join("bin/dstoragecore.dll"), b"FAKE_NOT_PE").unwrap();
+        let s_pair_ds = scan_pack_status(
+            &runtime_dir,
+            Some(&game_dir),
+            None,
+            PgtxCodec::GDeflate,
+            BakeScope::All,
+        );
+        assert!(s_pair_ds.dstorage_ready);
+        assert!(!s_pair_ds.dstorage_probed);
 
         // 2. Full bake -> Ready!
         let cfg = BakeConfig {
             game_dir: game_dir.clone(),
             out_dir: packs_dir.clone(),
             codec: PgtxCodec::Uncompressed,
+            level: CompressionLevel::Default,
+            scope: BakeScope::All,
+            archive_filter: None,
             jobs: 2,
             resume: true,
             align_row_pitch_256: true,
         };
         bake_directory(&cfg, &CoreBakeControl::new(), |_| {}).unwrap();
 
-        let s_ready = scan_pack_status(&runtime_dir, Some(&game_dir), None);
+        let s_ready = scan_pack_status(
+            &runtime_dir,
+            Some(&game_dir),
+            None,
+            PgtxCodec::Zstd,
+            BakeScope::All,
+        );
         assert_eq!(s_ready.badge, PackBadge::Ready);
         assert_eq!(s_ready.ready_archives, 2);
         assert_eq!(s_ready.total_entries, 2);
+        assert_eq!(s_ready.disk.estimated_required_bytes, 0);
+        assert!(s_ready.disk.sufficient_space);
 
         // 3. Remove one pack -> Partial (Resumable).
         let manifest = HyperionManifest::load_optional(&packs_dir)
@@ -653,7 +1100,13 @@ mod hyperion_launcher_tests {
             .unwrap();
         let pack_b = packs_dir.join(&manifest.find_archive("b.ptxs").unwrap().pack_file);
         fs::remove_file(&pack_b).unwrap();
-        let s_partial = scan_pack_status(&runtime_dir, Some(&game_dir), None);
+        let s_partial = scan_pack_status(
+            &runtime_dir,
+            Some(&game_dir),
+            None,
+            PgtxCodec::Zlib,
+            BakeScope::All,
+        );
         assert_eq!(s_partial.badge, PackBadge::Partial);
         assert_eq!(s_partial.ready_archives, 1);
         assert_eq!(s_partial.partial_or_pending_archives, 1);
@@ -663,34 +1116,205 @@ mod hyperion_launcher_tests {
         let mut raw = fs::read(&pack_a).unwrap();
         raw[0] ^= 0xFF;
         fs::write(&pack_a, raw).unwrap();
-        let s_corrupt = scan_pack_status(&runtime_dir, Some(&game_dir), None);
+        let s_corrupt = scan_pack_status(
+            &runtime_dir,
+            Some(&game_dir),
+            None,
+            PgtxCodec::Zlib,
+            BakeScope::All,
+        );
         assert_eq!(s_corrupt.badge, PackBadge::Corrupt);
         assert_eq!(s_corrupt.corrupt_archives, 1);
+
+        // 5. Safe clear_packs refuses if foreign file exists, succeeds once only Hyperion files remain.
+        let foreign = packs_dir.join("keep_me.txt");
+        fs::write(&foreign, b"important").unwrap();
+        assert!(clear_packs(&runtime_dir, &packs_dir).is_err());
+        assert!(foreign.exists());
+        fs::remove_file(&foreign).unwrap();
+
+        let (removed, freed) = clear_packs(&runtime_dir, &packs_dir).unwrap();
+        assert!(removed >= 2);
+        assert!(freed > 0);
+        assert!(!packs_dir.join(MANIFEST_FILENAME).exists());
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn ndjson_progress_parser_handles_all_events_and_rejects_noise() {
-        let running = r#"{"event":"progress","phase":"bake","archives_done":2,"archives_total":8,"textures_done":120,"textures_total":120,"bytes_written":1048576,"skipped":1,"paused":false,"current_archive":"city_02.rpf","message":"ok"}"#;
+    fn codec_disk_estimates_and_scope_filtering_scale_accurately() {
+        let src_58gib = 58u64 << 30;
+        let est_zstd = estimate_required_bytes(src_58gib, PgtxCodec::Zstd);
+        let est_gdeflate = estimate_required_bytes(src_58gib, PgtxCodec::GDeflate);
+        let est_zlib = estimate_required_bytes(src_58gib, PgtxCodec::Zlib);
+        let est_raw = estimate_required_bytes(src_58gib, PgtxCodec::Uncompressed);
+        assert!(est_zstd < est_gdeflate);
+        assert_eq!(est_gdeflate, est_zlib);
+        assert!(est_raw > est_gdeflate * 2);
+        // Check approximate GiB ranges for 58 GiB source: Zstd ~55.7, GDeflate ~62.6, Raw ~153.7.
+        assert!((55u64 << 30..57u64 << 30).contains(&est_zstd));
+        assert!((62u64 << 30..64u64 << 30).contains(&est_gdeflate));
+        assert!((153u64 << 30..155u64 << 30).contains(&est_raw));
+
+        // Scope filtering across retail-style .ttpf paths.
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pegasus-launcher-hyperion-scope-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let rt = root.join("rt");
+        let game = root.join("game");
+        fs::create_dir_all(&rt).unwrap();
+        for rel in [
+            "data/ttdb/terrain/ttdb_terrain_0_7.ttpf",
+            "data/ttdb/maps/ttdb_maps_0_7.ttpf",
+            "data/ttdb/props/ttdb_props_0_3.ttpf",
+            "data/ttdb/vehicles/ttdb_vehicles.ttpf",
+        ] {
+            let p = game.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, vec![0u8; 4096]).unwrap();
+        }
+
+        let all = scan_pack_status(&rt, Some(&game), None, PgtxCodec::GDeflate, BakeScope::All);
+        let city = scan_pack_status(
+            &rt,
+            Some(&game),
+            None,
+            PgtxCodec::GDeflate,
+            BakeScope::CityCore,
+        );
+        let hot = scan_pack_status(
+            &rt,
+            Some(&game),
+            None,
+            PgtxCodec::Zstd,
+            BakeScope::HotDriving,
+        );
+        assert_eq!(all.total_archives, 4);
+        assert_eq!(city.total_archives, 3);
+        assert_eq!(hot.total_archives, 2);
+        assert!(hot.disk.estimated_required_bytes < city.disk.estimated_required_bytes);
+        assert!(city.disk.estimated_required_bytes < all.disk.estimated_required_bytes);
+
+        let mut reest = all.clone();
+        reest.reestimate_disk(PgtxCodec::Uncompressed);
+        assert!(reest.disk.estimated_required_bytes > all.disk.estimated_required_bytes * 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ndjson_progress_parser_handles_all_events_codecs_scopes_and_rejects_noise() {
+        let running = r#"{"event":"progress","phase":"bake","archives_done":2,"archives_total":8,"textures_done":120,"textures_total":120,"bytes_written":1048576,"skipped":1,"skipped_unsupported":3,"paused":false,"dstorage_gpu":true,"codec":"zstd","scope":"city","current_archive":"data/ttdb/maps/city_02.rpf","message":"ok"}"#;
         let f = parse_progress_line(running).expect("parse progress");
         assert_eq!(f.event, BakeEventKind::Progress);
         assert_eq!(f.archives_done, 2);
         assert_eq!(f.archives_total, 8);
+        assert_eq!(f.skipped_unsupported, 3);
+        assert!(f.dstorage_gpu);
+        assert_eq!(f.codec, Some(PgtxCodec::Zstd));
+        assert_eq!(f.scope, Some(BakeScope::CityCore));
         assert_eq!(f.fraction(), Some(0.25));
         assert!(!f.is_terminal());
         assert!(f.status_line().contains("city_02.rpf"));
+        assert!(f.status_line().contains("120 mips"));
 
-        let checked = r#"{"event":"checked","phase":"verify","archives_done":8,"archives_total":8,"textures_done":512,"textures_total":512,"bytes_written":8388608,"skipped":0,"paused":false,"ready":true,"missing_or_stale":0,"corrupt":0,"current_archive":"","message":"ok"}"#;
+        let checked = r#"{"event":"checked","phase":"verify","archives_done":8,"archives_total":8,"textures_done":512,"textures_total":512,"bytes_written":8388608,"skipped":0,"skipped_unsupported":0,"paused":false,"dstorage_gpu":true,"ready":true,"missing_or_stale":0,"corrupt":0,"codec":"gdeflate","scope":"all","current_archive":"","message":"ok"}"#;
         let c = parse_progress_line(checked).expect("parse checked");
         assert_eq!(c.event, BakeEventKind::Checked);
         assert_eq!(c.check_ready, Some(true));
+        assert_eq!(c.missing_or_stale, Some(0));
+        assert_eq!(c.corrupt, Some(0));
+        assert_eq!(c.codec, Some(PgtxCodec::GDeflate));
+        assert_eq!(c.scope, Some(BakeScope::All));
         assert!(c.is_terminal());
+
+        let cleaned = r#"{"event":"cleaned","phase":"done","archives_done":5,"archives_total":5,"textures_done":0,"textures_total":0,"bytes_written":2097152,"skipped":0,"skipped_unsupported":0,"paused":false,"dstorage_gpu":false,"codec":"zlib","scope":"hot","current_archive":"","message":"ok"}"#;
+        let cl = parse_progress_line(cleaned).expect("parse cleaned");
+        assert_eq!(cl.event, BakeEventKind::Cleaned);
+        assert!(cl.is_terminal());
+        assert!(cl.status_line().contains("5 file(s)"));
 
         assert!(parse_progress_line("not json at all").is_none());
         assert!(parse_progress_line("{\"event\":\"unknown\"}").is_none());
         assert_eq!(BakeControl::Pause.wire_command(), b"pause\n");
         assert_eq!(BakeControl::Resume.wire_command(), b"resume\n");
         assert_eq!(BakeControl::Cancel.wire_command(), b"cancel\n");
+    }
+
+    #[test]
+    fn default_native_bake_codec_routes_zstd_gdeflate_and_zlib() {
+        let base = HyperionPackStatus {
+            badge: PackBadge::Absent,
+            packs_dir: PathBuf::from("packs"),
+            dstorage_ready: false,
+            dstorage_dll_present: false,
+            dstorage_core_present: false,
+            dstorage_probed: false,
+            ds_gdeflate_ready: false,
+            ds_zstd_ready: false,
+            scope: BakeScope::All,
+            total_archives: 57,
+            ready_archives: 0,
+            partial_or_pending_archives: 57,
+            stale_archives: 0,
+            corrupt_archives: 0,
+            total_entries: 0,
+            disk: DiskSpaceEstimate::default(),
+            manifest_updated_unix_secs: None,
+        };
+
+        // No DirectStorage -> cross-vendor Zlib.
+        assert_eq!(default_native_bake_codec(&base), PgtxCodec::Zlib);
+
+        // DS 1.4.0 probed with both Zstd + GDeflate -> Zstd (smallest footprint).
+        let ds_14 = HyperionPackStatus {
+            dstorage_ready: true,
+            dstorage_dll_present: true,
+            dstorage_core_present: true,
+            dstorage_probed: true,
+            ds_gdeflate_ready: true,
+            ds_zstd_ready: true,
+            ..base.clone()
+        };
+        assert_eq!(default_native_bake_codec(&ds_14), PgtxCodec::Zstd);
+
+        // DS pair present but unprobed -> defaults to Zstd.
+        let ds_unprobed = HyperionPackStatus {
+            dstorage_ready: true,
+            dstorage_dll_present: true,
+            dstorage_core_present: true,
+            dstorage_probed: false,
+            ds_gdeflate_ready: false,
+            ds_zstd_ready: false,
+            ..base.clone()
+        };
+        assert_eq!(default_native_bake_codec(&ds_unprobed), PgtxCodec::Zstd);
+
+        // Legacy DS 1.2 probed with GDeflate only (no Zstd) -> GDeflate.
+        let ds_12 = HyperionPackStatus {
+            dstorage_ready: true,
+            dstorage_dll_present: true,
+            dstorage_core_present: true,
+            dstorage_probed: true,
+            ds_gdeflate_ready: true,
+            ds_zstd_ready: false,
+            ..base.clone()
+        };
+        assert_eq!(default_native_bake_codec(&ds_12), PgtxCodec::GDeflate);
+
+        // Probed DS DLL with neither GPU codec exposed -> safe fallback to Zlib.
+        let ds_broken = HyperionPackStatus {
+            dstorage_ready: true,
+            dstorage_dll_present: true,
+            dstorage_core_present: true,
+            dstorage_probed: true,
+            ds_gdeflate_ready: false,
+            ds_zstd_ready: false,
+            ..base
+        };
+        assert_eq!(default_native_bake_codec(&ds_broken), PgtxCodec::Zlib);
     }
 }

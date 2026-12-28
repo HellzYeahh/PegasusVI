@@ -519,6 +519,7 @@ pub(super) fn allocate_mip_handle(
         cpu_reads_level0: is_cpu_read,
         starts_at_first: shifted_cube,
         content_name: rt.content_identity(texinfo_ptr),
+        name_hash,
     };
     let out_handle = hle_mips::hand_out(&range_spec);
     if is_cpu_read {

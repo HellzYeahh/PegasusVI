@@ -3198,6 +3198,7 @@ mod unit_tests {
             cpu_reads_level0: true,
             starts_at_first: false,
             content_name: None,
+            name_hash: 0,
         };
         let mip_handle = gpu_mips::hand_out(&range);
         let mip_ptr = gpu_mips::read_into(mip_handle, 0, len);

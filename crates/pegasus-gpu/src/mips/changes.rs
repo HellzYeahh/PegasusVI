@@ -9,19 +9,197 @@
 //! show the handle after those copies. This order is what keeps streamed
 //! levels from popping: do not let a later change overtake an earlier one.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::detile::{Detiled, Piece, copyable, host_sub, layout_layers};
 use super::loaded::LoadedState;
 use super::report::{Doubt, Tally, doubt, tally};
 use super::stock::{Hashes, Name, Stock, kept_check};
 use super::{
-    DrainStep, Layer, PlainLevel, RangeAsk, RangeKind, lock_drain_and_append, push_drain,
+    DrainStep, HANDLE, Layer, PlainLevel, RangeAsk, RangeKind, lock_drain_and_append, push_drain,
     with_layer,
 };
+use crate::hyperion_dstorage::{self, HyperionChangePlan};
 use crate::texevents::{self, LevelShape, RegistryTexture};
+
+/// Order-independent `PEGASUS_HYPERION_CHECK=1` parity tracker comparing Hyperion `.pgtx`
+/// piece hashes against stock Xbox BCPack/detile piece hashes.
+#[derive(Default)]
+pub(crate) struct HyperionCheckPair {
+    entry_hash: u64,
+    hyperion: BTreeMap<Piece, u64>,
+    stock: BTreeMap<Piece, u64>,
+    compared: BTreeSet<Piece>,
+}
+
+impl HyperionCheckPair {
+    pub(super) fn new(entry_hash: u64) -> Self {
+        Self {
+            entry_hash,
+            hyperion: BTreeMap::new(),
+            stock: BTreeMap::new(),
+            compared: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn record_hyperion(&mut self, handle: u64, pieces: &[(Piece, u64)]) {
+        for &(piece, hash) in pieces {
+            self.hyperion.insert(piece, hash);
+        }
+        self.reconcile(handle);
+    }
+
+    pub(super) fn record_stock(&mut self, handle: u64, pieces: &[(Piece, u64)]) {
+        for &(piece, hash) in pieces {
+            self.stock.insert(piece, hash);
+        }
+        self.reconcile(handle);
+    }
+
+    fn reconcile(&mut self, handle: u64) {
+        let mut newly_checked = Vec::new();
+        for (&piece, &h_hash) in &self.hyperion {
+            if self.compared.contains(&piece) {
+                continue;
+            }
+            if let Some(&s_hash) = self.stock.get(&piece) {
+                newly_checked.push((piece, h_hash, s_hash));
+            }
+        }
+        for (piece, h_hash, s_hash) in newly_checked {
+            self.compared.insert(piece);
+            let matched = h_hash == s_hash;
+            hyperion_dstorage::record_global_check(matched);
+            if !matched {
+                tracing::warn!(
+                    handle = format_args!("{handle:#x}"),
+                    entry_hash = format_args!("{:#018x}", self.entry_hash),
+                    mip = piece.0,
+                    slice = piece.1,
+                    hyperion_hash = format_args!("{h_hash:#018x}"),
+                    stock_hash = format_args!("{s_hash:#018x}"),
+                    "hyperion: PEGASUS_HYPERION_CHECK content hash mismatch vs stock detile"
+                );
+            }
+        }
+    }
+}
+
+/// Lock-free completion gate tying a title mip-residency job's sequence slot
+/// (`job + 0x58`) to every asynchronous Hyperion `.pgtx` load opened during that job.
+///
+/// While any Hyperion load for the job is in flight, `job + 0x58` holds `u64::MAX`
+/// so the title's `jobs_reading_drain` (`completed_seq() >= *(job + 0x58)`) waits
+/// asynchronously instead of running `hook_swap_in` before reads land. Once the final
+/// Hyperion load finishes [`hyperion_filled`] (settling into `texevents::PLACEMENTS`
+/// and `DRAIN`) and [`finish_residency_job`] arms the slot, the final `release_one`
+/// atomically publishes `target_seq` with `Ordering::Release`.
+pub(crate) struct HyperionJobGate {
+    remaining: AtomicU32,
+    job_seq_slot: AtomicUsize,
+    target_seq: AtomicU64,
+}
+
+impl HyperionJobGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            // Starts at 1 for the residency-job builder sentinel released in `finish_residency_job`.
+            remaining: AtomicU32::new(1),
+            job_seq_slot: AtomicUsize::new(0),
+            target_seq: AtomicU64::new(0),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> JobGateGuard {
+        self.remaining.fetch_add(1, Ordering::AcqRel);
+        JobGateGuard(Some(Arc::clone(self)))
+    }
+
+    fn release_one(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let seq_ptr = self.job_seq_slot.load(Ordering::Acquire);
+            if seq_ptr != 0 {
+                let seq = self.target_seq.load(Ordering::Relaxed);
+                // SAFETY: `seq_ptr` points to the live title mip-job's 8-byte-aligned
+                // sequence field (`job + 0x58`), which stays pinned on `jobs_reading`
+                // until a non-`u64::MAX` sequence value is published here.
+                unsafe {
+                    (*(seq_ptr as *const AtomicU64)).store(seq, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    fn arm_and_release_builder(&self, job_seq_addr: usize, issued_seq: u64) {
+        self.target_seq.store(issued_seq, Ordering::Relaxed);
+        self.job_seq_slot.store(job_seq_addr, Ordering::Release);
+        self.release_one();
+    }
+}
+
+/// RAII token held by a dispatched Hyperion load until [`hyperion_filled`] returns.
+pub(crate) struct JobGateGuard(Option<Arc<HyperionJobGate>>);
+
+impl Drop for JobGateGuard {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0.take() {
+            gate.release_one();
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_JOB_GATE: RefCell<Option<Arc<HyperionJobGate>>> = const { RefCell::new(None) };
+}
+
+fn acquire_active_job_gate() -> Option<JobGateGuard> {
+    ACTIVE_JOB_GATE.with(|cell| cell.borrow().as_ref().map(HyperionJobGate::acquire))
+}
+
+/// Opens a Hyperion completion gate for the title mip-residency job starting on
+/// the current thread (`hook_residency_update`). Zero-overhead no-op when
+/// Hyperion packs are not mounted.
+pub fn begin_residency_job() {
+    if !hyperion_dstorage::is_global_active() {
+        return;
+    }
+    ACTIVE_JOB_GATE.with(|cell| {
+        *cell.borrow_mut() = Some(HyperionJobGate::new());
+    });
+}
+
+/// Arms `job_seq_addr` (`job + 0x58`, currently holding `u64::MAX` on `jobs_reading`)
+/// to receive `issued_seq` once every Hyperion load started during the current
+/// residency job has settled. If zero Hyperion loads were started (or all already
+/// settled), publishes `issued_seq` synchronously right away.
+///
+/// # Safety
+/// `job_seq_addr` must point to a valid 8-byte-aligned `u64` field (`job + 0x58`)
+/// that remains live until `issued_seq` is published into it.
+pub unsafe fn finish_residency_job(job_seq_addr: usize, issued_seq: u64) {
+    let gate = ACTIVE_JOB_GATE.with(|cell| cell.borrow_mut().take());
+    if let Some(gate) = gate {
+        gate.arm_and_release_builder(job_seq_addr, issued_seq);
+    } else if job_seq_addr != 0 {
+        // SAFETY: Caller guarantees `job_seq_addr` is a live aligned `u64` slot.
+        unsafe {
+            (*(job_seq_addr as *const AtomicU64)).store(issued_seq, Ordering::Release);
+        }
+    }
+}
+
+/// Async Hyperion work queued by [`open`] and dispatched **outside** `LAYER` lock.
+struct HyperionDispatch {
+    change_number: u64,
+    hosted: Arc<RegistryTexture>,
+    plan: HyperionChangePlan,
+    check_pair: Option<Arc<Mutex<HyperionCheckPair>>>,
+    gate_guard: Option<JobGateGuard>,
+}
 
 /// The texture a handle shows now, and what the store knows of it.
 pub(super) struct Showing {
@@ -41,6 +219,11 @@ enum Origin {
     Reads(Hashes),
     /// A texture of the store, with the hashes it was filled with.
     Stored(Option<Arc<Hashes>>),
+    /// Served asynchronously from a baked Hyperion `.pgtx` pack.
+    Hyperion {
+        hashes: Hashes,
+        check_pair: Option<Arc<Mutex<HyperionCheckPair>>>,
+    },
 }
 
 pub(super) struct Change {
@@ -64,10 +247,21 @@ impl Change {
         matches!(self.origin, Origin::Stored(_))
     }
 
+    pub(super) fn is_hyperion(&self) -> bool {
+        matches!(self.origin, Origin::Hyperion { .. })
+    }
+
+    pub(super) fn hyperion_check_pair(&self) -> Option<Arc<Mutex<HyperionCheckPair>>> {
+        match &self.origin {
+            Origin::Hyperion { check_pair, .. } => check_pair.clone(),
+            _ => None,
+        }
+    }
+
     pub(super) fn stored_hashes(&self) -> Option<Arc<Hashes>> {
         match &self.origin {
             Origin::Stored(hashes) => hashes.clone(),
-            Origin::Reads(_) => None,
+            Origin::Reads(_) | Origin::Hyperion { .. } => None,
         }
     }
 }
@@ -126,8 +320,14 @@ fn fresh_texture(shape: &LevelShape) -> Option<Arc<RegistryTexture>> {
 }
 
 /// Opens a change of `held` to the levels from `first`, bringing `brings`;
-/// answered from the store when it has the texture by name.
-fn open(store: &mut Stock, held: &mut HandleState, first: u32, brings: (u32, u32)) {
+/// answered from the store when it has the texture by name, or asynchronously
+/// from baked Hyperion `.pgtx` packs when matched.
+fn open(
+    store: &mut Stock,
+    held: &mut HandleState,
+    first: u32,
+    brings: (u32, u32),
+) -> Option<HyperionDispatch> {
     let shape = crate::texevents::handle_shape(&held.key, first);
     let name = match held.range.content_name {
         Some(content) if !held.range.cpu_reads_level0 => Some(Name {
@@ -141,12 +341,58 @@ fn open(store: &mut Stock, held: &mut HandleState, first: u32, brings: (u32, u32
         (Some(_), Some(name)) => store.take_user(name, &held.key, held.range.texinfo_label),
         _ => None,
     };
+
+    let change_number = held.numbered;
+    let mut dispatch: Option<HyperionDispatch> = None;
+    let mut initial_outstanding = 0u32;
+
     let (hosted, origin) = match stored {
         Some((hosted, hashes)) => (Some(hosted), Origin::Stored(hashes)),
-        None => (
-            shape.as_deref().and_then(fresh_texture),
-            Origin::Reads(Hashes::new()),
-        ),
+        None => {
+            let hyperion_match = if !held.range.cpu_reads_level0
+                && brings.0 < brings.1
+                && held.range.name_hash != 0
+                && hyperion_dstorage::is_global_active()
+            {
+                shape.as_deref().and_then(|s| {
+                    let plan =
+                        hyperion_dstorage::can_serve_change(held.range.name_hash, s, brings)?;
+                    let tex = if plan.use_direct_gpu {
+                        RegistryTexture::for_hyperion_direct(s)?
+                    } else {
+                        fresh_texture(s)?
+                    };
+                    Some((tex, plan))
+                })
+            } else {
+                None
+            };
+
+            if let Some((tex, plan)) = hyperion_match {
+                let check_pair = hyperion_dstorage::check_mode()
+                    .then(|| Arc::new(Mutex::new(HyperionCheckPair::new(held.range.name_hash))));
+                initial_outstanding = 1;
+                dispatch = Some(HyperionDispatch {
+                    change_number,
+                    hosted: Arc::clone(&tex),
+                    plan,
+                    check_pair: check_pair.clone(),
+                    gate_guard: acquire_active_job_gate(),
+                });
+                (
+                    Some(tex),
+                    Origin::Hyperion {
+                        hashes: Hashes::new(),
+                        check_pair,
+                    },
+                )
+            } else {
+                (
+                    shape.as_deref().and_then(fresh_texture),
+                    Origin::Reads(Hashes::new()),
+                )
+            }
+        }
     };
     let known_layout = shape.is_some();
     if !known_layout {
@@ -160,16 +406,17 @@ fn open(store: &mut Stock, held: &mut HandleState, first: u32, brings: (u32, u32
     held.numbered += 1;
     held.aim = first;
     held.open_changes.push_back(Change {
-        number: held.numbered - 1,
+        number: change_number,
         first,
         brings,
         texture: shape.zip(hosted),
-        outstanding: 0,
+        outstanding: initial_outstanding,
         all_asked: false,
         filled: BTreeSet::new(),
         name,
         origin,
     });
+    dispatch
 }
 
 /// A new handle for `range`, its first change filling a host texture and
@@ -193,15 +440,30 @@ pub fn hand_out(asked: &RangeAsk) -> u64 {
     let mut held = HandleState::new(*asked, key, None);
     let levels = crate::texevents::handle_shape(&key, 0).map_or(0, |s| s.layout().desc.mips);
     let first = asked.first_level;
-    with_layer(|layer| {
-        open(
+    let (handle, dispatch) = with_layer(|layer| {
+        let dispatch = open(
             &mut layer.store,
             &mut held,
             first,
             (first, levels.max(first)),
         );
-        layer.admit(held)
-    })
+        (layer.admit(held), dispatch)
+    });
+    if handle != HANDLE
+        && let Some(job) = dispatch
+        && let Err(gate_guard) = hyperion_dstorage::enqueue_change_load(
+            handle,
+            job.change_number,
+            job.hosted,
+            job.plan,
+            job.check_pair,
+            job.gate_guard,
+        )
+    {
+        hyperion_filled(handle, job.change_number, None, Vec::new(), Vec::new());
+        drop(gate_guard);
+    }
+    handle
 }
 
 /// Moves the in-place handle's level set to the levels from `first`: fewer
@@ -210,10 +472,13 @@ pub fn hand_out(asked: &RangeAsk) -> u64 {
 /// earlier change may still be waiting, and they finish in order.
 pub fn set_levels(id: u64, first: u32) {
     let handle = id;
-    with_layer(|layer| {
+    let dispatch = with_layer(|layer| {
         let held = match layer.mip(handle) {
             Ok(found) => found,
-            Err(why) => return doubt(why, || format!("set_levels({handle:#x}, {first})")),
+            Err(why) => {
+                doubt(why, || format!("set_levels({handle:#x}, {first})"));
+                return None;
+            }
         };
         let was = held.aim;
         tally(
@@ -225,23 +490,38 @@ pub fn set_levels(id: u64, first: u32) {
             1,
         );
         let Ok(held) = layer.table.get(handle) else {
-            return;
+            return None;
         };
-        open(&mut layer.store, held, first, (first, was.max(first)));
+        open(&mut layer.store, held, first, (first, was.max(first)))
     });
+    if let Some(job) = dispatch
+        && let Err(gate_guard) = hyperion_dstorage::enqueue_change_load(
+            handle,
+            job.change_number,
+            job.hosted,
+            job.plan,
+            job.check_pair,
+            job.gate_guard,
+        )
+    {
+        hyperion_filled(handle, job.change_number, None, Vec::new(), Vec::new());
+        drop(gate_guard);
+    }
 }
 
 /// Whether the front end should read for the handle's waiting change. Not
-/// when the store answered it, unless the check wants the bytes anyway. An
-/// unknown handle reads (and [`super::read_into`] logs it).
+/// when the store or Hyperion answered it, unless the corresponding parity
+/// check wants the stock bytes anyway. An unknown handle reads (and
+/// [`super::read_into`] logs it).
 pub fn wants_reads(id: u64) -> bool {
     with_layer(|layer| {
         let Ok(held) = layer.mip(id) else { return true };
-        let answered = held
-            .open_changes
-            .back()
-            .is_some_and(|c| c.found() && !c.all_asked);
-        !answered || kept_check()
+        let skip = held.open_changes.back().is_some_and(|c| {
+            !c.all_asked
+                && ((c.found() && !kept_check())
+                    || (c.is_hyperion() && !hyperion_dstorage::check_mode()))
+        });
+        !skip
     })
 }
 
@@ -366,6 +646,41 @@ pub(super) fn filled(
     settle(&mut layer.store, handle, held);
 }
 
+/// Called by the Hyperion streaming worker once an async `.pgtx` load for
+/// `(handle, number)` finishes. Safe if `handle` was released or evicted early.
+pub(crate) fn hyperion_filled(
+    handle: u64,
+    number: u64,
+    upload: Option<DrainStep>,
+    pieces: Vec<Piece>,
+    piece_hashes: Vec<(Piece, u64)>,
+) {
+    with_layer(|layer| {
+        let Ok(held) = layer.table.get(handle) else {
+            // Handle released/evicted while Hyperion worker was in flight: drop cleanly.
+            return;
+        };
+        if let Some(step) = upload {
+            push_drain(step);
+        }
+        let kind = held.range.kind;
+        let shifted = held.range.starts_at_first;
+        let Some(change) = held.open_changes.iter_mut().find(|c| c.number == number) else {
+            return;
+        };
+        change.filled.extend(pieces);
+        if let Origin::Hyperion { hashes, .. } = &mut change.origin {
+            hashes.extend(
+                piece_hashes
+                    .into_iter()
+                    .map(|(piece, hash)| (piece, (hash, kind, shifted))),
+            );
+        }
+        change.outstanding = change.outstanding.saturating_sub(1);
+        settle(&mut layer.store, handle, held);
+    });
+}
+
 /// Level 0 is ready once each array layer (one for a volume) has arrived.
 fn level0_image(
     slices: &mut BTreeMap<u32, Vec<u8>>,
@@ -471,8 +786,9 @@ fn finish(store: &mut Stock, handle: u64, held: &mut HandleState, change: Change
         );
         return;
     }
-    let Origin::Reads(mut hashes) = change.origin else {
-        return;
+    let mut hashes = match change.origin {
+        Origin::Reads(hashes) | Origin::Hyperion { hashes, .. } => hashes,
+        Origin::Stored(_) => return,
     };
     let laid = shape.layout();
     let layers = layout_layers(laid);
@@ -633,4 +949,141 @@ pub(super) fn show(
         },
         &mut ops,
     );
+}
+
+#[cfg(test)]
+mod hyperion_intercept_tests {
+    use super::*;
+
+    fn test_tex2d(width: u32, height: u32, mips: u16, format: u32) -> [u32; 14] {
+        let mut d = [0u32; 14];
+        d[0] = 3;
+        d[2] = 0x1_0000;
+        d[4] = width;
+        d[6] = height;
+        d[7] = 1 | (u32::from(mips) << 16);
+        d[8] = format;
+        d[9] = 1;
+        d
+    }
+
+    #[test]
+    fn hyperion_origin_skips_stock_reads_waits_pending_and_handles_early_release() {
+        let _serial = super::super::pins::serial();
+        let desc = test_tex2d(64, 64, 3, 28);
+        let key = crate::resource::placed_desc_key(&desc);
+        let shape = crate::texevents::handle_shape(&key, 0).expect("layout");
+        let hosted = RegistryTexture::unhosted(&shape);
+        let asked = RangeAsk {
+            kind: RangeKind::InPlace,
+            texinfo_label: 0x9001,
+            class_key: 0x11,
+            console_desc: desc,
+            first_level: 0,
+            size: shape.layout().size,
+            cpu_reads_level0: false,
+            starts_at_first: false,
+            content_name: None,
+            name_hash: 0xABCD_EF01_2345_6789,
+        };
+
+        // 1. Simulate a Hyperion-answered change on a live handle: wants_reads=false, reads_pending=true.
+        let handle = with_layer(|layer| {
+            let mut held = HandleState::new(asked, key, None);
+            held.numbered = 1;
+            held.open_changes.push_back(Change {
+                number: 0,
+                first: 0,
+                brings: (0, 3),
+                texture: Some((Arc::clone(&shape), Arc::clone(&hosted))),
+                outstanding: 1,
+                all_asked: false,
+                filled: BTreeSet::new(),
+                name: None,
+                origin: Origin::Hyperion {
+                    hashes: Hashes::new(),
+                    check_pair: None,
+                },
+            });
+            layer.admit(held)
+        });
+
+        assert!(!wants_reads(handle));
+        assert!(reads_pending(handle));
+        issued(handle);
+        assert!(reads_pending(handle));
+
+        // Completing the Hyperion async load fills all 3 mips and settles the change.
+        hyperion_filled(handle, 0, None, vec![(0, 0), (1, 0), (2, 0)], Vec::new());
+        assert!(!reads_pending(handle));
+
+        // 2. Early release while a second Hyperion change is still in flight must NOT panic or UAF.
+        with_layer(|layer| {
+            let held = layer.table.get(handle).unwrap();
+            held.open_changes.push_back(Change {
+                number: 1,
+                first: 0,
+                brings: (0, 1),
+                texture: Some((Arc::clone(&shape), Arc::clone(&hosted))),
+                outstanding: 1,
+                all_asked: true,
+                filled: BTreeSet::new(),
+                name: None,
+                origin: Origin::Hyperion {
+                    hashes: Hashes::new(),
+                    check_pair: None,
+                },
+            });
+        });
+        assert!(reads_pending(handle));
+        release(handle);
+        // Late worker completion after release is cleanly ignored.
+        hyperion_filled(handle, 1, None, vec![(0, 0)], Vec::new());
+        let _ = super::super::take_queued();
+    }
+
+    #[test]
+    fn hyperion_check_pair_reconciles_in_either_arrival_order() {
+        let mut pair_a = HyperionCheckPair::new(0x1234);
+        pair_a.record_hyperion(0x10, &[((0, 0), 0xAAAA), ((1, 0), 0xBBBB)]);
+        assert!(pair_a.compared.is_empty());
+        pair_a.record_stock(0x10, &[((0, 0), 0xAAAA), ((1, 0), 0xCCCC)]);
+        assert_eq!(pair_a.compared.len(), 2);
+
+        let mut pair_b = HyperionCheckPair::new(0x5678);
+        pair_b.record_stock(0x20, &[((0, 0), 0xDDDD)]);
+        assert!(pair_b.compared.is_empty());
+        pair_b.record_hyperion(0x20, &[((0, 0), 0xDDDD)]);
+        assert_eq!(pair_b.compared.len(), 1);
+    }
+
+    #[test]
+    fn hyperion_job_gate_publishes_seq_only_after_all_workers_and_builder_complete() {
+        // Case 1: Zero Hyperion work -> publishes immediately at finish_residency_job.
+        let seq_slot_0 = AtomicU64::new(u64::MAX);
+        let gate_0 = HyperionJobGate::new();
+        gate_0.arm_and_release_builder(std::ptr::from_ref(&seq_slot_0) as usize, 42);
+        assert_eq!(seq_slot_0.load(Ordering::Acquire), 42);
+
+        // Case 2: Two async workers finish AFTER builder arms the job slot.
+        let seq_slot_1 = AtomicU64::new(u64::MAX);
+        let gate_1 = HyperionJobGate::new();
+        let w1 = gate_1.acquire();
+        let w2 = gate_1.acquire();
+        gate_1.arm_and_release_builder(std::ptr::from_ref(&seq_slot_1) as usize, 100);
+        assert_eq!(seq_slot_1.load(Ordering::Acquire), u64::MAX);
+        drop(w1);
+        assert_eq!(seq_slot_1.load(Ordering::Acquire), u64::MAX);
+        drop(w2);
+        assert_eq!(seq_slot_1.load(Ordering::Acquire), 100);
+
+        // Case 3: Fast worker finishes BEFORE builder finishes the residency job.
+        let seq_slot_2 = AtomicU64::new(u64::MAX);
+        let gate_2 = HyperionJobGate::new();
+        let fast_w = gate_2.acquire();
+        drop(fast_w);
+        assert_eq!(seq_slot_2.load(Ordering::Acquire), u64::MAX);
+        gate_2.arm_and_release_builder(std::ptr::from_ref(&seq_slot_2) as usize, 777);
+        assert_eq!(seq_slot_2.load(Ordering::Acquire), 777);
+    }
 }

@@ -1,4 +1,5 @@
-//! Source archive discovery (`.rpf`, `.ttdb`, and synthetic `.ptxs` test bundles)
+//! Source archive discovery (retail `.ttpf` packs under `data/ttdb/` and
+//! `pack/*/data/ttdb/`, plus synthetic `.ptxs` test bundles), bake scope filters,
 //! and texture mip descriptors fed into the Hyperion baker.
 
 use std::fs::File;
@@ -20,10 +21,8 @@ pub const SYNTHETIC_BUNDLE_MAGIC: [u8; 8] = *b"PTXS0001";
 /// Recognized source archive container format inside a title directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceContainerKind {
-    /// RAGE v9 archive (`9FPR` magic).
-    Rpf9,
-    /// RAGE Texture Transfer Database (`*.ttdb`).
-    Ttdb,
+    /// Retail RAGE v9 Texture Transfer Pack File (`RDS5` + `ETPF` v`0x027A`, `*.ttpf`).
+    Ttpf,
     /// Clean-room synthetic Hyperion texture source bundle (`PTXS0001`, `*.ptxs`).
     SyntheticBundle,
 }
@@ -32,11 +31,88 @@ impl SourceContainerKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Rpf9 => "rpf9",
-            Self::Ttdb => "ttdb",
+            Self::Ttpf => "ttpf",
             Self::SyntheticBundle => "ptxs",
         }
     }
+}
+
+/// Pack scope preset controlling which retail `.ttpf` archives are selected for baking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BakeScope {
+    /// All discovered `.ttpf` (and `.ptxs`) texture archives (`57` retail packs).
+    #[default]
+    All,
+    /// Excludes `terrain/` packs (`47` non-terrain retail packs).
+    CityCore,
+    /// Hot city/driving subset (`maps`, `vehicles`, `peds`, `ui`, `lighting`, `vfx`, `graphics`).
+    HotDriving,
+}
+
+impl BakeScope {
+    /// Canonical lowercase CLI/JSON identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::CityCore => "city",
+            Self::HotDriving => "hot",
+        }
+    }
+
+    /// Parses a CLI/JSON scope name case-insensitively.
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "full" => Some(Self::All),
+            "city" | "city_core" | "city-core" | "citycore" => Some(Self::CityCore),
+            "hot" | "hot_driving" | "hot-driving" | "hotdriving" => Some(Self::HotDriving),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if a normalized forward-slash relative archive path belongs to this scope.
+    #[must_use]
+    pub fn matches_archive(self, rel_path: &str) -> bool {
+        let lower = rel_path.replace('\\', "/").to_ascii_lowercase();
+        if lower.ends_with(".ptxs") {
+            return true;
+        }
+        match self {
+            Self::All => true,
+            Self::CityCore => {
+                !lower.contains("/data/ttdb/terrain/") && !lower.starts_with("data/ttdb/terrain/")
+            }
+            Self::HotDriving => {
+                const HOT_TOKENS: &[&str] = &[
+                    "maps", "vehicles", "peds", "ui", "lighting", "vfx", "graphics",
+                ];
+                HOT_TOKENS.iter().any(|tok| {
+                    lower.contains(&format!("/{tok}/"))
+                        || lower.contains(&format!("/{tok}."))
+                        || lower.contains(&format!("_{tok}."))
+                        || lower.contains(&format!("_{tok}_"))
+                        || lower.contains(&format!("/{tok}_"))
+                        || lower.starts_with(&format!("{tok}."))
+                        || lower.starts_with(&format!("{tok}_"))
+                })
+            }
+        }
+    }
+}
+
+fn is_retail_ttpf_location(rel_lower: &str) -> bool {
+    if !rel_lower.ends_with(".ttpf") {
+        return false;
+    }
+    if rel_lower.starts_with("data/ttdb/") {
+        return true;
+    }
+    if let Some(rest) = rel_lower.strip_prefix("pack/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return tail.starts_with("data/ttdb/");
+    }
+    false
 }
 
 /// Discovered source archive candidate inside a game installation directory.
@@ -76,10 +152,21 @@ impl DiscoveredArchive {
     }
 }
 
-/// Scans `game_dir` for candidate Xbox texture source archives (`*.rpf`, `*.ttdb`, `*.ptxs`).
+/// Scans `game_dir` for all retail `.ttpf` archives (`data/ttdb/`, `pack/*/data/ttdb/`)
+/// and synthetic `.ptxs` bundles. Never scans encrypted `*.rpf` files.
 ///
 /// Results are deterministically sorted by normalized relative `archive_name`.
 pub fn discover_game_archives(game_dir: &Path) -> Result<Vec<DiscoveredArchive>> {
+    discover_game_archives_filtered(game_dir, BakeScope::All, None)
+}
+
+/// Scans `game_dir` for retail `.ttpf` archives and synthetic `.ptxs` bundles filtered by
+/// `scope` and an optional case-insensitive substring `archive_filter`.
+pub fn discover_game_archives_filtered(
+    game_dir: &Path,
+    scope: BakeScope,
+    archive_filter: Option<&str>,
+) -> Result<Vec<DiscoveredArchive>> {
     if !game_dir.is_dir() {
         return Err(HyperionError::Io {
             path: game_dir.to_path_buf(),
@@ -89,6 +176,10 @@ pub fn discover_game_archives(game_dir: &Path) -> Result<Vec<DiscoveredArchive>>
             ),
         });
     }
+
+    let filter_lower = archive_filter
+        .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
 
     let mut found = Vec::new();
     for entry in WalkDir::new(game_dir)
@@ -103,23 +194,29 @@ pub fn discover_game_archives(game_dir: &Path) -> Result<Vec<DiscoveredArchive>>
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
+        let rel = path
+            .strip_prefix(game_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let rel_lower = rel.to_ascii_lowercase();
+
         let kind = if ext.eq_ignore_ascii_case("ptxs") {
             SourceContainerKind::SyntheticBundle
-        } else if ext.eq_ignore_ascii_case("ttdb") {
-            SourceContainerKind::Ttdb
-        } else if ext.eq_ignore_ascii_case("rpf") {
-            // Skip shader archive which holds DXBC/SGD5 shaders rather than streamed texture packs.
-            let is_shaders_rpf = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("shaders.rpf"));
-            if is_shaders_rpf {
-                continue;
-            }
-            SourceContainerKind::Rpf9
+        } else if ext.eq_ignore_ascii_case("ttpf") && is_retail_ttpf_location(&rel_lower) {
+            SourceContainerKind::Ttpf
         } else {
             continue;
         };
+
+        if !scope.matches_archive(&rel) {
+            continue;
+        }
+        if let Some(ref needle) = filter_lower
+            && !rel_lower.contains(needle)
+        {
+            continue;
+        }
 
         let meta = entry.metadata().map_err(|err| HyperionError::Io {
             path: path.to_path_buf(),
@@ -127,11 +224,6 @@ pub fn discover_game_archives(game_dir: &Path) -> Result<Vec<DiscoveredArchive>>
                 .into_io_error()
                 .unwrap_or_else(|| std::io::Error::other("metadata read failed")),
         })?;
-        let rel = path
-            .strip_prefix(game_dir)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
         let archive_id = archive_id_from_name(&rel);
         found.push(DiscoveredArchive {
             archive_name: rel,
@@ -339,33 +431,11 @@ fn decode_synthetic_bundle_bytes(path: &Path, data: &[u8]) -> Result<Vec<BakeTex
     Ok(out)
 }
 
-/// Extracts texture inputs from an `.rpf` or `.ttdb` archive header if readable; returns
-/// an empty slice with a diagnostic trace when an encrypted/unsupported retail container
-/// requires live runtime capture rather than offline static extraction.
+/// Extracts texture inputs from a synthetic `.ptxs` bundle; retail `.ttpf` archives are
+/// streamed via [`crate::ttpf::TtpfArchive`] directly in the baker to stay within bounded RAM.
 pub fn extract_archive_inputs(archive: &DiscoveredArchive) -> Result<Vec<BakeTextureInput>> {
     match archive.kind {
         SourceContainerKind::SyntheticBundle => read_synthetic_bundle(&archive.path),
-        SourceContainerKind::Rpf9 | SourceContainerKind::Ttdb => {
-            // Verify container header readability without mutating the source file.
-            let mut file = File::open(&archive.path).map_err(|source| HyperionError::Io {
-                path: archive.path.clone(),
-                source,
-            })?;
-            let mut magic = [0u8; 8];
-            let read_len = file.read(&mut magic).map_err(|source| HyperionError::Io {
-                path: archive.path.clone(),
-                source,
-            })?;
-            if read_len >= 8 && magic == SYNTHETIC_BUNDLE_MAGIC {
-                return read_synthetic_bundle(&archive.path);
-            }
-            tracing::debug!(
-                archive = %archive.archive_name,
-                kind = archive.kind.as_str(),
-                bytes = archive.size_bytes,
-                "hyperion: inspected retail container header (0 unencrypted offline PTXS records)"
-            );
-            Ok(Vec::new())
-        }
+        SourceContainerKind::Ttpf => Ok(Vec::new()),
     }
 }

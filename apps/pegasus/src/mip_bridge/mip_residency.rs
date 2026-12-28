@@ -253,6 +253,8 @@ pub(super) extern "system" fn hook_residency_update(job_raw: u64) -> u64 {
     let job = job_raw as usize;
     let mut small_counter = 0i32;
 
+    hle_mips::begin_residency_job();
+
     // SAFETY: Runs under `g_tex_mip_lock` over a live title mip-residency job.
     unsafe {
         visit_job_ring(job, |entry| {
@@ -396,7 +398,7 @@ pub(super) extern "system" fn hook_residency_update(job_raw: u64) -> u64 {
         TitleImage::write::<usize>(reading_tail, job);
 
         let issued_seq = rt.img.call0(rt.spec.calls.issued_seq);
-        TitleImage::write::<u64>(job + 0x58, issued_seq);
+        hle_mips::finish_residency_job(job + 0x58, issued_seq);
         issued_seq
     }
 }

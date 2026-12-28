@@ -8,9 +8,10 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use pegasus_hyperion::PgtxCodec;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
@@ -51,6 +52,10 @@ use crate::crash_doctor::{self, DoctorAction};
 use crate::diagnostics;
 use crate::hardware::{GpuVendor, HardwareProfile};
 use crate::health::{self, HealthAction};
+use crate::hyperion::{
+    self, BakeControl, BakeEventKind, BakeProgressFrame, BakeSessionHandle, DiskSpaceEstimate,
+    HyperionPackStatus, PackBadge,
+};
 use crate::runtime::{self, format_bytes, settings_ini_path};
 use crate::saves_mods;
 use crate::settings_io::{self, FrameGenPreset, Provider, QuickEdit};
@@ -79,6 +84,31 @@ enum WorkerEvent {
     PrewarmProgress(PrewarmProgress),
     PrewarmDone(Result<PrewarmProgress, String>),
     ShaderStatsReady(ShaderCacheStats),
+    HyperionProgress(BakeProgressFrame),
+    HyperionBakeDone {
+        exit_code: Option<i32>,
+        status: Box<HyperionPackStatus>,
+        error: Option<String>,
+    },
+    HyperionVerifyDone {
+        frame: Option<BakeProgressFrame>,
+        status: Box<HyperionPackStatus>,
+        error: Option<String>,
+    },
+    HyperionClearDone {
+        result: Result<(usize, u64), String>,
+        status: Box<HyperionPackStatus>,
+    },
+    HyperionStatusReady(Box<HyperionPackStatus>),
+    DirectStorageProgress {
+        status: String,
+        progress: f32,
+    },
+    DirectStorageDone {
+        result: Result<DownloadApplyResult, String>,
+        status: Box<HyperionPackStatus>,
+        health: Box<health::HealthReport>,
+    },
     HealthRescanDone {
         hw: Box<HardwareProfile>,
         health: Box<health::HealthReport>,
@@ -120,6 +150,8 @@ struct WindowApp {
     prewarm_cancel: Arc<AtomicBool>,
     prepare_tx: Option<mpsc::Sender<Control>>,
     prepare_inputs: Option<preparation::Inputs>,
+    hyperion_ctrl_tx: Option<mpsc::Sender<BakeControl>>,
+    ds_cancel: Arc<AtomicBool>,
     pressed: Option<ActionId>,
     update_cancel: Arc<AtomicBool>,
 }
@@ -174,6 +206,8 @@ impl WindowApp {
             prewarm_cancel: Arc::new(AtomicBool::new(false)),
             prepare_tx: None,
             prepare_inputs: None,
+            hyperion_ctrl_tx: None,
+            ds_cancel: Arc::new(AtomicBool::new(false)),
             pressed: None,
             update_cancel: Arc::new(AtomicBool::new(false)),
         })
@@ -286,7 +320,7 @@ impl WindowApp {
                 &mut self.hits,
                 &mut self.motion,
             );
-            if self.state.setup.visible() {
+            if self.state.has_modal() {
                 break;
             }
             let idx = self.state.active_tab.index();
@@ -483,6 +517,9 @@ impl WindowApp {
         if !matches!(action, ActionId::ClearShaderCache) {
             self.state.confirm_clear_cache = false;
         }
+        if !matches!(action, ActionId::HyperionClearPacks) {
+            self.state.hyperion.confirm_clear = false;
+        }
 
         match action {
             ActionId::EasySetup => {
@@ -543,6 +580,7 @@ impl WindowApp {
                             &self.state.config,
                             &self.state.hardware,
                         );
+                        self.state.refresh_hyperion_status();
                         if saved {
                             self.state
                                 .set_toast(ToastTone::Success, "Game location saved.");
@@ -886,6 +924,156 @@ impl WindowApp {
             ActionId::OpenCacheFolder => {
                 let _ = runtime::open_in_explorer(&self.state.shaders.cache_dir);
             }
+            ActionId::HyperionStartBake => {
+                self.spawn_hyperion_bake(true);
+            }
+            ActionId::PromptNativeRenderBake => {
+                if self.state.prompt_native_render_bake() {
+                    self.reset_setup_input();
+                } else {
+                    self.invalidate();
+                }
+            }
+            ActionId::CancelNativeRenderBake => {
+                if self.state.cancel_native_render_bake() {
+                    self.reset_setup_input();
+                }
+            }
+            ActionId::ConfirmNativeRenderBake => {
+                if self.state.confirm_native_render_bake() {
+                    self.reset_setup_input();
+                    self.spawn_hyperion_bake(true);
+                }
+            }
+            ActionId::HyperionPauseResume => {
+                if self.state.hyperion.running {
+                    let next_paused = !self.state.hyperion.paused;
+                    let cmd = if next_paused {
+                        BakeControl::Pause
+                    } else {
+                        BakeControl::Resume
+                    };
+                    if self
+                        .hyperion_ctrl_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.send(cmd).is_ok())
+                    {
+                        self.state.hyperion.paused = next_paused;
+                        let msg = if next_paused {
+                            "Pausing texture pack build after current work finishes…"
+                        } else {
+                            "Resuming texture pack build…"
+                        };
+                        self.state.hyperion.status_line = msg.to_owned();
+                        self.state.set_toast(ToastTone::Info, msg);
+                    }
+                    self.invalidate();
+                }
+            }
+            ActionId::HyperionCancel => {
+                self.cancel_hyperion_jobs();
+                if self.state.hyperion.installing_ds {
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        "Cancelling DirectStorage 1.4.0 download…",
+                    );
+                } else {
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        "Cancelling texture pack job (completed packs stay saved)…",
+                    );
+                }
+                self.invalidate();
+            }
+            ActionId::HyperionVerify => {
+                self.spawn_hyperion_verify();
+            }
+            ActionId::HyperionRefresh => {
+                self.spawn_hyperion_refresh();
+            }
+            ActionId::HyperionClearPacks => {
+                if !self.state.hyperion.confirm_clear {
+                    self.state.hyperion.confirm_clear = true;
+                    self.state.set_toast(
+                        ToastTone::Warning,
+                        "Click 'Confirm Clear Packs?' again to remove baked .pgtx texture packs.",
+                    );
+                    self.invalidate();
+                } else {
+                    self.state.hyperion.confirm_clear = false;
+                    self.spawn_hyperion_clear();
+                }
+            }
+            ActionId::HyperionOpenFolder => {
+                let _ = runtime::open_in_explorer(&self.state.hyperion.status.packs_dir);
+            }
+            ActionId::HyperionPickFolder => {
+                if let Some(dir) = runtime::pick_path_dialog(
+                    self.hwnd,
+                    true,
+                    "Choose folder for Hyperion native PC texture packs (.pgtx)",
+                ) {
+                    self.state.config.hyperion_packs_dir = Some(dir.clone());
+                    let saved = self.state.config.save(&self.state.runtime_root).is_ok();
+                    self.state.refresh_hyperion_status();
+                    if saved {
+                        self.state.set_toast(
+                            ToastTone::Success,
+                            format!("Texture pack folder saved: {}", dir.display()),
+                        );
+                    } else {
+                        self.state.set_toast(
+                            ToastTone::Warning,
+                            "Pack folder set for this session. Check launcher folder permissions to persist.",
+                        );
+                    }
+                    self.invalidate();
+                }
+            }
+            ActionId::HyperionResetFolder => {
+                self.state.config.hyperion_packs_dir = None;
+                let _ = self.state.config.save(&self.state.runtime_root);
+                self.state.refresh_hyperion_status();
+                self.state.set_toast(
+                    ToastTone::Info,
+                    "Reset texture pack folder to default cache\\hyperion\\packs.",
+                );
+                self.invalidate();
+            }
+            ActionId::HyperionSetCodec(codec) => {
+                self.state.hyperion.selected_codec = codec;
+                self.state.hyperion.status.reestimate_disk(codec);
+                self.state.set_toast(
+                    ToastTone::Info,
+                    format!(
+                        "Hyperion pack format set to {} (est. {} remaining).",
+                        codec.as_str(),
+                        DiskSpaceEstimate::format_bytes(
+                            self.state.hyperion.status.disk.estimated_required_bytes
+                        )
+                    ),
+                );
+                self.invalidate();
+            }
+            ActionId::HyperionSetScope(scope) => {
+                self.state.hyperion.selected_scope = scope;
+                self.state.refresh_hyperion_status();
+                self.state.set_toast(
+                    ToastTone::Info,
+                    format!(
+                        "Hyperion scope: {} ({} archives · est. {} remaining).",
+                        scope.as_str(),
+                        self.state.hyperion.status.total_archives,
+                        DiskSpaceEstimate::format_bytes(
+                            self.state.hyperion.status.disk.estimated_required_bytes
+                        )
+                    ),
+                );
+                self.invalidate();
+            }
+            ActionId::HyperionInstallDirectStorage => {
+                self.spawn_directstorage_install();
+            }
             ActionId::BackupCurrentSaves => {
                 self.spawn_save_backup();
             }
@@ -1145,12 +1333,363 @@ impl WindowApp {
         self.state.busy_label = None;
         self.state.snapshot_busy = false;
         self.state.prewarm.running = false;
+        self.hyperion_ctrl_tx = None;
+        self.state.hyperion.running = false;
+        self.state.hyperion.verifying = false;
+        self.state.hyperion.paused = false;
+        self.state.hyperion.installing_ds = false;
         self.state.updates.checking = false;
         self.state.updates.downloading = false;
         self.state.set_toast(
             ToastTone::Error,
             "Background task failed. Check the installation and retry.",
         );
+    }
+
+    fn cancel_hyperion_jobs(&mut self) {
+        if self.state.hyperion.installing_ds {
+            self.ds_cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(tx) = self.hyperion_ctrl_tx.as_ref() {
+            let _ = tx.send(BakeControl::Cancel);
+        }
+    }
+
+    fn spawn_hyperion_bake(&mut self, resume: bool) {
+        if self.state.hyperion.is_busy() {
+            return;
+        }
+        let Some(game_dir) = self.state.config.game_dir.clone() else {
+            self.state.set_toast(
+                ToastTone::Warning,
+                "Locate game_scarlett_master.exe first before baking texture packs.",
+            );
+            self.invalidate();
+            return;
+        };
+        let root = self.state.runtime_root.clone();
+        let packs_dir = self.state.hyperion.status.packs_dir.clone();
+        let packs_override = self
+            .state
+            .config
+            .configured_hyperion_packs_dir()
+            .map(PathBuf::from);
+        let codec = self.state.hyperion.selected_codec;
+        let scope = self.state.hyperion.selected_scope;
+        let level = self.state.hyperion.selected_level;
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<BakeControl>();
+        let tx = self.tx.clone();
+        let hwnd = self.hwnd.0 as usize;
+
+        self.hyperion_ctrl_tx = Some(ctrl_tx);
+        self.state.hyperion.running = true;
+        self.state.hyperion.paused = false;
+        self.state.hyperion.last_frame = None;
+        self.state.hyperion.status_line =
+            format!("Starting {} bake ({})…", codec.as_str(), scope.as_str());
+        self.state.set_toast(
+            ToastTone::Info,
+            "Building optional PC texture packs · Browse any tab or pause anytime.",
+        );
+
+        self.spawn_background("launcher-hyperion-bake", move || {
+            let mut handle = match BakeSessionHandle::spawn(
+                &root, &game_dir, &packs_dir, codec, scope, level, resume,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    let status = hyperion::scan_pack_status(
+                        &root,
+                        Some(&game_dir),
+                        packs_override.as_deref(),
+                        codec,
+                        scope,
+                    );
+                    preparation::notify(
+                        hwnd,
+                        &tx,
+                        WorkerEvent::HyperionBakeDone {
+                            exit_code: None,
+                            status: Box::new(status),
+                            error: Some(e.to_string()),
+                        },
+                    );
+                    return;
+                }
+            };
+
+            while handle.is_running() {
+                while let Ok(ctrl) = ctrl_rx.try_recv() {
+                    let _ = handle.send_control(ctrl);
+                }
+                for frame in handle.drain_progress() {
+                    preparation::notify(hwnd, &tx, WorkerEvent::HyperionProgress(frame));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            for frame in handle.drain_progress() {
+                preparation::notify(hwnd, &tx, WorkerEvent::HyperionProgress(frame));
+            }
+            let wait_res = handle.wait();
+            let status = hyperion::scan_pack_status(
+                &root,
+                Some(&game_dir),
+                packs_override.as_deref(),
+                codec,
+                scope,
+            );
+            let (exit_code, error) = match wait_res {
+                Ok(code) => (code, None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            preparation::notify(
+                hwnd,
+                &tx,
+                WorkerEvent::HyperionBakeDone {
+                    exit_code,
+                    status: Box::new(status),
+                    error,
+                },
+            );
+        });
+        self.invalidate();
+    }
+
+    fn spawn_hyperion_verify(&mut self) {
+        if self.state.hyperion.is_busy() {
+            return;
+        }
+        let Some(game_dir) = self.state.config.game_dir.clone() else {
+            self.state.set_toast(
+                ToastTone::Warning,
+                "Locate game_scarlett_master.exe first before verifying texture packs.",
+            );
+            self.invalidate();
+            return;
+        };
+        let root = self.state.runtime_root.clone();
+        let packs_dir = self.state.hyperion.status.packs_dir.clone();
+        let packs_override = self
+            .state
+            .config
+            .configured_hyperion_packs_dir()
+            .map(PathBuf::from);
+        let codec = self.state.hyperion.selected_codec;
+        let scope = self.state.hyperion.selected_scope;
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<BakeControl>();
+        let tx = self.tx.clone();
+        let hwnd = self.hwnd.0 as usize;
+
+        self.hyperion_ctrl_tx = Some(ctrl_tx);
+        self.state.hyperion.verifying = true;
+        self.state.hyperion.status_line = "Verifying .pgtx pack headers & digests…".to_owned();
+        self.state
+            .set_toast(ToastTone::Info, "Verifying optional PC texture packs…");
+
+        self.spawn_background("launcher-hyperion-verify", move || {
+            let mut handle =
+                match BakeSessionHandle::spawn_verify(&root, &game_dir, &packs_dir, scope) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let status = hyperion::scan_pack_status(
+                            &root,
+                            Some(&game_dir),
+                            packs_override.as_deref(),
+                            codec,
+                            scope,
+                        );
+                        preparation::notify(
+                            hwnd,
+                            &tx,
+                            WorkerEvent::HyperionVerifyDone {
+                                frame: None,
+                                status: Box::new(status),
+                                error: Some(e.to_string()),
+                            },
+                        );
+                        return;
+                    }
+                };
+
+            let mut terminal_frame: Option<BakeProgressFrame> = None;
+            while handle.is_running() {
+                if let Ok(BakeControl::Cancel) = ctrl_rx.try_recv() {
+                    drop(handle);
+                    let status = hyperion::scan_pack_status(
+                        &root,
+                        Some(&game_dir),
+                        packs_override.as_deref(),
+                        codec,
+                        scope,
+                    );
+                    preparation::notify(
+                        hwnd,
+                        &tx,
+                        WorkerEvent::HyperionVerifyDone {
+                            frame: None,
+                            status: Box::new(status),
+                            error: Some("Verification cancelled.".to_owned()),
+                        },
+                    );
+                    return;
+                }
+                for frame in handle.drain_progress() {
+                    if frame.is_terminal() {
+                        terminal_frame = Some(frame.clone());
+                    }
+                    preparation::notify(hwnd, &tx, WorkerEvent::HyperionProgress(frame));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            for frame in handle.drain_progress() {
+                if frame.is_terminal() {
+                    terminal_frame = Some(frame.clone());
+                }
+                preparation::notify(hwnd, &tx, WorkerEvent::HyperionProgress(frame));
+            }
+            let _ = handle.wait();
+            let status = hyperion::scan_pack_status(
+                &root,
+                Some(&game_dir),
+                packs_override.as_deref(),
+                codec,
+                scope,
+            );
+            preparation::notify(
+                hwnd,
+                &tx,
+                WorkerEvent::HyperionVerifyDone {
+                    frame: terminal_frame,
+                    status: Box::new(status),
+                    error: None,
+                },
+            );
+        });
+        self.invalidate();
+    }
+
+    fn spawn_hyperion_clear(&mut self) {
+        let root = self.state.runtime_root.clone();
+        let game_dir = self.state.config.game_dir.clone();
+        let packs_dir = self.state.hyperion.status.packs_dir.clone();
+        let packs_override = self
+            .state
+            .config
+            .configured_hyperion_packs_dir()
+            .map(PathBuf::from);
+        let codec = self.state.hyperion.selected_codec;
+        let scope = self.state.hyperion.selected_scope;
+        let tx = self.tx.clone();
+        let hwnd = self.hwnd.0 as usize;
+
+        self.state.busy_label = Some("Clearing texture packs…".to_owned());
+        self.state.hyperion.status_line = "Clearing baked .pgtx texture packs…".to_owned();
+        self.spawn_background("launcher-hyperion-clean", move || {
+            let result = hyperion::clear_packs(&root, &packs_dir).map_err(|e| e.to_string());
+            let status = hyperion::scan_pack_status(
+                &root,
+                game_dir.as_deref(),
+                packs_override.as_deref(),
+                codec,
+                scope,
+            );
+            preparation::notify(
+                hwnd,
+                &tx,
+                WorkerEvent::HyperionClearDone {
+                    result,
+                    status: Box::new(status),
+                },
+            );
+        });
+        self.invalidate();
+    }
+
+    fn spawn_hyperion_refresh(&mut self) {
+        let root = self.state.runtime_root.clone();
+        let game_dir = self.state.config.game_dir.clone();
+        let packs_override = self
+            .state
+            .config
+            .configured_hyperion_packs_dir()
+            .map(PathBuf::from);
+        let codec = self.state.hyperion.selected_codec;
+        let scope = self.state.hyperion.selected_scope;
+        let tx = self.tx.clone();
+        let hwnd = self.hwnd.0 as usize;
+
+        self.spawn_background("launcher-hyperion-scan", move || {
+            let status = hyperion::scan_pack_status(
+                &root,
+                game_dir.as_deref(),
+                packs_override.as_deref(),
+                codec,
+                scope,
+            );
+            preparation::notify(
+                hwnd,
+                &tx,
+                WorkerEvent::HyperionStatusReady(Box::new(status)),
+            );
+        });
+        self.invalidate();
+    }
+
+    fn spawn_directstorage_install(&mut self) {
+        if self.state.hyperion.is_busy() {
+            return;
+        }
+        self.ds_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.ds_cancel);
+        let root = self.state.runtime_root.clone();
+        let cfg = self.state.config.clone();
+        let hw = self.state.hardware.clone();
+        let codec = self.state.hyperion.selected_codec;
+        let scope = self.state.hyperion.selected_scope;
+        let tx = self.tx.clone();
+        let hwnd = self.hwnd.0 as usize;
+
+        self.state.hyperion.installing_ds = true;
+        self.state.hyperion.ds_progress = 0.02;
+        self.state.hyperion.status_line =
+            "Downloading official Microsoft DirectStorage 1.4.0 (NuGet)…".to_owned();
+        self.state.set_toast(
+            ToastTone::Info,
+            "Installing official Microsoft DirectStorage 1.4.0 (SHA-256 verified)…",
+        );
+
+        self.spawn_background("launcher-ds-install", move || {
+            let tx_p = tx.clone();
+            let result = updater::install_directstorage_1_4(&root, &cancel, |status, progress| {
+                preparation::notify(
+                    hwnd,
+                    &tx_p,
+                    WorkerEvent::DirectStorageProgress {
+                        status: status.to_owned(),
+                        progress,
+                    },
+                );
+            })
+            .map_err(|e| e.to_string());
+            let status = hyperion::scan_pack_status(
+                &root,
+                cfg.game_dir.as_deref(),
+                cfg.configured_hyperion_packs_dir(),
+                codec,
+                scope,
+            );
+            let health = health::run_health_checks(&root, &cfg, &hw);
+            preparation::notify(
+                hwnd,
+                &tx,
+                WorkerEvent::DirectStorageDone {
+                    result,
+                    status: Box::new(status),
+                    health: Box::new(health),
+                },
+            );
+        });
+        self.invalidate();
     }
 
     fn spawn_health_rescan(&mut self) {
@@ -1500,6 +2039,193 @@ impl WindowApp {
                             .set_toast(ToastTone::Info, "Shader cache stats updated.");
                     }
                 }
+                WorkerEvent::HyperionProgress(frame) => {
+                    self.state.hyperion.paused = frame.paused;
+                    self.state.hyperion.status_line = frame.status_line();
+                    self.state.hyperion.last_frame = Some(frame);
+                }
+                WorkerEvent::HyperionBakeDone {
+                    exit_code,
+                    status,
+                    error,
+                } => {
+                    self.hyperion_ctrl_tx = None;
+                    self.state.hyperion.running = false;
+                    self.state.hyperion.paused = false;
+                    self.state.hyperion.status = *status;
+                    let last_ev = self.state.hyperion.last_frame.as_ref().map(|f| f.event);
+                    if let Some(err) = error {
+                        self.state.hyperion.status_line = format!("Texture pack error · {err}");
+                        self.state.set_toast(
+                            ToastTone::Error,
+                            format!("Texture pack bake failed: {err}"),
+                        );
+                    } else if last_ev == Some(BakeEventKind::Error) {
+                        let msg = self
+                            .state
+                            .hyperion
+                            .last_frame
+                            .as_ref()
+                            .map(|f| f.message.clone())
+                            .unwrap_or_else(|| "bake error".to_owned());
+                        self.state.set_toast(
+                            ToastTone::Error,
+                            format!("Texture pack bake failed: {msg}"),
+                        );
+                    } else if last_ev == Some(BakeEventKind::Cancelled) || exit_code == Some(4) {
+                        self.state.hyperion.status_line =
+                            "Cancelled · Finished packs saved, resume anytime".to_owned();
+                        self.state.set_toast(
+                            ToastTone::Info,
+                            "Texture pack build cancelled — completed packs stay saved and ready.",
+                        );
+                    } else if exit_code == Some(0) || last_ev == Some(BakeEventKind::Complete) {
+                        if let Some(ref f) = self.state.hyperion.last_frame {
+                            self.state.hyperion.status_line = f.status_line();
+                        } else {
+                            self.state.hyperion.status_line =
+                                self.state.hyperion.status.badge.summary().to_owned();
+                        }
+                        self.state.set_toast(
+                            ToastTone::Success,
+                            format!(
+                                "Texture packs ready ({}/{} packs · {}).",
+                                self.state.hyperion.status.ready_archives,
+                                self.state.hyperion.status.total_archives,
+                                DiskSpaceEstimate::format_bytes(
+                                    self.state.hyperion.status.disk.existing_pack_bytes
+                                )
+                            ),
+                        );
+                    } else {
+                        self.state.hyperion.status_line = format!(
+                            "Texture pack baker exited unexpectedly (code {:?})",
+                            exit_code
+                        );
+                        self.state.set_toast(
+                            ToastTone::Warning,
+                            "Texture pack build stopped early. Click Resume Bake to continue.",
+                        );
+                    }
+                }
+                WorkerEvent::HyperionVerifyDone {
+                    frame,
+                    status,
+                    error,
+                } => {
+                    self.hyperion_ctrl_tx = None;
+                    self.state.hyperion.verifying = false;
+                    self.state.hyperion.status = *status;
+                    if let Some(err) = error {
+                        self.state.hyperion.status_line = format!("Verify stopped · {err}");
+                        self.state.set_toast(ToastTone::Warning, err);
+                    } else if let Some(f) = frame {
+                        let line = f.status_line();
+                        self.state.hyperion.status_line = line.clone();
+                        let tone = match f.event {
+                            BakeEventKind::Checked if f.check_ready == Some(true) => {
+                                ToastTone::Success
+                            }
+                            BakeEventKind::Error => ToastTone::Error,
+                            _ => ToastTone::Warning,
+                        };
+                        self.state.hyperion.last_frame = Some(f);
+                        self.state.set_toast(tone, line);
+                    } else {
+                        self.state.hyperion.status_line =
+                            self.state.hyperion.status.badge.summary().to_owned();
+                        self.state.set_toast(
+                            ToastTone::Info,
+                            format!(
+                                "Verified texture packs: {}/{} ready.",
+                                self.state.hyperion.status.ready_archives,
+                                self.state.hyperion.status.total_archives
+                            ),
+                        );
+                    }
+                }
+                WorkerEvent::HyperionClearDone { result, status } => {
+                    self.state.busy_label = None;
+                    self.state.hyperion.status = *status;
+                    self.state.hyperion.last_frame = None;
+                    match result {
+                        Ok((removed, freed)) => {
+                            self.state.hyperion.status_line =
+                                self.state.hyperion.status.badge.summary().to_owned();
+                            self.state.set_toast(
+                                ToastTone::Success,
+                                format!(
+                                    "Cleared {removed} texture pack file(s) ({} freed). Zero-bake instant play active.",
+                                    DiskSpaceEstimate::format_bytes(freed)
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            self.state.hyperion.status_line = format!("Clear packs refused · {e}");
+                            self.state
+                                .set_toast(ToastTone::Error, format!("Clear packs failed: {e}"));
+                        }
+                    }
+                }
+                WorkerEvent::HyperionStatusReady(status) => {
+                    self.state.hyperion.status = *status;
+                    if !self.state.hyperion.is_busy() {
+                        self.state.hyperion.status_line =
+                            self.state.hyperion.status.badge.summary().to_owned();
+                        self.state.set_toast(
+                            ToastTone::Info,
+                            format!(
+                                "Texture pack status refreshed: {}/{} packs ready.",
+                                self.state.hyperion.status.ready_archives,
+                                self.state.hyperion.status.total_archives
+                            ),
+                        );
+                    }
+                }
+                WorkerEvent::DirectStorageProgress { status, progress } => {
+                    self.state.hyperion.ds_progress = progress;
+                    self.state.hyperion.status_line = status;
+                }
+                WorkerEvent::DirectStorageDone {
+                    result,
+                    status,
+                    health,
+                } => {
+                    self.state.hyperion.installing_ds = false;
+                    self.state.health = *health;
+                    self.state.hyperion.status = *status;
+                    match result {
+                        Ok(rep) => {
+                            self.state.hyperion.ds_progress = 1.0;
+                            if self.state.hyperion.selected_codec == PgtxCodec::Zlib
+                                && self.state.hyperion.status.is_ds_1_4_ready()
+                                && self.state.hyperion.status.badge == PackBadge::Absent
+                            {
+                                let rec = hyperion::default_native_bake_codec(
+                                    &self.state.hyperion.status,
+                                );
+                                self.state.hyperion.selected_codec = rec;
+                                self.state.hyperion.status.reestimate_disk(rec);
+                            }
+                            let msg = format!(
+                                "DirectStorage 1.4.0 installed & SHA-256 verified ({} DLLs, {}…).",
+                                rep.files_extracted,
+                                &rep.sha256[..12.min(rep.sha256.len())]
+                            );
+                            self.state.hyperion.status_line = msg.clone();
+                            self.state.set_toast(ToastTone::Success, msg);
+                        }
+                        Err(e) => {
+                            self.state.hyperion.ds_progress = 0.0;
+                            self.state.hyperion.status_line =
+                                format!("DirectStorage 1.4.0 install failed · {e}");
+                            self.state.set_toast(
+                                ToastTone::Error,
+                                format!("DirectStorage 1.4.0 install failed: {e}"),
+                            );
+                        }
+                    }
+                }
                 WorkerEvent::HealthRescanDone { hw, health } => {
                     self.state.busy_label = None;
                     self.state.hardware = *hw;
@@ -1507,6 +2233,7 @@ impl WindowApp {
                     self.state.invalidate_preparation();
                     self.refresh_settings();
                     self.state.refresh_upscaler_flags();
+                    self.state.refresh_hyperion_status();
                     self.state.set_toast(
                         ToastTone::Success,
                         format!(
@@ -1970,7 +2697,7 @@ unsafe extern "system" fn wnd_proc(
                 let wheel = ((wparam.0 >> 16) as u16) as i16;
                 let delta = -(wheel as f32 / 120.0) * 56.0;
                 if let Ok(mut app) = cell.try_borrow_mut()
-                    && !app.state.setup.visible()
+                    && !app.state.has_modal()
                 {
                     app.scroll(delta);
                 }
@@ -1980,6 +2707,16 @@ unsafe extern "system" fn wnd_proc(
                 let vk = wparam.0 as u16;
                 if let Ok(mut app) = cell.try_borrow_mut() {
                     if app.state.closing {
+                        return LRESULT(0);
+                    }
+                    if app.state.hyperion.native_bake_prompt.is_some() {
+                        if lparam.0 & (1 << 30) == 0 {
+                            if vk == VK_ESCAPE.0 {
+                                app.handle_action(ActionId::CancelNativeRenderBake);
+                            } else if vk == VK_RETURN.0 {
+                                app.handle_action(ActionId::ConfirmNativeRenderBake);
+                            }
+                        }
                         return LRESULT(0);
                     }
                     if app.state.setup.visible() {
@@ -2029,8 +2766,16 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                         x if x == VK_ESCAPE.0 => {
+                            let mut changed = false;
                             if app.state.confirm_clear_cache {
                                 app.state.confirm_clear_cache = false;
+                                changed = true;
+                            }
+                            if app.state.hyperion.confirm_clear {
+                                app.state.hyperion.confirm_clear = false;
+                                changed = true;
+                            }
+                            if changed {
                                 app.invalidate();
                             }
                         }
@@ -2068,6 +2813,7 @@ unsafe extern "system" fn wnd_proc(
                     // Cancellation is cooperative, including when paused.
                     app.state.closing = true;
                     app.control_prepare(Control::Cancel);
+                    app.cancel_hyperion_jobs();
                     app.cancel_setup_download();
                     app.prewarm_cancel.store(true, Ordering::Relaxed);
                     app.update_cancel.store(true, Ordering::Relaxed);
@@ -2079,6 +2825,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut app) = cell.try_borrow_mut() {
                     app.animate(false);
                     app.control_prepare(Control::Cancel);
+                    app.cancel_hyperion_jobs();
                     app.prewarm_cancel.store(true, Ordering::Relaxed);
                     app.update_cancel.store(true, Ordering::Relaxed);
                     let _ = app.state.config.save(&app.state.runtime_root);

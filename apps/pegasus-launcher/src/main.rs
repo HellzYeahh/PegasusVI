@@ -9,7 +9,6 @@ mod diagnostics;
 mod first_run;
 mod hardware;
 mod health;
-#[allow(dead_code)]
 pub mod hyperion;
 mod json;
 mod runtime;

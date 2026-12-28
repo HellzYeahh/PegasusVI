@@ -1183,6 +1183,17 @@ pub(crate) fn per_second_report() {
     let com_reaper = crate::cardmem::com_reaper_stats();
     let trim_tier = crate::cardmem::current_trim_tier().label();
     let [_, _, _, active_heaps, released_heaps] = crate::heaps::heap_counts();
+    let hyperion = crate::hyperion_dstorage::global_status();
+    let hyperion_backend = hyperion.as_ref().map_or("disabled", |s| s.backend.as_str());
+    let hyperion_packs = hyperion.as_ref().map_or(0, |s| s.pack_count);
+    let hyperion_ds_hits = hyperion.as_ref().map_or(0, |s| s.dstorage_hits);
+    let hyperion_fb_hits = hyperion.as_ref().map_or(0, |s| s.fallback_hits);
+    let hyperion_hits = hyperion_ds_hits + hyperion_fb_hits;
+    let hyperion_misses = hyperion.as_ref().map_or(0, |s| s.misses);
+    let hyperion_errors = hyperion.as_ref().map_or(0, |s| s.errors);
+    let hyperion_mb = hyperion.as_ref().map_or(0, |s| s.bytes_streamed >> 20);
+    let hyperion_check_ok = hyperion.as_ref().map_or(0, |s| s.check_ok);
+    let hyperion_check_mismatches = hyperion.as_ref().map_or(0, |s| s.check_mismatches);
     let mode = if is_active() {
         vram_p
     } else if is_requested() {
@@ -1258,6 +1269,16 @@ pub(crate) fn per_second_report() {
         omm_vram_mb = omm.omm_vram_bytes >> 20,
         heaps_active = active_heaps,
         heaps_released = released_heaps,
+        hyperion_backend,
+        hyperion_packs,
+        hyperion_hits,
+        hyperion_ds_hits,
+        hyperion_fb_hits,
+        hyperion_misses,
+        hyperion_errors,
+        hyperion_mb,
+        hyperion_check_ok,
+        hyperion_check_mismatches,
         "resident: memory telemetry"
     );
 }

@@ -10,10 +10,12 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
+pegasus-core.workspace = true
 pegasus-formats.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 walkdir.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 zlib-rs.workspace = true
 
 [lints]

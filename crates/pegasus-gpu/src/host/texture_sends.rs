@@ -102,7 +102,7 @@ impl MipTextures {
         let state = if hosted.has_drained() {
             hosted.resting_state()
         } else {
-            D3D12_RESOURCE_STATE_COPY_DEST
+            hosted.initial_state()
         };
         self.0.push(Touched {
             owner: Arc::clone(hosted),

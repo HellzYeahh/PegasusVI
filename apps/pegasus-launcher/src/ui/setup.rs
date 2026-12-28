@@ -7,6 +7,7 @@ use super::widgets::{DrawCtx, rect, rect_wh};
 use super::{ActionId, LauncherState, ToastTone};
 use crate::hardware::GpuVendor;
 use crate::health::{DlssFiles, FsrFiles, XessFiles};
+use crate::hyperion::{self, DiskSpaceEstimate, PackBadge};
 use crate::runtime::format_bytes;
 use crate::saves_mods::MigrationPreview;
 use crate::theme;
@@ -211,6 +212,7 @@ impl Setup {
                 action,
                 ActionId::LocateGame
                     | ActionId::PickAndMigrateSaves
+                    | ActionId::PromptNativeRenderBake
                     | ActionId::Setup(
                         Action::Install | Action::Finish | Action::Skip | Action::Prepare
                     )
@@ -227,7 +229,7 @@ fn cells(c: char) -> usize {
 
 // Preserve both the drive and the final directories when a long path would trim to a
 // common prefix. DirectWrite also clips and trims unusually wide glyphs.
-fn path_label(path: &Path, width: f32) -> String {
+pub(super) fn path_label(path: &Path, width: f32) -> String {
     let value = path.to_string_lossy();
     let text = value.strip_prefix(r"\\?\").unwrap_or(&value);
     let limit = (width / 7.0) as usize;
@@ -375,12 +377,12 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
     let review = setup.preview.is_some() || !setup.open;
     let idle = setup.job.is_none();
     let w = (width - 32.0).min(928.0);
-    let h = (height - 24.0).min(570.0);
+    let h = (height - 24.0).min(620.0);
     let x = ((width - w) / 2.0).round();
     let y = ((height - h) / 2.0).round();
     let left = x + 24.0;
     let right = x + w - 24.0;
-    let bottom = y + h - 22.0;
+    let bottom = y + h - 20.0;
 
     ctx.draw_card(rect_wh(x, y, w, h), true);
     let heading_x = left + 68.0 + 10.0 * ctx.motion.remaining();
@@ -416,8 +418,8 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
     );
 
     ctx.line(left, y + 81.5, right, y + 81.5, theme::BORDER_SUBTLE, 1.0);
-    let top = y + 96.0;
-    let status_y = bottom - 100.0;
+    let top = y + 92.0;
+    let status_y = bottom - 94.0;
     let row_h = ((status_y - top - 24.0) / 3.0).floor();
     let button_y = bottom - 40.0;
     let mut notice = state.toast_text.clone();
@@ -523,6 +525,33 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
             state.health.xess,
             download,
         );
+        let hs = &state.hyperion.status;
+        let rec_codec = hyperion::default_native_bake_codec(hs);
+        let rec_label = match rec_codec {
+            pegasus_hyperion::PgtxCodec::Zstd => "DirectStorage 1.4.0 GPU Zstd",
+            pegasus_hyperion::PgtxCodec::GDeflate => "DirectStorage GPU GDeflate",
+            pegasus_hyperion::PgtxCodec::Zlib => "Zlib (No DLL)",
+            pegasus_hyperion::PgtxCodec::Uncompressed => "Raw DMA",
+        };
+        let bake_ready = hs.badge == PackBadge::Ready;
+        let bake_est = hyperion::estimate_required_bytes(hs.disk.remaining_source_bytes, rec_codec);
+        let bake_note = if bake_ready {
+            format!(
+                "{} of {} texture packs verified  ·  Original game files untouched.",
+                hs.ready_archives, hs.total_archives
+            )
+        } else if bake_est > 0 {
+            format!(
+                "Est. {} ({rec_label})  ·  Pause or resume anytime  ·  Instant play stays default.",
+                DiskSpaceEstimate::format_bytes(bake_est),
+            )
+        } else {
+            format!(
+                "Recommended: {rec_label}  ·  Original game files never modified  ·  Resume anytime."
+            )
+        };
+        let step_gap = 8.0;
+        let step_row_h = ((status_y - top - 8.0 - 3.0 * step_gap) / 4.0).floor();
         let rows = [
             (
                 "01",
@@ -540,6 +569,7 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 },
                 ActionId::LocateGame,
                 located,
+                false,
             ),
             (
                 "02",
@@ -553,6 +583,7 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                     Action::Install
                 }),
                 upscaler_plan.ready,
+                false,
             ),
             (
                 "03",
@@ -562,11 +593,32 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 "Choose folder",
                 ActionId::PickAndMigrateSaves,
                 false,
+                false,
+            ),
+            (
+                "04",
+                "Native Render Bake   ·   Optional",
+                if bake_ready {
+                    "Native PC texture packs ready  ·  Faster streaming active."
+                } else {
+                    "Convert retail Xbox texture archives to native PC format with default settings."
+                },
+                &bake_note,
+                "Native Render Bake",
+                ActionId::PromptNativeRenderBake,
+                bake_ready,
+                true,
             ),
         ];
-        for (i, (number, title, detail, note, label, action, ready)) in rows.into_iter().enumerate()
+        for (i, (number, title, detail, note, label, action, ready, accent)) in
+            rows.into_iter().enumerate()
         {
-            let r = rect_wh(left, top + (row_h + 10.0) * i as f32, right - left, row_h);
+            let r = rect_wh(
+                left,
+                top + (step_row_h + step_gap) * i as f32,
+                right - left,
+                step_row_h,
+            );
             let cy = (r.top + r.bottom) / 2.0;
             ctx.fill_rounded(r, 8.0, theme::CARD_INSET);
             if ready {
@@ -607,7 +659,7 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
             let tw = right - 198.0 - tx;
             ctx.draw_text(
                 title,
-                rect_wh(tx, cy - 32.0, tw, 22.0),
+                rect_wh(tx, cy - 31.0, tw, 21.0),
                 &ctx.text.card_title,
                 theme::TEXT_PRIMARY,
             );
@@ -639,13 +691,12 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 );
             }
             let enabled = setup.allows(&action);
-            ctx.draw_button(
-                rect_wh(right - 180.0, cy - 18.0, 162.0, 36.0),
-                label,
-                action,
-                enabled,
-                false,
-            );
+            let btn_rect = rect_wh(right - 180.0, cy - 18.0, 162.0, 36.0);
+            if accent {
+                ctx.draw_accent_button(btn_rect, label, action, enabled);
+            } else {
+                ctx.draw_button(btn_rect, label, action, enabled, false);
+            }
         }
         ctx.draw_button(
             rect_wh(left, button_y, 126.0, 40.0),
@@ -686,10 +737,10 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
         ToastTone::Warning | ToastTone::Error => theme::AMBER,
         ToastTone::Info => theme::GOLD,
     };
-    ctx.fill_circle(left + 6.0, status_y + 22.0, 4.0, color);
+    ctx.fill_circle(left + 6.0, status_y + 20.0, 4.0, color);
     ctx.draw_text(
         &notice,
-        rect(left + 20.0, status_y + 11.0, right, status_y + 47.0),
+        rect(left + 20.0, status_y + 8.0, right, status_y + 42.0),
         &ctx.text.body_wrap,
         theme::TEXT_PRIMARY,
     );
@@ -722,6 +773,7 @@ mod tests {
         assert!(!setup.allows(&ActionId::Setup(Action::Install)));
         setup.open = true;
         assert!(setup.allows(&ActionId::Setup(Action::Install)));
+        assert!(setup.allows(&ActionId::PromptNativeRenderBake));
         assert!(!setup.allows(&ActionId::Setup(Action::Confirm)));
         for job in [Job::Download, Job::Cancelling, Job::Import, Job::Preview] {
             setup.job = Some(job);
@@ -730,6 +782,7 @@ mod tests {
                 ActionId::StartPrewarm,
                 ActionId::CheckUpdates,
                 ActionId::PickAndMigrateSaves,
+                ActionId::PromptNativeRenderBake,
                 ActionId::Setup(Action::Confirm),
                 ActionId::Setup(Action::Skip),
                 ActionId::Setup(Action::Install),

@@ -148,7 +148,7 @@ fn render_tabs(
         let saved_tab = state.active_tab;
 
         // Test fixtures can exercise a modal with exactly the same software target.
-        let modal = state.setup.visible();
+        let modal = state.has_modal();
         for &tab in tabs {
             state.active_tab = tab;
             let bitmap = wic
@@ -201,6 +201,7 @@ fn render_tabs(
                 }
             }
             let file_name = match tab {
+                _ if state.hyperion.native_bake_prompt.is_some() => "native-bake-confirm.png",
                 _ if state.setup.file_page == Some(0) => "save-files.png",
                 _ if state.setup.file_page.is_some() => "save-files-next.png",
                 _ if state.setup.preview.is_some() => "save-review.png",
@@ -328,6 +329,37 @@ pub(super) mod tests {
     }
 
     pub(super) fn check_modal_hits(state: &LauncherState, hits: &[HitBox], w: u32, h: u32) {
+        if state.hyperion.native_bake_prompt.is_some() {
+            assert_eq!(hits.len(), 2);
+            assert!(
+                hits.iter()
+                    .any(|hit| hit.enabled && hit.action == ActionId::CancelNativeRenderBake)
+            );
+            assert_eq!(
+                hits.iter()
+                    .any(|hit| hit.enabled && hit.action == ActionId::ConfirmNativeRenderBake),
+                state.allows(&ActionId::ConfirmNativeRenderBake)
+            );
+            for (i, hit) in hits.iter().enumerate() {
+                let r = hit.rect;
+                assert!(
+                    r.left >= 0.0 && r.right <= w as f32 && r.top >= 0.0 && r.bottom <= h as f32
+                );
+                assert!(r.left < r.right && r.top < r.bottom);
+                for previous in &hits[..i] {
+                    let p = previous.rect;
+                    assert!(
+                        r.right < p.left
+                            || r.left > p.right
+                            || r.bottom < p.top
+                            || r.top > p.bottom
+                    );
+                }
+                assert!(!hit.enabled || state.allows(&hit.action));
+                assert_ne!(hit.action, ActionId::LaunchGame);
+            }
+            return;
+        }
         let enabled = |action: Action| {
             hits.iter()
                 .any(|hit| hit.enabled && hit.action == ActionId::Setup(action))
@@ -349,13 +381,17 @@ pub(super) mod tests {
                 enabled(Action::Back) && enabled(Action::Confirm) && enabled(Action::ViewFiles)
             );
         } else {
-            assert_eq!(hits.len(), 6);
+            assert_eq!(hits.len(), 7);
             if state.setup.job == Some(Job::Download) {
                 assert!(enabled(Action::Cancel));
                 assert_eq!(hits.iter().filter(|hit| hit.enabled).count(), 1);
             } else {
                 assert!(
                     enabled(Action::Finish) && enabled(Action::Skip) && enabled(Action::Install)
+                );
+                assert!(
+                    hits.iter()
+                        .any(|hit| hit.enabled && hit.action == ActionId::PromptNativeRenderBake)
                 );
                 assert_eq!(enabled(Action::Prepare), state.config.title_exe().is_some());
             }
@@ -484,16 +520,18 @@ pub(super) mod tests {
             assert!(r.left < r.right && r.top < r.bottom);
         }
         if state.current_scroll() > 0.0 {
-            for action in [ToggleSkipIntro, SetMenuTransparency(50)] {
-                assert!(hits.iter().any(|hit| hit.action == action && hit.enabled));
+            if state.active_tab == Tab::Play {
+                for action in [ToggleSkipIntro, SetMenuTransparency(50)] {
+                    assert!(hits.iter().any(|hit| hit.action == action && hit.enabled));
+                }
+                // Hero PrepareGame CTA spans `content_top + 20..58` (`vp_top + 76 - scroll` bottom).
+                let prepare_scrolled_out = state.current_scroll() >= 76.0;
+                assert_eq!(
+                    hits.iter()
+                        .any(|hit| hit.action == PrepareGame && hit.enabled),
+                    !prepare_scrolled_out
+                );
             }
-            // Hero PrepareGame CTA spans `content_top + 20..58` (`vp_top + 76 - scroll` bottom).
-            let prepare_scrolled_out = state.current_scroll() >= 76.0;
-            assert_eq!(
-                hits.iter()
-                    .any(|hit| hit.action == PrepareGame && hit.enabled),
-                !prepare_scrolled_out
-            );
             return;
         }
         let hero_play = state.active_tab == Tab::Play && state.prefer_play();
@@ -752,7 +790,7 @@ pub(super) mod tests {
             let tab = state.active_tab;
             let files =
                 render_tabs(&root, &mut state, 1280, 800, 96.0, &[tab], Some(&mut frame)).unwrap();
-            let current_page = (tab, state.setup.visible());
+            let current_page = (tab, state.has_modal());
             let geometry = frame
                 .hits
                 .iter()
@@ -984,6 +1022,355 @@ pub(super) mod tests {
                 );
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hyperion_card_and_play_tab_hit_boxes_stay_clear_and_reachable() {
+        use pegasus_hyperion::{BakeScope, PgtxCodec};
+
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus_launcher_hyperion_tab_geom-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let rt_dir = dir.join("runtime");
+        fs::create_dir_all(rt_dir.join("bin")).unwrap();
+        fs::write(rt_dir.join("game_scarlett_master.exe"), b"fixture").unwrap();
+
+        let mut state = sample(rt_dir.clone());
+        state.config.hyperion_packs_dir = Some(dir.join("custom_packs"));
+        state.hyperion.status.disk.existing_pack_bytes = 2 << 30;
+
+        for (w, h, dpi) in [
+            (1056, 648, 96),
+            (1080, 700, 120),
+            (1280, 800, 96),
+            (1720, 720, 144),
+        ] {
+            // 1. Tab::Play renders cleanly with Texture Packs row opening Tab::Shaders and zero overlaps.
+            let mut play_frame = Frame::new();
+            state.scroll_y[Tab::Play.index()] = 0.0;
+            render_tabs(
+                &dir.join(format!("play_{w}x{h}")),
+                &mut state,
+                w,
+                h,
+                dpi as f32,
+                &[Tab::Play],
+                Some(&mut play_frame),
+            )
+            .unwrap();
+            let shaders_links = play_frame
+                .hits
+                .iter()
+                .filter(|hit| hit.enabled && hit.action == ActionId::SelectTab(Tab::Shaders))
+                .count();
+            assert!(
+                shaders_links >= 3,
+                "expected sidebar + Texture Packs row + Preparation details on Tab::Play at {w}x{h}, got {shaders_links}"
+            );
+
+            // 2. Tab::Shaders at scroll=0 -> computes max_scroll_y and checks Prepare Game hits.
+            let mut top_frame = Frame::new();
+            state.scroll_y[Tab::Shaders.index()] = 0.0;
+            render_tabs(
+                &dir.join(format!("shaders_top_{w}x{h}")),
+                &mut state,
+                w,
+                h,
+                dpi as f32,
+                &[Tab::Shaders],
+                Some(&mut top_frame),
+            )
+            .unwrap();
+            assert!(
+                state.max_scroll_y[Tab::Shaders.index()] > 0.0,
+                "Tab::Shaders should scroll to reveal Hyperion card at {w}x{h}"
+            );
+
+            // 3. Tab::Shaders scrolled to bottom -> every Hyperion button reachable with zero overlap!
+            let mut bot_frame = Frame::new();
+            state.scroll_y[Tab::Shaders.index()] = state.max_scroll_y[Tab::Shaders.index()];
+            render_tabs(
+                &dir.join(format!("shaders_bot_{w}x{h}")),
+                &mut state,
+                w,
+                h,
+                dpi as f32,
+                &[Tab::Shaders],
+                Some(&mut bot_frame),
+            )
+            .unwrap();
+            for expected in [
+                ActionId::HyperionSetCodec(PgtxCodec::GDeflate),
+                ActionId::HyperionSetCodec(PgtxCodec::Zstd),
+                ActionId::HyperionSetCodec(PgtxCodec::Zlib),
+                ActionId::HyperionSetCodec(PgtxCodec::Uncompressed),
+                ActionId::HyperionSetScope(BakeScope::All),
+                ActionId::HyperionSetScope(BakeScope::CityCore),
+                ActionId::HyperionSetScope(BakeScope::HotDriving),
+                ActionId::HyperionPickFolder,
+                ActionId::HyperionResetFolder,
+                ActionId::HyperionOpenFolder,
+                ActionId::HyperionStartBake,
+                ActionId::HyperionInstallDirectStorage,
+                ActionId::HyperionVerify,
+                ActionId::HyperionRefresh,
+                ActionId::HyperionClearPacks,
+            ] {
+                assert!(
+                    bot_frame
+                        .hits
+                        .iter()
+                        .any(|hit| hit.enabled && hit.action == expected),
+                    "missing or disabled {expected:?} hit on scrolled Tab::Shaders at {w}x{h}"
+                );
+            }
+        }
+
+        // 4. Baking state swaps primary CTA to Pause + Cancel with zero overlap.
+        state.hyperion.running = true;
+        state.hyperion.paused = false;
+        state.scroll_y[Tab::Shaders.index()] = state.max_scroll_y[Tab::Shaders.index()];
+        let mut baking_frame = Frame::new();
+        render_tabs(
+            &dir.join("shaders_baking"),
+            &mut state,
+            1280,
+            800,
+            96.0,
+            &[Tab::Shaders],
+            Some(&mut baking_frame),
+        )
+        .unwrap();
+        assert!(
+            baking_frame
+                .hits
+                .iter()
+                .any(|h| h.enabled && h.action == ActionId::HyperionPauseResume)
+        );
+        assert!(
+            baking_frame
+                .hits
+                .iter()
+                .any(|h| h.enabled && h.action == ActionId::HyperionCancel)
+        );
+        assert!(
+            baking_frame
+                .hits
+                .iter()
+                .any(|h| h.enabled && h.action == ActionId::HyperionRefresh)
+        );
+
+        // 5. DirectStorage 1.4.0 installed state renders DS 1.4.0 INSTALLED pill instead of Install button.
+        state.hyperion.running = false;
+        state.hyperion.status.dstorage_ready = true;
+        state.hyperion.status.dstorage_probed = true;
+        state.hyperion.status.ds_gdeflate_ready = true;
+        state.hyperion.status.ds_zstd_ready = true;
+        let mut ds_ready_frame = Frame::new();
+        render_tabs(
+            &dir.join("shaders_ds_ready"),
+            &mut state,
+            1280,
+            800,
+            96.0,
+            &[Tab::Shaders],
+            Some(&mut ds_ready_frame),
+        )
+        .unwrap();
+        assert!(
+            !ds_ready_frame
+                .hits
+                .iter()
+                .any(|h| h.action == ActionId::HyperionInstallDirectStorage),
+            "DS 1.4.0 Installed pill should replace Install button once installed"
+        );
+
+        if std::env::var_os("PEGASUS_KEEP_SETUP_PREVIEWS").is_none() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn native_render_bake_button_setup_and_confirm_modal_render_cleanly() {
+        use crate::ui::NativeBakePrompt;
+        use pegasus_hyperion::{BakeScope, CompressionLevel, PgtxCodec};
+
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus_launcher_native_bake_geom-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let rt_dir = dir.join("runtime");
+        fs::create_dir_all(rt_dir.join("bin")).unwrap();
+        fs::write(rt_dir.join("game_scarlett_master.exe"), b"fixture").unwrap();
+
+        let mut state = sample(rt_dir.clone());
+        state.config.game_dir = Some(rt_dir.clone());
+        state.hyperion.status.dstorage_ready = true;
+        state.hyperion.status.dstorage_dll_present = true;
+        state.hyperion.status.dstorage_core_present = true;
+        state.hyperion.status.dstorage_probed = true;
+        state.hyperion.status.ds_gdeflate_ready = true;
+        state.hyperion.status.ds_zstd_ready = true;
+        state.hyperion.status.total_archives = 57;
+        state.hyperion.status.partial_or_pending_archives = 57;
+        state.hyperion.status.disk.source_bytes = 62_210_000_000;
+        state.hyperion.status.disk.remaining_source_bytes = 62_210_000_000;
+        state.hyperion.status.disk.available_disk_bytes = Some(216_251_606_630);
+        state.hyperion.selected_codec = PgtxCodec::Zstd;
+        state.hyperion.status.reestimate_disk(PgtxCodec::Zstd);
+        let default_play_toast = state.toast_text.clone();
+
+        let prompt = NativeBakePrompt {
+            from_setup: false,
+            codec: PgtxCodec::Zstd,
+            scope: BakeScope::All,
+            level: CompressionLevel::Default,
+            total_archives: 57,
+            remaining_archives: 57,
+            estimated_bytes: state.hyperion.status.disk.estimated_required_bytes, // ~55.62 GiB
+            available_disk_bytes: Some(216_251_606_630),                          // ~201.40 GiB
+            sufficient_space: true,
+            packs_dir: PathBuf::from(r"<runtime>\cache\hyperion\packs"),
+            dstorage_gpu: true,
+        };
+
+        let export_dir = std::env::var_os("PEGASUS_NATIVE_BAKE_PREVIEW_DIR").map(PathBuf::from);
+        if let Some(ref dst) = export_dir {
+            fs::create_dir_all(dst).unwrap();
+        }
+
+        for (w, h, dpi) in [
+            (960, 648, 96),
+            (1056, 648, 144),
+            (1280, 800, 96),
+            (1280, 800, 120),
+            (1440, 900, 96),
+            (1920, 1080, 96),
+        ] {
+            let tag = format!("{w}x{h}_{dpi}");
+
+            // 1. Tab::Play with all 4 hero buttons (Locate, Open Runtime, Edit settings, Native Render Bake).
+            state.setup = Default::default();
+            state.hyperion.native_bake_prompt = None;
+            state.set_toast(ToastTone::Info, default_play_toast.clone());
+            let mut play_frame = Frame::new();
+            let play_files = render_tabs(
+                &dir.join(format!("play_{tag}")),
+                &mut state,
+                w,
+                h,
+                dpi as f32,
+                &[Tab::Play],
+                Some(&mut play_frame),
+            )
+            .unwrap();
+            for expected in [
+                ActionId::LocateGame,
+                ActionId::OpenRuntimeFolder,
+                ActionId::OpenSettingsIni,
+                ActionId::PromptNativeRenderBake,
+            ] {
+                assert!(
+                    play_frame
+                        .hits
+                        .iter()
+                        .any(|hit| hit.enabled && hit.action == expected),
+                    "missing {expected:?} on Tab::Play at {w}x{h} @ {dpi} DPI"
+                );
+            }
+
+            // 2. Easy Setup modal with Step 04 Native Render Bake.
+            state.open_setup();
+            let mut setup_frame = Frame::new();
+            let setup_files = render_tabs(
+                &dir.join(format!("setup_{tag}")),
+                &mut state,
+                w,
+                h,
+                dpi as f32,
+                &[Tab::Play],
+                Some(&mut setup_frame),
+            )
+            .unwrap();
+            assert!(
+                setup_frame
+                    .hits
+                    .iter()
+                    .any(|hit| hit.enabled && hit.action == ActionId::PromptNativeRenderBake),
+                "missing PromptNativeRenderBake in Easy Setup at {w}x{h} @ {dpi} DPI"
+            );
+
+            // 3. Confirmation prompt modal (renders above Easy Setup and owns hit list).
+            state.hyperion.native_bake_prompt = Some(prompt.clone());
+            let mut confirm_frame = Frame::new();
+            let confirm_files = render_tabs(
+                &dir.join(format!("confirm_{tag}")),
+                &mut state,
+                w,
+                h,
+                dpi as f32,
+                &[Tab::Play],
+                Some(&mut confirm_frame),
+            )
+            .unwrap();
+            assert_eq!(confirm_frame.hits.len(), 2);
+            assert!(
+                confirm_frame
+                    .hits
+                    .iter()
+                    .any(|hit| hit.enabled && hit.action == ActionId::ConfirmNativeRenderBake)
+            );
+            assert!(
+                confirm_frame
+                    .hits
+                    .iter()
+                    .any(|hit| hit.enabled && hit.action == ActionId::CancelNativeRenderBake)
+            );
+
+            if w == 1280
+                && h == 800
+                && dpi == 96
+                && let Some(ref dst) = export_dir
+            {
+                fs::copy(&play_files[0], dst.join("preview_play_native_bake.png")).unwrap();
+                fs::copy(
+                    &setup_files[0],
+                    dst.join("preview_easy_setup_native_bake.png"),
+                )
+                .unwrap();
+                fs::copy(
+                    &confirm_files[0],
+                    dst.join("preview_confirm_native_bake.png"),
+                )
+                .unwrap();
+            }
+        }
+
+        // 4. Low disk space + all-already-built prompt variants also render cleanly without overlap.
+        state.setup = Default::default();
+        for variant in [
+            NativeBakePrompt {
+                available_disk_bytes: Some(12u64 << 30),
+                sufficient_space: false,
+                ..prompt.clone()
+            },
+            NativeBakePrompt {
+                remaining_archives: 0,
+                estimated_bytes: 0,
+                ..prompt
+            },
+        ] {
+            state.hyperion.native_bake_prompt = Some(variant);
+            let files = render_all_tab_previews(&dir.join("variants"), &mut state, 1280, 800, 96.0)
+                .unwrap();
+            assert_eq!(files.len(), 1);
+            assert!(fs::metadata(&files[0]).unwrap().len() > 8_000);
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

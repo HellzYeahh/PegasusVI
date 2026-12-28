@@ -392,10 +392,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "pegasus-core",
  "pegasus-formats",
  "thiserror",
  "tracing",
  "walkdir",
+ "windows-sys",
  "zlib-rs",
 ]
 

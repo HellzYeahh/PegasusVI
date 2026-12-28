@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 
 use super::{LevelShape, SHADER_READ};
@@ -71,6 +72,9 @@ pub(crate) struct RegistryTexture {
     pub(super) unheld: AtomicBool,
     /// Registry entries holding it.
     holders: AtomicU32,
+    /// Initial state the resource is created in (`COPY_DEST` for stock uploads,
+    /// `COMMON` for DirectStorage GPU DMA).
+    initial_state: D3D12_RESOURCE_STATES,
     /// The state every drain leaves it in, where every slot showing it
     /// reads it: shader read, plus copy source for a loaded handle's.
     resting: D3D12_RESOURCE_STATES,
@@ -170,6 +174,7 @@ impl RegistryTexture {
             queued: AtomicU32::new(0),
             unheld: AtomicBool::new(false),
             holders: AtomicU32::new(0),
+            initial_state: D3D12_RESOURCE_STATE_COPY_DEST,
             resting: SHADER_READ,
             filled_levels: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
@@ -187,6 +192,21 @@ impl RegistryTexture {
     /// For a mip handle's `shape` (`crate::mips`): described, not created.
     pub(crate) fn for_handle(levels_of: &LevelShape) -> Option<Arc<RegistryTexture>> {
         Self::describe(levels_of, FOR_MIP_HANDLE).map(Arc::new)
+    }
+
+    /// For a Hyperion DirectStorage GPU-DMA mip handle texture: starts in
+    /// `D3D12_RESOURCE_STATE_COMMON` so DirectStorage writes directly to the texture
+    /// and `Host::mips_send` transitions `COMMON -> resting_state()` (or `COPY_DEST`
+    /// if kept subresources are copied) with zero D3D12 Debug Layer state errors.
+    pub(crate) fn for_hyperion_direct(levels_of: &LevelShape) -> Option<Arc<RegistryTexture>> {
+        let mut tex = Self::describe(levels_of, FOR_MIP_HANDLE)?;
+        tex.initial_state = D3D12_RESOURCE_STATE_COMMON;
+        Some(Arc::new(tex))
+    }
+
+    /// Initial D3D12 resource state before the texture's first drain.
+    pub(crate) fn initial_state(&self) -> D3D12_RESOURCE_STATES {
+        self.initial_state
     }
 
     /// For a loaded handle's texture (`crate::mips`): as
@@ -283,7 +303,11 @@ impl RegistryTexture {
     fn create(&self, asker: FirstNeed) -> Option<(ID3D12Resource, u64)> {
         let _zone = pegasus_tracy::zone!("texture events: creating a placement's host texture");
         let host = crate::host::host()?;
-        let Some(resource) = crate::resource::placed_host_texture(&self.title_desc) else {
+        let Some(resource) = (if self.initial_state == D3D12_RESOURCE_STATE_COMMON {
+            crate::resource::placed_host_texture_common(&self.title_desc)
+        } else {
+            crate::resource::placed_host_texture(&self.title_desc)
+        }) else {
             CENSUS.refused.fetch_add(1, Relaxed);
             return None;
         };
