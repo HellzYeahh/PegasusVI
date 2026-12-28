@@ -504,6 +504,45 @@ fn removal_by_origin_takes_one_buffers_run() {
 }
 
 #[test]
+fn meeting_preserves_order_across_empty_single_and_dual_lanes() {
+    let index = Index::new();
+    // Both lanes empty.
+    assert!(index.read().meeting(0x1000, 0x9000).is_empty());
+
+    // Only lane B (WriteCombined) populated.
+    index.insert_replacing(wc(0x2000, 0x3000, 0x2000, 1));
+    index.insert_replacing(wc(0x6000, 0x7000, 0x6000, 2));
+    let only_b: Vec<usize> = index
+        .read()
+        .meeting(0x1000, 0x8000)
+        .into_iter()
+        .map(|r| r.lo)
+        .collect();
+    assert_eq!(only_b, [0x2000, 0x6000]);
+
+    // Interleave lane A (StreamedChunk) with lane B.
+    index.insert_replacing(streamed(0x1000, 0x1800, 0x1000, 3));
+    index.insert_replacing(streamed(0x4000, 0x5000, 0x4000, 4));
+    index.insert_replacing(streamed(0x7000, 0x8000, 0x7000, 5));
+    let both: Vec<usize> = index
+        .read()
+        .meeting(0x1000, 0x8000)
+        .into_iter()
+        .map(|r| r.lo)
+        .collect();
+    assert_eq!(both, [0x1000, 0x2000, 0x4000, 0x6000, 0x7000]);
+
+    // Window hitting only lane A.
+    let only_a: Vec<usize> = index
+        .read()
+        .meeting(0x3800, 0x5800)
+        .into_iter()
+        .map(|r| r.lo)
+        .collect();
+    assert_eq!(only_a, [0x4000]);
+}
+
+#[test]
 #[ignore = "benchmark"]
 fn benchmark_probes_between_the_heaps() {
     let index = Index::new();

@@ -52,11 +52,11 @@ pub(super) fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut at = 0;
     loop {
-        // Skip equal bytes, a machine word at a time where possible.
-        while let (Some(x), Some(y)) = (now.get(at..at + 8), was.get(at..at + 8)) {
-            if at + 8 > shared || x != y {
-                break;
-            }
+        // Skip equal bytes in 32-byte SIMD chunks, then 8-byte words, then bytes.
+        while at + BLOCK <= shared && now[at..at + BLOCK] == was[at..at + BLOCK] {
+            at += BLOCK;
+        }
+        while at + 8 <= shared && now[at..at + 8] == was[at..at + 8] {
             at += 8;
         }
         while at < shared && now[at] == was[at] {

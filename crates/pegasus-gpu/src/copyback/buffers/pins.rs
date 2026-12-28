@@ -103,6 +103,7 @@ fn file_kept(key: usize, case: ReadbackCase, bytes: u64) -> Arc<Mirror> {
     book.by_texture.insert(key, mirror.clone());
     #[cfg(feature = "diagnostics")]
     book.by_address.insert(mirror.shelf.cpu, mirror.clone());
+    MIRROR_COUNT.store(book.by_texture.len(), Release);
     mirror
 }
 
@@ -137,12 +138,33 @@ fn file_item(bytes: u64) -> usize {
         layout: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
         row_count: 1,
     };
-    books_mut().items.insert(at, item);
+    let mut book = books_mut();
+    book.items.insert(at, item);
+    ITEM_COUNT.store(book.items.len(), Release);
     at
 }
 
 fn count(slot: usize) -> u64 {
     TALLY.get(slot)
+}
+
+#[test]
+fn atomic_fast_exits_skip_books_lock_when_empty() {
+    let _g = hold();
+    assert_eq!(MIRROR_COUNT.load(Acquire), 0);
+    assert_eq!(ITEM_COUNT.load(Acquire), 0);
+    // Holding the write lock on this thread proves each empty fast-exit returns
+    // strictly via the atomic load without ever attempting to lock `BOOKS`.
+    let _write_lock = books_mut();
+    forget(0x1234_5678);
+    assert!(written(&[]).is_empty());
+    assert!(!item_copy(0, 0x1234_5678));
+    assert!(!item_free(0x1234_5678));
+    let fake = not_ours();
+    assert_eq!(
+        texture_buffer(fake.as_ptr() as usize, ReadbackCase::ReadMap),
+        Err("the texture's resource object is not one of the layer's")
+    );
 }
 
 #[test]

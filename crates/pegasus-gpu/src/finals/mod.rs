@@ -279,9 +279,9 @@ impl HostHolding {
         self.by_start.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records that the copy now has `[lo, hi)` of `range` at its epoch.
-    fn note(&self, range: &FinalRange, lo: usize, hi: usize) {
-        let mut map = self.lock();
+    /// Records that the copy now has `[lo, hi)` of `range` at its epoch while
+    /// holding `map`.
+    fn note_locked(map: &mut BTreeMap<usize, HostHas>, range: &FinalRange, lo: usize, hi: usize) {
         let entry = map.entry(range.lo).or_insert_with(|| HostHas {
             epoch: range.epoch,
             pieces: Vec::new(),
@@ -290,6 +290,17 @@ impl HostHolding {
         // to the old one and are not recorded.
         if entry.epoch == range.epoch {
             merge_piece(&mut entry.pieces, lo, hi);
+        }
+    }
+
+    /// Records every `(gap_lo, gap_hi, range)` entry in one lock acquisition.
+    fn note_batch(&self, entries: &[(usize, usize, &Arc<FinalRange>)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut map = self.lock();
+        for &(gap_lo, gap_hi, range) in entries {
+            Self::note_locked(&mut map, range, gap_lo, gap_hi);
         }
     }
 
@@ -392,15 +403,20 @@ pub(crate) fn refresh_finals(
     // `fetch` runs.
     {
         let mut map = kept.lock();
-        // Forget what the copy had of starts inside the request that are no
-        // longer a live range at the recorded epoch.
-        map.retain(|&start, entry| {
-            if start < lo || start >= hi {
-                return true;
+        // Forget what the copy had of starts inside `[lo, hi)` that are no
+        // longer a live range at the recorded epoch: O(log M + K) targeted scan.
+        let mut stale: Vec<usize> = Vec::new();
+        for (&start, entry) in map.range(lo..hi) {
+            let still_live = live
+                .iter()
+                .any(|range| range.lo == start && range.epoch == entry.epoch);
+            if !still_live {
+                stale.push(start);
             }
-            live.iter()
-                .any(|range| range.lo == start && range.epoch == entry.epoch)
-        });
+        }
+        for start in stale {
+            map.remove(&start);
+        }
         let mut next = lo;
         for range in &live {
             let piece_lo = lo.max(range.lo);
@@ -437,11 +453,13 @@ pub(crate) fn refresh_finals(
         }
     }
     let mut fetched_total = 0;
-    for &(gap_lo, gap_hi, range) in &wanted {
+    for &(gap_lo, gap_hi, _) in &wanted {
         fetched_total += fetch(gap_lo, gap_hi);
-        kept.note(range, gap_lo, gap_hi);
+    }
+    if !wanted.is_empty() {
+        kept.note_batch(&wanted);
         #[cfg(feature = "diagnostics")]
-        {
+        for &(gap_lo, gap_hi, range) in &wanted {
             counts::uploaded(range.class, via, gap_hi - gap_lo);
             check::taken(range);
         }

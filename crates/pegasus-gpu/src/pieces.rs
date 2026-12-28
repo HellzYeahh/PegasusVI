@@ -105,7 +105,7 @@ mod upload_memory;
 use std::cell::RefCell;
 use std::sync::atomic::Ordering::{self, Relaxed};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Condvar, Mutex, Once, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use crate::host::{SendKind, UploadCopy, submission_marks};
@@ -316,18 +316,25 @@ fn kind_of(class: usize) -> Kind {
     }
 }
 
-static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
+static LEDGER: RwLock<Option<Ledger>> = RwLock::new(None);
+/// Upload bytes currently queued or being staged for submission; strictly never
+/// nested with [`LEDGER`].
+static QUEUE_BYTES: Mutex<u64> = Mutex::new(0);
 /// Set when copies are queued, so [`take`] can skip the lock when idle.
 static COPIES_QUEUED: AtomicBool = AtomicBool::new(false);
 /// The soonest submission count anything in `Ledger::waiting` waits for.
 static SOONEST_WAIT: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The soonest GPU upload fence any pending guest page trim waits for.
 static SOONEST_TRIM_FENCE: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Notified when a submission takes the queued upload bytes.
+/// Notified when a submission takes or unreserves queued upload bytes.
 static TAKEN: Condvar = Condvar::new();
 
-fn ledger() -> MutexGuard<'static, Option<Ledger>> {
-    LEDGER.lock().unwrap_or_else(|e| e.into_inner())
+fn ledger_read() -> RwLockReadGuard<'static, Option<Ledger>> {
+    LEDGER.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn ledger_write() -> RwLockWriteGuard<'static, Option<Ledger>> {
+    LEDGER.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `gbuf_create_resource` (replaced by the front end): the title makes
@@ -343,7 +350,11 @@ pub fn make(object: usize, class: usize, memory: usize, bytes: usize, bind: u16)
     if !crate::pager::in_arena(memory, bytes.max(1)) {
         // The object had a piece over arena memory and was not ended since:
         // that piece is no longer its.
-        if let Some(l) = ledger().as_mut()
+        let had_piece = ledger_read()
+            .as_ref()
+            .is_some_and(|l| l.by_owner.contains_key(&object));
+        if had_piece
+            && let Some(l) = ledger_write().as_mut()
             && let Some(&earlier) = l.by_owner.get(&object)
         {
             l.remove(earlier);
@@ -359,7 +370,7 @@ pub fn make(object: usize, class: usize, memory: usize, bytes: usize, bind: u16)
     let content_hash = sample_piece_hash(memory, bytes, bind);
     let retired: Vec<Retired>;
     let (address, making) = {
-        let mut held = ledger();
+        let mut held = ledger_write();
         let l = held.get_or_insert_with(Ledger::default);
         retired = l.reclaim();
         // Made again with no end in between: the old piece is not the
@@ -451,7 +462,7 @@ pub fn make(object: usize, class: usize, memory: usize, bytes: usize, bind: u16)
 /// The piece just made at `piece` went unused (the title's creation failed
 /// after it): it ends now.
 pub fn unmade(piece: u64) {
-    if let Some(l) = ledger().as_mut() {
+    if let Some(l) = ledger_write().as_mut() {
         l.remove(piece);
     }
 }
@@ -464,7 +475,7 @@ pub fn ended(object: usize, memory: usize) {
     if range_len() == 0 {
         return;
     }
-    let mut held = ledger();
+    let mut held = ledger_write();
     let Some(l) = held.as_mut() else { return };
     if let Some(&address) = l.by_owner.get(&object) {
         l.remove(address);
@@ -544,7 +555,7 @@ fn send_up(address: u64, making: u64, memory: usize, len: usize, at: u64) {
     if !copied {
         count!(unreadable, 1);
     }
-    let mut held = ledger();
+    let mut held = ledger_write();
     let l = held.get_or_insert_with(Ledger::default);
     let mut destination = None;
     if let Some(p) = l.live.get(&address)
@@ -554,7 +565,8 @@ fn send_up(address: u64, making: u64, memory: usize, len: usize, at: u64) {
         destination = Some((store, p.offset));
     }
     let Some((store, piece_offset)) = destination else {
-        l.queued_bytes = l.queued_bytes.saturating_sub(bytes);
+        drop(held);
+        unreserve_queue(bytes);
         return;
     };
     l.queued.push(
@@ -574,40 +586,37 @@ fn send_up(address: u64, making: u64, memory: usize, len: usize, at: u64) {
 
 /// Adds `bytes` to the queued upload bytes, first waiting (up to a second,
 /// counted) while the queue is non-empty and the addition would pass
-/// [`QUEUE_CAP`].
+/// [`QUEUE_CAP`]. Never nests with [`LEDGER`].
 fn reserve_queue(bytes: u64) {
     let queue_cap = if crate::resident::is_active() {
         crate::resident::pieces_queue_cap()
     } else {
         QUEUE_CAP
     };
-    let over_cap = |held: &Option<Ledger>| {
-        held.as_ref()
-            .is_some_and(|l| l.queued_bytes > 0 && l.queued_bytes + bytes > queue_cap)
-    };
-    let mut held = ledger();
-    if over_cap(&held) {
+    let mut qb = QUEUE_BYTES.lock().unwrap_or_else(|e| e.into_inner());
+    if *qb > 0 && qb.saturating_add(bytes) > queue_cap {
         count!(waits, 1);
         let deadline = Instant::now() + Duration::from_secs(1);
-        while over_cap(&held) {
+        while *qb > 0 && qb.saturating_add(bytes) > queue_cap {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining == Duration::ZERO {
                 count!(waits_given_up, 1);
                 break;
             }
-            held = TAKEN
-                .wait_timeout(held, remaining)
+            qb = TAKEN
+                .wait_timeout(qb, remaining)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
     }
-    held.get_or_insert_with(Ledger::default).queued_bytes += bytes;
+    *qb = qb.saturating_add(bytes);
 }
 
 fn unreserve_queue(bytes: u64) {
-    if let Some(l) = ledger().as_mut() {
-        l.queued_bytes = l.queued_bytes.saturating_sub(bytes);
-    }
+    let mut qb = QUEUE_BYTES.lock().unwrap_or_else(|e| e.into_inner());
+    *qb = qb.saturating_sub(bytes);
+    drop(qb);
+    TAKEN.notify_all();
 }
 
 /// The copies queued for the submission about to start (`Host::pieces_send`,
@@ -621,23 +630,33 @@ pub(crate) fn take() -> Uploads {
     if idle {
         return Uploads::default();
     }
-    let mut held = ledger();
-    let Some(l) = held.as_mut() else {
-        return Uploads::default();
+    let (outgoing, retired, placed_pages, vertex_pages) = {
+        let mut held = ledger_write();
+        let Some(l) = held.as_mut() else {
+            return Uploads::default();
+        };
+        let retired = l.reclaim();
+        let outgoing = std::mem::take(&mut l.queued);
+        let has_uploads = !outgoing.shared.is_empty() || !outgoing.dedicated.is_empty();
+        if has_uploads || !l.queued_pieces.is_empty() {
+            // Conservative fence stamp: `started + 1` guarantees this submission has
+            // fully executed on the GPU once `finished >= upload_fence`, even if
+            // `STARTED` has not yet incremented for the current submission.
+            l.stamp_submitted_uploads(started.saturating_add(1));
+        }
+        let (placed_pages, vertex_pages) = l.drain_verified_trims(done);
+        COPIES_QUEUED.store(false, Ordering::Release);
+        (outgoing, retired, placed_pages, vertex_pages)
     };
-    let retired = l.reclaim();
-    let outgoing = std::mem::take(&mut l.queued);
-    let has_uploads = !outgoing.shared.is_empty() || !outgoing.dedicated.is_empty();
-    if has_uploads || !l.queued_pieces.is_empty() {
-        // Conservative fence stamp: `started + 1` guarantees this submission has
-        // fully executed on the GPU once `finished >= upload_fence`, even if
-        // `STARTED` has not yet incremented for the current submission.
-        l.stamp_submitted_uploads(started.saturating_add(1));
+    let drained_bytes: u64 = outgoing
+        .shared
+        .iter()
+        .chain(&outgoing.dedicated)
+        .map(|c| c.bytes)
+        .sum();
+    if drained_bytes > 0 {
+        unreserve_queue(drained_bytes);
     }
-    let (placed_pages, vertex_pages) = l.drain_verified_trims(done);
-    COPIES_QUEUED.store(false, Ordering::Release);
-    let had_bytes = std::mem::replace(&mut l.queued_bytes, 0) != 0;
-    drop(held);
     if !placed_pages.is_empty() {
         crate::uma_reclaim::reclaim_fenced_runs(AssetClass::PlacedGeometry, &placed_pages);
     }
@@ -646,9 +665,6 @@ pub(crate) fn take() -> Uploads {
     }
     if !retired.is_empty() {
         crate::host::reap_now(0, retired);
-    }
-    if had_bytes {
-        TAKEN.notify_all();
     }
     outgoing
 }
@@ -663,7 +679,7 @@ pub(crate) fn filled(memory: usize, bytes: usize) {
     let (low, high) = (memory, memory + bytes);
     // Per piece: address, making, first memory byte, bytes, offset in piece.
     let refills: Vec<(u64, u64, usize, usize, u64)> = {
-        let mut held = ledger();
+        let mut held = ledger_write();
         let Some(l) = held.as_mut() else { return };
         let _ = l.pending_trim.invalidate_range(low, high);
         l.publish_trim_wait();
@@ -698,7 +714,7 @@ pub(crate) fn released(memory: usize, bytes: usize) {
     if range_len() == 0 {
         return;
     }
-    let mut held = ledger();
+    let mut held = ledger_write();
     let Some(l) = held.as_mut() else { return };
     let _ = l
         .pending_trim
@@ -722,7 +738,7 @@ pub(crate) fn answer(at: u64) -> Option<Arc<Shadow>> {
     #[cfg(feature = "diagnostics")]
     {
         tally::LOOKUPS.note(std::panic::Location::caller(), 1);
-        if let Some(l) = ledger().as_mut()
+        if let Some(l) = ledger_write().as_mut()
             && let Some(start) = l.holding(at).map(|(start, _)| start)
             && let Some(p) = l.live.get_mut(&start)
         {
@@ -761,7 +777,7 @@ pub fn system(at: u64) -> Option<u64> {
 /// was declared to write that piece, and whether its DDR5 pages were reclaimed; `None` when no
 /// live piece holds `at`.
 fn in_system_copy(at: u64) -> Option<(u64, bool, bool)> {
-    let held = ledger();
+    let held = ledger_read();
     let (start, p) = held.as_ref()?.holding(at)?;
     Some((
         p.source as u64 + (at - start),
@@ -776,7 +792,7 @@ pub(crate) fn content_digest(at: u64) -> Option<(u64, u64, u64)> {
     if !holds(at, 1) {
         return None;
     }
-    let held = ledger();
+    let held = ledger_read();
     let (start, p) = held.as_ref()?.holding(at)?;
     Some((p.content_hash, at - start, p.source_len as u64))
 }
@@ -788,7 +804,7 @@ pub(crate) fn reclaimed_remaining(at: u64) -> Option<u64> {
     if !holds(at, 1) {
         return None;
     }
-    let held = ledger();
+    let held = ledger_read();
     let (start, p) = held.as_ref()?.holding(at)?;
     if !p.ddr5_reclaimed {
         return None;
@@ -810,7 +826,7 @@ pub(crate) fn reclaim_placed(placed_chunks: &[(usize, usize)]) {
     }
     let (_, done) = submission_marks();
     let (placed_pages, vertex_pages) = {
-        let mut held = ledger();
+        let mut held = ledger_write();
         let Some(l) = held.as_mut() else {
             return;
         };
@@ -831,13 +847,8 @@ pub(crate) fn reclaim_placed(placed_chunks: &[(usize, usize)]) {
             }
             let Some((making, upload_mark, dirty_refilled, gpu_owned, bind)) =
                 l.live.get(&piece_addr).and_then(|p| {
-                    (p.source == at && p.source_len == len && p.kind == kind).then_some((
-                        p.making,
-                        p.upload_mark,
-                        p.dirty_refilled,
-                        p.gpu_owned,
-                        p.bind,
-                    ))
+                    (p.source == at && p.source_len == len && p.kind == kind)
+                        .then_some((p.making, p.upload_mark, p.dirty_refilled, p.gpu_owned, p.bind))
                 })
             else {
                 continue;
@@ -960,7 +971,7 @@ pub(crate) fn readable_unwritten(address: u64, bytes: u64, who: PieceReader) -> 
 /// on. Counted by asking place, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(start_address: u64, bytes: u64) {
-    let mut held = ledger();
+    let mut held = ledger_write();
     let Some(l) = held.as_mut() else { return };
     let Some(start) = l.holding(start_address).map(|(start, _)| start) else {
         count!(writes_unmatched, 1);
@@ -1035,7 +1046,7 @@ pub(crate) fn ours(start: usize, bytes: usize, which: OwnWrite) {
     if range_len() == 0 || !crate::pager::in_arena(start, bytes.max(1)) {
         return;
     }
-    let touches = ledger()
+    let touches = ledger_read()
         .as_ref()
         .is_some_and(|l| !l.touching(start, start + bytes.max(1)).is_empty());
     if touches {
@@ -1052,7 +1063,7 @@ pub fn alias_source(source: usize, bytes: u64) -> Option<u64> {
     if range_len() == 0 {
         return None;
     }
-    let held = ledger();
+    let held = ledger_read();
     let l = held.as_ref()?;
     let Some(&address) = l.by_owner.get(&source) else {
         count!(alias_unmatched, 1);
@@ -1071,15 +1082,20 @@ pub fn alias_source(source: usize, bytes: u64) -> Option<u64> {
 /// when `vertices` is a piece address and `header_at` lies outside its
 /// piece (the format's header is shorter than what the input reads).
 pub(crate) fn header(header_at: u64, vertices: u64) {
-    if !holds(vertices, 1) {
-        return;
-    }
-    let held = ledger();
-    let Some(l) = held.as_ref() else { return };
-    let header_piece = l.holding(header_at).map(|(start, _)| start);
-    let vb_piece = l.holding(vertices).map(|(start, _)| start);
-    if header_piece.is_none() || header_piece != vb_piece {
-        count!(header_outside, 1);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (header_at, vertices);
+    #[cfg(feature = "diagnostics")]
+    {
+        if !holds(vertices, 1) {
+            return;
+        }
+        let held = ledger_read();
+        let Some(l) = held.as_ref() else { return };
+        let header_piece = l.holding(header_at).map(|(start, _)| start);
+        let vb_piece = l.holding(vertices).map(|(start, _)| start);
+        if header_piece.is_none() || header_piece != vb_piece {
+            count!(header_outside, 1);
+        }
     }
 }
 
@@ -1167,13 +1183,7 @@ mod fence_trim_tests {
         ledger.queued_pieces.push((0x40_0002_0000, 3));
 
         for (id, making, base, class, settle) in [
-            (
-                0x40_0000_0000u64,
-                1u64,
-                placed_va,
-                AssetClass::PlacedGeometry,
-                0u64,
-            ),
+            (0x40_0000_0000u64, 1u64, placed_va, AssetClass::PlacedGeometry, 0u64),
             (
                 0x40_0001_0000,
                 2,
@@ -1243,5 +1253,67 @@ mod fence_trim_tests {
         assert_eq!(vertex_24, vec![(vertex_va, vertex_va + len)]);
         assert!(ledger.live[&0x40_0001_0000].ddr5_reclaimed);
         assert!(!ledger.live[&0x40_0002_0000].ddr5_reclaimed);
+    }
+
+    #[test]
+    fn rwlock_ledger_allows_concurrent_readers_and_queue_bytes_backpressure_wakes() {
+        // 1. Holding a shared read lock on this thread proves pure read queries
+        //    acquire `ledger_read()` concurrently without blocking.
+        {
+            let _reader = ledger_read();
+            let _ = in_system_copy(0);
+            let _ = content_digest(0);
+            let _ = reclaimed_remaining(0);
+            let _ = alias_source(0, 64);
+        }
+
+        // 2. On non-diagnostics release builds, `header` is a pure no-op and never
+        //    locks `LEDGER` even if a write guard is held on this thread.
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _writer = ledger_write();
+            header(0, 0);
+        }
+
+        // 3. Decoupled `QUEUE_BYTES` enforces cap backpressure and wakes promptly on
+        //    `unreserve_queue`, with exact accounting even under concurrent waiters.
+        let cap = if crate::resident::is_active() {
+            crate::resident::pieces_queue_cap()
+        } else {
+            QUEUE_CAP
+        };
+        let extra = 4096u64;
+        reserve_queue(cap);
+        assert_eq!(*QUEUE_BYTES.lock().unwrap(), cap);
+
+        let started = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let started_bg = Arc::clone(&started);
+        let finished_bg = Arc::clone(&finished);
+        let waiter = std::thread::spawn(move || {
+            started_bg.store(true, Ordering::Release);
+            reserve_queue(extra);
+            finished_bg.store(true, Ordering::Release);
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "reserve_queue must wait while queue is at cap"
+        );
+
+        let release_at = Instant::now();
+        unreserve_queue(cap);
+        waiter.join().unwrap();
+        assert!(
+            release_at.elapsed() < Duration::from_millis(500),
+            "unreserve_queue must wake waiting reserver promptly"
+        );
+        assert_eq!(*QUEUE_BYTES.lock().unwrap(), extra);
+        unreserve_queue(extra);
+        assert_eq!(*QUEUE_BYTES.lock().unwrap(), 0);
     }
 }

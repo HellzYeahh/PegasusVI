@@ -10,7 +10,7 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 #[cfg(feature = "diagnostics")]
-use super::{Kind, Record, ledger, range_len};
+use super::{Kind, QUEUE_BYTES, Record, ledger_read, range_len};
 
 /// Adds to one of the [`Tally`] counters (an array one indexed), in
 /// diagnostics builds only.
@@ -338,7 +338,7 @@ pub(super) fn report(n_frames: f64) {
     // What the live pieces would keep mapped if memory came in steps of
     // each size (pieces are visited in address order).
     const MAP_STEPS: [u64; 4] = [1 << 16, 1 << 18, 1 << 20, 1 << 22];
-    let now = ledger().as_ref().map(|l| {
+    let now = ledger_read().as_ref().map(|l| {
         let mut on_steps = [0u64; 4];
         let mut covered_to = [0u64; 4];
         for (&address, piece) in &l.live {
@@ -357,11 +357,13 @@ pub(super) fn report(n_frames: f64) {
             large: l.stores.values().filter(|s| s.gaps.is_some()).count(),
             own: l.stores.values().filter(|s| s.gaps.is_none()).count(),
             pending: l.waiting.len(),
-            queued: l.queued_bytes,
+            queued: 0,
             on_steps,
         }
     });
-    let now = now.unwrap_or(Now {
+    // Read `QUEUE_BYTES` strictly after releasing `LEDGER` so the two locks never nest.
+    let queued_now = *QUEUE_BYTES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut now = now.unwrap_or(Now {
         pieces: 0,
         bytes: 0,
         large: 0,
@@ -370,6 +372,7 @@ pub(super) fn report(n_frames: f64) {
         queued: 0,
         on_steps: [0; 4],
     });
+    now.queued = queued_now;
 
     tracing::debug!(
         "  pieces/frame: made placed {:.2} vertex-copy {:.2} other {:.2} ({:.2} MB, {:.2} ms making); fills {:.2} \

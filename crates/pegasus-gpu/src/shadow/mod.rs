@@ -13,7 +13,7 @@
 //! avoid stalling frame recording threads.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAGS, ID3D12Heap, ID3D12Resource};
@@ -205,7 +205,8 @@ impl Shadow {
     /// / `PAGE_READONLY` VEH guards).
     #[inline]
     pub(crate) fn clwb_covered(&self) -> bool {
-        crate::perf_flags::opt_clwb_ledger() && self.clwb.as_ref().is_some_and(|c| c.is_active())
+        crate::perf_flags::opt_clwb_ledger()
+            && self.clwb.as_ref().is_some_and(|c| c.is_active())
     }
 }
 
@@ -239,6 +240,12 @@ struct Card {
     dirty: Mutex<Vec<(usize, usize)>>,
     /// Ranges uploaded with their send generation (`locked` strictly under `dirty`).
     noted: Mutex<Vec<(usize, usize, u64)>>,
+    /// Lock-free hint that `dirty` is non-empty (maintained under `dirty` lock).
+    has_dirty: AtomicBool,
+    /// Lock-free hint that `noted` is non-empty (maintained under `dirty` + `noted` lock).
+    has_notes: AtomicBool,
+    /// Highest `settled` watermark already applied when pruning `noted`.
+    last_pruned_settled: AtomicU64,
 }
 
 impl Card {
@@ -251,6 +258,9 @@ impl Card {
             before: Mutex::new(None),
             dirty: Mutex::new(Vec::new()),
             noted: Mutex::new(Vec::new()),
+            has_dirty: AtomicBool::new(false),
+            has_notes: AtomicBool::new(false),
+            last_pruned_settled: AtomicU64::new(0),
         }
     }
 

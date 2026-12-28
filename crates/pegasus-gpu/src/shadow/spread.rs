@@ -15,7 +15,7 @@
 //! out under the line's lock and run with it let go.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::spans::PIECE;
@@ -25,19 +25,21 @@ pub(super) type Job = Box<dyn FnOnce() + Send>;
 /// About this many bytes of copying or comparing per job.
 pub(super) const WIDE_JOB: usize = 1 << 20;
 
-/// What one call is waiting on: the count of its jobs not finished yet.
+/// What one call is waiting on: lock-free remaining-job counter paired with a
+/// completion flag and condvar touched only when the final job finishes.
 struct Lot {
     call: u64,
-    unfinished: Mutex<usize>,
+    unfinished: AtomicUsize,
+    done: Mutex<bool>,
     finished: Condvar,
 }
 
 impl Lot {
     fn run(&self, job: Job) {
         job();
-        let mut left = self.unfinished.lock().unwrap_or_else(|e| e.into_inner());
-        *left -= 1;
-        if *left == 0 {
+        if self.unfinished.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
             self.finished.notify_all();
         }
     }
@@ -160,7 +162,8 @@ pub(super) fn wide(jobs: Vec<Job>) {
     let behind = BEHIND.with(|flag| flag.get());
     let mine = Arc::new(Lot {
         call: CALLS.fetch_add(1, Ordering::Relaxed),
-        unfinished: Mutex::new(jobs.len()),
+        unfinished: AtomicUsize::new(jobs.len()),
+        done: Mutex::new(false),
         finished: Condvar::new(),
     });
     let crew = crew();
@@ -190,11 +193,14 @@ pub(super) fn wide(jobs: Vec<Job>) {
         batch.run(job);
     }
     let helped = began.elapsed();
-    {
-        let mut left = mine.unfinished.lock().unwrap_or_else(|e| e.into_inner());
-        let _waiting = crate::stall::doing(crate::stall::Doing::WideWait, *left as u64);
-        while *left > 0 {
-            left = mine.finished.wait(left).unwrap_or_else(|e| e.into_inner());
+    if mine.unfinished.load(Ordering::Acquire) > 0 {
+        let mut done = mine.done.lock().unwrap_or_else(|e| e.into_inner());
+        let _waiting = crate::stall::doing(
+            crate::stall::Doing::WideWait,
+            mine.unfinished.load(Ordering::Relaxed) as u64,
+        );
+        while !*done {
+            done = mine.finished.wait(done).unwrap_or_else(|e| e.into_inner());
         }
     }
     let total = began.elapsed();
@@ -444,5 +450,31 @@ mod tests {
             0,
             "a job ran with the line locked"
         );
+    }
+
+    #[test]
+    fn lot_atomic_completion_handles_fast_and_wait_paths() {
+        for batch_size in [2usize, 4, 8, 24] {
+            for round in 0..64 {
+                let completed = Arc::new(AtomicUsize::new(0));
+                let jobs: Vec<Job> = (0..batch_size)
+                    .map(|idx| {
+                        let completed = completed.clone();
+                        Box::new(move || {
+                            if round % 4 == 0 && idx == 0 {
+                                std::thread::yield_now();
+                            }
+                            completed.fetch_add(1, Ordering::Relaxed);
+                        }) as Job
+                    })
+                    .collect();
+                wide(jobs);
+                assert_eq!(
+                    completed.load(Ordering::Acquire),
+                    batch_size,
+                    "batch_size={batch_size}, round={round}"
+                );
+            }
+        }
     }
 }

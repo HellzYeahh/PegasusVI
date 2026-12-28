@@ -947,42 +947,57 @@ pub(crate) fn wrote(base: usize, size: usize) {
     }
 }
 
-/// Reads dirty page stamps for `[start, end)` from the journal without issuing any syscall
-/// if an active `ask_ahead` / `ask_once` snapshot already covers it.
-pub(crate) fn asked(from: usize, to: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// Reads dirty page stamps for `[from, to)` into `out` (ascending by page)
+/// without issuing any syscall if an active `ask_ahead` / `ask_once` snapshot
+/// already covers it.
+pub(crate) fn asked_into(from: usize, to: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    out.clear();
     let lo_pg = from / PAGE;
     let hi_pg = to.div_ceil(PAGE);
     let journal = acquire_journal_read();
     if !journal.prefetched.covers(lo_pg, hi_pg) {
         return None;
     }
-    let dirty = journal
-        .page_epochs
-        .range(lo_pg..hi_pg)
-        .map(|(&pg, &ep)| (pg, ep))
-        .collect();
-    Some((journal.prefetch_epoch, dirty))
+    out.extend(
+        journal
+            .page_epochs
+            .range(lo_pg..hi_pg)
+            .map(|(&pg, &ep)| (pg, ep)),
+    );
+    Some(journal.prefetch_epoch)
 }
 
-/// Queries dirty 64 KiB pages within `[start, end)` via prefetched journal, kernel
-/// `GetWriteWatch`, or read-only physical-view page guards.
-pub(crate) fn writes(from: usize, to: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// Reads dirty page stamps for `[start, end)` from the journal without issuing any syscall
+/// if an active `ask_ahead` / `ask_once` snapshot already covers it.
+#[allow(dead_code)]
+pub(crate) fn asked(from: usize, to: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut dirty = Vec::new();
+    let epoch = asked_into(from, to, &mut dirty)?;
+    Some((epoch, dirty))
+}
+
+/// Queries dirty 64 KiB pages within `[from, to)` into `out` (ascending by page)
+/// via prefetched journal, kernel `GetWriteWatch`, or read-only physical-view
+/// page guards.
+pub(crate) fn writes_into(from: usize, to: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let _zone = pegasus_tracy::zone_fine!("watch: writes");
+    out.clear();
     let lo_pg = from / PAGE;
     let hi_pg = to.div_ceil(PAGE);
 
-    if let Some(hit) = asked(from, to) {
-        return Some(hit);
+    if let Some(epoch) = asked_into(from, to, out) {
+        return Some(epoch);
     }
 
     let mut journal = acquire_journal_write();
     if journal.prefetched.covers(lo_pg, hi_pg) {
-        let dirty = journal
-            .page_epochs
-            .range(lo_pg..hi_pg)
-            .map(|(&pg, &ep)| (pg, ep))
-            .collect();
-        return Some((journal.prefetch_epoch, dirty));
+        out.extend(
+            journal
+                .page_epochs
+                .range(lo_pg..hi_pg)
+                .map(|(&pg, &ep)| (pg, ep)),
+        );
+        return Some(journal.prefetch_epoch);
     }
 
     let mut entry_cap = (hi_pg - lo_pg) * (PAGE / HOST_PAGE_BYTES);
@@ -1066,11 +1081,20 @@ pub(crate) fn writes(from: usize, to: usize) -> Option<(u64, Vec<(usize, u64)>)>
         journal.page_epochs.insert(pg, stamp);
     }
 
-    let dirty = journal
-        .page_epochs
-        .range(lo_pg..hi_pg)
-        .map(|(&pg, &ep)| (pg, ep))
-        .collect();
+    out.extend(
+        journal
+            .page_epochs
+            .range(lo_pg..hi_pg)
+            .map(|(&pg, &ep)| (pg, ep)),
+    );
+    Some(stamp)
+}
+
+/// Queries dirty 64 KiB pages within `[start, end)` via prefetched journal, kernel
+/// `GetWriteWatch`, or read-only physical-view page guards.
+pub(crate) fn writes(from: usize, to: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut dirty = Vec::new();
+    let stamp = writes_into(from, to, &mut dirty)?;
     Some((stamp, dirty))
 }
 
@@ -1504,6 +1528,9 @@ fn commit_rw_unlocks(mut blocks: Vec<usize>) {
 /// Batch-unlocks guarded blocks across all `(at, len)` copyback ranges in coalesced runs.
 pub(crate) fn opening(spans: impl Iterator<Item = (usize, usize)>) {
     let items: Vec<(usize, usize)> = spans.collect();
+    if items.is_empty() {
+        return;
+    }
     for &(base, size) in &items {
         crate::finals::written(base, size, true);
     }
@@ -2631,6 +2658,74 @@ mod watch_unit_tests {
         bits.collect_range(0, RADIX_LEAF_SPAN + 80, &mut collected);
         let expected: Vec<usize> = ref_set.range(0..RADIX_LEAF_SPAN + 80).copied().collect();
         assert_eq!(collected, expected);
+    }
+
+    #[test]
+    fn writes_into_and_asked_into_reuse_buffer_and_opening_empty_skips_guard_lock() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+        // Holding `GUARD_TABLE` on this thread proves `opening(empty)` exits before locking it.
+        {
+            let _held = acquire_guards();
+            opening(std::iter::empty());
+        }
+
+        const PAGES: usize = 4;
+        // SAFETY: reserves and commits 4 write-watched 64 KiB pages owned exclusively by this test.
+        let raw = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGES * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!raw.is_null(), "VirtualAlloc(MEM_WRITE_WATCH) failed");
+        let base = raw as usize;
+        let end = base + PAGES * PAGE;
+        let p0 = base / PAGE;
+
+        // Touch pages 0 and 2.
+        // SAFETY: `raw` is committed PAGE_READWRITE for `PAGES * PAGE` bytes.
+        unsafe {
+            raw.cast::<u8>().write(0xAA);
+            raw.cast::<u8>().add(2 * PAGE).write(0xBB);
+        }
+
+        let mut scratch: Vec<(usize, u64)> = Vec::with_capacity(32);
+        scratch.push((0xDEAD, 999));
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+
+        // Unprefetched `asked_into` clears prior contents and returns `None`.
+        assert_eq!(asked_into(base, end, &mut scratch), None);
+        assert!(scratch.is_empty());
+        assert_eq!(asked(base, end), None);
+
+        // `writes_into` populates in ascending page order reusing the exact allocation.
+        let stamp = writes_into(base, end, &mut scratch).expect("write-watched range");
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+        assert_eq!(scratch.capacity(), initial_cap);
+        assert_eq!(scratch, [(p0, stamp), (p0 + 2, stamp)]);
+
+        // Touch page 1, compare `writes` wrapper against subsequent `writes_into`.
+        // SAFETY: `raw` is committed PAGE_READWRITE for `PAGES * PAGE` bytes.
+        unsafe { raw.cast::<u8>().add(PAGE).write(0xCC) };
+        let (stamp2, via_wrapper) = writes(base, end).expect("write-watched range");
+        assert!(stamp2 > stamp);
+        assert_eq!(via_wrapper, [(p0, stamp), (p0 + 1, stamp2), (p0 + 2, stamp)]);
+
+        let stamp3 = writes_into(base, end, &mut scratch).expect("write-watched range");
+        assert!(stamp3 > stamp2);
+        assert_eq!(scratch, via_wrapper);
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+        assert_eq!(scratch.capacity(), initial_cap);
+
+        // SAFETY: frees the region allocated above.
+        unsafe { VirtualFree(raw, 0, MEM_RELEASE) };
     }
 
     #[test]

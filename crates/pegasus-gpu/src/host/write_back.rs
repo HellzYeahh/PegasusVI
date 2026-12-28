@@ -86,31 +86,35 @@ pub(super) fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 /// A submission that is waited for calls this itself; a flight's landing
 /// calls it for each of its lists.
 pub(super) fn read_backs(list: &HostList) {
-    // Diagnostics: heap-view constants the list read, checked against
-    // their bytes at submission time.
-    #[cfg(feature = "diagnostics")]
-    {
+    // Take texture and readback queues under a single lock acquisition,
+    // running diagnostics and recording whether any row backs exist.
+    let (texture_reads, heap_reads, has_row_backs) = {
         let mut recorded = list.deferred();
+        #[cfg(feature = "diagnostics")]
         recorded.heap_constants.compare_after_finish();
-    }
-    // Each taken under the list's lock, handed on after it is let go.
-    let texture_reads = std::mem::take(&mut list.deferred().texture_backs);
+        (
+            std::mem::take(&mut recorded.texture_backs),
+            std::mem::take(&mut recorded.readback_backs),
+            !recorded.backs.is_empty(),
+        )
+    };
     if !texture_reads.is_empty() {
         crate::copyback::ran(texture_reads);
     }
-    let heap_reads = std::mem::take(&mut list.deferred().readback_backs);
     if !heap_reads.is_empty() {
         crate::copyback::readbacks::land(heap_reads);
     }
-    let recorded = list.deferred();
-    for (buffer, title, [row_bytes, row_count, title_pitch]) in recorded.backs.iter() {
-        copy_rows(
-            buffer,
-            *title as *mut u8,
-            *row_bytes,
-            *row_count,
-            *title_pitch,
-        );
+    if has_row_backs {
+        let recorded = list.deferred();
+        for (buffer, title, [row_bytes, row_count, title_pitch]) in recorded.backs.iter() {
+            copy_rows(
+                buffer,
+                *title as *mut u8,
+                *row_bytes,
+                *row_count,
+                *title_pitch,
+            );
+        }
     }
 }
 

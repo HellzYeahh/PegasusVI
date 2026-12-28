@@ -677,3 +677,34 @@ fn joining_matches_the_old_code_on_inverted_ranges_too() {
         assert_eq!(ranges, after, "{start:?} + ({lo}, {hi})");
     }
 }
+
+#[test]
+fn readback_enhanced_global_barrier_is_d3d12_legal_on_direct_and_compute() {
+    let direct = readback_barrier(false);
+    let compute = readback_barrier(true);
+    assert!(direct.d3d12_takes(), "direct readback barrier must satisfy D3D12 rules");
+    assert!(compute.d3d12_takes(), "compute readback barrier must satisfy D3D12 rules");
+    assert_eq!(compute, direct.for_compute());
+    assert_eq!(
+        direct.parts(),
+        (
+            [
+                crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
+                crate::barriers::SYNC_COPY,
+            ],
+            [
+                crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+                crate::barriers::ACCESS_COPY_SOURCE,
+            ],
+        )
+    );
+    let ([c_before, c_after], [a_before, a_after]) = compute.parts();
+    assert_eq!(c_before & crate::barriers::SYNC_ALL_SHADING, 0);
+    assert_ne!(c_before & crate::barriers::SYNC_COPY, 0);
+    assert_eq!(c_after, crate::barriers::SYNC_COPY);
+    assert_eq!(
+        a_before,
+        crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST
+    );
+    assert_eq!(a_after, crate::barriers::ACCESS_COPY_SOURCE);
+}

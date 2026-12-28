@@ -218,6 +218,8 @@ impl Shadow {
             Some(tail) => *tail = (from.min(tail.0), to.max(tail.1)),
             None => waiting.push((from, to)),
         }
+        card.has_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// For a copy in the card's memory: its CPU side (if demand-allocated),

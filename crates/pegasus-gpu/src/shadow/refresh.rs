@@ -28,6 +28,34 @@ use crate::{regions::ReadReason, watch::PAGE};
 /// The watch answered for the copy's memory at least once.
 const WATCHED: u8 = 1;
 
+/// Maximum retained capacity for per-thread refresh scratch vectors.
+const REFRESH_SCRATCH_MAX_CAP: usize = 4096;
+
+thread_local! {
+    /// Reused buffer for `watch::writes_into` / `watch::asked_into` page stamps.
+    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Reused buffer for `ClwbShadowState::drain_for_update` dirty byte spans.
+    static CLWB_DIRTY_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn return_scratch<T>(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<T>>>,
+    mut buf: Vec<T>,
+) {
+    buf.clear();
+    if buf.capacity() > REFRESH_SCRATCH_MAX_CAP {
+        buf.shrink_to(REFRESH_SCRATCH_MAX_CAP);
+    }
+    slot.with(|cell| {
+        let mut kept = cell.borrow_mut();
+        if buf.capacity() > kept.capacity() {
+            *kept = buf;
+        }
+    });
+}
+
 /// Why [`Shadow::stale_why`] says a refresh would leave title bytes behind.
 const UNWATCHED: usize = 0;
 const NOT_ASKED: usize = 1;
@@ -96,18 +124,23 @@ impl Shadow {
         }
         // Final ranges (`crate::finals`) are taken once per generation and
         // never asked about.
-        if crate::finals::touches(from, to)
-            && let Some(taken) = self.refresh_with_finals(&outside(from, to, excluded.clone()))
-        {
-            return taken;
-        }
         if excluded.is_empty() {
+            if crate::finals::touches(from, to)
+                && let Some(taken) = self.refresh_with_finals(&[(from, to)])
+            {
+                return taken;
+            }
             return self.update_free(from, to);
         }
         // Each gap between excluded ranges on its own: in the world most
         // submissions have some, and taking the gaps whole cost about a
         // second a frame.
         let gaps = outside(from, to, excluded);
+        if crate::finals::touches(from, to)
+            && let Some(taken) = self.refresh_with_finals(&gaps)
+        {
+            return taken;
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(&GAPS[0], 1);
@@ -273,24 +306,27 @@ impl Shadow {
         from: usize,
         to: usize,
     ) -> usize {
-        let mut dirty_spans = Vec::new();
+        let mut dirty_spans =
+            CLWB_DIRTY_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        dirty_spans.clear();
         clwb.drain_for_update(from, to, &mut dirty_spans);
         let mut copied = 0usize;
         if !dirty_spans.is_empty() {
             if self.bar_mapped {
-                for (a, b) in dirty_spans {
+                for &(a, b) in &dirty_spans {
                     copied += self.copy_bar_no_sfence(a, b);
                 }
                 if copied > 0 {
                     crate::bar_memory::flush_wc();
                 }
             } else {
-                for (a, b) in dirty_spans {
+                for &(a, b) in &dirty_spans {
                     copied += self.copy(a, b);
                 }
             }
             clwb.note_copied(copied);
         }
+        return_scratch(&CLWB_DIRTY_SCRATCH, dirty_spans);
         // Optional self-healing verification oracle (`PEGASUS_CLWB_VERIFY=1`):
         // strictly skips write-only `bar_mapped` pointers so BAR memory is never CPU-read.
         if crate::perf_flags::opt_clwb_verify() && !self.bar_mapped {
@@ -389,7 +425,8 @@ impl Shadow {
         if !self.unwatched() {
             #[cfg(feature = "diagnostics")]
             let asked_at = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(lo, hi) {
+            let mut written = WATCH_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+            let result = if let Some(now) = crate::watch::writes_into(lo, hi, &mut written) {
                 self.watched.store(WATCHED, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -408,9 +445,13 @@ impl Shadow {
                         asked.saturating_sub(copied) as u64,
                     );
                 }
-                return Some(copied);
-            }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                Some(copied)
+            } else {
+                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                None
+            };
+            return_scratch(&WATCH_SCRATCH, written);
+            return result;
         }
         None
     }
@@ -652,15 +693,18 @@ impl Shadow {
         }
         let book_base = self.start as usize / PAGE;
         let book = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        declared.into_iter().find_map(|(lo, hi)| {
-            let Some((_, written)) = crate::watch::asked(lo, hi) else {
+        let mut written = WATCH_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        let reason = declared.into_iter().find_map(|(lo, hi)| {
+            if crate::watch::asked_into(lo, hi, &mut written).is_none() {
                 return Some(NOT_ASKED);
-            };
+            }
             written
-                .into_iter()
-                .any(|(page, stamp)| behind(&book, book_base, page, stamp))
+                .iter()
+                .any(|&(page, stamp)| behind(&book, book_base, page, stamp))
                 .then_some(WRITTEN)
-        })
+        });
+        return_scratch(&WATCH_SCRATCH, written);
+        reason
     }
 
     /// Where [`Shadow::stale_why`] says yes: puts into the copy the bytes the

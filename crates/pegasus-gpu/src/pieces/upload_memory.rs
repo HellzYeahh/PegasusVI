@@ -6,7 +6,7 @@
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use super::{Ledger, ledger};
+use super::{Ledger, ledger_write};
 
 /// Bytes of each shared upload buffer on `>= 10 GiB` GPUs.
 const SHARED: u64 = 32 << 20;
@@ -131,14 +131,14 @@ fn make(missing: Missing) -> Option<Fresh> {
 /// spare is dropped after the lock).
 pub(super) fn slice(len: u64) -> Option<Slice> {
     let missing = {
-        let mut held = ledger();
+        let mut held = ledger_write();
         match held.get_or_insert_with(Ledger::default).slice(len, None) {
             Ok((slice, _)) => return Some(slice),
             Err(missing) => missing,
         }
     };
     let fresh = make(missing)?;
-    let mut held = ledger();
+    let mut held = ledger_write();
     let (slice, spare) = held
         .get_or_insert_with(Ledger::default)
         .slice(len, Some(fresh))

@@ -274,13 +274,14 @@ pub(crate) fn copy_list_behind(
         return None;
     }
     let frame = crate::frame::frame_index();
-    let (to_copy, back_again) = brackets(&fills, closing.is_compute_type(), moved_out);
+    let compute = closing.is_compute_type();
+    let (to_copy, back_again) = brackets(&fills, compute, moved_out);
     let recorded = closing.record_behind(|list| {
         // The textures are alive: the runs and `fills` hold them.
         crate::barriers::record_textures(list, &to_copy);
         buffers::record(list, &fills);
         crate::barriers::record_textures(list, &back_again);
-        readbacks::record(list, &outbound);
+        readbacks::record(list, &outbound, compute);
     });
     let Some(copy_list) = recorded else {
         buffers::not_recorded(&fills);

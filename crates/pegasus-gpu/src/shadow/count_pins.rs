@@ -57,11 +57,16 @@ fn plain(start: u64, len: u64) -> Shadow {
 fn card_side(size: u64, dirty: Vec<(usize, usize)>, sent: Vec<(usize, usize, u64)>) -> Card {
     let cpu_side = OnceLock::new();
     let _ = cpu_side.set((stub(), 0));
+    let has_dirty = !dirty.is_empty();
+    let has_notes = !sent.is_empty();
     Card {
         cpu_side,
         before: Mutex::new(None),
         dirty: Mutex::new(dirty),
         noted: Mutex::new(sent),
+        has_dirty: AtomicBool::new(has_dirty),
+        has_notes: AtomicBool::new(has_notes),
+        last_pruned_settled: AtomicU64::new(0),
         size,
     }
 }
@@ -286,6 +291,48 @@ fn changed_card_offsets_are_handed_up_and_noted_by_send() {
     // The card copies keep their booked bytes out of the counters: never dropped.
     std::mem::forget((first, later));
     given_back(Arc::into_inner(bare).unwrap());
+}
+
+#[test]
+fn card_atomic_fast_skip_avoids_locks_when_clean_and_prunes_on_settled_advance() {
+    let mut copy = plain(0x7000_0000, 1 << 20);
+    copy.card = Some(card_side(1 << 20, Vec::new(), Vec::new()));
+    let card = copy.card.as_ref().unwrap();
+
+    // Clean with no notes: holding `dirty` lock on the same thread proves `hand_up`
+    // fast-skips strictly via atomics without trying to acquire `card.dirty`.
+    {
+        let _locked_dirty = card.dirty.lock().unwrap();
+        assert!(card.hand_up(10, 0).is_empty());
+        assert!(card.hand_up(10, 5).is_empty());
+    }
+
+    // Dirtying sets `has_dirty` and hands up ranges + notes them under send 11.
+    copy.card_changed(0x40, 0x80);
+    assert!(card.has_dirty.load(Ordering::Acquire));
+    let up = card.hand_up(11, 5);
+    assert_eq!(up, vec![(0x40, 0x80)]);
+    assert!(!card.has_dirty.load(Ordering::Acquire));
+    assert!(card.has_notes.load(Ordering::Acquire));
+
+    // Notes exist, but `settled` has not advanced past `last_pruned_settled` (5): fast-skips!
+    {
+        let _locked_dirty = card.dirty.lock().unwrap();
+        assert!(card.hand_up(12, 5).is_empty());
+    }
+
+    // Advance `settled` to 11: triggers prune and clears `has_notes`.
+    assert!(card.hand_up(13, 11).is_empty());
+    assert!(card.noted.lock().unwrap().is_empty());
+    assert!(!card.has_notes.load(Ordering::Acquire));
+
+    // Advance `settled` again while `has_notes == false`: still fast-skips!
+    {
+        let _locked_dirty = card.dirty.lock().unwrap();
+        assert!(card.hand_up(14, 12).is_empty());
+    }
+
+    std::mem::forget(copy);
 }
 
 /// A subscriber that takes every event and keeps none, so that the

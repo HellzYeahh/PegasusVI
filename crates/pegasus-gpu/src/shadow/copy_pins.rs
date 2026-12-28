@@ -34,6 +34,9 @@ fn fake_card(size: u64) -> Card {
         before: Mutex::new(None),
         dirty: Mutex::new(Vec::new()),
         noted: Mutex::new(Vec::new()),
+        has_dirty: AtomicBool::new(false),
+        has_notes: AtomicBool::new(false),
+        last_pruned_settled: AtomicU64::new(0),
         size,
     }
 }
@@ -580,7 +583,9 @@ fn card_merges_under_writes_count_their_runs() {
     let mut copy = fake(start, len, data.as_mut_ptr());
     copy.card = Some(fake_card(1 << 16));
     assert_eq!(copy.update(start, len), len);
-    copy.card.as_ref().unwrap().dirty.lock().unwrap().clear();
+    let card = copy.card.as_ref().unwrap();
+    card.dirty.lock().unwrap().clear();
+    card.has_dirty.store(false, Ordering::Release);
     preparing(7);
     copy.writing(start + 0x100, 0x100);
     poke(start + 0x110, &[1, 2]);

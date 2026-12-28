@@ -1,5 +1,5 @@
 //! The table of pieces and of the buffers they lie in, kept under one lock
-//! ([`super::ledger`]).
+//! ([`super::LEDGER`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::RangeInclusive;
@@ -118,21 +118,24 @@ pub(super) struct Ledger {
     pub(super) by_owner: crate::host::FastMap<usize, u64>,
     /// Space given back, with the submission count started at that moment.
     pub(super) waiting: VecDeque<(u64, Waiting)>,
-    /// Copies queued for the next submission, and upload bytes queued or being written.
+    /// Copies queued for the next submission.
     pub(super) queued: super::Uploads,
     /// `(piece_address, making)` pairs whose initial upload copies sit in `queued` and await
     /// fence stamping when `pieces::take()` submits them.
     pub(super) queued_pieces: Vec<(u64, u64)>,
-    pub(super) queued_bytes: u64,
     /// GPU-fence-verified guest CPU page trim queue for immutable placed/vertex shadows.
     pub(super) pending_trim: crate::uma_reclaim::FenceGatedReclaimQueue,
     pub(super) staging: Option<super::upload_memory::Shared>,
     pub(super) makings: u64,
 }
 
-// SAFETY: the D3D12 objects are free-threaded; the upload mapping is written
-// only through ranges cut for one request under the lock.
+// SAFETY: the D3D12 objects are free-threaded; the upload mapping (`staging`) is
+// only mutated and sliced under `&mut Ledger` (`ledger_write()`), and shared
+// `&Ledger` readers (`ledger_read()`) never dereference `staging.mapped`.
 unsafe impl Send for Ledger {}
+// SAFETY: see above; every field touched via `&Ledger` is immutable under the
+// `RwLock` read guard and contains only free-threaded / plain-data types.
+unsafe impl Sync for Ledger {}
 
 impl Ledger {
     /// The live piece that holds `address`: its start and the piece. A piece
@@ -442,10 +445,9 @@ impl Ledger {
             return;
         };
         let _ = self.pending_trim.invalidate_id(address);
-        let _ = self.pending_trim.invalidate_range(
-            piece.source,
-            piece.source.saturating_add(piece.source_len.max(1)),
-        );
+        let _ = self
+            .pending_trim
+            .invalidate_range(piece.source, piece.source.saturating_add(piece.source_len.max(1)));
         self.publish_trim_wait();
         crate::descriptor::stage::entries_left(address, address + piece.size.max(1));
         for block in blocks(piece.source, piece.source + piece.source_len.max(1)) {

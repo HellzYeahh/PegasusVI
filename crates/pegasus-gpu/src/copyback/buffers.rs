@@ -58,16 +58,19 @@
 //! fence-gated retirement. No mapping is kept around for a pointer the
 //! title might still hold: a stale reader faults at once, which names it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use super::tally::Tally;
-use crate::{host::HostList, resource::HostTexture};
+use crate::{host::FastMap, host::HostList, resource::HostTexture};
 
 #[cfg(test)]
 mod pins;
@@ -271,19 +274,24 @@ type Fill = (Arc<Mirror>, Arc<HostTexture>);
 
 #[derive(Default)]
 struct Books {
-    by_texture: HashMap<usize, Arc<Mirror>>,
+    by_texture: FastMap<usize, Arc<Mirror>>,
     /// By mapped address, which is what the check gets from a reader.
     #[cfg(feature = "diagnostics")]
-    by_address: HashMap<usize, Arc<Mirror>>,
+    by_address: FastMap<usize, Arc<Mirror>>,
     /// Mirrors owed one copy behind the next submission: made after their
     /// host copy (which may hold a write sent earlier), or left over when no
     /// list could carry their copy.
     owed: Vec<Fill>,
     /// Shelves of live items, by address.
-    items: HashMap<usize, ItemShelf>,
+    items: FastMap<usize, ItemShelf>,
 }
 
 static BOOKS: LazyLock<RwLock<Books>> = LazyLock::new(RwLock::default);
+/// Live mirror count in `BOOKS.by_texture` (maintained under `books_mut()`);
+/// zero guarantees both `by_texture` and `owed` are empty.
+static MIRROR_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Live item shelf count in `BOOKS.items` (maintained under `books_mut()`).
+static ITEM_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn books() -> RwLockReadGuard<'static, Books> {
     BOOKS.read().unwrap_or_else(|e| e.into_inner())
@@ -358,7 +366,9 @@ fn depth_or_multisampled(about: &crate::resource::ResourceDesc) -> bool {
 /// handle, no host copy, or no buffer.
 pub fn texture_buffer(texture: usize, reader: ReadbackCase) -> Result<usize, &'static str> {
     TALLY.bump(ASKS + reader as usize);
-    if let Some(mirror) = books().by_texture.get(&texture) {
+    if MIRROR_COUNT.load(Acquire) != 0
+        && let Some(mirror) = books().by_texture.get(&texture)
+    {
         TALLY.bump(ASKED_AGAIN);
         return Ok(mirror.shelf.cpu);
     }
@@ -499,6 +509,7 @@ fn mirror_for(texture: usize, reader: ReadbackCase) -> Result<usize, NoMirror> {
     if existed.is_some() {
         book.owed.push((mirror, host_side));
     }
+    MIRROR_COUNT.store(book.by_texture.len(), Release);
     drop(book);
     TALLY.bump(MADE_FOR + reader as usize);
     TALLY.bump_by(MADE_BYTES_FOR + reader as usize, bytes);
@@ -516,6 +527,9 @@ fn mirror_for(texture: usize, reader: ReadbackCase) -> Result<usize, NoMirror> {
 /// The title released the resource object `texture`: its mirror is
 /// retired.
 pub(crate) fn forget(texture: usize) {
+    if MIRROR_COUNT.load(Acquire) == 0 {
+        return;
+    }
     if !books().by_texture.contains_key(&texture) {
         return;
     }
@@ -527,6 +541,7 @@ pub(crate) fn forget(texture: usize) {
     book.by_address.remove(&mirror.shelf.cpu);
     book.owed
         .retain(|(waiting, _)| !Arc::ptr_eq(waiting, &mirror));
+    MIRROR_COUNT.store(book.by_texture.len(), Release);
     drop(book);
     mirror.shelf.share().retire();
 }
@@ -540,6 +555,9 @@ fn holds(fills: &[Fill], mirror: &Arc<Mirror>) -> bool {
 /// texture the runs' lists moved into a write state, then every one owed a
 /// copy (which this takes).
 pub(super) fn written(runs: &[&HostList]) -> Vec<Fill> {
+    if MIRROR_COUNT.load(Acquire) == 0 {
+        return Vec::new();
+    }
     let mut fills: Vec<Fill> = Vec::new();
     let owed_any = {
         let book = books();
@@ -720,16 +738,20 @@ fn item_shelf(
     TALLY.bump(MADE_FOR + ReadbackCase::Item as usize);
     TALLY.bump_by(MADE_BYTES_FOR + ReadbackCase::Item as usize, shelf.bytes);
     TALLY.bump(ITEM_SHELVES);
-    books_mut().items.insert(
-        address,
-        ItemShelf {
-            shelf,
-            source_texture: texture,
-            subresource,
-            layout,
-            row_count,
-        },
-    );
+    {
+        let mut book = books_mut();
+        book.items.insert(
+            address,
+            ItemShelf {
+                shelf,
+                source_texture: texture,
+                subresource,
+                layout,
+                row_count,
+            },
+        );
+        ITEM_COUNT.store(book.items.len(), Release);
+    }
     Ok(address)
 }
 
@@ -738,6 +760,9 @@ fn item_shelf(
 /// the shelf (`crate::list::copy_to_block`). False if `destination` is not
 /// one of our shelves.
 pub fn item_copy(title_list: usize, destination: usize) -> bool {
+    if ITEM_COUNT.load(Acquire) == 0 {
+        return false;
+    }
     // Taken out of the books so the list is recorded with no lock held.
     let found = books().items.get(&destination).map(|item| ItemCopy {
         into: item.shelf.gpu.clone(),
@@ -784,7 +809,17 @@ struct ItemCopy {
 /// The title frees the item copy destination `destination`: its shelf is
 /// retired. False if it is not one of our shelves.
 pub fn item_free(destination: usize) -> bool {
-    let removed = books_mut().items.remove(&destination);
+    if ITEM_COUNT.load(Acquire) == 0 {
+        return false;
+    }
+    let removed = {
+        let mut book = books_mut();
+        let removed = book.items.remove(&destination);
+        if removed.is_some() {
+            ITEM_COUNT.store(book.items.len(), Release);
+        }
+        removed
+    };
     match removed {
         Some(item) => {
             TALLY.bump(ITEM_SHELVES_FREED);
@@ -805,6 +840,10 @@ pub fn item_free(destination: usize) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(super) fn judge_read(reader_pointer: usize) {
     if reader_pointer == 0 {
+        return;
+    }
+    if MIRROR_COUNT.load(Acquire) == 0 {
+        TALLY.bump(READS_ELSEWHERE);
         return;
     }
     let found = books().by_address.get(&reader_pointer).cloned();

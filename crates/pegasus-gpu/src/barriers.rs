@@ -82,7 +82,9 @@ pub(crate) use title::{title_groups, title_transition};
 
 use tables::{access, layout, sync};
 
-/// The accesses and layouts other modules name.
+/// The syncs, accesses and layouts other modules name.
+pub(crate) const SYNC_ALL_SHADING: u32 = sync::ALL_SHADING;
+pub(crate) const SYNC_COPY: u32 = sync::COPY;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = access::UNORDERED_ACCESS;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = access::SHADER_RESOURCE;
 pub(crate) const ACCESS_COPY_DEST: u32 = access::COPY_DEST;
@@ -167,7 +169,7 @@ impl GlobalBarrier {
     /// depth write to shader resource and its rule for COMMON). Any access
     /// before goes only with any access after; NO_ACCESS is never a global
     /// barrier's.
-    fn d3d12_takes(&self) -> bool {
+    pub(crate) fn d3d12_takes(&self) -> bool {
         let (before, after) = (self.access_before, self.access_after);
         if after == access::COMMON {
             return before != access::NO_ACCESS;

@@ -243,12 +243,21 @@ impl Card {
     /// Takes the offsets waiting to go up and notes each as carried by send
     /// `send`, after dropping the notes of sends up to `settled`. The notes
     /// are locked while the waiting list still is, as the merge expects.
-    fn hand_up(&self, send: u64, settled: u64) -> Vec<(usize, usize)> {
+    pub(super) fn hand_up(&self, send: u64, settled: u64) -> Vec<(usize, usize)> {
+        let dirty = self.has_dirty.load(Ordering::Acquire);
+        let notes_need_prune = self.has_notes.load(Ordering::Acquire)
+            && settled > self.last_pruned_settled.load(Ordering::Relaxed);
+        if !dirty && !notes_need_prune {
+            return Vec::new();
+        }
         let mut waiting = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
         let mut notes = self.noted.lock().unwrap_or_else(PoisonError::into_inner);
         let taken = std::mem::take(&mut *waiting);
+        self.has_dirty.store(false, Ordering::Release);
         notes.retain(|&(_, _, carried_by)| carried_by > settled);
         notes.extend(taken.iter().map(|&(from, to)| (from, to, send)));
+        self.has_notes.store(!notes.is_empty(), Ordering::Release);
+        self.last_pruned_settled.store(settled, Ordering::Relaxed);
         taken
     }
 

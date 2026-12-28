@@ -61,31 +61,41 @@ impl Lanes {
         )
     }
 
-    /// Ranges of `lane` sharing a byte with `[from, to)`, in address order.
-    fn meeting_in(
+    /// Appends ranges of `lane` sharing a byte with `[from, to)` into `out`,
+    /// in ascending address order, skipping allocation when the lane has no match.
+    fn meeting_into(
         lane: &BTreeMap<usize, Arc<FinalRange>>,
         from: usize,
         to: usize,
-    ) -> Vec<Arc<FinalRange>> {
-        // Ranges never overlap, so ends grow with starts.
-        let mut found: Vec<Arc<FinalRange>> = lane
+        out: &mut Vec<Arc<FinalRange>>,
+    ) {
+        if !lane
             .range(..to)
-            .rev()
-            .take_while(|(_, f)| f.hi > from)
-            .map(|(_, f)| Arc::clone(f))
-            .collect();
-        found.reverse();
-        found
+            .next_back()
+            .is_some_and(|(_, f)| f.hi > from)
+        {
+            return;
+        }
+        let start = out.len();
+        // Ranges never overlap, so ends grow with starts.
+        out.extend(
+            lane.range(..to)
+                .rev()
+                .take_while(|(_, f)| f.hi > from)
+                .map(|(_, f)| Arc::clone(f)),
+        );
+        out[start..].reverse();
     }
 
     /// Ranges of both classes that share a byte with `[from, to)`, lowest
     /// address first.
     pub(super) fn meeting(&self, from: usize, to: usize) -> Vec<Arc<FinalRange>> {
         let [a, b] = &self.by_class;
-        let mut found = Self::meeting_in(a, from, to);
-        let other = Self::meeting_in(b, from, to);
-        if !other.is_empty() {
-            found.extend(other);
+        let mut found = Vec::new();
+        Self::meeting_into(a, from, to, &mut found);
+        let from_a = found.len();
+        Self::meeting_into(b, from, to, &mut found);
+        if from_a != 0 && found.len() > from_a {
             found.sort_unstable_by_key(|f| f.lo);
         }
         found

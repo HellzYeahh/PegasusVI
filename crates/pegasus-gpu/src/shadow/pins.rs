@@ -171,6 +171,62 @@ fn changed_runs_hold_every_differing_byte_and_no_equal_one() {
 }
 
 #[test]
+fn changed_runs_simd_32_byte_skip_matches_bytewise_oracle() {
+    fn oracle(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+        let shared = now.len().min(was.len());
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < shared {
+            while i < shared && now[i] == was[i] {
+                i += 1;
+            }
+            if i == shared {
+                break;
+            }
+            let start = i;
+            while i < shared && now[i] != was[i] {
+                i += 1;
+            }
+            out.push((start, i - start));
+        }
+        out
+    }
+
+    // Single-byte diffs across every offset 0..256 (aligned & unaligned around 8/32-byte seams).
+    let base = vec![0x5Au8; 256];
+    assert_eq!(changed_runs(&base, &base), Vec::<(usize, usize)>::new());
+    for pos in 0..256 {
+        let mut mutated = base.clone();
+        mutated[pos] ^= 0xFF;
+        assert_eq!(changed_runs(&mutated, &base), vec![(pos, 1)], "pos={pos}");
+    }
+
+    // Multi-block equal gaps (32, 64, 96 bytes) separated by runs of varying widths,
+    // plus unaligned lengths 0..=260.
+    let mut state = 0x1357_9BDF_2468_ACE0u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for len in [0usize, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 255, 256, 260] {
+        let was: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+        let mut now = was.clone();
+        if len > 0 {
+            for _ in 0..6 {
+                let start = (next() as usize) % len;
+                let width = 1 + (next() as usize) % (len - start).min(17);
+                for b in &mut now[start..start + width] {
+                    *b = b.wrapping_add(1);
+                }
+            }
+        }
+        assert_eq!(changed_runs(&now, &was), oracle(&now, &was), "len={len}");
+    }
+}
+
+#[test]
 fn merge_piece_takes_only_card_changes_title_lacks() {
     let was = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let now = [0u8, 5, 5, 0, 0, 9, 0, 0, 4, 4];

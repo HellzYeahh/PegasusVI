@@ -34,6 +34,7 @@ use std::sync::atomic::{self, AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use super::tally::Tally;
 use crate::{host::Host, host::HostList, shadow::Shadow, shadow::joined};
@@ -611,21 +612,48 @@ fn add_compares(host: &Host, submission: u64, outbound: &mut Vec<Outbound>) {
     }
 }
 
-/// Records `outbound` on `list`, after a UAV barrier over everything so the
-/// shaders' writes are done.
-pub(super) fn record(list: &ID3D12GraphicsCommandList, outbound: &[Outbound]) {
+/// Enhanced global barrier synchronizing prior UAV/copy writes before
+/// readback staging copies; translated to compute-queue-legal stages when
+/// `compute` is true.
+fn readback_barrier(compute: bool) -> crate::barriers::GlobalBarrier {
+    let raw = crate::barriers::GlobalBarrier::from_parts(
+        [
+            crate::barriers::SYNC_ALL_SHADING | crate::barriers::SYNC_COPY,
+            crate::barriers::SYNC_COPY,
+        ],
+        [
+            crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+            crate::barriers::ACCESS_COPY_SOURCE,
+        ],
+    );
+    if compute { raw.for_compute() } else { raw }
+}
+
+/// Records `outbound` on `list`, after an enhanced global barrier so the
+/// shaders' and copies' writes are visible to the staging copy (falling back
+/// to a legacy UAV barrier only when `ID3D12GraphicsCommandList7` is
+/// unavailable).
+pub(super) fn record(list: &ID3D12GraphicsCommandList, outbound: &[Outbound], compute: bool) {
     if outbound.is_empty() {
         return;
     }
-    let every_uav = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        ..Default::default()
-    };
+    if let Ok(v7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        let barrier = readback_barrier(compute);
+        crate::barriers::record_all_raw(&v7, &[barrier], &[], &[]);
+    } else {
+        let every_uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        };
+        // SAFETY: `list` is open; legacy fallback when `ID3D12GraphicsCommandList7` is unavailable.
+        unsafe {
+            list.ResourceBarrier(&[every_uav]);
+        }
+    }
     // SAFETY: `list` is open. Every card and staging buffer is kept alive by
     // its `Outbound`, and every span lies inside both: the staging buffer is
     // the object's size and the card buffer is at least that.
     unsafe {
-        list.ResourceBarrier(&[every_uav]);
         for trip in outbound {
             for &(lo, hi) in &trip.spans {
                 let (offset, bytes) = (lo as u64, (hi - lo) as u64);
