@@ -210,8 +210,12 @@ fn changed_runs_simd_32_byte_skip_matches_bytewise_oracle() {
         state ^= state << 17;
         state
     };
-    for len in [0usize, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 255, 256, 260] {
-        let was: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+    for len in [
+        0usize, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 255, 256, 260,
+    ] {
+        let was: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(37) & 0xFF) as u8)
+            .collect();
         let mut now = was.clone();
         if len > 0 {
             for _ in 0..6 {

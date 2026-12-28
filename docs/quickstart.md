@@ -6,7 +6,7 @@ Extract or build the PegasusVI portable release directory so it looks like this:
 
 ```text
 PegasusVI\
-├── pegasus-launcher.exe     Pure-Rust Direct2D launcher (Easy Setup, Prepare Game, Mods & Saves, Updates)
+├── pegasus-launcher.exe     Pure-Rust Direct2D Golden Hour launcher (Easy Setup, Native Render Bake, Prepare game, Diagnostics, Updates)
 ├── settings.example.ini     Example graphics & overlay settings
 ├── LICENSE
 ├── NOTICE
@@ -33,9 +33,9 @@ PegasusVI\
 
 ## 2. First-Time Setup
 
-1. Launch **`pegasus-launcher.exe`** and follow **Easy Setup** to point PegasusVI to your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files), optionally import existing saves, and optionally run **Prepare Game** to pre-compile shaders and GPU pipelines offline.
-2. **AMD / Intel Upscaling (Optional):** Extract `PegasusVI-v3.5.0-optional-amd-fsr.zip` (AMD FidelityFX SDK `v2.4.0`) or `PegasusVI-v3.5.0-optional-intel-xess.zip` (Intel XeSS SDK `v3.0.2`) into your PegasusVI root folder. Official signed NVIDIA DLSS `v310.9.16` (SR/FG/RR) is already bundled in Core.
-3. **NVIDIA GPUs:** Use **PC Health → Auto-Fix** in the launcher (or run once from an **Administrator PowerShell** prompt) to raise the NVIDIA driver shader heap and prevent `0x887A0005` Device Removed crashes:
+1. Launch **`pegasus-launcher.exe`** and follow **Easy Setup** to point PegasusVI to your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files), optionally import existing saves, optionally run **Prepare game** to pre-compile shaders and GPU pipelines offline, and optionally run **Native Render Bake** to convert textures into native PC DirectStorage packs (zero-bake instant play works out of the box).
+2. **AMD / Intel Upscaling (Optional):** Extract `PegasusVI-v3.7.0-optional-amd-fsr.zip` (AMD FidelityFX SDK `v2.4.0`) or `PegasusVI-v3.7.0-optional-intel-xess.zip` (Intel XeSS SDK `v3.0.2`) into your PegasusVI root folder (or install with 1 click in **Easy Setup / PC check / Updates**). Official signed NVIDIA DLSS `v310.9.16` (SR/FG/RR) is already bundled in Core.
+3. **NVIDIA GPUs:** Use **PC check → Auto-Fix** in the launcher (or run once from an **Administrator PowerShell** prompt) to raise the NVIDIA driver shader heap and prevent `0x887A0005` Device Removed crashes:
    ```powershell
    .\bin\pegasus.exe nv-profile --mb 2048
    ```
@@ -64,8 +64,8 @@ On first launch without **Prepare Game** (or after a GPU driver update), a progr
 
 Once in-game:
 - Press **`F1`** to open the frosted translucent left-panel **PegasusVI Settings Menu** (`50%` default translucency, adjustable `0%–70%` live; press **`F3`** or **`Y`** inside `F1` to Save & Restart).
-- Press **`F2`** to toggle the **Performance HUD** (`50%` default translucency; `Shift + F2` cycles `Simple`, `Medium` with live `FT/50ms` sparkline, and `Extended`).
-- Press **`F5`** to open the built-in **Cheat & Director Menu** (toggle ON/OFF anytime in **Launcher → Mods & Saves**).
+- Press **`F2`** to toggle the **Performance HUD** (`50%` default translucency; `Shift + F2` cycles `Mini`, `Simple`, `Medium` with live `FT/50ms` sparkline, and `Extended`).
+- Press **`F5`** to open the built-in **Cheat & Director Menu** (toggle ON/OFF anytime in **Launcher → Saves & mods**).
 - Press **`Alt + Enter`** to switch between windowed and borderless fullscreen mode.
 
 ---

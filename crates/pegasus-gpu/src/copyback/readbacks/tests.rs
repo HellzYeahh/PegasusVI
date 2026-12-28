@@ -682,8 +682,14 @@ fn joining_matches_the_old_code_on_inverted_ranges_too() {
 fn readback_enhanced_global_barrier_is_d3d12_legal_on_direct_and_compute() {
     let direct = readback_barrier(false);
     let compute = readback_barrier(true);
-    assert!(direct.d3d12_takes(), "direct readback barrier must satisfy D3D12 rules");
-    assert!(compute.d3d12_takes(), "compute readback barrier must satisfy D3D12 rules");
+    assert!(
+        direct.d3d12_takes(),
+        "direct readback barrier must satisfy D3D12 rules"
+    );
+    assert!(
+        compute.d3d12_takes(),
+        "compute readback barrier must satisfy D3D12 rules"
+    );
     assert_eq!(compute, direct.for_compute());
     assert_eq!(
         direct.parts(),

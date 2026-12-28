@@ -4241,12 +4241,15 @@ impl BarrierBatch {
         }
         if prune_22c && self.buffers.is_empty() && self.textures.is_empty() {
             let cmd_v7 = target_list.raw_d3d_list_v7();
-            let (pg, pr) =
-                tracker
-                    .barrier_coalescer
-                    .push_all(&self.globals, &[], &[], compute, |gs, bs, ts| {
-                        barriers::record_all_raw(cmd_v7, gs, bs, ts);
-                    });
+            let (pg, pr) = tracker.barrier_coalescer.push_all(
+                &self.globals,
+                &[],
+                &[],
+                compute,
+                |gs, bs, ts| {
+                    barriers::record_all_raw(cmd_v7, gs, bs, ts);
+                },
+            );
             barriers::record_pruned_globals(pg);
             barriers::record_pruned_noop_resource_barriers(pr);
             STATS[BARRIER_CALLS_EMITTED].fetch_add(1, Ordering::Relaxed);
@@ -5479,7 +5482,7 @@ mod tests {
 
     #[test]
     fn ready_prefix_split_fires_ready_cl_a_before_heavy_cl_b_without_splitting_all_light_or_head_heavy()
-    {
+     {
         // Classic even-frame POST pattern: chunk = [CL_a (idx 5, already closed), CL_b (idx 6, 420 cmds)].
         // Must split at 6 so CL_a hits DIRECT immediately while CL_b prefetches on pegasus-replay!
         assert_eq!(
@@ -5838,7 +5841,11 @@ mod tests {
                 .expect("small resource must resolve");
             assert_eq!(found.as_raw(), r.as_raw());
         }
-        assert!(small.find_resource_by_ptr(0xDEAD_BEEF, &mut scratch).is_none());
+        assert!(
+            small
+                .find_resource_by_ptr(0xDEAD_BEEF, &mut scratch)
+                .is_none()
+        );
         assert!(
             !scratch.res_ptr_index_built,
             "<= 8 resources must stay on tiny linear scan without building FastMap"
@@ -5863,7 +5870,11 @@ mod tests {
                 .expect("large resource must resolve via lazy FastMap");
             assert_eq!(found.as_raw(), r.as_raw());
         }
-        assert!(large.find_resource_by_ptr(0xDEAD_BEEF, &mut scratch).is_none());
+        assert!(
+            large
+                .find_resource_by_ptr(0xDEAD_BEEF, &mut scratch)
+                .is_none()
+        );
         assert!(scratch.res_ptr_index_built);
         assert_eq!(scratch.res_ptr_index.len(), 40);
 

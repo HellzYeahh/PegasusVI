@@ -478,6 +478,48 @@ fn check_system_dll(bin_dir: &Path, dll_name: &str) -> bool {
     false
 }
 
+const MEMORY_CHECK: &str = "VRAM Tier, System RAM & Disk Headroom";
+
+impl HealthReport {
+    pub(crate) fn refresh_rebar(&mut self, hw: &HardwareProfile) {
+        if let Some(check) = self
+            .items
+            .iter_mut()
+            .find(|item| item.title == MEMORY_CHECK)
+        {
+            check.summary = memory_summary(hw);
+        }
+    }
+}
+
+fn memory_summary(hw: &HardwareProfile) -> String {
+    let rebar_text = match hw.rebar_gpu_upload {
+        Some(true) => "ReBAR GPU_UPLOAD ON",
+        Some(false) => "ReBAR OFF",
+        None => "ReBAR N/A",
+    };
+    match hw.vram_tier {
+        VramTier::HighVramResident24G => {
+            format!(
+                "High-VRAM Resident 24 GB+ Ready ({:.0} GiB VRAM · {rebar_text})",
+                hw.vram_gib()
+            )
+        }
+        VramTier::Standard => {
+            format!(
+                "Standard Tier ({:.0} GiB VRAM · {rebar_text})",
+                hw.vram_gib()
+            )
+        }
+        VramTier::LowVramSurvival8G => {
+            format!(
+                "8 GB VRAM Survival Kit Auto-Active ({:.0} GiB VRAM)",
+                hw.vram_gib()
+            )
+        }
+    }
+}
+
 /// Runs all 7 structured PegasusVI PC Health checks.
 pub fn run_health_checks(
     runtime_root: &Path,
@@ -666,31 +708,6 @@ pub fn run_health_checks(
     }
 
     // 7. VRAM Tier & System Resources (RAM, Pagefile, Disk Free)
-    let rebar_text = match hw.rebar_gpu_upload {
-        Some(true) => "ReBAR GPU_UPLOAD ON",
-        Some(false) => "ReBAR OFF",
-        None => "ReBAR N/A",
-    };
-    let tier_summary = match hw.vram_tier {
-        VramTier::HighVramResident24G => {
-            format!(
-                "High-VRAM Resident 24 GB+ Ready ({:.0} GiB VRAM · {rebar_text})",
-                hw.vram_gib()
-            )
-        }
-        VramTier::Standard => {
-            format!(
-                "Standard Tier ({:.0} GiB VRAM · {rebar_text})",
-                hw.vram_gib()
-            )
-        }
-        VramTier::LowVramSurvival8G => {
-            format!(
-                "8 GB VRAM Survival Kit Auto-Active ({:.0} GiB VRAM)",
-                hw.vram_gib()
-            )
-        }
-    };
     let low_disk = hw.disk_free_gib() < 8.0 && hw.disk_free_bytes > 0;
     let low_ram = hw.ram_gib() < 15.0 && hw.ram_total_bytes > 0;
     let res_status = if low_disk || low_ram {
@@ -699,9 +716,9 @@ pub fn run_health_checks(
         HealthStatus::Ok
     };
     items.push(HealthCheckItem {
-        title: "VRAM Tier, System RAM & Disk Headroom".to_owned(),
+        title: MEMORY_CHECK.to_owned(),
         status: res_status,
-        summary: tier_summary,
+        summary: memory_summary(hw),
         detail: format!(
             "RAM: {:.0} GiB total ({:.1} GiB free) · Commit limit: {:.0} GiB · Disk free: {:.1} GiB",
             hw.ram_gib(),

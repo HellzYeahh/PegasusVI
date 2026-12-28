@@ -156,11 +156,41 @@ fn refresh_finals_range_prunes_only_window_and_batches_multi_gap_notes() {
     let mid_c = a + 0x1_8000;
     let after = a + 0x4_0000;
 
-    make(FinalKind::WriteCombined, before, before + 0x2000, before, "test");
-    make(FinalKind::WriteCombined, mid_a, mid_a + 0x2000, mid_a, "test");
-    make(FinalKind::StreamedChunk, mid_b, mid_b + 0x2000, mid_b, "test");
-    make(FinalKind::WriteCombined, mid_c, mid_c + 0x2000, mid_c, "test");
-    make(FinalKind::StreamedChunk, after, after + 0x2000, after, "test");
+    make(
+        FinalKind::WriteCombined,
+        before,
+        before + 0x2000,
+        before,
+        "test",
+    );
+    make(
+        FinalKind::WriteCombined,
+        mid_a,
+        mid_a + 0x2000,
+        mid_a,
+        "test",
+    );
+    make(
+        FinalKind::StreamedChunk,
+        mid_b,
+        mid_b + 0x2000,
+        mid_b,
+        "test",
+    );
+    make(
+        FinalKind::WriteCombined,
+        mid_c,
+        mid_c + 0x2000,
+        mid_c,
+        "test",
+    );
+    make(
+        FinalKind::StreamedChunk,
+        after,
+        after + 0x2000,
+        after,
+        "test",
+    );
 
     // Populate all five ranges in `held`.
     let (_, _, asked) = refreshed(&held, before, after + 0x2000).unwrap();
@@ -180,8 +210,20 @@ fn refresh_finals_range_prunes_only_window_and_batches_multi_gap_notes() {
     // (partially pre-holding the middle of `mid_b` so it splits into two gaps!).
     end(before, before + 0x2000, EndReason::OurWrite);
     end(mid_a, mid_a + 0x2000, EndReason::OurWrite);
-    make(FinalKind::StreamedChunk, mid_b, mid_b + 0x2000, mid_b, "test");
-    make(FinalKind::WriteCombined, mid_c, mid_c + 0x2000, mid_c, "test");
+    make(
+        FinalKind::StreamedChunk,
+        mid_b,
+        mid_b + 0x2000,
+        mid_b,
+        "test",
+    );
+    make(
+        FinalKind::WriteCombined,
+        mid_c,
+        mid_c + 0x2000,
+        mid_c,
+        "test",
+    );
     let (_, _, pre) = refreshed(&held, mid_b + 0x0800, mid_b + 0x1000).unwrap();
     assert_eq!(pre, [(mid_b + 0x0800, mid_b + 0x1000)]);
 
@@ -190,13 +232,7 @@ fn refresh_finals_range_prunes_only_window_and_batches_multi_gap_notes() {
     // - `before` (expired OUTSIDE window) and `after` (live OUTSIDE window) remain untouched.
     // - `mid_b` (2 gaps) + `mid_c` (1 gap) = 3 gaps fetched and batch-recorded in `held`.
     let (plain, _, asked) = refreshed(&held, mid_a, mid_c + 0x2000).unwrap();
-    assert_eq!(
-        plain,
-        [
-            (mid_a, mid_b),
-            (mid_b + 0x2000, mid_c),
-        ]
-    );
+    assert_eq!(plain, [(mid_a, mid_b), (mid_b + 0x2000, mid_c),]);
     assert_eq!(
         asked,
         [
@@ -207,11 +243,17 @@ fn refresh_finals_range_prunes_only_window_and_batches_multi_gap_notes() {
     );
     {
         let map = held.lock();
-        assert!(map.contains_key(&before), "out-of-window < lo entry untouched");
+        assert!(
+            map.contains_key(&before),
+            "out-of-window < lo entry untouched"
+        );
         assert!(!map.contains_key(&mid_a), "expired in-window entry pruned");
         assert!(map.contains_key(&mid_b));
         assert!(map.contains_key(&mid_c));
-        assert!(map.contains_key(&after), "out-of-window >= hi entry untouched");
+        assert!(
+            map.contains_key(&after),
+            "out-of-window >= hi entry untouched"
+        );
     }
 
     // Immediate second refresh over the same window copies nothing (all 3 gaps noted).

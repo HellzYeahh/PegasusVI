@@ -506,7 +506,7 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
             false,
         );
     } else if !review {
-        let located = state.config.title_exe().is_some();
+        let located = state.display_has_title();
         let download = matches!(setup.job, Some(Job::Download | Job::Cancelling));
         let game = state.displayed_game_dir().filter(|_| located);
         let save_note = if state.saves.file_count == 0 {
@@ -542,13 +542,11 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
             )
         } else if bake_est > 0 {
             format!(
-                "Est. {} ({rec_label})  ·  Pause or resume anytime  ·  Instant play stays default.",
+                "About {} ({rec_label})  ·  Pause or resume anytime.",
                 DiskSpaceEstimate::format_bytes(bake_est),
             )
         } else {
-            format!(
-                "Recommended: {rec_label}  ·  Original game files never modified  ·  Resume anytime."
-            )
+            format!("{rec_label}  ·  Keeps your original game files intact. You can resume later.")
         };
         let step_gap = 8.0;
         let step_row_h = ((status_y - top - 8.0 - 3.0 * step_gap) / 4.0).floor();
@@ -557,9 +555,9 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 "01",
                 "Game location",
                 if located {
-                    "Game found  ·  Prepare Game finishes setup and builds the local cache."
+                    "Game found. Choose Prepare Game to finish setup and build shaders."
                 } else {
-                    "Select game_scarlett_master.exe to enable Play."
+                    "Select game_scarlett_master.exe to enable Play and Native Render Bake."
                 },
                 "",
                 if located {
@@ -601,7 +599,7 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 if bake_ready {
                     "Native PC texture packs ready  ·  Faster streaming active."
                 } else {
-                    "Convert retail Xbox texture archives to native PC format with default settings."
+                    "Build PC texture packs for faster streaming. You can play without them."
                 },
                 &bake_note,
                 "Native Render Bake",

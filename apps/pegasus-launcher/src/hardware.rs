@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16, D3D12CreateDevice,
@@ -91,6 +92,8 @@ pub struct HardwareProfile {
     pub vram_budget_bytes: u64,
     pub vram_usage_bytes: u64,
     pub rebar_gpu_upload: Option<bool>,
+    // Only the initial live profile has a pending adapter. Never saved or reported.
+    pub(crate) pending_rebar: Option<LUID>,
     pub vram_tier: VramTier,
     pub cpu_vendor: String,
     pub cpu_brand: String,
@@ -105,7 +108,15 @@ pub struct HardwareProfile {
 
 impl HardwareProfile {
     pub fn probe(runtime_root: &Path) -> Self {
-        let gpu = probe_gpu();
+        Self::inspect(runtime_root, false)
+    }
+
+    pub(crate) fn probe_for_window(runtime_root: &Path) -> Self {
+        Self::inspect(runtime_root, true)
+    }
+
+    fn inspect(runtime_root: &Path, defer_rebar: bool) -> Self {
+        let gpu = probe_gpu(defer_rebar);
         let cpu = probe_cpu();
         let (ram_total, ram_avail, pagefile_total) = probe_memory();
         let disk_free = probe_disk_free(runtime_root);
@@ -118,6 +129,7 @@ impl HardwareProfile {
             vram_budget_bytes: gpu.vram_budget_bytes,
             vram_usage_bytes: gpu.vram_usage_bytes,
             rebar_gpu_upload: gpu.rebar_gpu_upload,
+            pending_rebar: gpu.pending_rebar,
             vram_tier,
             cpu_vendor: cpu.vendor,
             cpu_brand: cpu.brand,
@@ -131,6 +143,20 @@ impl HardwareProfile {
             pagefile_total_bytes: pagefile_total,
             disk_free_bytes: disk_free,
         }
+    }
+
+    /// Reopen exactly the selected adapter on this thread. Enumeration order can
+    /// change between first paint and the advisory check (e.g. a dock disconnect).
+    pub(crate) fn probe_rebar(&self) -> Option<bool> {
+        let luid = self.pending_rebar?;
+        // SAFETY: The factory, adapter and device all stay on this thread.
+        let adapter: IDXGIAdapter1 = unsafe {
+            CreateDXGIFactory1::<IDXGIFactory4>()
+                .ok()?
+                .EnumAdapterByLuid(luid)
+                .ok()?
+        };
+        gpu_upload_supported(&adapter)
     }
 
     pub fn vram_gib(&self) -> f64 {
@@ -165,9 +191,10 @@ struct GpuProbe {
     vram_budget_bytes: u64,
     vram_usage_bytes: u64,
     rebar_gpu_upload: Option<bool>,
+    pending_rebar: Option<LUID>,
 }
 
-fn probe_gpu() -> GpuProbe {
+fn probe_gpu(defer_rebar: bool) -> GpuProbe {
     let fallback = GpuProbe {
         name: "Direct3D12 Adapter".to_owned(),
         vendor: GpuVendor::Other(0),
@@ -175,6 +202,7 @@ fn probe_gpu() -> GpuProbe {
         vram_budget_bytes: 0,
         vram_usage_bytes: 0,
         rebar_gpu_upload: None,
+        pending_rebar: None,
     };
 
     // SAFETY: Standard DXGI read-only adapter enumeration.
@@ -225,6 +253,7 @@ fn probe_gpu() -> GpuProbe {
                 vram_budget_bytes: budget,
                 vram_usage_bytes: usage,
                 rebar_gpu_upload: None,
+                pending_rebar: defer_rebar.then_some(desc.AdapterLuid),
             };
 
             let replace = match &best {
@@ -240,25 +269,26 @@ fn probe_gpu() -> GpuProbe {
             return fallback;
         };
 
-        // Fast read-only ReBAR GPU_UPLOAD heap support probe via D3D12 Options16.
-        let mut dev: Option<ID3D12Device> = None;
-        if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok()
-            && let Some(device) = dev
-        {
-            let mut opts16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            if device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut opts16).cast(),
-                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>() as u32,
-                )
-                .is_ok()
-            {
-                chosen.rebar_gpu_upload = Some(opts16.GPUUploadHeapSupported.as_bool());
-            }
+        if !defer_rebar {
+            chosen.rebar_gpu_upload = gpu_upload_supported(&adapter);
         }
-
         chosen
+    }
+}
+
+fn gpu_upload_supported(adapter: &IDXGIAdapter1) -> Option<bool> {
+    // SAFETY: The adapter is live and Options16 is initialized with its exact size.
+    unsafe {
+        let mut dev: Option<ID3D12Device> = None;
+        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut dev).ok()?;
+        let mut opts16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        dev?.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut opts16).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>() as u32,
+        )
+        .ok()?;
+        Some(opts16.GPUUploadHeapSupported.as_bool())
     }
 }
 
@@ -381,6 +411,24 @@ fn probe_disk_free(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "timing only; run alone in a fresh process"]
+    fn time_startup_gpu() {
+        use std::time::Instant;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let adapter = probe_gpu(true);
+            let dxgi = start.elapsed();
+            let start = Instant::now();
+            let full = probe_gpu(false);
+            let full_elapsed = start.elapsed();
+            assert_eq!(adapter.vendor, full.vendor);
+            assert_eq!(adapter.vram_total_bytes, full.vram_total_bytes);
+            assert!(adapter.rebar_gpu_upload.is_none() && full.pending_rebar.is_none());
+            eprintln!("DXGI={dxgi:.2?} full={full_elapsed:.2?}");
+        }
+    }
 
     #[test]
     fn vram_tier_boundaries_match_pass7c_and_pass9() {

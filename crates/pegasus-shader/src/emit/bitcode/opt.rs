@@ -694,7 +694,14 @@ impl Module {
                 let c5_round = self.c5_optimise_round(passes);
                 let pruned = passes & FOLD != 0 && self.prune();
                 let cfg_simp = passes & FOLD != 0 && self.c4_simplify_cfg();
-                if !(merged || transformed || c4_round || c41_round || c5_round || pruned || cfg_simp) {
+                if !(merged
+                    || transformed
+                    || c4_round
+                    || c41_round
+                    || c5_round
+                    || pruned
+                    || cfg_simp)
+                {
                     break;
                 }
             }

@@ -30,7 +30,7 @@ impl LauncherState {
     pub(in crate::ui) fn open_setup(&mut self) {
         self.setup.open = true;
         self.set_toast(ToastTone::Info,
-            "Step 02 installs verified upscaler packs from GTAHub when needed. Reopen Easy Setup anytime from the sidebar.");
+            "Start with your game location. Step 02 can download verified upscaler packs from GTAHub.");
     }
 
     pub(in crate::ui) fn focused_setup_action(&self) -> Option<ActionId> {
@@ -66,12 +66,12 @@ impl LauncherState {
         if skipped {
             self.set_toast(
                 ToastTone::Info,
-                "Setup skipped. Reopen Easy Setup in the sidebar at any time.",
+                "Setup skipped. Select Easy Setup at the top to continue later.",
             );
         } else {
             self.set_toast(
                 ToastTone::Success,
-                "Setup complete. Reopen Easy Setup in the sidebar at any time.",
+                "Setup complete. You can reopen Easy Setup at the top of the window.",
             );
         }
         false
@@ -80,11 +80,8 @@ impl LauncherState {
 
 impl WindowApp {
     pub(super) fn reset_setup_input(&mut self) {
-        self.hits.clear();
-        self.motion.hover = None;
-        self.motion.down = None;
+        super::clear_input(&mut self.hits, &mut self.pressed, &mut self.motion);
         self.state.setup.focus = None;
-        self.pressed = None;
         self.invalidate();
     }
 

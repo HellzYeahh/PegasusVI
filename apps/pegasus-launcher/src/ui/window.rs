@@ -1,10 +1,12 @@
 //! Pure Win32 + Direct2D interactive window host with DWM dark Obsidian frame, PerMonitorV2 DPI
 //! scaling, responsive layout, keyboard/mouse navigation, and non-blocking worker threads.
 
+mod pacing;
 mod preparation;
+mod startup;
 mod welcome;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -12,39 +14,35 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use pegasus_hyperion::PgtxCodec;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, LUID, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
-    ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
-};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DwmSetWindowAttribute,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_WINDOW_STATE_OCCLUDED, D2D1CreateFactory, ID2D1Bitmap,
+    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_END,
-    VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_TAB,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    FindWindowW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDC_HAND,
-    IMAGE_ICON, KillTimer, LR_DEFAULTSIZE, LoadCursorW, LoadImageW, MINMAXINFO, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_RESTORE, SW_SHOW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATEAPP,
-    WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    DefWindowProcW, FindWindowW, GWLP_USERDATA, GetClientRect, GetForegroundWindow,
+    GetWindowLongPtrW, IDC_ARROW, IDC_HAND, IsIconic, IsWindowVisible, LoadCursorW, MINMAXINFO,
+    PostMessageW, PostQuitMessage, SPI_GETCLIENTAREAANIMATION, SW_RESTORE, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, WINDOW_EX_STYLE,
+    WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{Interface, PCWSTR, w};
 
@@ -62,21 +60,21 @@ use crate::settings_io::{self, FrameGenPreset, Provider, QuickEdit};
 use crate::shaders::prepare::{Control, Outcome, Progress};
 use crate::shaders::{self, PrewarmProgress, ShaderCacheStats};
 use crate::theme;
-use crate::ui::motion::Motion;
+use crate::ui::motion::{Motion, STRIP_MS};
 use crate::ui::render::{draw_launcher, fg_rates, generator_request, stored_xess_fg};
-use crate::ui::widgets::{TextStyles, create_dwrite_factory, load_embedded_logo_bitmap};
+use crate::ui::widgets::{DrawCtx, TextStyles, create_dwrite_factory, load_embedded_logo_bitmap};
 use crate::ui::{ActionId, HitBox, LauncherState, Tab, ToastTone};
 use crate::updater::dlss_packs::Pack;
 use crate::updater::{self, DownloadApplyResult, ReleaseInfo, RollbackSnapshot};
 
 pub const WINDOW_CLASS_NAME: PCWSTR = w!("PegasusVILauncherWndClass_v2");
 const WM_APP_WORKER: u32 = WM_APP + 1;
-const MOTION_TIMER: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const D2DERR_RECREATE_TARGET_HR: i32 = 0x8899_000Cu32 as i32;
 
 /// Non-blocking messages sent from background worker threads back to the UI HWND.
 enum WorkerEvent {
+    GraphicsReady(Option<ID2D1Factory>),
+    RebarReady(LUID, Option<bool>),
     Preparing(Progress),
     Prepared(Outcome),
     GameExited,
@@ -136,13 +134,18 @@ struct WindowApp {
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     logo: Option<ID2D1Bitmap>,
+    first_frame: Option<ID2D1Bitmap>,
+    starting: bool,
 
     state: LauncherState,
     // Resolve numeric aliases when settings change, never during WM_PAINT.
     generator_request: Provider,
     hits: Vec<HitBox>,
+    strip_hits: Vec<HitBox>,
+    retrying_paint: bool,
     motion: Motion,
-    ticking: bool,
+    clock: pacing::FrameClock,
+    animations_enabled: bool,
     pointer: Option<(i32, i32)>,
 
     tx: mpsc::Sender<WorkerEvent>,
@@ -171,8 +174,89 @@ fn fg_rate_warning(
     }
 }
 
+fn bake_prompt_key(vk: u16, repeat: bool, hits: &[HitBox]) -> Option<ActionId> {
+    if repeat {
+        return None;
+    }
+    if vk == VK_ESCAPE.0 {
+        return Some(ActionId::CancelNativeRenderBake);
+    }
+    (vk == VK_RETURN.0
+        && hits
+            .iter()
+            .any(|h| h.enabled && h.action == ActionId::ConfirmNativeRenderBake))
+    .then_some(ActionId::ConfirmNativeRenderBake)
+}
+
+fn clear_input(hits: &mut Vec<HitBox>, pressed: &mut Option<ActionId>, motion: &mut Motion) {
+    hits.clear();
+    reset_press(pressed, motion);
+}
+
+fn reset_press(pressed: &mut Option<ActionId>, motion: &mut Motion) {
+    *pressed = None;
+    motion.hover = None;
+    motion.down = None;
+}
+
+// draw_tabs publishes the fixed header first. More clicks can arrive before WM_PAINT.
+fn clear_page_input(hits: &mut Vec<HitBox>, pressed: &mut Option<ActionId>, motion: &mut Motion) {
+    let count = Tab::ALL.len();
+    let valid = hits.get(..count).is_some_and(|nav| {
+        nav.iter().zip(Tab::ALL).all(|(hit, tab)| {
+            hit.enabled
+                && hit.action == ActionId::SelectTab(tab)
+                && hit.rect.top == theme::TOPBAR_H
+                && hit.rect.bottom == super::render::HEADER_H
+                && hit.rect.left < hit.rect.right
+        })
+    });
+    hits.truncate(if valid { count } else { 0 });
+    reset_press(pressed, motion);
+}
+
+// A release must match both the slot and the action that received the press.
+fn button_action(
+    hits: &[HitBox],
+    pressed: &mut Option<ActionId>,
+    motion: &mut Motion,
+    down: bool,
+) -> Option<ActionId> {
+    let slot = motion.hover;
+    let hit = slot
+        .and_then(|i| hits.get(i))
+        .filter(|h| h.enabled)
+        .map(|h| h.action.clone());
+    if down {
+        *pressed = hit;
+        motion.down = slot;
+        return None;
+    }
+    let previous = pressed.take();
+    if motion.down.take() != slot || previous != hit {
+        return None;
+    }
+    hit
+}
+
+fn client_animations_enabled() -> bool {
+    let mut enabled = windows_core::BOOL(1);
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes a single BOOL. Keep the
+    // default if the system doesn't implement the setting.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast()),
+            Default::default(),
+        )
+        .is_err()
+            || enabled.as_bool()
+    }
+}
+
 impl WindowApp {
-    fn new(hwnd: HWND, runtime_root: PathBuf) -> Result<Self> {
+    fn new(hwnd: HWND, mut state: LauncherState) -> Result<Self> {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
         let d2d: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
@@ -180,12 +264,12 @@ impl WindowApp {
         let dwrite = create_dwrite_factory()?;
         let styles = TextStyles::new(&dwrite)?;
         let (tx, rx) = mpsc::channel();
-        let mut state = LauncherState::load_initial(runtime_root);
-        let mut motion = Motion::default();
-        motion.begin(&state, Instant::now());
+        state.refresh_display_title();
         if state.config.setup == crate::first_run::SetupStatus::New {
             state.open_setup();
         }
+        let mut motion = Motion::default();
+        motion.begin(&state, Instant::now());
 
         Ok(Self {
             hwnd,
@@ -195,11 +279,16 @@ impl WindowApp {
             rt: None,
             brush: None,
             logo: None,
+            first_frame: None,
+            starting: true,
             generator_request: generator_request(&state),
             state,
             hits: Vec::with_capacity(64),
+            strip_hits: Vec::with_capacity(Tab::ALL.len()),
+            retrying_paint: false,
             motion,
-            ticking: false,
+            clock: pacing::FrameClock::new(pacing::refresh_rate(hwnd)),
+            animations_enabled: client_animations_enabled(),
             pointer: None,
             tx,
             rx,
@@ -217,13 +306,21 @@ impl WindowApp {
         if self.rt.is_some() {
             return Ok(());
         }
+        self.install_target(self.d2d.clone(), D2D1_RENDER_TARGET_TYPE_DEFAULT)
+    }
+
+    fn install_target(
+        &mut self,
+        factory: ID2D1Factory,
+        kind: D2D1_RENDER_TARGET_TYPE,
+    ) -> Result<()> {
         let mut rc = RECT::default();
         unsafe { GetClientRect(self.hwnd, &mut rc)? };
         let w = (rc.right - rc.left).max(1) as u32;
         let h = (rc.bottom - rc.top).max(1) as u32;
 
         let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            r#type: kind,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_IGNORE,
@@ -239,15 +336,20 @@ impl WindowApp {
                 width: w,
                 height: h,
             },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            presentOptions: D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
         };
         // SAFETY: Valid `self.hwnd` and D2D factory.
         unsafe {
-            let target = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
+            let target = factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let base: ID2D1RenderTarget = target.cast()?;
             let brush = base.CreateSolidColorBrush(&theme::TEXT_PRIMARY, None)?;
             let logo = load_embedded_logo_bitmap(&base);
+            // Swap only after all required resources exist. Hit slots, in-flight presses
+            // and motion stay valid. Only geometry belongs to the previous factory.
+            self.first_frame = None;
+            self.motion.skyline = None;
+            self.d2d = factory;
             self.rt = Some(target);
             self.brush = Some(brush);
             self.logo = logo;
@@ -256,6 +358,10 @@ impl WindowApp {
     }
 
     fn discard_target(&mut self) {
+        self.stop_animation();
+        clear_input(&mut self.hits, &mut self.pressed, &mut self.motion);
+        self.motion.skyline = None;
+        self.first_frame = None;
         self.logo = None;
         self.brush = None;
         self.rt = None;
@@ -268,50 +374,138 @@ impl WindowApp {
         }
     }
 
-    fn animate(&mut self, active: bool) {
-        if self.ticking == active {
-            return;
-        }
-        // SAFETY: UI thread only. No callback and no worker or busy loop while idle.
-        unsafe {
-            if active {
-                self.ticking = SetTimer(Some(self.hwnd), MOTION_TIMER, 16, None) != 0;
-            } else {
-                let _ = KillTimer(Some(self.hwnd), MOTION_TIMER);
-                self.ticking = false;
+    fn can_animate(&self) -> bool {
+        // SAFETY: Read-only queries on this window's UI thread.
+        self.animations_enabled
+            && !self.state.closing
+            && unsafe {
+                GetForegroundWindow() == self.hwnd
+                    && IsWindowVisible(self.hwnd).as_bool()
+                    && !IsIconic(self.hwnd).as_bool()
             }
+    }
+
+    fn stop_animation(&mut self) {
+        self.motion.pause();
+        self.clock.stop();
+    }
+
+    fn request_frame(&mut self) -> bool {
+        // SAFETY: Query the previous presentation before requesting another.
+        let covered = self.rt.as_ref().is_some_and(|rt| unsafe {
+            rt.CheckWindowState().contains(D2D1_WINDOW_STATE_OCCLUDED)
+        });
+        if covered || !self.can_animate() {
+            self.stop_animation();
+            return false;
+        }
+        if self.clock.interval == STRIP_MS {
+            // SAFETY: Only the retained navigation band needs another glow sample.
+            let width = self
+                .rt
+                .as_ref()
+                .map_or(0, |rt| unsafe { rt.GetPixelSize().width });
+            let strip = self.strip_rect(width as i32);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), Some(&strip), false);
+            }
+        } else {
+            self.invalidate();
+        }
+        true
+    }
+
+    fn strip_rect(&self, width: i32) -> RECT {
+        let scale = self.dpi / 96.0;
+        RECT {
+            left: 0,
+            right: width,
+            top: (theme::TOPBAR_H * scale).floor() as i32,
+            bottom: (super::render::HEADER_H * scale).ceil() as i32,
         }
     }
 
-    fn render(&mut self) {
-        if self.ensure_target().is_err() {
-            self.animate(false);
-            return;
+    fn render(&mut self, dirty: RECT) -> bool {
+        let start = Instant::now();
+        if self.try_render(dirty, None).is_err() {
+            self.discard_target();
+            // Retry once from a fresh target. A persistent failure must not spin WM_PAINT.
+            if !self.retrying_paint {
+                self.retrying_paint = true;
+                self.invalidate();
+            }
+            return false;
         }
-        let Some(rt_hwnd) = self.rt.clone() else {
-            return;
-        };
-        let Some(brush) = self.brush.clone() else {
-            return;
-        };
-        let Ok(rt_base) = rt_hwnd.cast::<ID2D1RenderTarget>() else {
-            return;
-        };
+        self.retrying_paint = false;
+        self.clock.painted(start, self.motion.interval_ms());
+        self.update_hover();
+        true
+    }
+
+    fn try_render(&mut self, dirty: RECT, offscreen: Option<&ID2D1RenderTarget>) -> Result<()> {
+        self.ensure_target()?;
+        let rt_hwnd = self.rt.as_ref().context("Missing render target")?;
+        let brush = self.brush.as_ref().context("Missing D2D brush")?;
+        let rt_base = offscreen.unwrap_or(rt_hwnd);
 
         let size = unsafe { rt_base.GetSize() };
         let w = size.width.max(640.0);
         let h = size.height.max(480.0);
 
         let now = Instant::now();
+        // A scheduled frame already passed the foreground/visibility gate.
+        let animate = self.clock.interval != 0 || self.can_animate();
+        self.motion.live_frame(&self.state, now, animate);
+        if let Some(frame) = self.first_frame.take() {
+            // Same pixel size, DPI and resource domain as the window. Present exactly once.
+            unsafe {
+                rt_base.BeginDraw();
+                rt_base.DrawBitmap(
+                    &frame,
+                    None,
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+                rt_base.EndDraw(None, None)?;
+            }
+            return Ok(());
+        }
+        let strip = self.strip_rect(dirty.right);
+        let strip_only = self.clock.interval == STRIP_MS
+            && dirty.top == strip.top
+            && dirty.bottom == strip.bottom
+            && !self.hits.is_empty()
+            && !self.state.has_modal()
+            && self.state.picker.is_none();
+        // Only a successful full presentation can publish hits or enable strip-only paints.
+        self.strip_hits.clear();
         unsafe { rt_base.BeginDraw() };
         // Repaint in this same frame if a resize or data refresh shortened a scrolled page.
         for _ in 0..2 {
             self.motion.begin(&self.state, now);
+            if strip_only {
+                // The retained target keeps all other pixels. Do not rebuild
+                // settings, menu geometry, or the live pointer hit list.
+                let mut ctx = DrawCtx {
+                    factory: &self.d2d,
+                    rt: rt_base,
+                    text: &self.styles,
+                    brush,
+                    logo: self.logo.as_ref(),
+                    motion: &mut self.motion,
+                    state: &self.state,
+                    hits: &mut self.strip_hits,
+                    popup: None,
+                };
+                super::render::draw_tabs(&mut ctx, &self.state, w);
+                break;
+            }
             let max_scroll = draw_launcher(
                 &self.d2d,
-                &rt_base,
+                rt_base,
                 &self.styles,
-                &brush,
+                brush,
                 self.logo.as_ref(),
                 &self.state,
                 self.generator_request,
@@ -331,21 +525,22 @@ impl WindowApp {
             self.state.scroll_y[idx] = max_scroll;
         }
 
-        let res = unsafe { rt_base.EndDraw(None, None) };
-        self.animate(self.motion.active && res.is_ok());
-        self.update_hover();
-        if let Err(err) = res
-            && err.code().0 == D2DERR_RECREATE_TARGET_HR
-        {
-            self.discard_target();
-            self.invalidate();
-        }
+        unsafe { rt_base.EndDraw(None, None)? };
+        Ok(())
     }
 
     fn on_resize(&mut self, phys_w: u32, phys_h: u32) {
-        self.hits.clear();
+        if let Some(frame) = &self.first_frame {
+            let size = unsafe { frame.GetPixelSize() };
+            if (size.width, size.height) == (phys_w, phys_h) {
+                return;
+            }
+            self.first_frame = None;
+        }
+        self.dismiss_picker();
+        clear_input(&mut self.hits, &mut self.pressed, &mut self.motion);
         if phys_w == 0 || phys_h == 0 {
-            self.animate(false);
+            self.stop_animation();
             return;
         }
         if let Some(rt) = &self.rt {
@@ -366,7 +561,9 @@ impl WindowApp {
             .and_then(|point| HitBox::pick(&self.hits, point, self.dpi));
         if next != self.motion.hover {
             self.motion.hover = next;
-            self.invalidate();
+            if !self.clock.request_hover() {
+                self.invalidate();
+            }
         }
     }
 
@@ -394,33 +591,73 @@ impl WindowApp {
         self.update_hover();
     }
 
+    fn dismiss_picker(&mut self) {
+        if self.state.picker.take().is_some() {
+            self.hits.clear();
+            self.cancel_pointer();
+            self.invalidate();
+        }
+    }
+
+    // Only popup entries are enabled while a picker is open.
+    fn picker_key(&mut self, vk: u16) -> bool {
+        let Some((_, focus)) = self.state.picker.as_mut() else {
+            return false;
+        };
+        let mut items = self.hits.iter().filter(|h| h.enabled);
+        let count = items.clone().count();
+        if vk == VK_ESCAPE.0 {
+            self.dismiss_picker();
+        } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+            if let Some(hit) = items.nth(*focus) {
+                self.handle_action(hit.action.clone());
+            }
+        } else if count > 0 && (vk == VK_UP.0 || vk == VK_DOWN.0) {
+            *focus = (*focus + if vk == VK_UP.0 { count - 1 } else { 1 }) % count;
+            self.invalidate();
+        } else if count > 0 && (vk == VK_HOME.0 || vk == VK_END.0) {
+            *focus = if vk == VK_HOME.0 { 0 } else { count - 1 };
+            self.invalidate();
+        } else if vk == VK_TAB.0
+            || (VK_1.0..=VK_7.0).contains(&vk)
+            || vk == VK_NEXT.0
+            || vk == VK_PRIOR.0
+        {
+            self.dismiss_picker();
+            return false;
+        }
+        true
+    }
+
+    fn page_changed(&mut self) {
+        if self.state.has_modal() || self.state.picker.is_some() || self.state.closing {
+            clear_input(&mut self.hits, &mut self.pressed, &mut self.motion);
+        } else {
+            clear_page_input(&mut self.hits, &mut self.pressed, &mut self.motion);
+        }
+        self.invalidate();
+    }
+
     fn scroll(&mut self, delta: f32) {
+        self.dismiss_picker();
         let before = self.state.current_scroll();
         self.state.scroll_by(delta);
         if self.state.current_scroll() != before {
-            self.hits.clear();
-            self.invalidate();
+            self.motion.scroll_input(&self.state, delta, Instant::now());
+            self.page_changed();
         }
     }
 
     fn on_button(&mut self, x_px: i32, y_px: i32, down: bool) {
         self.on_mouse_move(x_px, y_px);
         let slot = self.motion.hover;
-        let hit = slot.map(|i| self.hits[i].action.clone());
-        // A completed worker or dismissed modal may reveal another button under
-        // the mouse. A release alone can never activate the newly exposed action.
-        if down {
-            self.pressed = hit;
-            self.motion.down = slot;
-            self.invalidate();
+        if down && slot.is_none() && self.state.picker.is_some() {
+            self.dismiss_picker();
             return;
         }
-        let pressed = self.pressed.take();
+        let action = button_action(&self.hits, &mut self.pressed, &mut self.motion, down);
         self.invalidate();
-        if self.motion.down.take() != slot || pressed != hit {
-            return;
-        }
-        if let (Some(action), Some(i)) = (hit, slot) {
+        if let (Some(action), Some(i)) = (action, slot) {
             self.motion.tap(i, Instant::now());
             self.handle_action(action);
         }
@@ -467,11 +704,11 @@ impl WindowApp {
                                 "overrides"
                             };
                             format!(
-                                "Applied 1:1 {} preset (cleared {cleared} visual {noun})",
+                                "Applied {} defaults and cleared {cleared} visual {noun}",
                                 profile.label()
                             )
                         } else {
-                            format!("Active: 1:1 {} console preset", profile.label())
+                            format!("Using {} preset defaults", profile.label())
                         }
                     }
                     QuickEdit::RestoreConsoleParity => {
@@ -482,11 +719,11 @@ impl WindowApp {
                                 "overrides"
                             };
                             format!(
-                                "Restored 1:1 {} parity (cleared {cleared} visual {noun})",
+                                "Restored {} defaults and cleared {cleared} visual {noun}",
                                 active_profile.label()
                             )
                         } else {
-                            format!("Active: 1:1 {} console preset", active_profile.label())
+                            format!("Using {} preset defaults", active_profile.label())
                         }
                     }
                     _ => format!("Saved {label} to settings.ini"),
@@ -503,8 +740,16 @@ impl WindowApp {
         // Dispatch shares the renderer's gate. This includes Enter, tab shortcuts,
         // nested health/doctor actions and hits from the previous frame.
         if !self.state.allows(&action) {
+            if matches!(
+                action,
+                ActionId::LaunchGame | ActionId::PrepareGame | ActionId::ConfirmNativeRenderBake
+            ) {
+                self.state.refresh_display_title();
+                self.invalidate();
+            }
             return;
         }
+        self.dismiss_picker();
         if action.requires_idle_runtime() && shaders::cache_in_use(&self.state.runtime_root) {
             self.state.invalidate_preparation();
             self.state.set_toast(
@@ -528,11 +773,28 @@ impl WindowApp {
             }
             ActionId::Setup(a) => self.handle_setup(a),
             ActionId::SelectTab(tab) => {
-                if self.state.active_tab != tab {
-                    self.hits.clear();
-                }
-                self.state.active_tab = tab;
+                self.state.select_tab(tab, None);
+                self.page_changed();
+            }
+            ActionId::PreparationDetails | ActionId::ViewTexturePacks => {
+                let y = if action == ActionId::ViewTexturePacks {
+                    super::render::HYPERION_CARD_SCROLL_Y
+                } else {
+                    0.0
+                };
+                self.state.select_tab(Tab::Shaders, Some(y));
+                self.page_changed();
+            }
+            ActionId::OpenPicker(first, index) => {
+                self.state.picker = Some((*first, index));
+                self.hits.clear();
+                self.cancel_pointer();
                 self.invalidate();
+            }
+            ActionId::ClosePicker => {}
+            ActionId::QuickOptions(page) => {
+                self.state.show_play(Some(page));
+                self.page_changed();
             }
             ActionId::LaunchGame => {
                 self.refresh_settings();
@@ -574,6 +836,7 @@ impl WindowApp {
                     if dir.join("game_scarlett_master.exe").is_file() {
                         self.state.invalidate_preparation();
                         self.state.config.game_dir = Some(dir);
+                        self.state.refresh_display_title();
                         let saved = self.state.config.save(&self.state.runtime_root).is_ok();
                         self.state.health = health::run_health_checks(
                             &self.state.runtime_root,
@@ -614,7 +877,7 @@ impl WindowApp {
                 self.invalidate();
             }
             ActionId::RestoreConsoleParity => {
-                self.persist_quick_setting(QuickEdit::RestoreConsoleParity, "1:1 console parity");
+                self.persist_quick_setting(QuickEdit::RestoreConsoleParity, "preset defaults");
                 self.invalidate();
             }
             ActionId::SetUpscaler(provider) => {
@@ -656,7 +919,7 @@ impl WindowApp {
                 } else {
                     self.state.set_toast(
                         ToastTone::Warning,
-                        "High-VRAM Resident Mode requires >= 20 GiB VRAM (auto-guarded on this GPU).",
+                        "Keeping textures in memory requires at least 20 GiB of video memory.",
                     );
                 }
                 self.invalidate();
@@ -1139,7 +1402,7 @@ impl WindowApp {
                 self.state.set_toast(
                     ToastTone::Info,
                     format!(
-                        "Crash Doctor scanned {} log file(s).",
+                        "Crash help checked {} log file(s).",
                         self.state.doctor.inspected_logs.len()
                     ),
                 );
@@ -1160,7 +1423,7 @@ impl WindowApp {
                             self.state.set_toast(
                                 ToastTone::Success,
                                 format!(
-                                    "Cleared {} crash log(s) — Crash Doctor refreshed.",
+                                    "Cleared {} crash log(s) and refreshed Crash help.",
                                     res.cleared_files.len()
                                 ),
                             );
@@ -1693,6 +1956,7 @@ impl WindowApp {
     }
 
     fn spawn_health_rescan(&mut self) {
+        self.state.hardware.pending_rebar = None;
         let root = self.state.runtime_root.clone();
         let cfg = self.state.config.clone();
         let tx = self.tx.clone();
@@ -1983,8 +2247,25 @@ impl WindowApp {
     fn drain_worker_events(&mut self) {
         let mut dirty = false;
         while let Ok(ev) = self.rx.try_recv() {
+            // Background startup results must never dismiss a picker or own a UI job.
+            if !matches!(
+                ev,
+                WorkerEvent::RebarReady(..) | WorkerEvent::GraphicsReady(_)
+            ) {
+                self.dismiss_picker();
+            }
             dirty = true;
             match ev {
+                WorkerEvent::GraphicsReady(factory) => {
+                    if !self.state.closing {
+                        self.use_normal_target(factory);
+                    }
+                }
+                WorkerEvent::RebarReady(adapter, result) => {
+                    if !self.state.closing && self.state.hardware.pending_rebar == Some(adapter) {
+                        self.state.finish_rebar(result);
+                    }
+                }
                 WorkerEvent::Preparing(p) => self.state.prepare.update(p),
                 WorkerEvent::Prepared(outcome) => self.finish_prepare(outcome),
                 WorkerEvent::GameExited => {
@@ -2193,6 +2474,7 @@ impl WindowApp {
                 } => {
                     self.state.hyperion.installing_ds = false;
                     self.state.health = *health;
+                    self.state.health.refresh_rebar(&self.state.hardware);
                     self.state.hyperion.status = *status;
                     match result {
                         Ok(rep) => {
@@ -2229,6 +2511,7 @@ impl WindowApp {
                 WorkerEvent::HealthRescanDone { hw, health } => {
                     self.state.busy_label = None;
                     self.state.hardware = *hw;
+                    self.state.refresh_display_title();
                     self.state.health = *health;
                     self.state.invalidate_preparation();
                     self.refresh_settings();
@@ -2237,7 +2520,7 @@ impl WindowApp {
                     self.state.set_toast(
                         ToastTone::Success,
                         format!(
-                            "PC Health scan complete: {}/{} healthy.",
+                            "PC check complete · {} of {} checks passed.",
                             self.state.health.ok_count,
                             self.state.health.items.len()
                         ),
@@ -2414,9 +2697,11 @@ pub fn focus_existing_instance() {
     // SAFETY: Standard Win32 window lookup and foreground activation.
     unsafe {
         if let Ok(hwnd) = FindWindowW(WINDOW_CLASS_NAME, PCWSTR::null())
-            && !hwnd.0.is_null()
+            && IsWindowVisible(hwnd).as_bool()
         {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
             let _ = SetForegroundWindow(hwnd);
         }
     }
@@ -2424,152 +2709,57 @@ pub fn focus_existing_instance() {
 
 /// Creates and runs the native Win32 + Direct2D Obsidian & Gold launcher window.
 pub fn run_gui_window(runtime_root: PathBuf) -> Result<()> {
-    // SAFETY: Full Win32 message loop running on STA COM apartment thread.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let hmodule = GetModuleHandleW(None)?;
-        let hinst = HINSTANCE(hmodule.0);
+    startup::run(runtime_root)
+}
 
-        let icon = LoadImageW(
-            Some(hinst),
-            PCWSTR(std::ptr::dangling::<u16>()),
-            IMAGE_ICON,
-            0,
-            0,
-            LR_DEFAULTSIZE,
-        )
-        .ok()
-        .map(|h| windows::Win32::UI::WindowsAndMessaging::HICON(h.0))
-        .unwrap_or_default();
+// Native dialogs can dispatch messages while a command still borrows the app.
+// Coalesce these requests until the outer callback returns, without posting a
+// stream of retry messages into the dialog's nested message pump.
+struct WindowData {
+    app: RefCell<WindowApp>,
+    presented: Cell<bool>,
+    size: Cell<Option<(u32, u32)>>,
+    dpi: Cell<Option<u32>>,
+    repaint: Cell<bool>,
+    workers: Cell<bool>,
+}
 
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinst,
-            hIcon: icon,
-            hIconSm: icon,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: WINDOW_CLASS_NAME,
-            ..Default::default()
-        };
-        let atom = RegisterClassExW(&wc);
-        if atom == 0 {
-            anyhow::bail!("RegisterClassExW failed");
+impl WindowData {
+    fn paint_or_preserve(&self, dirty: RECT) -> bool {
+        if let Ok(mut app) = self.app.try_borrow_mut() {
+            self.presented.set(app.render(dirty));
+        } else {
+            // A nested dialog still owns the app. Leave the last good pixels intact.
+            self.repaint.set(true);
         }
+        self.presented.get()
+    }
 
-        let title =
-            runtime::str_to_wide_null(&format!("PegasusVI Launcher v{}", pegasus_core::VERSION));
-
-        let mut desired = RECT {
-            left: 0,
-            top: 0,
-            right: theme::DEFAULT_WIDTH as i32,
-            bottom: theme::DEFAULT_HEIGHT as i32,
-        };
-        let _ = AdjustWindowRectExForDpi(
-            &mut desired,
-            WS_OVERLAPPEDWINDOW,
-            false,
-            WINDOW_EX_STYLE(0),
-            96,
-        );
-
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            WINDOW_CLASS_NAME,
-            PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            desired.right - desired.left,
-            desired.bottom - desired.top,
-            None,
-            None,
-            Some(hinst),
-            None,
-        )?;
-
-        // Windows 11 native Obsidian title bar & border via DWM attributes.
-        let dark_mode: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark_mode).cast(),
-            size_of::<i32>() as u32,
-        );
-        let cap_col = theme::DWM_CAPTION_COLORREF;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            (&raw const cap_col).cast(),
-            size_of::<u32>() as u32,
-        );
-        let bdr_col = theme::DWM_BORDER_COLORREF;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&raw const bdr_col).cast(),
-            size_of::<u32>() as u32,
-        );
-        let txt_col = theme::DWM_TEXT_COLORREF;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_TEXT_COLOR,
-            (&raw const txt_col).cast(),
-            size_of::<u32>() as u32,
-        );
-
-        let app = Box::new(RefCell::new(WindowApp::new(hwnd, runtime_root)?));
-        let app_ptr = Box::into_raw(app);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
-
-        // Adjust initial window size for actual monitor DPI if > 96.
-        let actual_dpi = GetDpiForWindow(hwnd).max(96);
-        if actual_dpi != 96 {
-            let scale = actual_dpi as f32 / 96.0;
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: (theme::DEFAULT_WIDTH * scale).round() as i32,
-                bottom: (theme::DEFAULT_HEIGHT * scale).round() as i32,
-            };
-            let _ = AdjustWindowRectExForDpi(
-                &mut rc,
-                WS_OVERLAPPEDWINDOW,
-                false,
-                WINDOW_EX_STYLE(0),
-                actual_dpi,
-            );
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                rc.right - rc.left,
-                rc.bottom - rc.top,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
-            );
-        }
-
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = InvalidateRect(Some(hwnd), None, false);
-
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        // Reclaim heap-allocated app state after `WM_DESTROY`.
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowApp>;
-        if !ptr.is_null() {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
+    fn flush_deferred(&self) {
+        if (self.repaint.get()
+            || self.workers.get()
+            || self.dpi.get().is_some()
+            || self.size.get().is_some())
+            && let Ok(mut app) = self.app.try_borrow_mut()
+        {
+            if let Some(dpi) = self.dpi.take() {
+                app.dismiss_picker();
+                app.dpi = dpi.max(96) as f32;
+                app.clock.refresh_hz = pacing::refresh_rate(app.hwnd);
+                app.discard_target();
+                app.invalidate();
+            }
+            if let Some((w, h)) = self.size.take() {
+                app.on_resize(w, h);
+            }
+            if self.workers.replace(false) {
+                app.drain_worker_events();
+            }
+            if self.repaint.replace(false) {
+                app.invalidate();
+            }
         }
     }
-    Ok(())
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -2578,39 +2768,111 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: `GWLP_USERDATA` stores our `Box<RefCell<WindowApp>>` pointer while window is alive.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowApp>;
+    // SAFETY: The startup guard owns the box until after the last callback returns.
+    if msg == WM_NCDESTROY {
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowData;
+    let data = unsafe { ptr.as_ref() };
+    let result = unsafe { dispatch(hwnd, msg, wparam, lparam, data) };
+    if let Some(data) = data
+        && msg != WM_DESTROY
+    {
+        data.flush_deferred();
+    }
+    result
+}
 
+unsafe fn dispatch(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    data: Option<&WindowData>,
+) -> LRESULT {
     if msg == WM_GETMINMAXINFO {
         let mmi = lparam.0 as *mut MINMAXINFO;
         if !mmi.is_null() {
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
-            let scale = dpi / 96.0;
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            let scale = dpi as f32 / 96.0;
+            // The minimum layout is a client size in DIPs, excluding the window frame.
+            let mut bounds = RECT {
+                right: (960.0 * scale).round() as i32,
+                bottom: (648.0 * scale).round() as i32,
+                ..Default::default()
+            };
             unsafe {
-                (*mmi).ptMinTrackSize.x = (theme::MIN_WIDTH as f32 * scale).round() as i32;
-                (*mmi).ptMinTrackSize.y = (theme::MIN_HEIGHT as f32 * scale).round() as i32;
+                if AdjustWindowRectExForDpi(
+                    &mut bounds,
+                    WS_OVERLAPPEDWINDOW,
+                    false,
+                    WINDOW_EX_STYLE(0),
+                    dpi,
+                )
+                .is_ok()
+                {
+                    (*mmi).ptMinTrackSize.x = bounds.right - bounds.left;
+                    (*mmi).ptMinTrackSize.y = bounds.bottom - bounds.top;
+                } else {
+                    (*mmi).ptMinTrackSize.x = (theme::MIN_WIDTH as f32 * scale).round() as i32;
+                    (*mmi).ptMinTrackSize.y = (theme::MIN_HEIGHT as f32 * scale).round() as i32;
+                }
+                if let Some(work) = startup::work_area(hwnd) {
+                    let min = &mut (*mmi).ptMinTrackSize;
+                    min.x = min.x.min(work.right - work.left);
+                    min.y = min.y.min(work.bottom - work.top);
+                }
             }
         }
         return LRESULT(0);
     }
 
     if msg == WM_ERASEBKGND {
+        if let Some(data) = data
+            && data.app.try_borrow().is_err()
+        {
+            data.repaint.set(true);
+        }
+        if data.is_none_or(|data| !data.presented.get()) {
+            let mut client = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+                startup::fill_dark(HDC(wparam.0 as _), &client);
+            }
+        }
         return LRESULT(1);
     }
 
-    if !ptr.is_null() {
-        let cell = unsafe { &*ptr };
+    if let Some(data) = data {
+        let cell = &data.app;
         match msg {
-            WM_TIMER if wparam.0 == MOTION_TIMER => {
-                if let Ok(app) = cell.try_borrow()
-                    && app.ticking
-                {
+            WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.clock.refresh_hz = pacing::refresh_rate(hwnd);
                     app.invalidate();
                 }
-                return LRESULT(0);
+            }
+            WM_SHOWWINDOW | WM_ACTIVATE | WM_SETTINGCHANGE => {
+                if let Ok(mut app) = cell.try_borrow_mut() {
+                    if msg == WM_SETTINGCHANGE {
+                        app.animations_enabled = client_animations_enabled();
+                        app.invalidate();
+                    }
+                    if !app.animations_enabled
+                        || (msg != WM_SETTINGCHANGE && wparam.0 & 0xffff == 0)
+                    {
+                        app.dismiss_picker();
+                        app.stop_animation();
+                    } else {
+                        app.invalidate();
+                    }
+                }
             }
             WM_MOUSELEAVE | WM_CANCELMODE => {
                 if let Ok(mut app) = cell.try_borrow_mut() {
+                    if msg == WM_CANCELMODE {
+                        app.dismiss_picker();
+                    }
                     app.cancel_pointer();
                 }
                 if msg == WM_MOUSELEAVE {
@@ -2620,8 +2882,12 @@ unsafe extern "system" fn wnd_proc(
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 unsafe { BeginPaint(hwnd, &mut ps) };
-                if let Ok(mut app) = cell.try_borrow_mut() {
-                    app.render();
+                if ps.rcPaint.right > ps.rcPaint.left
+                    && ps.rcPaint.bottom > ps.rcPaint.top
+                    && !unsafe { IsIconic(hwnd) }.as_bool()
+                    && !data.paint_or_preserve(ps.rcPaint)
+                {
+                    startup::fill_dark(ps.hdc, &ps.rcPaint);
                 }
                 unsafe {
                     let _ = EndPaint(hwnd, &ps);
@@ -2631,18 +2897,13 @@ unsafe extern "system" fn wnd_proc(
             WM_SIZE => {
                 let w = (lparam.0 & 0xFFFF) as u32;
                 let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                if let Ok(mut app) = cell.try_borrow_mut() {
-                    app.on_resize(w, h);
-                }
+                data.size.set(Some((w, h)));
                 return LRESULT(0);
             }
             WM_DPICHANGED => {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
-                if let Ok(mut app) = cell.try_borrow_mut() {
-                    app.dpi = new_dpi.max(96) as f32;
-                    app.discard_target();
-                    app.invalidate();
-                }
+                data.dpi.set(Some(new_dpi));
+                data.flush_deferred();
                 let suggested = lparam.0 as *const RECT;
                 if !suggested.is_null() {
                     unsafe {
@@ -2710,12 +2971,10 @@ unsafe extern "system" fn wnd_proc(
                         return LRESULT(0);
                     }
                     if app.state.hyperion.native_bake_prompt.is_some() {
-                        if lparam.0 & (1 << 30) == 0 {
-                            if vk == VK_ESCAPE.0 {
-                                app.handle_action(ActionId::CancelNativeRenderBake);
-                            } else if vk == VK_RETURN.0 {
-                                app.handle_action(ActionId::ConfirmNativeRenderBake);
-                            }
+                        if let Some(action) =
+                            bake_prompt_key(vk, lparam.0 & (1 << 30) != 0, &app.hits)
+                        {
+                            app.handle_action(action);
                         }
                         return LRESULT(0);
                     }
@@ -2725,14 +2984,19 @@ unsafe extern "system" fn wnd_proc(
                         }
                         return LRESULT(0);
                     }
+                    if app.state.picker.is_some()
+                        && (lparam.0 & (1 << 30) != 0 || app.picker_key(vk))
+                    {
+                        return LRESULT(0);
+                    }
                     match vk {
                         x if x == VK_HOME.0 => app.scroll(-f32::MAX),
                         x if x == VK_END.0 => app.scroll(f32::MAX),
                         x if x == VK_PRIOR.0 || x == VK_NEXT.0 => {
                             if let Some(rt) = &app.rt {
                                 let height = unsafe { rt.GetSize() }.height;
-                                let step =
-                                    (height - theme::TOPBAR_H - theme::TOAST_H - 56.0).max(56.0);
+                                let view = super::render::viewport(&app.state, height);
+                                let step = (view.end - view.start - 56.0).max(56.0);
                                 app.scroll(if x == VK_NEXT.0 { step } else { -step });
                             }
                         }
@@ -2752,18 +3016,17 @@ unsafe extern "system" fn wnd_proc(
                                 Tab::ALL[(app.state.active_tab.index() + 1) % Tab::ALL.len()];
                             app.handle_action(ActionId::SelectTab(next));
                         }
-                        x if x == VK_RETURN.0
-                            && lparam.0 & (1 << 30) == 0
-                            && app.state.active_tab == Tab::Play =>
-                        {
-                            if app.state.config.title_exe().is_some() {
-                                if let Some(i) = app.hits.iter().rposition(|hit| {
-                                    hit.enabled && hit.action == ActionId::LaunchGame
-                                }) {
-                                    app.motion.tap(i, Instant::now());
-                                }
+                        x if x == VK_RETURN.0 && lparam.0 & (1 << 30) == 0 => {
+                            if let Some(i) = app.state.launch_shortcut(&app.hits) {
+                                app.motion.tap(i, Instant::now());
                                 app.handle_action(ActionId::LaunchGame);
                             }
+                        }
+                        x if x == VK_ESCAPE.0
+                            && app.state.active_tab == Tab::Play
+                            && app.state.quick_page.is_some() =>
+                        {
+                            app.handle_action(ActionId::SelectTab(Tab::Play));
                         }
                         x if x == VK_ESCAPE.0 => {
                             let mut changed = false;
@@ -2785,22 +3048,25 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             WM_APP_WORKER => {
-                if let Ok(mut app) = cell.try_borrow_mut() {
-                    app.drain_worker_events();
-                }
+                data.workers.set(true);
                 return LRESULT(0);
             }
             WM_ACTIVATEAPP if wparam.0 == 0 => {
                 if let Ok(mut app) = cell.try_borrow_mut() {
+                    app.dismiss_picker();
+                    app.stop_animation();
                     app.cancel_pointer();
                 }
             }
             WM_ACTIVATEAPP if wparam.0 != 0 => {
+                // ShowWindow activates synchronously. Initial settings were just loaded.
                 if let Ok(mut app) = cell.try_borrow_mut()
-                    && !app.state.worker_active()
-                    && !app.state.game_running
+                    && !app.starting
                 {
-                    app.refresh_settings();
+                    app.state.refresh_display_title();
+                    if !app.state.worker_active() && !app.state.game_running {
+                        app.refresh_settings();
+                    }
                     app.invalidate();
                 }
             }
@@ -2808,6 +3074,7 @@ unsafe extern "system" fn wnd_proc(
                 let Ok(mut app) = cell.try_borrow_mut() else {
                     return LRESULT(0);
                 };
+                app.stop_animation();
                 if app.state.worker_active() {
                     // Do not destroy a window that owns a writer or child pipes.
                     // Cancellation is cooperative, including when paused.
@@ -2822,8 +3089,12 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             WM_DESTROY => {
+                data.size.set(None);
+                data.dpi.set(None);
+                data.workers.set(false);
+                data.repaint.set(false);
                 if let Ok(mut app) = cell.try_borrow_mut() {
-                    app.animate(false);
+                    app.stop_animation();
                     app.control_prepare(Control::Cancel);
                     app.cancel_hyperion_jobs();
                     app.prewarm_cancel.store(true, Ordering::Relaxed);
@@ -2844,6 +3115,107 @@ unsafe extern "system" fn wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page_hits() -> Vec<HitBox> {
+        use crate::ui::{render::HEADER_H, widgets::rect};
+        let mut hits: Vec<_> = Tab::ALL
+            .into_iter()
+            .map(|tab| {
+                let x = tab.index() as f32 * 160.0;
+                HitBox {
+                    rect: rect(x, theme::TOPBAR_H, x + 160.0, HEADER_H),
+                    action: ActionId::SelectTab(tab),
+                    enabled: true,
+                }
+            })
+            .collect();
+        hits.push(HitBox {
+            rect: rect(0.0, HEADER_H, 160.0, HEADER_H + 100.0),
+            action: ActionId::LaunchGame,
+            enabled: true,
+        });
+        hits
+    }
+
+    #[test]
+    fn two_tab_clicks_before_repaint_keep_only_navigation() {
+        let mut hits = page_hits();
+        let mut motion = Motion::default();
+        let mut pressed = None;
+        for tab in [Tab::Health, Tab::Shaders] {
+            let point = (tab.index() as i32 * 160 + 80, theme::TOPBAR_H as i32 + 10);
+            motion.hover = HitBox::pick(&hits, point, 96.0);
+            assert_eq!(button_action(&hits, &mut pressed, &mut motion, true), None);
+            assert_eq!(
+                button_action(&hits, &mut pressed, &mut motion, false),
+                Some(ActionId::SelectTab(tab))
+            );
+            clear_page_input(&mut hits, &mut pressed, &mut motion);
+            assert_eq!(hits.len(), Tab::ALL.len());
+            assert_eq!(
+                HitBox::pick(
+                    &hits,
+                    (80, super::super::render::HEADER_H as i32 + 10),
+                    96.0
+                ),
+                None
+            );
+            assert!(pressed.is_none() && motion.down.is_none() && motion.hover.is_none());
+        }
+    }
+
+    #[test]
+    fn scroll_cancels_pending_press_and_rejects_invalid_navigation() {
+        let mut hits = page_hits();
+        let mut motion = Motion::default();
+        let mut pressed = None;
+        motion.hover = Some(Tab::ALL.len());
+        button_action(&hits, &mut pressed, &mut motion, true);
+        clear_page_input(&mut hits, &mut pressed, &mut motion);
+        assert!(pressed.is_none() && motion.down.is_none() && motion.hover.is_none());
+        motion.hover = HitBox::pick(&hits, (80, theme::TOPBAR_H as i32 + 10), 96.0);
+        assert_eq!(motion.hover, Some(0));
+        assert_eq!(button_action(&hits, &mut pressed, &mut motion, false), None);
+        hits[1].enabled = false;
+        clear_page_input(&mut hits, &mut pressed, &mut motion);
+        assert!(hits.is_empty());
+        hits = page_hits();
+        hits.swap(0, 1);
+        clear_page_input(&mut hits, &mut pressed, &mut motion);
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn bake_enter_requires_a_fresh_press_and_a_visible_enabled_confirmation() {
+        use ActionId::{CancelNativeRenderBake, ConfirmNativeRenderBake, PromptNativeRenderBake};
+        let enter = |hits: &[HitBox]| bake_prompt_key(VK_RETURN.0, false, hits);
+        assert_eq!(enter(&[]), None);
+        assert_eq!(
+            bake_prompt_key(VK_ESCAPE.0, false, &[]),
+            Some(CancelNativeRenderBake)
+        );
+        let mut hits = vec![HitBox {
+            rect: Default::default(),
+            action: PromptNativeRenderBake,
+            enabled: true,
+        }];
+        assert_eq!(enter(&hits), None);
+        hits[0].action = ConfirmNativeRenderBake;
+        hits[0].enabled = false;
+        assert_eq!(enter(&hits), None);
+        hits[0].enabled = true;
+        assert_eq!(bake_prompt_key(VK_RETURN.0, true, &hits), None);
+        assert_eq!(enter(&hits), Some(ConfirmNativeRenderBake));
+
+        let mut pressed = Some(ConfirmNativeRenderBake);
+        let mut motion = Motion::default();
+        motion.hover = Some(0);
+        motion.down = Some(0);
+        clear_input(&mut hits, &mut pressed, &mut motion);
+        assert!(hits.is_empty() && pressed.is_none());
+        assert_eq!(enter(&hits), None);
+        assert!(motion.hover.is_none() && motion.down.is_none());
+    }
 
     #[test]
     fn stale_xess_rates_cannot_pass_the_save_guard() {

@@ -744,6 +744,7 @@ mod tests {
             vram_budget_bytes: 30 << 30,
             vram_usage_bytes: 2 << 30,
             rebar_gpu_upload: Some(true),
+            pending_rebar: None,
             vram_tier: VramTier::HighVramResident24G,
             cpu_vendor: "AMD".into(),
             cpu_brand: "AMD Ryzen 7 7800X3D".into(),

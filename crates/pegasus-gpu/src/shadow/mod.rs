@@ -205,8 +205,7 @@ impl Shadow {
     /// / `PAGE_READONLY` VEH guards).
     #[inline]
     pub(crate) fn clwb_covered(&self) -> bool {
-        crate::perf_flags::opt_clwb_ledger()
-            && self.clwb.as_ref().is_some_and(|c| c.is_active())
+        crate::perf_flags::opt_clwb_ledger() && self.clwb.as_ref().is_some_and(|c| c.is_active())
     }
 }
 

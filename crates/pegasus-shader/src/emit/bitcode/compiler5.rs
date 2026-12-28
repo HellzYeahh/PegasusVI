@@ -15,9 +15,7 @@
 //!   uniform scalar/pair (`<= 2` distinct lanes) `cbufferLoadLegacy` LICM in large
 //!   compute loops (`<= 48` header Phis, `<= 2048` loop insts).
 
-use super::{
-    Bin, Inst, Module, Op, Term, TypeDef, V, for_each_operand, opt,
-};
+use super::{Bin, Inst, Module, Op, Term, TypeDef, V, for_each_operand, opt};
 use crate::emit::C5_BOOL_SELECT_SIMP;
 
 /// Result of attempting a zero- or single-instruction collapse of `select.i1(c, a, b)`.
@@ -453,8 +451,7 @@ impl Module {
                     self.insts[fid as usize].op.clone(),
                 ) && op1 == op2
                     && matches!(op1, Bin::Or | Bin::And | Bin::Xor)
-                    && let Some((shared, rem_t, rem_f)) =
-                        match_shared_comm_operand(a1, b1, a2, b2)
+                    && let Some((shared, rem_t, rem_f)) = match_shared_comm_operand(a1, b1, a2, b2)
                 {
                     let st = simplify_i1_arm_with_facts(
                         self,
@@ -652,58 +649,56 @@ impl Module {
                     && c2a == c2b
                 {
                     if ta == tb {
-                        let inner_v = match try_collapse_bool_select(
-                            self, &repl, &mutated, c, fa, fb, yes,
-                        ) {
-                            BoolSelectCollapse::Val(v) => v,
-                            BoolSelectCollapse::Bin(bop, u, w) => {
-                                let nid = self.insts.len() as u32;
-                                self.insts.push(Inst {
-                                    ty: i1_ty,
-                                    op: Op::Bin(bop, u, w),
-                                });
-                                insert_before.push((bi, id, nid));
-                                V::Inst(nid)
-                            }
-                            BoolSelectCollapse::KeepSelect => {
-                                let nid = self.insts.len() as u32;
-                                self.insts.push(Inst {
-                                    ty: i1_ty,
-                                    op: Op::Select(c, fa, fb),
-                                });
-                                insert_before.push((bi, id, nid));
-                                V::Inst(nid)
-                            }
-                        };
+                        let inner_v =
+                            match try_collapse_bool_select(self, &repl, &mutated, c, fa, fb, yes) {
+                                BoolSelectCollapse::Val(v) => v,
+                                BoolSelectCollapse::Bin(bop, u, w) => {
+                                    let nid = self.insts.len() as u32;
+                                    self.insts.push(Inst {
+                                        ty: i1_ty,
+                                        op: Op::Bin(bop, u, w),
+                                    });
+                                    insert_before.push((bi, id, nid));
+                                    V::Inst(nid)
+                                }
+                                BoolSelectCollapse::KeepSelect => {
+                                    let nid = self.insts.len() as u32;
+                                    self.insts.push(Inst {
+                                        ty: i1_ty,
+                                        op: Op::Select(c, fa, fb),
+                                    });
+                                    insert_before.push((bi, id, nid));
+                                    V::Inst(nid)
+                                }
+                            };
                         self.insts[id as usize].op = Op::Select(c2a, ta, inner_v);
                         mutated[id as usize] = true;
                         changed = true;
                         continue;
                     }
                     if fa == fb {
-                        let inner_v = match try_collapse_bool_select(
-                            self, &repl, &mutated, c, ta, tb, yes,
-                        ) {
-                            BoolSelectCollapse::Val(v) => v,
-                            BoolSelectCollapse::Bin(bop, u, w) => {
-                                let nid = self.insts.len() as u32;
-                                self.insts.push(Inst {
-                                    ty: i1_ty,
-                                    op: Op::Bin(bop, u, w),
-                                });
-                                insert_before.push((bi, id, nid));
-                                V::Inst(nid)
-                            }
-                            BoolSelectCollapse::KeepSelect => {
-                                let nid = self.insts.len() as u32;
-                                self.insts.push(Inst {
-                                    ty: i1_ty,
-                                    op: Op::Select(c, ta, tb),
-                                });
-                                insert_before.push((bi, id, nid));
-                                V::Inst(nid)
-                            }
-                        };
+                        let inner_v =
+                            match try_collapse_bool_select(self, &repl, &mutated, c, ta, tb, yes) {
+                                BoolSelectCollapse::Val(v) => v,
+                                BoolSelectCollapse::Bin(bop, u, w) => {
+                                    let nid = self.insts.len() as u32;
+                                    self.insts.push(Inst {
+                                        ty: i1_ty,
+                                        op: Op::Bin(bop, u, w),
+                                    });
+                                    insert_before.push((bi, id, nid));
+                                    V::Inst(nid)
+                                }
+                                BoolSelectCollapse::KeepSelect => {
+                                    let nid = self.insts.len() as u32;
+                                    self.insts.push(Inst {
+                                        ty: i1_ty,
+                                        op: Op::Select(c, ta, tb),
+                                    });
+                                    insert_before.push((bi, id, nid));
+                                    V::Inst(nid)
+                                }
+                            };
                         self.insts[id as usize].op = Op::Select(c2a, inner_v, fa);
                         mutated[id as usize] = true;
                         changed = true;
@@ -746,8 +741,8 @@ mod tests {
     use crate::emit::shader::Shader;
     use crate::emit::validator::Validator;
     use crate::emit::{
-        C4_ALL, C4_CFG_ICACHE, C4_GVN_LICM, C41_CLASS_CONE, C5_ALL, C5_BOOL_SELECT_SIMP,
-        C5_CLASS_CONE_V2, C5_POST_C41_CLEANUP, C5_SCALAR_CBV_LICM, with_c5_opt,
+        C4_ALL, C4_CFG_ICACHE, C4_GVN_LICM, C5_ALL, C5_BOOL_SELECT_SIMP, C5_CLASS_CONE_V2,
+        C5_POST_C41_CLEANUP, C5_SCALAR_CBV_LICM, C41_CLASS_CONE, with_c5_opt,
     };
 
     fn validate_dxil(mut dxil: Vec<u8>) {
@@ -858,7 +853,17 @@ mod tests {
             Attr::NoUnwind,
             void_ty,
             140,
-            &[uav, c32, undef, trans_pole_bits, undef, undef, undef, m1, c4],
+            &[
+                uav,
+                c32,
+                undef,
+                trans_pole_bits,
+                undef,
+                undef,
+                undef,
+                m1,
+                c4,
+            ],
         );
 
         // 4. Pole clamped by `Saturate(7)` barrier -> `legacy_mul` -> rawBufferStore: MUST strip!
@@ -1238,7 +1243,10 @@ mod tests {
         };
         let a = make();
         let b = make();
-        assert_eq!(a, b, "Compiler 5.0 DXIL emission must be 100% bit-identical");
+        assert_eq!(
+            a, b,
+            "Compiler 5.0 DXIL emission must be 100% bit-identical"
+        );
         validate_dxil(a);
     }
 }

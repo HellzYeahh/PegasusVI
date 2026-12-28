@@ -723,12 +723,7 @@ impl FgGraph {
 
     /// Keyed wrapper over [`Self::has_prior_wave_overlap_slot`] for Step 3a wave-boundary checks.
     #[inline]
-    fn has_prior_wave_overlap(
-        &self,
-        region_acc_gen: u32,
-        acc: FgResAccess,
-        max_wave: u32,
-    ) -> bool {
+    fn has_prior_wave_overlap(&self, region_acc_gen: u32, acc: FgResAccess, max_wave: u32) -> bool {
         let Some(slot) = self.slots.get(acc.res_id) else {
             return false;
         };
@@ -1155,7 +1150,10 @@ impl FgGraph {
                     }
                     let cur = self.nodes[i];
                     if cur.kind == FgNodeKind::BarrierOnly && !cur.is_hard_wall() {
-                        if cur.barrier_is_global && !cur.barrier_is_buffer_global && is_prunable_barrier(&cur) {
+                        if cur.barrier_is_global
+                            && !cur.barrier_is_buffer_global
+                            && is_prunable_barrier(&cur)
+                        {
                             record_dom_global(
                                 &mut pre_region_dom,
                                 cur.barrier_sync_before,
@@ -1225,9 +1223,7 @@ impl FgGraph {
                             cur.barrier_access_after,
                         );
                     if !(region_all_complete
-                        && (absorbable_scoped
-                            || absorbable_buf_global
-                            || absorbable_disjoint_uav))
+                        && (absorbable_scoped || absorbable_buf_global || absorbable_disjoint_uav))
                     {
                         break;
                     }
@@ -1561,8 +1557,9 @@ impl FgGraph {
                     let b_node = self.nodes[bar_idx as usize];
                     let acc_start = b_node.access_start as usize;
                     let acc_len = b_node.access_len as usize;
-                    let is_disjoint_uav =
-                        b_node.barrier_is_global && !b_node.barrier_is_buffer_global && acc_len == 0;
+                    let is_disjoint_uav = b_node.barrier_is_global
+                        && !b_node.barrier_is_buffer_global
+                        && acc_len == 0;
 
                     let barrier_wave = if opts.allow_reorder {
                         let mut bw = 0u32;
@@ -4660,7 +4657,8 @@ mod tests {
         for res_idx in 0u64..66 {
             let res_id = 0x10_0000 + res_idx * 0x100;
             for is_write in [false, true] {
-                let probe = FgResAccess::buffer(res_id, is_write, CS, if is_write { UAV } else { SRV });
+                let probe =
+                    FgResAccess::buffer(res_id, is_write, CS, if is_write { UAV } else { SRV });
                 for max_wave in [0u32, 1, 2, 64, 128, 192] {
                     let expected = g.wave_accesses.iter().any(|&(pw, pa)| {
                         pw <= max_wave

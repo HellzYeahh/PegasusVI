@@ -11,13 +11,13 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_REGULAR,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -36,7 +36,13 @@ pub const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../../assets/pegasus-log
 
 pub struct TextStyles {
     pub brand: IDWriteTextFormat,
+    pub brand_width: f32,
+    pub tab_widths: [f32; Tab::ALL.len()],
+    title: IDWriteTextFormat,
+    numeral: IDWriteTextFormat,
+    auto_width: f32,
     pub page_title: IDWriteTextFormat,
+    pub sheet_title: IDWriteTextFormat,
     pub section_hdr: IDWriteTextFormat,
     pub card_title: IDWriteTextFormat,
     pub body_wrap: IDWriteTextFormat,
@@ -48,19 +54,19 @@ pub struct TextStyles {
     pub caption_center: IDWriteTextFormat,
     pub badge_center: IDWriteTextFormat,
     pub cta_center: IDWriteTextFormat,
-    pub metric_val: IDWriteTextFormat,
     pub mono_wrap: IDWriteTextFormat,
     pub mono_line: IDWriteTextFormat,
 }
 
 impl TextStyles {
     pub fn new(dwrite: &IDWriteFactory) -> Result<Self> {
-        let make = |family: PCWSTR,
-                    weight,
-                    size: f32,
-                    align,
-                    valign,
-                    wrap: bool|
+        let format = |family: PCWSTR,
+                      style,
+                      weight,
+                      size: f32,
+                      align,
+                      valign,
+                      wrap: bool|
          -> Result<IDWriteTextFormat> {
             // SAFETY: Valid DirectWrite factory and font family wide string.
             unsafe {
@@ -68,7 +74,7 @@ impl TextStyles {
                     family,
                     None,
                     weight,
-                    DWRITE_FONT_STYLE_NORMAL,
+                    style,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
                     w!("en-US"),
@@ -93,11 +99,76 @@ impl TextStyles {
             }
         };
 
+        let make = |family, weight, size, align, valign, wrap| {
+            format(
+                family,
+                DWRITE_FONT_STYLE_NORMAL,
+                weight,
+                size,
+                align,
+                valign,
+                wrap,
+            )
+        };
+        let measure = |text: &str, font: &IDWriteTextFormat| -> Result<f32> {
+            // SAFETY: The layout copies the UTF-16 input. Measure once per style set.
+            unsafe {
+                let layout = dwrite.CreateTextLayout(
+                    &text.encode_utf16().collect::<Vec<_>>(),
+                    font,
+                    512.0,
+                    96.0,
+                )?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut metrics)?;
+                Ok(metrics.width)
+            }
+        };
+        let brand = make(
+            w!("Bahnschrift"),
+            DWRITE_FONT_WEIGHT_BOLD,
+            19.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let serif = |style| {
+            format(
+                w!("Georgia"),
+                style,
+                DWRITE_FONT_WEIGHT_REGULAR,
+                52.0,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )
+        };
+        let title = serif(DWRITE_FONT_STYLE_NORMAL)?;
+        let body_semi = make(
+            w!("Segoe UI"),
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            13.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?;
+        let mut tab_widths = [0.0; Tab::ALL.len()];
+        for tab in Tab::ALL {
+            tab_widths[tab.index()] = measure(tab.nav_label(), &body_semi)?;
+        }
+
         Ok(Self {
-            brand: make(
+            brand_width: measure("Pegasus", &brand)?,
+            brand,
+            tab_widths,
+            auto_width: measure("Auto", &title)?,
+            title,
+            numeral: serif(DWRITE_FONT_STYLE_ITALIC)?,
+            body_semi,
+            sheet_title: make(
                 w!("Bahnschrift"),
                 DWRITE_FONT_WEIGHT_BOLD,
-                19.0,
+                26.0,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
@@ -133,14 +204,6 @@ impl TextStyles {
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                 true,
-            )?,
-            body_semi: make(
-                w!("Segoe UI"),
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                13.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
             )?,
             body_center: make(
                 w!("Segoe UI"),
@@ -195,14 +258,6 @@ impl TextStyles {
                 DWRITE_FONT_WEIGHT_BOLD,
                 15.5,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false,
-            )?,
-            metric_val: make(
-                w!("Bahnschrift"),
-                DWRITE_FONT_WEIGHT_BOLD,
-                22.0,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?,
@@ -266,6 +321,7 @@ pub struct DrawCtx<'a> {
     pub logo: Option<&'a ID2D1Bitmap>,
     pub(super) motion: &'a mut Motion,
     pub hits: &'a mut Vec<HitBox>,
+    pub(super) popup: Option<super::render::Popup>,
     pub state: &'a LauncherState,
 }
 
@@ -308,7 +364,7 @@ impl<'a> DrawCtx<'a> {
         enabled: bool,
         selected: bool,
     ) -> (bool, Feedback) {
-        let enabled = enabled && self.state.allows(&action);
+        let enabled = enabled && self.state.display_allows(&action);
         let feedback = self
             .motion
             .feedback(self.hits.len(), &action, enabled, selected);
@@ -322,7 +378,7 @@ impl<'a> DrawCtx<'a> {
 
     pub(super) fn fade_in(&self, area: D2D_RECT_F) {
         let mut shade = theme::BG_OBSIDIAN;
-        shade.a = self.motion.remaining() * 0.55;
+        shade.a = self.motion.remaining() * 0.07;
         if shade.a > 0.0 {
             self.fill_rect(area, shade);
         }
@@ -402,12 +458,25 @@ impl<'a> DrawCtx<'a> {
         if text.is_empty() {
             return;
         }
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        // Most labels fit on the stack. UTF-8 byte length bounds UTF-16 unit count.
+        let mut buffer = [0u16; 192];
+        let long;
+        let wide = if text.len() <= buffer.len() {
+            let mut len = 0;
+            for unit in text.encode_utf16() {
+                buffer[len] = unit;
+                len += 1;
+            }
+            &buffer[..len]
+        } else {
+            long = text.encode_utf16().collect::<Vec<_>>();
+            long.as_slice()
+        };
         self.set_color(color);
         // SAFETY: `wide` slice and COM pointers are valid during `DrawText`.
         unsafe {
             self.rt.DrawText(
-                &wide,
+                wide,
                 fmt,
                 &r,
                 self.brush,
@@ -415,6 +484,42 @@ impl<'a> DrawCtx<'a> {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+    }
+
+    pub fn draw_game_title(&self, x: f32, y: f32, scale: f32) {
+        use windows_numerics::Matrix3x2;
+        let transform = Matrix3x2 {
+            M11: scale,
+            M22: scale,
+            M31: x,
+            M32: y,
+            ..Default::default()
+        };
+        let mut saved = Matrix3x2::default();
+        // SAFETY: Scale just the wordmark, restoring the target before any controls.
+        unsafe {
+            self.rt.GetTransform(&mut saved);
+            self.rt.SetTransform(&transform);
+        }
+        self.draw_text(
+            "Grand Theft",
+            rect_wh(0.0, -7.0, 350.0, 68.0),
+            &self.text.title,
+            theme::TEXT_PRIMARY,
+        );
+        self.draw_text(
+            "Auto",
+            rect_wh(0.0, 48.0, 180.0, 68.0),
+            &self.text.title,
+            theme::TEXT_PRIMARY,
+        );
+        self.draw_text(
+            "VI",
+            rect_wh(self.text.auto_width + 11.0, 48.0, 110.0, 68.0),
+            &self.text.numeral,
+            theme::GOLD_BRIGHT,
+        );
+        unsafe { self.rt.SetTransform(&saved) };
     }
 
     pub fn fill_linear_gradient_rounded(
@@ -435,19 +540,67 @@ impl<'a> DrawCtx<'a> {
                 color: c1,
             },
         ];
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: pt(r.left, r.top),
-            endPoint: if vertical {
-                pt(r.left, r.bottom)
-            } else {
-                pt(r.right, r.top)
+        let end = if vertical {
+            pt(r.left, r.bottom)
+        } else {
+            pt(r.right, r.top)
+        };
+        self.rounded_gradient(r, radius, &stops, pt(r.left, r.top), end, c0);
+    }
+
+    fn button_shine(&mut self, r: D2D_RECT_F, strength: f32) {
+        let Some(t) = self.motion.shine(self.hits.len() - 1) else {
+            return;
+        };
+        let half = ((r.right - r.left) * 0.14).clamp(15.0, 34.0);
+        let y = (r.top + r.bottom) * 0.5;
+        let x = (r.left - 2.0 * half) + t * (r.right - r.left + 4.0 * half);
+        let stops = [
+            (0.0, 0.0),
+            (0.32, 0.18),
+            (0.5, 1.0),
+            (0.68, 0.18),
+            (1.0, 0.0),
+        ]
+        .map(|(position, alpha)| D2D1_GRADIENT_STOP {
+            position,
+            color: D2D1_COLOR_F {
+                r: 1.0,
+                g: 0.97,
+                b: 0.82,
+                a: strength * alpha,
             },
+        });
+        // The angled brush fades to transparent at both ends. The inset rounded
+        // geometry is the clip, so neither outline nor label can be washed out.
+        self.rounded_gradient(
+            rect(r.left + 1.0, r.top + 1.0, r.right - 1.0, r.bottom - 1.0),
+            theme::BUTTON_RADIUS - 1.0,
+            &stops,
+            pt(x - half, y - half * 0.4),
+            pt(x + half, y + half * 0.4),
+            stops[0].color,
+        );
+    }
+
+    fn rounded_gradient(
+        &self,
+        r: D2D_RECT_F,
+        radius: f32,
+        stops: &[D2D1_GRADIENT_STOP],
+        start: Vector2,
+        end: Vector2,
+        fallback: D2D1_COLOR_F,
+    ) {
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: start,
+            endPoint: end,
         };
         // SAFETY: Standard D2D gradient brush scoped to this draw call.
         unsafe {
             if let Ok(coll) =
                 self.rt
-                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                    .CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
                 && let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, &coll)
             {
                 let rr = D2D1_ROUNDED_RECT {
@@ -459,7 +612,7 @@ impl<'a> DrawCtx<'a> {
                 return;
             }
         }
-        self.fill_rounded(r, radius, c0);
+        self.fill_rounded(r, radius, fallback);
     }
 
     /// Draws the embedded circular Pegasus crest bitmap with a Forge Gold ring.
@@ -542,6 +695,7 @@ impl<'a> DrawCtx<'a> {
                 fx.press,
             );
             self.fill_linear_gradient_rounded(r, theme::BUTTON_RADIUS, c0, c1, false);
+            self.button_shine(r, 0.62);
             self.stroke_rounded(r, theme::BUTTON_RADIUS, theme::GOLD_BRIGHT, 1.0);
 
             if with_play_icon {
@@ -623,99 +777,11 @@ impl<'a> DrawCtx<'a> {
             )
         };
         self.fill_rounded(r, theme::BUTTON_RADIUS, bg);
+        if enabled {
+            self.button_shine(r, 0.28);
+        }
         self.stroke_rounded(r, theme::BUTTON_RADIUS, border, 1.0);
         self.draw_text(label, r, &self.text.body_center, fg);
-    }
-
-    /// Smooth pill toggle switch (optional locked state with tiny vector padlock).
-    pub fn draw_toggle(&mut self, x: f32, cy: f32, on: bool, action: ActionId, enabled: bool) {
-        let w = 48.0;
-        let h = 24.0;
-        let r = rect_wh(x, cy - h * 0.5, w, h);
-        let (enabled, fx) = self.control(r, action, enabled, on);
-
-        let track_bg = if !enabled {
-            theme::CARD_INSET
-        } else {
-            mix(
-                mix(theme::rgb(0x20, 0x27, 0x38), theme::BORDER_STRONG, fx.hover),
-                mix(theme::GOLD, theme::GOLD_BRIGHT, fx.hover),
-                fx.selection,
-            )
-        };
-        let border = if !enabled {
-            theme::BORDER_SUBTLE
-        } else {
-            mix(
-                theme::BORDER_STRONG,
-                theme::GOLD_BRIGHT,
-                fx.selection.max(fx.hover),
-            )
-        };
-        self.fill_rounded(r, h * 0.5, track_bg);
-        self.stroke_rounded(r, h * 0.5, border, 1.0);
-
-        let knob_r = 8.5 - 1.5 * fx.press;
-        let knob_cx = r.left + 12.0 + (w - 24.0) * fx.selection;
-        let knob_col = if !enabled {
-            theme::TEXT_MUTED
-        } else {
-            mix(theme::TEXT_PRIMARY, theme::GOLD_TEXT_DARK, fx.selection)
-        };
-        self.fill_circle(knob_cx, cy, knob_r, knob_col);
-
-        if !enabled {
-            self.draw_lock_icon(r.left - 18.0, cy, theme::AMBER);
-        }
-    }
-
-    /// Segmented horizontal selector bar.
-    pub fn draw_segmented(&mut self, r: D2D_RECT_F, items: &[(&str, ActionId, bool)]) {
-        self.fill_rounded(r, 7.0, theme::CARD_INSET);
-        self.stroke_rounded(r, 7.0, theme::BORDER_SUBTLE, 1.0);
-        if items.is_empty() {
-            return;
-        }
-        let pad = 3.0;
-        let inner_w = (r.right - r.left - pad * 2.0).max(1.0);
-        let seg_w = inner_w / items.len() as f32;
-
-        for (i, (label, action, selected)) in items.iter().enumerate() {
-            let sr = rect(
-                r.left + pad + i as f32 * seg_w,
-                r.top + pad,
-                r.left + pad + (i + 1) as f32 * seg_w,
-                r.bottom - pad,
-            );
-            let (enabled, fx) = self.control(sr, action.clone(), true, *selected);
-            let bg = mix(theme::CARD_INSET, theme::HOVER_BG, fx.hover);
-            let fill = mix(
-                mix(bg, theme::GOLD_WASH, fx.selection),
-                theme::GOLD_DIM,
-                fx.press * 0.48,
-            );
-            self.fill_rounded(sr, 4.0, fill);
-            if fx.selection > 0.0 {
-                let half = (seg_w * 0.34).min(28.0) * fx.selection;
-                let center = (sr.left + sr.right) * 0.5;
-                self.fill_rounded(
-                    rect_wh(center - half, sr.bottom - 2.0, 2.0 * half, 2.0),
-                    1.0,
-                    theme::GOLD,
-                );
-            }
-            let fg = if enabled {
-                mix(theme::TEXT_SECONDARY, theme::TEXT_PRIMARY, fx.hover)
-            } else {
-                theme::TEXT_MUTED
-            };
-            self.draw_text(
-                label,
-                sr,
-                &self.text.caption_center,
-                mix(fg, theme::GOLD_BRIGHT, fx.selection),
-            );
-        }
     }
 
     /// Obsidian & Gold smooth progress bar (`fraction` in `0.0..=1.0`).
@@ -763,7 +829,7 @@ impl<'a> DrawCtx<'a> {
         self.stroke_circle(cx, cy - 2.5, 3.0, color, 1.4);
     }
 
-    /// Custom crisp vector Direct2D icons for the 7 sidebar tabs (zero emoji dependency!).
+    /// Custom crisp vector Direct2D icons for the 7 navigation tabs (zero emoji dependency!).
     pub fn draw_tab_icon(&self, tab: Tab, cx: f32, cy: f32, color: D2D1_COLOR_F) {
         match tab {
             Tab::Play => {

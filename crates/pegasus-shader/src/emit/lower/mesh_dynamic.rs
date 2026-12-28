@@ -1266,7 +1266,11 @@ fn match_prim_guard_block(
 /// threadgroup-uniform dynamic vertex/primitive counts can be proven; returns `None`
 /// to fall back unchanged to the fixed-max prologue + pre-cull path.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn analyze<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher, S3: std::hash::BuildHasher>(
+pub(super) fn analyze<
+    S1: std::hash::BuildHasher,
+    S2: std::hash::BuildHasher,
+    S3: std::hash::BuildHasher,
+>(
     p: &Program,
     io: &Io,
     params: &HashMap<Value, (usize, u32), S1>,

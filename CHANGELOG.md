@@ -4,6 +4,22 @@ All notable changes to **PegasusVI** are documented in this file.
 
 ---
 
+## [v3.7.0] — 2026-12-28
+
+### Golden Hour Launcher Edition
+- **Ground-Up Animated Golden Hour Home:** Reworked the native pure-Rust Direct2D launcher with an animated Vice City skyline, glowing Pegasus sunrise backdrop, shimmering ocean reflections, and a unified 4-card quick settings dock (**Graphics preset**, **Upscaling**, **Frame generation**, **All options**).
+- **Instant Startup & Fluid `120 FPS` Navigation:** Draws the first prepared frame before window reveal and defers non-blocking hardware/health checks off startup for near-instant launch and butter-smooth frame-paced tab and modal transitions across **Play**, **PC check**, **Prepare game**, **Saves & mods**, **Diagnostics**, **Crash help**, and **Updates**.
+
+### Optional Native Render Bake & DirectStorage `1.4.0` GPU Streaming
+- **1-Click `Native Render Bake` (`Play` & `Easy Setup`):** Added an optional native PC texture pack baker accessible directly from **Play** and **Easy Setup**, complete with an automatic confirmation modal displaying estimated disk size, remaining packs, free disk space, and the optimal codec for your machine — while preserving zero-bake instant play as the default.
+- **1-Click Microsoft DirectStorage `1.4.0` Installer & Cross-Vendor Codecs:** Added SHA-256-verified 1-click DirectStorage `1.4.0` installation inside **Prepare game** for GPU-accelerated `Zstd` / `GDeflate` NVMe-to-VRAM streaming, paired with automatic cross-vendor `Zlib` / ReBAR fallback, resumable crash-safe baking, integrity verification, and persistent custom pack directory support with zero modification to retail game files.
+
+### `Compiler 5.0` & Full 6-Subsystem Engine Modernization
+- **`Compiler 5.0` Clean-Room Shader Optimizer:** Upgraded the native shader compiler across both `1M` Wave32 and `2M` Wave64 heaps to reduce redundant math, loop uniform loads, and branch/select overhead for higher native FPS and faster shader compilation.
+- **Complete Core Runtime Modernization:** Modernized all six core legacy engine subsystems end-to-end — host queue submission & lock topology, per-draw coalescing & view-binding hot loops (eliminating location-specific FPS dips), unified framegraph & GPU barrier tracking with redundant transition pruning, and zero-allocation SIMD-accelerated GPU readback & copyback pipelines.
+
+---
+
 ## [v3.6.2] — 2026-12-26
 
 ### Native PE Mode, Smart Prewarm & Ultra-Low-Latency Pacing

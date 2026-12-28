@@ -33,7 +33,7 @@ use super::{
 };
 use crate::emit::container::SigElement;
 use crate::emit::{
-    C41_CLASS_CONE, C41_DEMAND_SELECT, C41_FOLD_MESH_W32, C41_WAVE_SKIP, C5_CLASS_CONE_V2,
+    C5_CLASS_CONE_V2, C41_CLASS_CONE, C41_DEMAND_SELECT, C41_FOLD_MESH_W32, C41_WAVE_SKIP,
     PixelInputMask,
 };
 
@@ -991,7 +991,8 @@ impl Module {
                             }
                             Op::Call(fid, args) => {
                                 let fname = self.funcs[*fid as usize].name.as_str();
-                                let code = args.first().and_then(|&a| self.int_k(a)).map(|(_, c)| c);
+                                let code =
+                                    args.first().and_then(|&a| self.int_k(a)).map(|(_, c)| c);
                                 if fname.starts_with("dx.op.unary.") {
                                     match code {
                                         // `Saturate` clamps `±Inf`/`NaN` to `[0, 1]` on D3D12.
@@ -1013,10 +1014,9 @@ impl Module {
                                         // single-sided `FMax`/`FMin` propagates conservatively.
                                         Some(35 | 36) => {
                                             !is_clamped_minmax(self, *fid, args)
-                                                && args
-                                                    .iter()
-                                                    .skip(1)
-                                                    .any(|&a| val_may_pole(self, &may_carry_pole, a))
+                                                && args.iter().skip(1).any(|&a| {
+                                                    val_may_pole(self, &may_carry_pole, a)
+                                                })
                                         }
                                         // `FMod` / unknown float binary intrinsics may create poles.
                                         _ => true,
@@ -1865,7 +1865,11 @@ impl Module {
                         }
                         // Check strict side-effect & memory-ordering eligibility.
                         let eligible = match &self.insts[id as usize].op {
-                            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+                            Op::Bin(..)
+                            | Op::Cast(..)
+                            | Op::Cmp(..)
+                            | Op::Select(..)
+                            | Op::Extract(..) => true,
                             Op::Call(fid, _) => {
                                 let full = self.funcs[*fid as usize].name.as_str();
                                 let op = full.strip_prefix("dx.op.").unwrap_or(full);
@@ -2611,7 +2615,8 @@ impl Module {
         let host_flat_id = if let Some(&(_, id)) = flat_defs.iter().find(|&&(bi, _)| bi == 0) {
             id
         } else {
-            let fn_flat = self.declare_dx_op("flattenedThreadIdInGroup.i32", Attr::ReadNone, ty_i32, &[]);
+            let fn_flat =
+                self.declare_dx_op("flattenedThreadIdInGroup.i32", Attr::ReadNone, ty_i32, &[]);
             let op_flat = self.i32(96);
             let id = self.insts.len() as u32;
             self.insts.push(Inst {
@@ -2645,7 +2650,8 @@ impl Module {
         let orig_counts_body = std::mem::take(&mut self.blocks[counts_blk].body);
         let old_counts_term = self.blocks[counts_blk].term.take();
         let mut pre_body = Vec::with_capacity(counts_pos + 1);
-        let mut tail_body = Vec::with_capacity(orig_counts_body.len().saturating_sub(counts_pos + 1));
+        let mut tail_body =
+            Vec::with_capacity(orig_counts_body.len().saturating_sub(counts_pos + 1));
         for (pos, id) in orig_counts_body.into_iter().enumerate() {
             if pos <= counts_pos {
                 if !moved_set.contains(&id) {
@@ -2905,7 +2911,8 @@ impl Module {
                             new_body.push(not_c);
                             new_body.push(ct);
                             new_body.push(ncf);
-                            self.insts[id as usize].op = Op::Bin(Bin::Or, V::Inst(ct), V::Inst(ncf));
+                            self.insts[id as usize].op =
+                                Op::Bin(Bin::Or, V::Inst(ct), V::Inst(ncf));
                             new_body.push(id);
                         }
                     }
@@ -3075,19 +3082,11 @@ impl Module {
         }
 
         let ty_i32 = self.int(32);
-        let fn_read_first = self.declare_dx_op(
-            "waveReadLaneFirst.i32",
-            Attr::NoUnwind,
-            ty_i32,
-            &[ty_i32],
-        );
+        let fn_read_first =
+            self.declare_dx_op("waveReadLaneFirst.i32", Attr::NoUnwind, ty_i32, &[ty_i32]);
         let op_read_first = self.i32(118);
-        let fn_bin_i32 = self.declare_dx_op(
-            "binary.i32",
-            Attr::ReadNone,
-            ty_i32,
-            &[ty_i32, ty_i32],
-        );
+        let fn_bin_i32 =
+            self.declare_dx_op("binary.i32", Attr::ReadNone, ty_i32, &[ty_i32, ty_i32]);
         let op_umin = self.i32(40);
         let view_limit = self.opt_view_heap_limit;
         let view_limit_v = (view_limit != 0).then(|| self.i32(view_limit));
@@ -3111,7 +3110,11 @@ impl Module {
                     let idx_v = args[1];
                     let is_sampler = self.int_k(args[2]).is_some_and(|(_, s)| s != 0);
                     if let Some((a, b)) = is_umin_call(self, idx_v) {
-                        let (raw, limit) = if matches!(b, V::Const(_)) { (a, b) } else { (b, a) };
+                        let (raw, limit) = if matches!(b, V::Const(_)) {
+                            (a, b)
+                        } else {
+                            (b, a)
+                        };
                         if !matches!(raw, V::Const(_)) && !is_read_first(self, raw) {
                             let rf_id = self.insts.len() as u32;
                             self.insts.push(Inst {
@@ -3411,9 +3414,7 @@ mod tests {
         let k128 = sh.m.i32(128);
         let m15 = sh.m.i8(15);
         let undef = sh.m.undef(sh.t.i32);
-        let res_i32 = sh
-            .m
-            .named_struct("dx.types.ResRet.i32", vec![sh.t.i32; 5]);
+        let res_i32 = sh.m.named_struct("dx.types.ResRet.i32", vec![sh.t.i32; 5]);
         let hdr = sh.op(
             b0,
             "rawBufferLoad.i32",
@@ -3543,20 +3544,18 @@ mod tests {
         sh.m.opt_c41_mask = C41_CLASS_CONE;
         sh.m.opt_c4_mask = 0;
         sh.m.opt_p24_mask = 0;
-        sh.outputs = vec![
-            SigElement {
-                name: "SV_Target".into(),
-                index: 0,
-                kind: 16,
-                comp: 9,
-                interp: 0,
-                row: Some(0),
-                col: 0,
-                cols: 4,
-                usage: 0xF,
-                half: false,
-            },
-        ];
+        sh.outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }];
         let b0 = sh.entry;
         let srv = sh.root_srv_handle(0);
         let c0 = sh.m.i32(0);
@@ -3604,7 +3603,10 @@ mod tests {
         let pole_mul = emit_legacy_mul(&mut sh.m, b0, a, rcp);
 
         let void_ty = sh.t.void;
-        for (col, val) in [clean_mul, exp_f, nan_out, pole_mul].into_iter().enumerate() {
+        for (col, val) in [clean_mul, exp_f, nan_out, pole_mul]
+            .into_iter()
+            .enumerate()
+        {
             let col_v = sh.m.i8(col as u8);
             sh.op(
                 b0,
@@ -3657,9 +3659,7 @@ mod tests {
         let m15 = sh.m.i8(15);
         let undef = sh.m.undef(sh.t.i32);
 
-        let res_i32 = sh
-            .m
-            .named_struct("dx.types.ResRet.i32", vec![sh.t.i32; 5]);
+        let res_i32 = sh.m.named_struct("dx.types.ResRet.i32", vec![sh.t.i32; 5]);
         let ld = sh.op(
             b_entry,
             "rawBufferLoad.i32",
@@ -4014,16 +4014,15 @@ mod tests {
 
         // Zero `select i1` remaining!
         let ty_i1 = sh.t.i1;
-        let i1_sels = sh
-            .m
-            .blocks
-            .iter()
-            .flat_map(|b| &b.body)
-            .filter(|&&id| {
-                sh.m.insts[id as usize].ty == ty_i1
-                    && matches!(sh.m.insts[id as usize].op, Op::Select(..))
-            })
-            .count();
+        let i1_sels =
+            sh.m.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&id| {
+                    sh.m.insts[id as usize].ty == ty_i1
+                        && matches!(sh.m.insts[id as usize].op, Op::Select(..))
+                })
+                .count();
         assert_eq!(i1_sels, 0, "all select i1 chains must be lowered");
 
         // `waveReadLaneFirst.i32` MUST precede `UMin` feeding `createHandleFromHeap`!

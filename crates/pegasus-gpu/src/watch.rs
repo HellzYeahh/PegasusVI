@@ -2716,7 +2716,10 @@ mod watch_unit_tests {
         unsafe { raw.cast::<u8>().add(PAGE).write(0xCC) };
         let (stamp2, via_wrapper) = writes(base, end).expect("write-watched range");
         assert!(stamp2 > stamp);
-        assert_eq!(via_wrapper, [(p0, stamp), (p0 + 1, stamp2), (p0 + 2, stamp)]);
+        assert_eq!(
+            via_wrapper,
+            [(p0, stamp), (p0 + 1, stamp2), (p0 + 2, stamp)]
+        );
 
         let stamp3 = writes_into(base, end, &mut scratch).expect("write-watched range");
         assert!(stamp3 > stamp2);

@@ -62,6 +62,7 @@ fn sample(root: PathBuf) -> LauncherState {
         vram_budget_bytes: 22 << 30,
         vram_usage_bytes: 2 << 30,
         rebar_gpu_upload: Some(true),
+        pending_rebar: None,
         vram_tier: VramTier::HighVramResident24G,
         cpu_vendor: "AMD".into(),
         cpu_brand: "AMD Ryzen 9 7900X 12-Core Processor".into(),
@@ -274,7 +275,13 @@ pub(super) mod tests {
     use crate::hardware::{GpuVendor, HardwareProfile, VramTier};
     use crate::saves_mods::{preview_migration, saves_dir};
     use crate::ui::setup::{Action, Job};
-    use crate::ui::{ActionId, ToastTone};
+    use crate::ui::{ActionId, QuickPage, ToastTone};
+
+    impl Frame {
+        fn enabled(&self, action: ActionId) -> bool {
+            self.hits.iter().any(|h| h.enabled && h.action == action)
+        }
+    }
 
     pub(in crate::ui) fn fixture(root: PathBuf) -> LauncherState {
         let hardware = HardwareProfile {
@@ -284,6 +291,7 @@ pub(super) mod tests {
             vram_budget_bytes: 10 << 30,
             vram_usage_bytes: 0,
             rebar_gpu_upload: None,
+            pending_rebar: None,
             vram_tier: VramTier::Standard,
             cpu_vendor: "Example".into(),
             cpu_brand: "Example CPU".into(),
@@ -329,6 +337,7 @@ pub(super) mod tests {
     }
 
     pub(super) fn check_modal_hits(state: &LauncherState, hits: &[HitBox], w: u32, h: u32) {
+        assert!(state.launch_shortcut(hits).is_none());
         if state.hyperion.native_bake_prompt.is_some() {
             assert_eq!(hits.len(), 2);
             assert!(
@@ -519,27 +528,30 @@ pub(super) mod tests {
             assert!(r.left >= 0.0 && r.right <= w as f32 && r.top >= 0.0 && r.bottom <= h as f32);
             assert!(r.left < r.right && r.top < r.bottom);
         }
-        if state.current_scroll() > 0.0 {
-            if state.active_tab == Tab::Play {
-                for action in [ToggleSkipIntro, SetMenuTransparency(50)] {
-                    assert!(hits.iter().any(|hit| hit.action == action && hit.enabled));
-                }
-                // Hero PrepareGame CTA spans `content_top + 20..58` (`vp_top + 76 - scroll` bottom).
-                let prepare_scrolled_out = state.current_scroll() >= 76.0;
-                assert_eq!(
-                    hits.iter()
-                        .any(|hit| hit.action == PrepareGame && hit.enabled),
-                    !prepare_scrolled_out
-                );
-            }
+        assert_eq!(
+            state.launch_shortcut(hits).is_some(),
+            state.play_home() && state.allows(&LaunchGame)
+        );
+        if state.picker.is_some() {
+            assert!(
+                hits.iter().all(|h| !h.enabled
+                    || !matches!(h.action, LaunchGame | SelectTab(_) | OpenPicker(..)))
+            );
             return;
         }
-        let hero_play = state.active_tab == Tab::Play && state.prefer_play();
+        let view = crate::ui::render::viewport(state, h as f32);
+        if state.active_tab == Tab::Play && state.quick_page.is_some() {
+            assert!(!hits.iter().any(|h| h.enabled && h.action == LaunchGame));
+            return;
+        }
+        if state.current_scroll() > 0.0 {
+            return;
+        }
+        let hero_play = state.play_home() && state.prefer_play();
         assert_eq!(
-            hits.iter().any(|hit| hit.enabled
-                && hit.action == LaunchGame
-                && hit.rect.top >= theme::TOPBAR_H),
-            hero_play
+            hits.iter()
+                .any(|hit| hit.enabled && hit.action == LaunchGame && view.contains(&hit.rect.top)),
+            hero_play && state.allows(&LaunchGame)
         );
         for action in [
             EasySetup,
@@ -553,6 +565,103 @@ pub(super) mod tests {
             let visible = action != PrepareGame || !hero_play;
             assert_eq!(enabled, visible && state.allows(&action), "{action:?}");
         }
+    }
+
+    // Walk overlapping viewports. Only count reachable controls, and open each real selector
+    // once without dispatching any action to the window or its workers.
+    fn visit_list(
+        dir: &Path,
+        state: &mut LauncherState,
+        tab: Tab,
+        w: u32,
+        h: u32,
+        dpi: f32,
+    ) -> Vec<ActionId> {
+        use ActionId::*;
+        let saved = state.active_tab;
+        state.active_tab = tab;
+        state.scroll_y[tab.index()] = 0.0;
+        let view = crate::ui::render::viewport(state, h as f32);
+        let paint = |state: &mut LauncherState, path: &Path| {
+            let mut frame = Frame::new();
+            render_tabs(path, state, w, h, dpi, &[tab], Some(&mut frame)).unwrap();
+            frame.hits
+        };
+        let mut reached = Vec::new();
+        let mut visited = Vec::new();
+        loop {
+            let y = state.current_scroll();
+            let path = if y == 0.0 {
+                dir.to_owned()
+            } else {
+                dir.join(format!("scroll-{y:.0}"))
+            };
+            let hits = paint(state, &path);
+            assert_eq!(
+                hits.iter()
+                    .filter(|h| h.enabled && h.action == SelectTab(Tab::Play))
+                    .count(),
+                2,
+                "Back to Play on {tab:?}"
+            );
+            for (slot, hit) in hits.iter().enumerate() {
+                if !hit.enabled || hit.rect.bottom - hit.rect.top < 24.0 || visited.contains(&slot)
+                {
+                    continue;
+                }
+                visited.push(slot);
+                assert!(state.allows(&hit.action), "{:?}", hit.action);
+                reached.push(hit.action.clone());
+                let OpenPicker(key, focus) = &hit.action else {
+                    continue;
+                };
+                state.picker = Some(((**key).clone(), *focus));
+                let open = paint(state, &dir.join(format!("picker-{slot:02}")));
+                let (behind, menu) = open.split_at(hits.len());
+                assert!(behind.iter().all(|h| !h.enabled), "click through {key:?}");
+                assert!(
+                    !menu.is_empty() && *focus < menu.len(),
+                    "empty picker {key:?}"
+                );
+                if menu.iter().any(|h| h.action == ClosePicker) {
+                    assert!(
+                        menu[*focus].enabled && menu[*focus].action == ClosePicker,
+                        "selection for {key:?}"
+                    );
+                }
+                assert!(
+                    menu.iter().all(|h| h.enabled == state.allows(&h.action)),
+                    "gating for {key:?}"
+                );
+                assert!(
+                    menu.iter().any(|h| h.enabled && h.action != ClosePicker),
+                    "no choice for {key:?}"
+                );
+                reached.extend(menu.iter().filter(|h| h.enabled).map(|h| h.action.clone()));
+                // Model End while the sensitivity list is open. Focus must move without
+                // changing the saved selection, item positions, or the enabled hit order.
+                if matches!(**key, SetInquisitorSensitivity(_)) {
+                    let end = menu.len() - 1;
+                    state.picker = Some(((**key).clone(), end));
+                    let focused = paint(state, &dir.join("focus-end"));
+                    let targets = focused.iter().filter(|h| h.enabled);
+                    assert!(
+                        targets
+                            .map(|h| (&h.action, h.rect))
+                            .eq(menu.iter().map(|h| (&h.action, h.rect)))
+                    );
+                    assert_ne!(menu[end].action, ClosePicker);
+                }
+                state.picker = None;
+            }
+            state.scroll_by((view.end - view.start - 56.0).max(56.0));
+            if state.current_scroll() == y {
+                break;
+            }
+        }
+        state.scroll_y[tab.index()] = 0.0;
+        state.active_tab = saved;
+        reached
     }
 
     #[test]
@@ -624,12 +733,7 @@ pub(super) mod tests {
             }
             render(&mut state, Tab::Play, "dashboard.png");
             assert!(!state.prefer_play());
-            if dpi == 144 {
-                state.scroll_y[Tab::Play.index()] = state.max_scroll_y[Tab::Play.index()];
-                assert!(state.scroll_y[Tab::Play.index()] > 0.0);
-                render(&mut state, Tab::Play, "dashboard-scrolled.png");
-                state.scroll_y[Tab::Play.index()] = 0.0;
-            }
+            assert_eq!(state.max_scroll_y[Tab::Play.index()], 0.0);
             use crate::shaders::{CacheFreshness, prepare::Outcome};
             state.prepare.outcome = Some(Outcome::Ready);
             assert!(state.prefer_play());
@@ -684,10 +788,15 @@ pub(super) mod tests {
             let out = root.join(dpi.to_string());
             render_all_tab_previews(&out, &mut state, w, h, dpi as f32).unwrap();
             assert_eq!(state.current_scroll(), 0.0);
+            assert_eq!(state.max_scroll_y[Tab::Play.index()], 0.0);
             if h < 720 {
+                state.active_tab = Tab::Shaders;
                 state.scroll_by(f32::MAX);
                 assert!(state.current_scroll() > 0.0);
-                assert_eq!(state.current_scroll(), state.max_scroll_y[0]);
+                assert_eq!(
+                    state.current_scroll(),
+                    state.max_scroll_y[Tab::Shaders.index()]
+                );
                 let mut frame = Frame::new();
                 render_tabs(
                     &out.join("end"),
@@ -695,33 +804,26 @@ pub(super) mod tests {
                     w,
                     h,
                     dpi as f32,
-                    &[Tab::Play],
+                    &[Tab::Shaders],
                     Some(&mut frame),
                 )
                 .unwrap();
-                assert_eq!(
-                    frame
-                        .hits
-                        .iter()
-                        .filter(|hit| hit.enabled
-                            && matches!(hit.action, ActionId::SetMenuTransparency(_)))
-                        .count(),
-                    8
-                );
-                assert_eq!(
-                    frame
-                        .hits
-                        .iter()
-                        .filter(|hit| hit.enabled
-                            && matches!(hit.action, ActionId::SetHudTransparency(_)))
-                        .count(),
-                    8
-                );
+                let top = crate::ui::render::viewport(&state, h as f32).start;
+                let prepare = frame
+                    .hits
+                    .iter()
+                    .find(|h| h.action == ActionId::PrepareGame)
+                    .unwrap();
+                assert_eq!(prepare.enabled, prepare.rect.bottom > top);
+                assert!(!prepare.enabled || prepare.rect.top >= top);
+                assert!(frame.enabled(ActionId::HyperionRefresh));
+                assert!(frame.enabled(ActionId::SelectTab(Tab::Play)));
                 state.active_tab = Tab::Health;
                 assert_eq!(state.current_scroll(), 0.0);
-                state.active_tab = Tab::Play;
+                state.active_tab = Tab::Shaders;
                 state.scroll_by(-f32::MAX);
                 assert_eq!(state.current_scroll(), 0.0);
+                state.show_play(None);
             }
         }
         if std::env::var_os("PEGASUS_KEEP_SETUP_PREVIEWS").is_none() {
@@ -739,8 +841,6 @@ pub(super) mod tests {
         fs::create_dir(&rt).unwrap();
         fs::write(rt.join("game_scarlett_master.exe"), b"fixture").unwrap();
         let mut state = sample(rt);
-        state.config.skip_intro = false;
-        state.quick_settings.menu_transparency = 20;
         let mut frame = Frame::new();
         let start = frame.now;
         let keep = std::env::var_os("PEGASUS_KEEP_MOTION_PREVIEWS").is_some();
@@ -753,8 +853,8 @@ pub(super) mod tests {
             }
             frame.now = start + Duration::from_secs_f64(n as f64 / 60.0);
             let hot = match n {
-                18..=39 => Some(SetMenuTransparency(50)),
-                54..=75 => Some(ToggleSkipIntro),
+                18..=33 => Some(QuickOptions(QuickPage::Graphics)),
+                54..=69 => Some(SelectTab(Tab::Play)),
                 90..=114 => Some(SelectTab(Tab::Shaders)),
                 144..=165 => Some(PrepareGame),
                 186..=200 => Some(EasySetup),
@@ -775,12 +875,12 @@ pub(super) mod tests {
                     let slot = frame.motion.down.take().unwrap();
                     frame.motion.tap(slot, frame.now);
                     match n {
-                        33 => state.quick_settings.menu_transparency = 50,
-                        69 => state.config.skip_intro = true,
+                        33 => state.show_play(Some(QuickPage::Graphics)),
+                        69 => state.show_play(None),
                         105 => state.active_tab = Tab::Shaders,
                         201 => state.open_setup(),
                         261 => state.setup = Default::default(),
-                        300 => state.active_tab = Tab::Play,
+                        300 => state.show_play(None),
                         _ => {}
                     }
                 }
@@ -790,7 +890,7 @@ pub(super) mod tests {
             let tab = state.active_tab;
             let files =
                 render_tabs(&root, &mut state, 1280, 800, 96.0, &[tab], Some(&mut frame)).unwrap();
-            let current_page = (tab, state.has_modal());
+            let current_page = (tab, state.quick_page, state.has_modal());
             let geometry = frame
                 .hits
                 .iter()
@@ -864,6 +964,9 @@ pub(super) mod tests {
         .unwrap();
 
         let mut state = sample(rt_dir);
+        state.diagnostics.captures_dir = PathBuf::from(r"<runtime>\captures");
+        state.diagnostics.top_verdict = "Example capture. A rendering task waited for the previous frame to finish before it could submit the next batch of work. Frame time returned to normal after the wait. End of report.".into();
+        state.diagnostics.detail_line = "The longest wait occurred during the first pass through the scene. Compare frame times with the same settings after preparation has finished and check whether the wait appears again. End of details.".into();
         state.quick_settings.inquisitor_mode = true;
         state.quick_settings.inquisitor_pause = true;
         state.quick_settings.visual_sentinel = true;
@@ -893,7 +996,7 @@ pub(super) mod tests {
                     .hits
                     .iter()
                     .any(|hit| hit.enabled && hit.action == ActionId::SelectTab(Tab::Diagnostics)),
-                "sidebar must expose Tab::Diagnostics at {w}x{h}"
+                "navigation must expose Tab::Diagnostics at {w}x{h}"
             );
             for moved in [
                 ActionId::ToggleVisualSentinel,
@@ -902,29 +1005,25 @@ pub(super) mod tests {
                 ActionId::ToggleInquisitorMode,
             ] {
                 assert!(
-                    !play_frame.hits.iter().any(|hit| hit.action == moved),
+                    !play_frame.hits.iter().any(|hit| hit.action == moved
+                        || matches!(&hit.action, ActionId::OpenPicker(key, _) if **key == moved)),
                     "{moved:?} must not remain on Tab::Play"
                 );
             }
 
-            // 2. Diagnostics tab must expose all consolidated controls cleanly with zero overlap.
-            let mut diag_frame = Frame::new();
-            render_tabs(
+            let diagnostics = visit_list(
                 &dir.join(format!("diag_{w}x{h}")),
                 &mut state,
+                Tab::Diagnostics,
                 w,
                 h,
                 dpi as f32,
-                &[Tab::Diagnostics],
-                Some(&mut diag_frame),
-            )
-            .unwrap();
+            );
             for expected in [
                 ActionId::ResetAllDiagnostics,
                 ActionId::ToggleInquisitorMode,
                 ActionId::ToggleInquisitorPause,
                 ActionId::SetInquisitorSensitivity(InquisitorSensitivity::Strict),
-                ActionId::SetInquisitorSensitivity(InquisitorSensitivity::Standard),
                 ActionId::SetInquisitorSensitivity(InquisitorSensitivity::Relaxed),
                 ActionId::ToggleVisualSentinel,
                 ActionId::ToggleD3d12Debug,
@@ -936,7 +1035,7 @@ pub(super) mod tests {
                 ActionId::RefreshDiagnostics,
             ] {
                 assert!(
-                    diag_frame.hits.iter().any(|hit| hit.action == expected),
+                    diagnostics.contains(&expected),
                     "missing {expected:?} hit on Tab::Diagnostics at {w}x{h}"
                 );
             }
@@ -944,25 +1043,19 @@ pub(super) mod tests {
 
         // 3. Reset All to Off clears every diagnostic toggle and disables the reset button cleanly.
         state.reset_all_diagnostics().unwrap();
-        let mut after_reset = Frame::new();
-        render_tabs(
+        assert!(!state.allows(&ActionId::ResetAllDiagnostics));
+        let after_reset = visit_list(
             &dir.join("diag_after_reset"),
             &mut state,
+            Tab::Diagnostics,
             1280,
             800,
             96.0,
-            &[Tab::Diagnostics],
-            Some(&mut after_reset),
-        )
-        .unwrap();
-        assert!(
-            after_reset
-                .hits
-                .iter()
-                .any(|hit| !hit.enabled && hit.action == ActionId::ResetAllDiagnostics),
-            "ResetAllDiagnostics should be cleanly disabled once all diagnostics are OFF"
         );
-        let _ = fs::remove_dir_all(&dir);
+        assert!(!after_reset.contains(&ActionId::ResetAllDiagnostics));
+        if std::env::var_os("PEGASUS_KEEP_SETUP_PREVIEWS").is_none() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
@@ -986,6 +1079,7 @@ pub(super) mod tests {
         .unwrap();
 
         let mut state = sample(rt_dir);
+        state.show_play(Some(QuickPage::Graphics));
         assert_eq!(state.quick_settings.console_profile, ConsoleProfile::Ps5Pro);
         assert_eq!(state.quick_settings.fidelity_override_count(), 3);
 
@@ -995,38 +1089,45 @@ pub(super) mod tests {
             (1280, 800, 96),
             (1360, 860, 96),
         ] {
-            let mut frame = Frame::new();
-            render_tabs(
+            let hits = visit_list(
                 &dir.join(format!("{w}x{h}")),
                 &mut state,
+                Tab::Play,
                 w,
                 h,
                 dpi as f32,
-                &[Tab::Play],
-                Some(&mut frame),
-            )
-            .unwrap();
-            assert!(
-                frame
-                    .hits
-                    .iter()
-                    .any(|hit| hit.enabled && hit.action == ActionId::RestoreConsoleParity),
-                "missing RestoreConsoleParity hit at {w}x{h}"
             );
+            assert!(hits.contains(&ActionId::RestoreConsoleParity));
             for profile in ConsoleProfile::ALL {
-                assert!(
-                    frame.hits.iter().any(|hit| {
-                        hit.enabled && hit.action == ActionId::SetConsoleProfile(profile)
-                    }),
-                    "missing SetConsoleProfile({profile:?}) hit at {w}x{h}"
+                assert_eq!(
+                    hits.contains(&ActionId::SetConsoleProfile(profile)),
+                    profile != ConsoleProfile::Ps5Pro,
+                    "{profile:?} at {w}x{h}"
                 );
             }
         }
+        // High/Ultra is a custom override set, not another console button.
+        state.quick_settings = crate::settings_io::LosslessIni::parse(
+            "[graphics]\nconsole_profile = series-x\nglobal_illumination_quality = high\n\
+             volumetrics_raymarch_quality = high\n[advanced]\nbvh_quality = ultra\n\
+             rt_local_shadows = on\nrt_directional_shadows = on\n",
+        )
+        .to_quick_settings();
+        assert_eq!(state.quick_settings.fidelity_override_count(), 5);
+        let hits = visit_list(
+            &dir.join("high-ultra"),
+            &mut state,
+            Tab::Play,
+            1280,
+            800,
+            96.0,
+        );
+        assert!(hits.contains(&ActionId::RestoreConsoleParity));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn hyperion_card_and_play_tab_hit_boxes_stay_clear_and_reachable() {
+    fn hyperion_controls_stay_clear_and_reachable_after_scrolling() {
         use pegasus_hyperion::{BakeScope, PgtxCodec};
 
         let dir = std::env::temp_dir().join(format!(
@@ -1048,60 +1149,15 @@ pub(super) mod tests {
             (1280, 800, 96),
             (1720, 720, 144),
         ] {
-            // 1. Tab::Play renders cleanly with Texture Packs row opening Tab::Shaders and zero overlaps.
-            let mut play_frame = Frame::new();
-            state.scroll_y[Tab::Play.index()] = 0.0;
-            render_tabs(
-                &dir.join(format!("play_{w}x{h}")),
+            let hits = visit_list(
+                &dir.join(format!("shaders_{w}x{h}")),
                 &mut state,
+                Tab::Shaders,
                 w,
                 h,
                 dpi as f32,
-                &[Tab::Play],
-                Some(&mut play_frame),
-            )
-            .unwrap();
-            let shaders_links = play_frame
-                .hits
-                .iter()
-                .filter(|hit| hit.enabled && hit.action == ActionId::SelectTab(Tab::Shaders))
-                .count();
-            assert!(
-                shaders_links >= 3,
-                "expected sidebar + Texture Packs row + Preparation details on Tab::Play at {w}x{h}, got {shaders_links}"
             );
-
-            // 2. Tab::Shaders at scroll=0 -> computes max_scroll_y and checks Prepare Game hits.
-            let mut top_frame = Frame::new();
-            state.scroll_y[Tab::Shaders.index()] = 0.0;
-            render_tabs(
-                &dir.join(format!("shaders_top_{w}x{h}")),
-                &mut state,
-                w,
-                h,
-                dpi as f32,
-                &[Tab::Shaders],
-                Some(&mut top_frame),
-            )
-            .unwrap();
-            assert!(
-                state.max_scroll_y[Tab::Shaders.index()] > 0.0,
-                "Tab::Shaders should scroll to reveal Hyperion card at {w}x{h}"
-            );
-
-            // 3. Tab::Shaders scrolled to bottom -> every Hyperion button reachable with zero overlap!
-            let mut bot_frame = Frame::new();
-            state.scroll_y[Tab::Shaders.index()] = state.max_scroll_y[Tab::Shaders.index()];
-            render_tabs(
-                &dir.join(format!("shaders_bot_{w}x{h}")),
-                &mut state,
-                w,
-                h,
-                dpi as f32,
-                &[Tab::Shaders],
-                Some(&mut bot_frame),
-            )
-            .unwrap();
+            assert!(state.max_scroll_y[Tab::Shaders.index()] > 0.0);
             for expected in [
                 ActionId::HyperionSetCodec(PgtxCodec::GDeflate),
                 ActionId::HyperionSetCodec(PgtxCodec::Zstd),
@@ -1119,96 +1175,89 @@ pub(super) mod tests {
                 ActionId::HyperionRefresh,
                 ActionId::HyperionClearPacks,
             ] {
-                assert!(
-                    bot_frame
-                        .hits
-                        .iter()
-                        .any(|hit| hit.enabled && hit.action == expected),
-                    "missing or disabled {expected:?} hit on scrolled Tab::Shaders at {w}x{h}"
+                let selected = expected
+                    == ActionId::HyperionSetCodec(state.hyperion.selected_codec)
+                    || expected == ActionId::HyperionSetScope(state.hyperion.selected_scope);
+                assert_eq!(
+                    hits.contains(&expected),
+                    !selected,
+                    "{expected:?} on Tab::Shaders at {w}x{h}"
                 );
             }
         }
 
-        // 4. Baking state swaps primary CTA to Pause + Cancel with zero overlap.
         state.hyperion.running = true;
-        state.hyperion.paused = false;
-        state.scroll_y[Tab::Shaders.index()] = state.max_scroll_y[Tab::Shaders.index()];
-        let mut baking_frame = Frame::new();
-        render_tabs(
+        let baking = visit_list(
             &dir.join("shaders_baking"),
             &mut state,
+            Tab::Shaders,
             1280,
             800,
             96.0,
-            &[Tab::Shaders],
-            Some(&mut baking_frame),
-        )
-        .unwrap();
-        assert!(
-            baking_frame
-                .hits
-                .iter()
-                .any(|h| h.enabled && h.action == ActionId::HyperionPauseResume)
         );
-        assert!(
-            baking_frame
-                .hits
-                .iter()
-                .any(|h| h.enabled && h.action == ActionId::HyperionCancel)
-        );
-        assert!(
-            baking_frame
-                .hits
-                .iter()
-                .any(|h| h.enabled && h.action == ActionId::HyperionRefresh)
-        );
-
-        // 5. DirectStorage 1.4.0 installed state renders DS 1.4.0 INSTALLED pill instead of Install button.
+        for action in [
+            ActionId::HyperionPauseResume,
+            ActionId::HyperionCancel,
+            ActionId::HyperionRefresh,
+        ] {
+            assert!(baking.contains(&action), "{action:?}");
+        }
         state.hyperion.running = false;
         state.hyperion.status.dstorage_ready = true;
         state.hyperion.status.dstorage_probed = true;
         state.hyperion.status.ds_gdeflate_ready = true;
         state.hyperion.status.ds_zstd_ready = true;
-        let mut ds_ready_frame = Frame::new();
-        render_tabs(
+        let installed = visit_list(
             &dir.join("shaders_ds_ready"),
             &mut state,
+            Tab::Shaders,
             1280,
             800,
             96.0,
-            &[Tab::Shaders],
-            Some(&mut ds_ready_frame),
-        )
-        .unwrap();
-        assert!(
-            !ds_ready_frame
-                .hits
-                .iter()
-                .any(|h| h.action == ActionId::HyperionInstallDirectStorage),
-            "DS 1.4.0 Installed pill should replace Install button once installed"
         );
+        assert!(!installed.contains(&ActionId::HyperionInstallDirectStorage));
 
         if std::env::var_os("PEGASUS_KEEP_SETUP_PREVIEWS").is_none() {
             let _ = fs::remove_dir_all(&dir);
         }
     }
 
-    #[test]
-    fn native_render_bake_button_setup_and_confirm_modal_render_cleanly() {
-        use crate::ui::NativeBakePrompt;
-        use pegasus_hyperion::{BakeScope, CompressionLevel, PgtxCodec};
-
-        let dir = std::env::temp_dir().join(format!(
-            "pegasus_launcher_native_bake_geom-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
+    fn native_sample(dir: &Path) -> LauncherState {
+        use crate::health::{DlssFiles, HealthStatus};
+        use pegasus_hyperion::PgtxCodec;
         let rt_dir = dir.join("runtime");
         fs::create_dir_all(rt_dir.join("bin")).unwrap();
         fs::write(rt_dir.join("game_scarlett_master.exe"), b"fixture").unwrap();
 
         let mut state = sample(rt_dir.clone());
-        state.config.game_dir = Some(rt_dir.clone());
+        state.config.game_dir = Some(rt_dir);
+        state.saves.saves_dir = saves_dir(Path::new("<runtime>"));
+        state.saves.detected_sources.clear();
+        state.diagnostics.captures_dir = PathBuf::from(r"<runtime>\captures");
+        // The empty fixture has no real runtime or drivers. Model a healthy installation.
+        state.health.dlss = DlssFiles {
+            sr: true,
+            fg: true,
+            rr: true,
+            nr: false,
+        };
+        state.updates.has_dlss_srfg = true;
+        state.updates.has_dlss_rr = true;
+        for (item, summary) in state.health.items.iter_mut().zip([
+            "Located in <drive>\\Games\\Example",
+            "Runtime and shader catalog ready",
+            "Runtime libraries ready",
+            "DLSS Super Resolution, Frame Generation and Ray Reconstruction ready",
+            "2 GiB shader heap enabled",
+        ]) {
+            item.status = HealthStatus::Ok;
+            item.action = None;
+            item.summary = summary.into();
+            item.detail.clear();
+        }
+        state.health.ok_count = state.health.items.len();
+        state.health.missing_count = 0;
+        state.health.warn_count = 0;
         state.hyperion.status.dstorage_ready = true;
         state.hyperion.status.dstorage_dll_present = true;
         state.hyperion.status.dstorage_core_present = true;
@@ -1222,6 +1271,429 @@ pub(super) mod tests {
         state.hyperion.status.disk.available_disk_bytes = Some(216_251_606_630);
         state.hyperion.selected_codec = PgtxCodec::Zstd;
         state.hyperion.status.reestimate_disk(PgtxCodec::Zstd);
+        state
+    }
+
+    fn ready_sample(dir: &Path) -> LauncherState {
+        use crate::settings_io::{ConsoleProfile, FrameGenPreset, Provider};
+        use crate::shaders::{CacheFreshness, prepare::Outcome};
+
+        let mut state = native_sample(dir);
+        state.quick_settings.console_profile = ConsoleProfile::Ps5Pro;
+        state.quick_settings.upscaler = Provider::Dlss;
+        state.quick_settings.frame_generator = Provider::Dlss;
+        state.quick_settings.frame_gen = FrameGenPreset::X2;
+        state.shaders.freshness = CacheFreshness::WarmAndFresh;
+        state.shaders.manifest_entries = 12_480;
+        state.shaders.manifest_updated = Some("2026-06-01 18:30".into());
+        state.shaders.cache_total_bytes = 892 << 20;
+        state.shaders.cache_file_count = 12_481;
+        state.prepare.outcome = Some(Outcome::Ready);
+        state.set_toast(ToastTone::Success, Outcome::Ready.notice());
+        state
+    }
+
+    #[test]
+    fn fluid_menu_motion() {
+        use crate::settings_io::InquisitorSensitivity::{Relaxed, Strict};
+        use crate::ui::motion::STRIP_MS;
+        use ActionId::*;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("launcher-fluid-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut state = ready_sample(&root);
+        let mut frame = Frame::new();
+        let start = frame.now;
+        let keep = std::env::var_os("PEGASUS_KEEP_FLUID_PREVIEWS").is_some();
+        let mut folder_top = 0.0;
+        let sensitivity = OpenPicker(Box::new(SetInquisitorSensitivity(Strict)), 1);
+        // Hover, press and release at 60 Hz. The quick reversal includes a complete
+        // click between paints. Resolve each target from the previous native layout.
+        let gestures = [
+            (30, 66, 75, LaunchGame),
+            (114, 132, 138, SelectTab(Tab::Health)),
+            (186, 204, 210, SelectTab(Tab::Shaders)),
+            (306, 324, 330, SelectTab(Tab::Diagnostics)),
+            (354, 372, 378, sensitivity),
+            (432, 441, 444, ClosePicker),
+            (468, 480, 486, SelectTab(Tab::CrashDoctor)),
+            (489, 492, 495, SelectTab(Tab::Updates)),
+            (498, 501, 501, SelectTab(Tab::ModsSaves)),
+            (504, 507, 510, SelectTab(Tab::Health)),
+            (534, 543, 549, SelectTab(Tab::Diagnostics)),
+            (570, 582, 588, SelectTab(Tab::Play)),
+            (624, 720, 720, LaunchGame),
+        ];
+        for n in 0..720 {
+            if !keep && n % 3 != 0 {
+                continue;
+            }
+            frame.now = start + Duration::from_secs_f64(n as f64 / 60.0);
+            frame.motion.hover = None;
+            if let Some((_, down, up, action)) =
+                gestures.iter().find(|(a, _, b, _)| (*a..=*b).contains(&n))
+            {
+                let slot = frame
+                    .hits
+                    .iter()
+                    .position(|h| h.enabled && &h.action == action)
+                    .unwrap_or_else(|| panic!("missing {action:?} at frame {n}"));
+                frame.motion.hover = Some(slot);
+                if n == *down {
+                    frame.motion.down = Some(slot);
+                }
+                if n == *up {
+                    assert_eq!(frame.motion.down.take(), Some(slot));
+                    frame.motion.hover = None;
+                    // Only change in-memory navigation. Cancel Play without dispatch.
+                    if *action != LaunchGame {
+                        frame.motion.tap(slot, frame.now);
+                    }
+                    match action {
+                        SelectTab(tab) => state.select_tab(*tab, None),
+                        OpenPicker(key, index) => state.picker = Some(((**key).clone(), *index)),
+                        ClosePicker => state.picker = None,
+                        LaunchGame => {}
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            if (240..=255).contains(&n) && n % 3 == 0 {
+                let before = state.current_scroll();
+                state.scroll_by(56.0);
+                if state.current_scroll() != before {
+                    frame.motion.scroll_input(&state, 56.0, frame.now);
+                }
+            }
+            if matches!(n, 396 | 417) {
+                // Down, then Up. Only popup rows may take focus.
+                let (_, focus) = state.picker.as_mut().unwrap();
+                let items: Vec<_> = frame
+                    .hits
+                    .iter()
+                    .filter(|h| h.enabled)
+                    .map(|h| &h.action)
+                    .collect();
+                assert_eq!(
+                    items,
+                    [
+                        &SetInquisitorSensitivity(Strict),
+                        &ClosePicker,
+                        &SetInquisitorSensitivity(Relaxed)
+                    ]
+                );
+                *focus = (*focus + if n == 396 { 1 } else { 2 }) % items.len();
+            }
+            let tab = state.active_tab;
+            frame.motion.live_frame(&state, frame.now, true);
+            let files =
+                render_tabs(&root, &mut state, 1280, 800, 96.0, &[tab], Some(&mut frame)).unwrap();
+            let interval = frame.motion.interval_ms();
+            let target = tab.index() as f32;
+            let (left, right) = frame.motion.rail_edges();
+            match n {
+                33 | 69 | 141 | 213 | 243 | 333 | 381 | 495 | 501 | 510 | 591 => {
+                    assert_eq!(interval, 8, "frame {n}")
+                }
+                0 | 174 | 300 | 411 | 465 | 714 => {
+                    let idle = if state.play_home() {
+                        16
+                    } else if state.picker.is_some() {
+                        0
+                    } else {
+                        STRIP_MS
+                    };
+                    assert_eq!(interval, idle, "frame {n}");
+                    assert_eq!((left, right), (target, target));
+                }
+                _ => {}
+            }
+            if n == 237 || n == 243 {
+                let top = frame
+                    .hits
+                    .iter()
+                    .find(|h| h.enabled && h.action == OpenCacheFolder)
+                    .unwrap()
+                    .rect
+                    .top;
+                if n == 237 {
+                    folder_top = top;
+                } else {
+                    let shown = frame.motion.scroll_y;
+                    assert!(shown > 0.0 && shown < state.current_scroll());
+                    assert!((folder_top - top - shown).abs() < 0.01);
+                }
+            }
+            if n == 300 {
+                assert_eq!(frame.motion.scroll_y, state.current_scroll());
+                assert!(state.current_scroll() > 0.0 && frame.enabled(HyperionOpenFolder));
+            }
+            if n == 141 {
+                assert!(left < right && left > 0.0 && left < target);
+            }
+            if n == 501 {
+                // The underline still has momentum towards Updates on reversal.
+                assert!(left > target && right >= left);
+            }
+            if keep {
+                fs::rename(&files[0], root.join(format!("frame-{n:03}.png"))).unwrap();
+            }
+        }
+        assert!(state.play_home() && frame.motion.sky_seconds() > 4.0);
+        state.select_tab(Tab::Diagnostics, None);
+        frame.motion.live_frame(&state, frame.now, false);
+        frame.motion.begin(&state, frame.now);
+        let index = state.active_tab.index() as f32;
+        assert_eq!(frame.motion.rail_edges(), (index, index));
+        assert_eq!(frame.motion.remaining(), 0.0);
+        assert_eq!(frame.motion.interval_ms(), 0);
+        if !keep {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn ready_play_quick_options_and_active_texture_bake() {
+        use crate::settings_io::{ConsoleProfile, FrameGenPreset, Provider};
+        use ActionId::*;
+
+        let root = std::env::temp_dir().join(format!("launcher-play-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for (w, h, dpi) in [(1280, 800, 96.0), (1080, 700, 120.0), (1056, 648, 144.0)] {
+            let dir = root.join(dpi.to_string());
+            let mut state = ready_sample(&dir);
+            let render = |state: &mut LauncherState, name: &str, tab: Tab| {
+                let mut frame = Frame::new();
+                let out = dir.join(name);
+                render_tabs(&out, state, w, h, dpi, &[tab], Some(&mut frame)).unwrap();
+                frame
+            };
+            let ready = render(&mut state, "tabs", Tab::Play);
+            assert!(ready.enabled(LaunchGame));
+            assert!(ready.enabled(PromptNativeRenderBake));
+            if dpi == 96.0 {
+                check_play_motion(&dir.join("motion"), &mut state);
+            }
+            for (tab, action) in [
+                (Tab::Health, RescanHealth),
+                (Tab::Shaders, PrepareGame),
+                (Tab::ModsSaves, RefreshModsSaves),
+                (Tab::Diagnostics, ToggleInquisitorMode),
+                (Tab::CrashDoctor, RescanCrashLogs),
+                (Tab::Updates, CheckUpdates),
+            ] {
+                assert!(ready.enabled(SelectTab(tab)), "{tab:?}");
+                let hits = visit_list(&dir.join("tabs"), &mut state, tab, w, h, dpi);
+                assert!(hits.contains(&action), "{action:?} missing from {tab:?}");
+            }
+            if dpi == 96.0 {
+                let mut phase = Frame::new();
+                phase.motion.set_preview_seconds(3.75);
+                render_tabs(
+                    &dir.join("tab-glow"),
+                    &mut state,
+                    w,
+                    h,
+                    dpi,
+                    &[Tab::Diagnostics],
+                    Some(&mut phase),
+                )
+                .unwrap();
+            }
+            for page in QuickPage::ALL {
+                assert!(ready.enabled(QuickOptions(page)), "{page:?}");
+                state.show_play(Some(page));
+                let hits = visit_list(
+                    &dir.join(format!("{page:?}")),
+                    &mut state,
+                    Tab::Play,
+                    w,
+                    h,
+                    dpi,
+                );
+                let key = match page {
+                    QuickPage::Graphics => SetConsoleProfile(ConsoleProfile::SeriesS),
+                    QuickPage::Upscaling => SetUpscaler(Provider::Auto),
+                    QuickPage::FrameGeneration => SetGenerator(Provider::Auto),
+                    QuickPage::All => ToggleSkipIntro,
+                };
+                assert!(
+                    hits.iter()
+                        .any(|a| matches!(a, OpenPicker(id, _) if **id == key)),
+                    "{page:?} missing {key:?}"
+                );
+                assert!(hits.contains(&key), "missing option {key:?}");
+                if page != QuickPage::All {
+                    assert!(hits.contains(&QuickOptions(QuickPage::All)));
+                    continue;
+                }
+                assert!(hits.contains(&SetFrameGen(FrameGenPreset::Off)));
+                assert!(hits.contains(&OpenSettingsIni));
+                for action in [
+                    SelectTab(Tab::Shaders),
+                    PreparationDetails,
+                    ViewTexturePacks,
+                ] {
+                    assert!(
+                        hits.contains(&action),
+                        "{action:?} missing from All options"
+                    );
+                }
+                let qs = &state.quick_settings;
+                for (i, value) in crate::settings_io::MENU_TRANSPARENCIES
+                    .into_iter()
+                    .enumerate()
+                {
+                    for (selected, set) in [
+                        (
+                            qs.menu_transparency,
+                            SetMenuTransparency as fn(u8) -> ActionId,
+                        ),
+                        (qs.hud_transparency, SetHudTransparency),
+                    ] {
+                        if value == selected {
+                            assert!(hits.contains(&OpenPicker(Box::new(set(0)), i)));
+                        }
+                        assert_eq!(
+                            hits.contains(&set(value)),
+                            value != selected,
+                            "{:?}",
+                            set(value)
+                        );
+                    }
+                }
+            }
+            state.show_play(None);
+
+            // Keep shaders ready while the texture worker owns the runtime.
+            let progress = crate::hyperion::parse_progress_line(
+                r#"{
+                "event":"progress","phase":"bake","archives_done":23,"archives_total":57,
+                "textures_done":16240,"textures_total":40250,"bytes_written":21288337408,
+                "skipped":0,"paused":false,"dstorage_gpu":true,"codec":"zstd","scope":"all",
+                "current_archive":"city_024.rpf","message":"Building texture packs"
+            }"#,
+            )
+            .unwrap();
+            state.hyperion.running = true;
+            state.hyperion.status_line = progress.status_line();
+            state.hyperion.last_frame = Some(progress);
+            let busy = render(&mut state, "baking", Tab::Play);
+            if dpi == 96.0 {
+                check_play_motion(&dir.join("disabled"), &mut state);
+                // Match the reference viewport while the simulated texture job holds Play.
+                render_tabs(
+                    &dir.join("reference"),
+                    &mut state,
+                    972,
+                    876,
+                    dpi,
+                    &[Tab::Diagnostics],
+                    None,
+                )
+                .unwrap();
+            }
+            assert!(
+                busy.hits
+                    .iter()
+                    .any(|h| !h.enabled && h.action == LaunchGame)
+            );
+            assert!(busy.enabled(SelectTab(Tab::Shaders)));
+            for blocked in [LaunchGame, PrepareGame, PromptNativeRenderBake] {
+                assert!(!busy.enabled(blocked.clone()), "{blocked:?}");
+            }
+            let packs = visit_list(&dir.join("baking"), &mut state, Tab::Shaders, w, h, dpi);
+            assert!(packs.contains(&HyperionPauseResume) && packs.contains(&HyperionCancel));
+            let diagnostics =
+                visit_list(&dir.join("baking"), &mut state, Tab::Diagnostics, w, h, dpi);
+            assert!(diagnostics.contains(&RefreshDiagnostics));
+            assert!(!diagnostics.iter().any(|a| matches!(a, OpenPicker(..))));
+        }
+        if std::env::var_os("PEGASUS_KEEP_SETUP_PREVIEWS").is_none()
+            && std::env::var_os("PEGASUS_KEEP_PLAY_MOTION").is_none()
+        {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    fn check_play_motion(dir: &Path, state: &mut LauncherState) {
+        use std::time::Duration;
+
+        let enabled = state.allows(&ActionId::LaunchGame);
+        let mut paint = |frame: &mut Frame, name: &str| {
+            let files =
+                render_tabs(dir, state, 1280, 800, 96.0, &[Tab::Play], Some(frame)).unwrap();
+            let path = dir.join(format!("{name}.png"));
+            fs::rename(&files[0], &path).unwrap();
+            path
+        };
+        let mut frame = Frame::new();
+        let start = frame.now;
+        let idle = fs::read(paint(&mut frame, "idle")).unwrap();
+        let slot = frame
+            .hits
+            .iter()
+            .position(|h| h.action == ActionId::LaunchGame)
+            .unwrap();
+        let rect = frame.hits[slot].rect;
+        assert_eq!(frame.hits[slot].enabled, enabled);
+
+        // Freeze the sky. A stale hover over disabled Play must leave every pixel alone.
+        frame.motion.hover = Some(slot);
+        let mut previous = idle;
+        for ms in [0, 130, 260, 390, 520, 750] {
+            frame.now = start + Duration::from_millis(ms);
+            let current = fs::read(paint(&mut frame, &format!("hover-{ms:03}"))).unwrap();
+            assert_eq!(frame.hits[slot].rect, rect);
+            assert_eq!(
+                current != previous,
+                enabled && (1..=520).contains(&ms),
+                "{ms} ms"
+            );
+            previous = current;
+        }
+        if !enabled {
+            return;
+        }
+
+        // The ordinary test samples the scene. Only explicit exports render the whole loop.
+        let export = std::env::var_os("PEGASUS_KEEP_PLAY_MOTION").is_some();
+        let mut frame = Frame::new();
+        let start = frame.now;
+        let mut previous = Vec::new();
+        // Three 10 s wing cycles and four 7.5 s tab pulses. Omit the repeated endpoint.
+        const FPS: usize = 24;
+        for i in 0..30 * FPS {
+            let sample = i % (5 * FPS / 2) == 0 && i < 10 * FPS;
+            if !export && !sample {
+                continue;
+            }
+            let seconds = i as f32 / FPS as f32;
+            frame.now = start + Duration::from_secs_f32(seconds);
+            frame.motion.set_preview_seconds(seconds);
+            frame.motion.hover = (export && (1.5..2.25).contains(&seconds)).then_some(slot);
+            let path = paint(&mut frame, &format!("frame-{i:03}"));
+            assert_eq!(frame.hits[slot].rect, rect);
+            if sample {
+                let current = fs::read(path).unwrap();
+                assert!(current != previous, "static sky at {seconds}s");
+                previous = current;
+            }
+        }
+    }
+
+    #[test]
+    fn native_render_bake_button_setup_and_confirm_modal_render_cleanly() {
+        use crate::ui::NativeBakePrompt;
+        use pegasus_hyperion::{BakeScope, CompressionLevel, PgtxCodec};
+
+        let dir = std::env::temp_dir().join(format!(
+            "pegasus_launcher_native_bake_geom-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let mut state = native_sample(&dir);
         let default_play_toast = state.toast_text.clone();
 
         let prompt = NativeBakePrompt {
@@ -1253,7 +1725,7 @@ pub(super) mod tests {
         ] {
             let tag = format!("{w}x{h}_{dpi}");
 
-            // 1. Tab::Play with all 4 hero buttons (Locate, Open Runtime, Edit settings, Native Render Bake).
+            // 1. Play footer with all four file and bake actions.
             state.setup = Default::default();
             state.hyperion.native_bake_prompt = None;
             state.set_toast(ToastTone::Info, default_play_toast.clone());
@@ -1275,10 +1747,7 @@ pub(super) mod tests {
                 ActionId::PromptNativeRenderBake,
             ] {
                 assert!(
-                    play_frame
-                        .hits
-                        .iter()
-                        .any(|hit| hit.enabled && hit.action == expected),
+                    play_frame.enabled(expected.clone()),
                     "missing {expected:?} on Tab::Play at {w}x{h} @ {dpi} DPI"
                 );
             }
@@ -1297,15 +1766,15 @@ pub(super) mod tests {
             )
             .unwrap();
             assert!(
-                setup_frame
-                    .hits
-                    .iter()
-                    .any(|hit| hit.enabled && hit.action == ActionId::PromptNativeRenderBake),
+                setup_frame.enabled(ActionId::PromptNativeRenderBake),
                 "missing PromptNativeRenderBake in Easy Setup at {w}x{h} @ {dpi} DPI"
             );
 
             // 3. Confirmation prompt modal (renders above Easy Setup and owns hit list).
-            state.hyperion.native_bake_prompt = Some(prompt.clone());
+            state.hyperion.native_bake_prompt = Some(NativeBakePrompt {
+                from_setup: true,
+                ..prompt.clone()
+            });
             let mut confirm_frame = Frame::new();
             let confirm_files = render_tabs(
                 &dir.join(format!("confirm_{tag}")),
@@ -1318,18 +1787,8 @@ pub(super) mod tests {
             )
             .unwrap();
             assert_eq!(confirm_frame.hits.len(), 2);
-            assert!(
-                confirm_frame
-                    .hits
-                    .iter()
-                    .any(|hit| hit.enabled && hit.action == ActionId::ConfirmNativeRenderBake)
-            );
-            assert!(
-                confirm_frame
-                    .hits
-                    .iter()
-                    .any(|hit| hit.enabled && hit.action == ActionId::CancelNativeRenderBake)
-            );
+            assert!(confirm_frame.enabled(ActionId::ConfirmNativeRenderBake));
+            assert!(confirm_frame.enabled(ActionId::CancelNativeRenderBake));
 
             if w == 1280
                 && h == 800

@@ -1,5 +1,6 @@
 //! Shared launcher UI state model, navigation tabs, hit-tested actions, and rendering modules.
 
+mod golden_sky;
 mod motion;
 pub mod preview;
 pub mod render;
@@ -51,51 +52,27 @@ impl Tab {
 
     pub fn nav_label(self) -> &'static str {
         match self {
-            Self::Play => "PLAY",
-            Self::Health => "PC HEALTH",
-            Self::Shaders => "SHADERS",
-            Self::ModsSaves => "MODS & SAVES",
-            Self::Diagnostics => "DIAGNOSTICS",
-            Self::CrashDoctor => "CRASH DOCTOR",
-            Self::Updates => "UPDATES",
-        }
-    }
-
-    pub fn header_title(self) -> &'static str {
-        match self {
-            Self::Play => "Play & Quick Configuration",
-            Self::Health => "PC Health & 1-Click Auto-Fix",
-            Self::Shaders => "Prepare Game",
-            Self::ModsSaves => "Save Migrator & Mod Manager",
-            Self::Diagnostics => "Diagnostics, Watchdog & Forensic Telemetry",
-            Self::CrashDoctor => "Plain-English Crash Doctor",
-            Self::Updates => "GTAHub Releases, Upscaler Packs & Rollback",
+            Self::Play => "Play",
+            Self::Health => "PC check",
+            Self::Shaders => "Prepare game",
+            Self::ModsSaves => "Saves & mods",
+            Self::Diagnostics => "Diagnostics",
+            Self::CrashDoctor => "Crash help",
+            Self::Updates => "Updates",
         }
     }
 
     pub fn header_subtitle(self) -> &'static str {
         match self {
-            Self::Play => {
-                "Losslessly synced with data\\7952987A\\settings.ini · Native Win32 + Direct2D"
-            }
-            Self::Health => {
-                "Live DXGI, D3D12 ReBAR, CPUID CLZERO, Agility SDK 1.621.0 & driver checks"
-            }
-            Self::Shaders => {
-                "Shader preparation & optional native PC texture packs (Project Hyperion)"
-            }
-            Self::ModsSaves => {
-                "SHA-256 verified backup-first save migration & non-destructive mod toggling"
-            }
+            Self::Play => "Choose how the game looks and check your PC.",
+            Self::Health => "Check your hardware, drivers and missing files.",
+            Self::Shaders => "Build shaders before you play. Texture packs are optional.",
+            Self::ModsSaves => "Back up your saves, import progress or turn mods on and off.",
             Self::Diagnostics => {
-                "Opt-in Inquisitor root-cause watchdog, Augur Sentinel, F2 HUD, D3D12 debug & autopsy dossiers"
+                "Use these tools to investigate a problem. Leave the heavier checks off during regular play."
             }
-            Self::CrashDoctor => {
-                "Automatic log analysis with privacy-scrubbed clipboard diagnostic export"
-            }
-            Self::Updates => {
-                "On-demand GTAHub API checks, SHA-256 verified downloads & atomic rollback"
-            }
+            Self::CrashDoctor => "See what went wrong and what to try next.",
+            Self::Updates => "Check GTAHub for updates, add upscalers or restore a backup.",
         }
     }
 
@@ -113,6 +90,45 @@ impl Tab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickPage {
+    Graphics,
+    Upscaling,
+    FrameGeneration,
+    All,
+}
+
+impl QuickPage {
+    const ALL: [Self; 4] = [
+        Self::Graphics,
+        Self::Upscaling,
+        Self::FrameGeneration,
+        Self::All,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Graphics => "Graphics preset",
+            Self::Upscaling => "Upscaling",
+            Self::FrameGeneration => "Frame generation",
+            Self::All => "All options",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Graphics => "Choose a console look. Restore removes custom graphics overrides.",
+            Self::Upscaling => "Choose a method and balance image quality against speed.",
+            Self::FrameGeneration => {
+                "Add extra frames for smoother motion. Off uses real frames only."
+            }
+            Self::All => {
+                "Auto-save is on. Change graphics and startup settings, or scroll down for your PC details."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastTone {
     Info,
     Success,
@@ -123,6 +139,11 @@ pub enum ToastTone {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionId {
     SelectTab(Tab),
+    PreparationDetails,
+    ViewTexturePacks,
+    QuickOptions(QuickPage),
+    OpenPicker(Box<ActionId>, usize),
+    ClosePicker,
     EasySetup,
     Setup(setup::Action),
     LaunchGame,
@@ -206,6 +227,11 @@ impl ActionId {
         !matches!(
             self,
             SelectTab(_)
+                | PreparationDetails
+                | ViewTexturePacks
+                | QuickOptions(_)
+                | OpenPicker(..)
+                | ClosePicker
                 | PrepareControl(_)
                 | CancelPrewarm
                 | CancelUpdateJob
@@ -397,11 +423,15 @@ impl HyperionUiState {
 pub struct LauncherState {
     pub runtime_root: PathBuf,
     pub active_tab: Tab,
+    pub quick_page: Option<QuickPage>,
+    pub picker: Option<(ActionId, usize)>,
     pub scroll_y: [f32; Tab::ALL.len()],
     pub max_scroll_y: [f32; Tab::ALL.len()],
 
     pub setup: setup::Setup,
     pub config: LauncherConfig,
+    // Live paints reuse this snapshot. Dispatch always probes the current file.
+    display_title: Option<bool>,
     pub quick_settings: QuickSettings,
     pub hardware: HardwareProfile,
     pub health: HealthReport,
@@ -430,11 +460,47 @@ impl LauncherState {
         Self::with_hardware(runtime_root, hardware)
     }
 
+    fn load_for_window(runtime_root: PathBuf) -> Self {
+        // Overlap DXGI and driver checks with cache, pack and save inventories.
+        // Join before accepting input so every gate sees one complete snapshot.
+        let config = LauncherConfig::load(&runtime_root);
+        std::thread::scope(|scope| {
+            let check = || {
+                let hw = HardwareProfile::probe_for_window(&runtime_root);
+                let report = health::run_health_checks(&runtime_root, &config, &hw);
+                (hw, report)
+            };
+            let probe = std::thread::Builder::new().spawn_scoped(scope, check);
+            Self::assemble(runtime_root.clone(), config.clone(), || match probe {
+                Ok(worker) => worker
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                Err(_) => check(),
+            })
+        })
+    }
+
+    fn finish_rebar(&mut self, result: Option<bool>) {
+        // A full rescan replaces the profile and owns its own result, even if
+        // support was unavailable. Never replace newer scan results or UI state.
+        if self.hardware.pending_rebar.take().is_some() {
+            self.hardware.rebar_gpu_upload = result;
+            self.health.refresh_rebar(&self.hardware);
+        }
+    }
+
     fn with_hardware(runtime_root: PathBuf, hardware: HardwareProfile) -> Self {
         let config = LauncherConfig::load(&runtime_root);
-        let ini_path = settings_ini_path(&runtime_root);
-        let quick_settings = settings_io::load_quick_settings(&ini_path);
         let health = health::run_health_checks(&runtime_root, &config, &hardware);
+        Self::assemble(runtime_root, config, || (hardware, health))
+    }
+
+    fn assemble(
+        runtime_root: PathBuf,
+        config: LauncherConfig,
+        finish_checks: impl FnOnce() -> (HardwareProfile, HealthReport),
+    ) -> Self {
+        let quick_settings = settings_io::load_quick_settings(&settings_ini_path(&runtime_root));
         let shaders = shaders::inspect_shader_cache(&runtime_root);
         let hyperion_status = hyperion::scan_pack_status(
             &runtime_root,
@@ -447,12 +513,13 @@ impl LauncherState {
         let saves = saves_mods::inspect_saves(&runtime_root);
         let mods = saves_mods::scan_mods(&runtime_root);
         let diagnostics = diagnostics::scan_captures(&runtime_root, config.game_dir.as_deref());
+        let snapshots = updater::list_rollback_snapshots(&runtime_root);
+        let (hardware, health) = finish_checks();
         let doctor = crash_doctor::analyze_runtime_logs_for_vendor(
             &runtime_root,
             config.game_dir.as_deref(),
             Some(hardware.gpu_vendor),
         );
-        let snapshots = updater::list_rollback_snapshots(&runtime_root);
 
         let has_dlss_srfg = health.dlss.sr_fg_ready();
         let has_dlss_rr = health.dlss.rr;
@@ -468,7 +535,7 @@ impl LauncherState {
 
         let updates = UpdateUiState {
             status_line:
-                "Ready — Click 'Check for Updates' to query GTAHub (zero background telemetry)."
+                "Choose Check for Updates to find a newer version or optional graphics packs."
                     .to_owned(),
             latest_checked_display: last_chk,
             snapshots,
@@ -491,9 +558,12 @@ impl LauncherState {
             runtime_root,
             setup: setup::Setup::default(),
             active_tab: Tab::Play,
+            quick_page: None,
+            picker: None,
             scroll_y: [0.0; Tab::ALL.len()],
             max_scroll_y: [0.0; Tab::ALL.len()],
             config,
+            display_title: None,
             quick_settings,
             hardware,
             health,
@@ -637,14 +707,7 @@ impl LauncherState {
             let _ = self.config.save(&self.runtime_root);
         }
 
-        self.active_tab = Tab::Shaders;
-        let idx = Tab::Shaders.index();
-        let target = render::HYPERION_CARD_SCROLL_Y;
-        self.scroll_y[idx] = if self.max_scroll_y[idx] > 0.0 {
-            target.min(self.max_scroll_y[idx])
-        } else {
-            target
-        };
+        self.select_tab(Tab::Shaders, Some(render::HYPERION_CARD_SCROLL_Y));
         true
     }
 
@@ -662,13 +725,22 @@ impl LauncherState {
         }
     }
 
+    fn refresh_display_title(&mut self) {
+        self.display_title = Some(self.config.title_exe().is_some());
+    }
+
+    fn display_has_title(&self) -> bool {
+        self.display_title
+            .unwrap_or_else(|| self.config.title_exe().is_some())
+    }
+
     // A fresh on-disk manifest is enough to foreground Play for a returning
     // player. Only the worker's final checked report can say "Ready".
     fn prefer_play(&self) -> bool {
         !self.prepare.active()
             && !self.prewarm.running
             && !self.game_running
-            && self.config.title_exe().is_some()
+            && self.display_has_title()
             && match self.prepare.outcome {
                 Some(outcome) => outcome == crate::shaders::prepare::Outcome::Ready,
                 None => {
@@ -683,10 +755,10 @@ impl LauncherState {
             "Game running · Close the game to prepare or change settings.".into()
         } else if self.prewarm.running {
             "Legacy warm-up · Game running in the background".into()
-        } else if !self.prepare.active() && self.config.title_exe().is_none() {
+        } else if !self.prepare.active() && !self.display_has_title() {
             "Locate the game to prepare shaders or play.".into()
         } else if self.prepare.outcome.is_none() && self.prefer_play() {
-            "Warm cache · You can prepare again from Shaders.".into()
+            "Shader cache found. Use Prepare game to refresh it.".into()
         } else {
             self.prepare.status()
         }
@@ -699,6 +771,14 @@ impl LauncherState {
     // All hit tests and dispatch paths (including shortcuts and stale mouse hits)
     // use the same gate. A modal owns the entire surface, even during a job.
     pub fn allows(&self, action: &ActionId) -> bool {
+        self.allows_with(action, || self.config.title_exe().is_some())
+    }
+
+    fn display_allows(&self, action: &ActionId) -> bool {
+        self.allows_with(action, || self.display_has_title())
+    }
+
+    fn allows_with(&self, action: &ActionId, has_title: impl Fn() -> bool) -> bool {
         if self.closing {
             return false;
         }
@@ -710,7 +790,7 @@ impl LauncherState {
                         && !self.prewarm.running
                         && !self.prepare.active()
                         && !self.hyperion.is_busy()
-                        && self.config.title_exe().is_some()
+                        && has_title()
                 }
                 _ => false,
             };
@@ -723,6 +803,12 @@ impl LauncherState {
         }
         if !self.setup.allows(action) {
             return false;
+        }
+        if let ActionId::OpenPicker(first, _) = action {
+            return self.allows_with(first, has_title);
+        }
+        if *action == ActionId::ClosePicker {
+            return self.picker.is_some();
         }
         if matches!(action, ActionId::CancelPrewarm) {
             return self.prewarm.running;
@@ -750,9 +836,9 @@ impl LauncherState {
             | ActionId::LaunchGame
             | ActionId::StartPrewarm
             | ActionId::HyperionVerify
-            | ActionId::Setup(setup::Action::Prepare) => self.config.title_exe().is_some(),
+            | ActionId::Setup(setup::Action::Prepare) => has_title(),
             ActionId::HyperionStartBake => {
-                self.config.title_exe().is_some()
+                has_title()
                     && self.hyperion.status.disk.sufficient_space
                     && self.hyperion.selected_codec_supported()
             }
@@ -839,6 +925,40 @@ impl LauncherState {
         self.updates.has_intel_xess = xess.complete();
     }
 
+    fn play_home(&self) -> bool {
+        self.active_tab == Tab::Play && self.quick_page.is_none()
+    }
+
+    fn launch_shortcut(&self, hits: &[HitBox]) -> Option<usize> {
+        if !self.play_home() || self.picker.is_some() || !self.allows(&ActionId::LaunchGame) {
+            return None;
+        }
+        hits.iter()
+            .rposition(|h| h.enabled && h.action == ActionId::LaunchGame)
+    }
+
+    fn select_tab(&mut self, tab: Tab, scroll: Option<f32>) {
+        if tab == Tab::Play {
+            self.show_play(None);
+            return;
+        }
+        self.active_tab = tab;
+        self.quick_page = None;
+        // A shortcut supplies a destination. Ordinary tabs keep their scroll history.
+        // The next full layout clamps it to the current viewport, including after a resize.
+        if let Some(position) = scroll {
+            self.scroll_y[tab.index()] = position;
+        }
+    }
+
+    fn show_play(&mut self, page: Option<QuickPage>) {
+        self.active_tab = Tab::Play;
+        self.quick_page = page;
+        self.picker = None;
+        self.scroll_y[Tab::Play.index()] = 0.0;
+        self.max_scroll_y[Tab::Play.index()] = 0.0;
+    }
+
     pub fn current_scroll(&self) -> f32 {
         self.scroll_y[self.active_tab.index()]
     }
@@ -874,6 +994,9 @@ fn allows_action(
         return matches!(
             action,
             SelectTab(_)
+                | PreparationDetails
+                | ViewTexturePacks
+                | QuickOptions(_)
                 | OpenRuntimeFolder
                 | OpenLogsFolder
                 | OpenModsFolder
@@ -897,11 +1020,141 @@ mod prepare_tests {
     use ActionId::*;
 
     #[test]
+    #[ignore = "timing only; run alone with isolated TEMP and LOCALAPPDATA, no game environment"]
+    fn time_startup_scans() {
+        use std::{env, fs, time::Instant};
+        let temp = env::temp_dir();
+        assert_eq!(
+            env::var_os("LOCALAPPDATA").map(PathBuf::from).as_ref(),
+            Some(&temp)
+        );
+        assert!(env::var_os("PEGASUS_GAME_DIR").is_none());
+        let parent = temp.join(format!("launcher-startup-{}", std::process::id()));
+        fs::create_dir(&parent).unwrap();
+        let root = parent.join("runtime");
+        fs::create_dir(&root).unwrap();
+        for files in [0, 4096] {
+            if files > 0 {
+                let cache = root.join("cache/shaders");
+                fs::create_dir_all(&cache).unwrap();
+                for i in 0..files {
+                    fs::write(cache.join(i.to_string()), []).unwrap();
+                }
+            }
+            let start = Instant::now();
+            let mut window = LauncherState::load_for_window(root.clone());
+            let first = start.elapsed();
+            assert!(window.hardware.rebar_gpu_upload.is_none());
+            assert!(window.config.game_dir.is_none());
+            assert_eq!(window.shaders.cache_file_count, files);
+            assert!(!window.worker_active() && !window.game_running);
+            assert!(!window.allows(&LaunchGame));
+            let hw = window.hardware.clone();
+            let start = Instant::now();
+            window.finish_rebar(std::thread::spawn(move || hw.probe_rebar()).join().unwrap());
+            let advisory = start.elapsed();
+            let start = Instant::now();
+            let full = LauncherState::load_initial(root.clone());
+            let serial = start.elapsed();
+            eprintln!(
+                "files={files} window={first:.2?} deferred={advisory:.2?} serial={serial:.2?}"
+            );
+            assert!(window.config == full.config && window.quick_settings == full.quick_settings);
+            assert_eq!(window.hardware.gpu_vendor, full.hardware.gpu_vendor);
+            assert_eq!(window.hardware.vram_tier, full.hardware.vram_tier);
+            assert_eq!(
+                window.hardware.rebar_gpu_upload,
+                full.hardware.rebar_gpu_upload
+            );
+            assert_eq!(window.shaders.freshness, full.shaders.freshness);
+            assert_eq!(window.hyperion.selected_codec, full.hyperion.selected_codec);
+            assert!(
+                window.health.items.iter().map(|item| &item.summary).eq(full
+                    .health
+                    .items
+                    .iter()
+                    .map(|item| &item.summary))
+            );
+            assert!(
+                !settings_ini_path(&root).exists() && !root.join("pegasus-launcher.ini").exists()
+            );
+        }
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn deferred_rebar_updates_only_the_advisory_once() {
+        let mut state = preview::tests::fixture(std::env::temp_dir().join("startup-tests/empty"));
+        state.hardware.pending_rebar = Some(Default::default());
+        state.select_tab(Tab::Diagnostics, Some(36.0));
+        state.set_toast(ToastTone::Warning, "Newer message");
+        state.busy_label = Some("Another task".into());
+        let before = state.health.clone();
+        state.finish_rebar(Some(true));
+        assert!(state.hardware.pending_rebar.is_none());
+        assert_eq!(state.hardware.rebar_gpu_upload, Some(true));
+        let changes: Vec<_> = state
+            .health
+            .items
+            .iter()
+            .zip(&before.items)
+            .filter(|(new, old)| new.summary != old.summary)
+            .collect();
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].0.summary.contains("ReBAR GPU_UPLOAD ON"));
+        assert_eq!(state.health.ok_count, before.ok_count);
+        assert_eq!(state.health.warn_count, before.warn_count);
+        assert_eq!(state.active_tab, Tab::Diagnostics);
+        assert_eq!(state.current_scroll(), 36.0);
+        assert_eq!(state.toast_text, "Newer message");
+        assert_eq!(state.busy_label.as_deref(), Some("Another task"));
+        state.finish_rebar(Some(false));
+        assert_eq!(state.hardware.rebar_gpu_upload, Some(true));
+        // A newer manual rescan owns the result, including an unknown one.
+        state.hardware.rebar_gpu_upload = None;
+        state.health = before;
+        state.finish_rebar(Some(false));
+        assert_eq!(state.hardware.rebar_gpu_upload, None);
+        assert!(
+            state
+                .health
+                .items
+                .iter()
+                .any(|item| item.summary.contains("ReBAR N/A"))
+        );
+    }
+
+    #[test]
+    fn preparation_shortcuts_override_only_the_requested_scroll_position() {
+        let mut state = preview::tests::fixture(std::env::temp_dir().join("navigation-fixture"));
+        state.select_tab(Tab::Shaders, Some(83.0));
+        state.select_tab(Tab::Health, Some(14.0));
+        state.select_tab(Tab::Shaders, None);
+        assert_eq!(state.current_scroll(), 83.0);
+        state.show_play(Some(QuickPage::All));
+        state.select_tab(Tab::Shaders, Some(render::HYPERION_CARD_SCROLL_Y));
+        assert_eq!(state.current_scroll(), render::HYPERION_CARD_SCROLL_Y);
+        assert_eq!(state.quick_page, None);
+        state.select_tab(Tab::Shaders, Some(0.0));
+        assert_eq!(state.current_scroll(), 0.0);
+        state.select_tab(Tab::Health, None);
+        assert_eq!(state.current_scroll(), 14.0);
+    }
+
+    #[test]
     fn preparing_allows_navigation_and_controls_but_blocks_conflicting_actions() {
         let active = View::begin();
         let allowed = |action| allows_action(&action, &active, false, false, false);
         for tab in Tab::ALL {
             assert!(allowed(SelectTab(tab)));
+        }
+        for shortcut in [PreparationDetails, ViewTexturePacks] {
+            assert!(!shortcut.requires_idle_runtime());
+            assert!(allowed(shortcut));
+        }
+        for page in QuickPage::ALL {
+            assert!(allowed(QuickOptions(page)));
+            assert!(!QuickOptions(page).requires_idle_runtime());
         }
         assert!(allowed(PrepareControl(Control::Pause)));
         assert!(allowed(PrepareControl(Control::Cancel)));
@@ -946,7 +1199,7 @@ mod prepare_tests {
         use crate::diagnostics::DossierKind;
         assert_eq!(Tab::ALL.len(), 7);
         assert_eq!(Tab::ALL[4], Tab::Diagnostics);
-        assert_eq!(Tab::Diagnostics.nav_label(), "DIAGNOSTICS");
+        assert_eq!(Tab::Diagnostics.nav_label(), "Diagnostics");
 
         let root = std::env::temp_dir().join(format!(
             "pegasus-launcher-reset-diag-{}",
@@ -987,6 +1240,56 @@ mod prepare_tests {
         assert_eq!(state.diagnostics.kind, DossierKind::None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enter_requires_an_enabled_home_hit_and_respects_paused_work() {
+        let root = std::env::temp_dir().join(format!("launcher-keys-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("game_scarlett_master.exe"), b"fixture").unwrap();
+        let mut state = preview::tests::fixture(root.clone());
+        let mut hits = [HitBox {
+            rect: widgets::rect_wh(20.0, 20.0, 80.0, 32.0),
+            action: LaunchGame,
+            enabled: false,
+        }];
+        assert_eq!(state.launch_shortcut(&[]), None);
+        assert_eq!(state.launch_shortcut(&hits), None);
+        hits[0].enabled = true;
+        assert_eq!(state.launch_shortcut(&hits), Some(0));
+        let title = state.config.game_dir.take();
+        state.display_title = Some(true);
+        assert!(state.display_allows(&LaunchGame));
+        assert!(!state.allows(&LaunchGame));
+        assert_eq!(state.launch_shortcut(&hits), None);
+        state.config.game_dir = title;
+        state.refresh_display_title();
+        for page in QuickPage::ALL {
+            state.show_play(Some(page));
+            assert_eq!(state.launch_shortcut(&hits), None);
+        }
+        let trigger = OpenPicker(Box::new(ToggleSkipIntro), 0);
+        assert!(state.allows(&trigger));
+        state.picker = Some((ToggleSkipIntro, 0));
+        assert!(state.allows(&ClosePicker));
+        state.scroll_y[0] = 42.0;
+        state.show_play(None);
+        assert_eq!(state.current_scroll(), 0.0);
+        assert!(!state.allows(&ClosePicker));
+        state.open_setup();
+        assert_eq!(state.launch_shortcut(&hits), None);
+        assert!(!state.allows(&QuickOptions(QuickPage::All)));
+        assert!(!state.allows(&trigger));
+        state.setup.open = false;
+        state.prepare = View::begin();
+        state.prepare.progress.as_mut().unwrap().paused = true;
+        assert_eq!(state.launch_shortcut(&hits), None);
+        assert!(state.allows(&PrepareControl(Control::Resume)));
+        assert!(!state.allows(&trigger));
+        assert!(state.allows(&SelectTab(Tab::Shaders)));
+        assert!(!state.allows(&PrepareControl(Control::Pause)));
+        assert!(!state.allows(&PromptNativeRenderBake));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
