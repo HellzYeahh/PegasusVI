@@ -64,10 +64,9 @@ pub(super) fn drawn_retention_wanted(raw: Option<&str>) -> bool {
     raw.map(reading) != Some(Reading::No)
 }
 
-/// Default per-frame graphics PSO wait budget (`1 ms`) eliminating mid-drive shader hitches.
-pub(super) const DEFAULT_WAIT_BUDGET_MS: u64 = 1;
-/// Default bounded drop timeout (`3000 ms`) before a repeatedly deferred cold graphics PSO
-/// escalates to a blocking wait so no draw can stay invisible indefinitely.
+/// Default bounded drop timeout (`3000 ms`) when an opt-in `PEGASUS_PIPELINE_WAIT_MS`
+/// budget is active, before a repeatedly deferred cold graphics PSO escalates to a
+/// blocking wait so no draw can stay invisible indefinitely.
 pub(super) const DEFAULT_DROP_TIMEOUT_MS: u64 = 3_000;
 
 /// Startup pipeline pre-warming tier (`PEGASUS_PREWARM_TIER=full|smart|fast|off`, default `Smart`).
@@ -76,8 +75,8 @@ pub enum PrewarmTier {
     /// Prewarms every listed pipeline in `created-pipelines.bin` plus recorded quad variants.
     Full,
     /// Default for fresh setups: prewarms all compute, baked/lasting, and previously drawn
-    /// graphics pipelines (+ recorded quad variants) while deferring cold never-drawn graphics
-    /// PSOs to on-demand background compilation under the 1 ms per-frame wait budget.
+    /// graphics pipelines (+ recorded quad variants) while compiling cold never-drawn graphics
+    /// PSOs on demand (blocking unconditionally by default so zero draws are dropped).
     /// Existing full pre-warmed disk caches (`PEGMAN02` + blobs) remain 100% compatible.
     #[default]
     Smart,
@@ -148,15 +147,15 @@ pub(super) const fn should_prewarm_listed(
     }
 }
 
-/// `PEGASUS_PIPELINE_WAIT_MS`: per-frame wait budget for cold graphics PSOs.
-/// Defaults to `1 ms` when unset/empty so cold mid-drive compiles defer cleanly to background
-/// workers; `0` / `off` / `false` / `no` / `unbounded` opts out to unconditional blocking wait.
+/// `PEGASUS_PIPELINE_WAIT_MS`: opt-in per-frame wait budget for cold graphics PSOs.
+/// Defaults to `None` (unconditional blocking wait) when unset or empty so zero draws are
+/// ever dropped on cold pipelines by default. Passing an explicit positive millisecond count
+/// (e.g. `1`, `8`) opts into a bounded per-frame wait; `0` / `off` / `false` / `no` /
+/// `unbounded` / `infinite` (or invalid values) keeps unconditional blocking waits.
 pub(super) fn wait_budget_from(raw: Option<&str>) -> Option<Duration> {
-    let Some(text) = raw.map(str::trim) else {
-        return Some(Duration::from_millis(DEFAULT_WAIT_BUDGET_MS));
-    };
+    let text = raw?.trim();
     if text.is_empty() {
-        return Some(Duration::from_millis(DEFAULT_WAIT_BUDGET_MS));
+        return None;
     }
     let lower = text.to_ascii_lowercase();
     if matches!(
@@ -167,7 +166,7 @@ pub(super) fn wait_budget_from(raw: Option<&str>) -> Option<Duration> {
     }
     match lower.parse::<u64>() {
         Ok(ms) if ms > 0 => Some(Duration::from_millis(ms)),
-        _ => Some(Duration::from_millis(DEFAULT_WAIT_BUDGET_MS)),
+        _ => None,
     }
 }
 
@@ -257,12 +256,14 @@ pub(super) enum WaitPlan {
 
 /// What a draw asking for a pipeline does while it is built.
 ///
-/// Work whose loss would persist (`loss_lasts`: compute dispatches and baked skin/decoration
-/// draws) always takes [`WaitPlan::Usual`]. Under the default `1 ms` per-frame budget
-/// (`per_frame_cap = Some(1 ms)`), quad mask variants fall back immediately to their base
-/// pipeline (`WaitPlan::NoWait`) while compiling in the background, and cold graphics PSOs
-/// spend at most `per_frame_cap` per frame (`WaitPlan::Capped`) until either the background
-/// worker finishes or `drop_timed_out` exceeds the bounded drop timeout (`3000 ms` default).
+/// By default (`per_frame_cap = None`, `variants_waited_for = true`), every pipeline — compute,
+/// graphics, and quad mask variants — takes [`WaitPlan::Usual`] (unconditional blocking wait)
+/// so zero draws are dropped. Work whose loss would persist (`loss_lasts`: compute dispatches
+/// and baked skin/decoration draws) always takes [`WaitPlan::Usual`]. When a user explicitly
+/// sets an opt-in per-frame budget (`PEGASUS_PIPELINE_WAIT_MS=<ms>`), quad mask variants fall
+/// back to their base pipeline (`WaitPlan::NoWait`) and cold graphics PSOs spend at most
+/// `per_frame_cap` per frame (`WaitPlan::Capped`) until either the background worker finishes
+/// or `drop_timed_out` exceeds the bounded drop timeout (`3000 ms` default).
 pub(super) fn plan_wait(
     loss_lasts: bool,
     quad_variant: bool,
@@ -387,19 +388,41 @@ pub(super) fn thread_counts() -> (usize, usize) {
     (steady, held)
 }
 
-/// The compile threads' stack, when not the default 2 MiB: under Wine the
-/// DXIL to SPIR-V translation recurses past 2 MiB on some programs.
-/// `PEGASUS_WORKER_STACK_MB` sets it (0 for the default, at most 1024);
-/// unset, 64 MiB under Wine. Reserved address space, not committed memory.
-pub(super) fn compile_stack_bytes() -> Option<usize> {
-    let wanted_mb =
-        env_text("PEGASUS_WORKER_STACK_MB").and_then(|raw| raw.trim().parse::<usize>().ok());
+/// Pure resolver for compile worker thread stack reservation:
+/// - Explicit `PEGASUS_WORKER_STACK_MB > 0` reserves `min(mb, 1024) MiB`.
+/// - Explicit `PEGASUS_WORKER_STACK_MB = 0` keeps the OS default stack.
+/// - Unset: reserves `64 MiB` on both Wine (`vkd3d-proton`) and native Windows
+///   NVIDIA adapters (`nvwgf2umx.dll` / Blackwell deep compiler recursion); OS
+///   address space reservation only, pages commit lazily on touch.
+pub(super) fn compile_stack_bytes_for(
+    wanted_mb: Option<usize>,
+    on_wine: bool,
+    is_nvidia: bool,
+) -> Option<usize> {
     match wanted_mb {
         Some(megabytes) if megabytes > 0 => Some(megabytes.min(1024) << 20),
         Some(_) => None,
-        None if crate::host::on_wine() => Some(64 << 20),
+        None if on_wine || is_nvidia => Some(64 << 20),
         None => None,
     }
+}
+
+/// Returns `(on_wine, is_nvidia)` for host worker thread stack-size policies.
+pub fn compile_host_flags() -> (bool, bool) {
+    let on_wine = crate::host::on_wine();
+    let is_nvidia = crate::host::host_if_made().is_some_and(crate::host::Host::is_nvidia);
+    (on_wine, is_nvidia)
+}
+
+/// The compile threads' stack, when not the default 2 MiB: under Wine or native
+/// Windows NVIDIA drivers, shader compilation can recurse deeply past 2 MiB.
+/// `PEGASUS_WORKER_STACK_MB` sets it (0 for the default, at most 1024);
+/// unset, 64 MiB on Wine or NVIDIA adapters. Reserved address space, not committed memory.
+pub(super) fn compile_stack_bytes() -> Option<usize> {
+    let wanted_mb =
+        env_text("PEGASUS_WORKER_STACK_MB").and_then(|raw| raw.trim().parse::<usize>().ok());
+    let (on_wine, is_nvidia) = compile_host_flags();
+    compile_stack_bytes_for(wanted_mb, on_wine, is_nvidia)
 }
 
 /// `PEGASUS_LEAVE_OUT`: comma-separated 16-digit shader hashes whose
@@ -424,4 +447,26 @@ pub(super) fn never_built(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("named in PEGASUS_LEAVE_OUT");
     }
     None
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::compile_stack_bytes_for;
+
+    #[test]
+    fn compile_stack_reserves_64_mib_on_native_windows_nvidia_and_wine() {
+        assert_eq!(compile_stack_bytes_for(None, false, true), Some(64 << 20));
+        assert_eq!(compile_stack_bytes_for(None, true, false), Some(64 << 20));
+        assert_eq!(compile_stack_bytes_for(None, true, true), Some(64 << 20));
+        assert_eq!(compile_stack_bytes_for(None, false, false), None);
+        assert_eq!(compile_stack_bytes_for(Some(0), true, true), None);
+        assert_eq!(
+            compile_stack_bytes_for(Some(128), false, false),
+            Some(128 << 20)
+        );
+        assert_eq!(
+            compile_stack_bytes_for(Some(2048), false, false),
+            Some(1024 << 20)
+        );
+    }
 }

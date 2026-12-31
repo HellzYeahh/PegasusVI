@@ -226,6 +226,7 @@ pub(super) fn write_words(handle: u64, i: u32, generation: u32, carried: Option<
     let Some(carried) = carried else {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+        super::routes::invalidate_native_slot(handle);
         return;
     };
     let mut whole = [0u32; 8];
@@ -233,6 +234,7 @@ pub(super) fn write_words(handle: u64, i: u32, generation: u32, carried: Option<
     whole[3..].copy_from_slice(&carried);
     // SAFETY: a view's descriptor slot is 32 bytes long.
     unsafe { (handle as *mut [u32; 8]).write_unaligned(whole) };
+    super::routes::invalidate_native_slot(handle);
 }
 
 /// A view's record as [`write_words`] left it in the 32-byte slot: `view_index`,

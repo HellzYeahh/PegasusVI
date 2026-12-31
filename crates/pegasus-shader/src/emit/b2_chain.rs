@@ -451,7 +451,7 @@ impl<T: Copy> Snapshot<T> {
             }
             Meaning::CapFlag => return Some(self.cap()),
             Meaning::Zero => return Some(fallback),
-            Meaning::T | Meaning::Const(_) => return None,
+            Meaning::T | Meaning::Const(_) | Meaning::CommittedHitKind => return None,
         };
         Some(select_valid(self.0[slot as usize], fallback))
     }
@@ -692,6 +692,7 @@ mod tests {
             body: None,
             pair,
             pos_bank: None,
+            heap_tlas: false,
         }
     }
 

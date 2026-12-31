@@ -29,9 +29,22 @@ pub fn parse_audio_rt_enabled(value: Option<&str>) -> bool {
     }
 }
 
-/// Returns whether real-time audio hardening is enabled.
+/// Returns whether real-time audio hardening is enabled (cached in `OnceLock` in
+/// production so per-packet `MxcsrGuard::enter` never calls `GetEnvironmentVariableW`
+/// or allocates on the hot audio thread).
+#[inline]
 pub fn is_enabled() -> bool {
-    parse_audio_rt_enabled(pegasus_core::env::var(AUDIO_RT_ENV).ok().as_deref())
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            parse_audio_rt_enabled(pegasus_core::env::var(AUDIO_RT_ENV).ok().as_deref())
+        })
+    }
+    #[cfg(test)]
+    {
+        parse_audio_rt_enabled(pegasus_core::env::var(AUDIO_RT_ENV).ok().as_deref())
+    }
 }
 
 /// Reads the current thread's x86_64 MXCSR control/status register (`0` on non-x86_64).

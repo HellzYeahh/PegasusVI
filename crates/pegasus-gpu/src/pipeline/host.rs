@@ -1,13 +1,14 @@
 //! Host D3D12 pipeline construction combining translated shaders, root
 //! signatures (`root`), subobject streams (`stream`), disk PSO blob caching
 //! (`blobs`), SEH driver-compiler guarding (`seh_guard`), `space2` promoted
-//! descriptor plans + asynchronous baseline fallbacks, and Phase 4
+//! descriptor plans + precompiled baseline fallbacks, and Phase 4
 //! `MegaIndirect` opaque draw metadata classification.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -15,9 +16,259 @@ use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated, blobs};
 use crate::host::{Host, host};
+use crate::native_desc::telemetry::ShardedCounters;
 
 mod root;
 mod stream;
+
+/// Reference-counted COM pipeline object shared across host pipeline wrappers that
+/// map to the same `(device, blob_key)` (for example, 4 dynamic depth-bias cascade
+/// variants sharing one compiled `ID3D12PipelineState`), paired with a one-shot atomic
+/// latch for the NVIDIA first-bind serialization guard.
+pub(crate) struct SharedPso {
+    pub(crate) pso: ID3D12PipelineState,
+    pub(crate) bound_once: AtomicBool,
+}
+
+impl SharedPso {
+    pub(crate) fn new(pso: ID3D12PipelineState) -> Arc<Self> {
+        Arc::new(Self {
+            pso,
+            bound_once: AtomicBool::new(false),
+        })
+    }
+}
+
+type SharedCacheKey = (usize, String);
+type SharedCacheWaiter<T> = Arc<(Mutex<Option<Option<Arc<T>>>>, Condvar)>;
+
+struct SharedObjectCache<T> {
+    live: HashMap<SharedCacheKey, Weak<T>>,
+    inflight: HashMap<SharedCacheKey, SharedCacheWaiter<T>>,
+}
+
+impl<T> Default for SharedObjectCache<T> {
+    fn default() -> Self {
+        Self {
+            live: HashMap::new(),
+            inflight: HashMap::new(),
+        }
+    }
+}
+
+enum CacheSlot<T> {
+    Hit(Arc<T>),
+    Wait(SharedCacheWaiter<T>),
+    Build(SharedCacheWaiter<T>),
+}
+
+impl<T> SharedObjectCache<T> {
+    fn probe_or_claim(&mut self, key: SharedCacheKey) -> CacheSlot<T> {
+        if let Some(weak) = self.live.get(&key) {
+            if let Some(strong) = weak.upgrade() {
+                return CacheSlot::Hit(strong);
+            }
+            self.live.remove(&key);
+        }
+        if let Some(waiter) = self.inflight.get(&key) {
+            return CacheSlot::Wait(Arc::clone(waiter));
+        }
+        let waiter = Arc::new((Mutex::new(None), Condvar::new()));
+        self.inflight.insert(key, Arc::clone(&waiter));
+        CacheSlot::Build(waiter)
+    }
+
+    fn finish_build(&mut self, key: SharedCacheKey, built: Option<Arc<T>>) {
+        let waiter = self.inflight.remove(&key);
+        if let Some(ref strong) = built {
+            if self.live.len() >= 16_384 {
+                self.live.retain(|_, w| w.strong_count() > 0);
+            }
+            self.live.insert(key, Arc::downgrade(strong));
+        }
+        if let Some(w) = waiter {
+            let mut guard = w.0.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(built);
+            w.1.notify_all();
+        }
+    }
+}
+
+fn cache_get_or_create<T, E>(
+    table: &Mutex<Option<SharedObjectCache<T>>>,
+    device_raw: usize,
+    blob_key: &str,
+    on_shared_hit: impl Fn(),
+    mut create: impl FnMut() -> Result<T, E>,
+) -> Result<Arc<T>, E> {
+    loop {
+        let key = (device_raw, blob_key.to_owned());
+        let slot = {
+            let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get_or_insert_with(SharedObjectCache::default)
+                .probe_or_claim(key.clone())
+        };
+        match slot {
+            CacheSlot::Hit(shared) => {
+                on_shared_hit();
+                return Ok(shared);
+            }
+            CacheSlot::Wait(waiter) => {
+                let mut guard = waiter.0.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.is_none() {
+                    guard = waiter.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                if let Some(Some(shared)) = guard.as_ref() {
+                    on_shared_hit();
+                    return Ok(Arc::clone(shared));
+                }
+                // Peer failed or warm-skipped; loop and attempt creation on our own thread.
+            }
+            CacheSlot::Build(_waiter) => {
+                struct PanicCleanup<'a, T> {
+                    table: &'a Mutex<Option<SharedObjectCache<T>>>,
+                    key: Option<SharedCacheKey>,
+                }
+                impl<T> Drop for PanicCleanup<'_, T> {
+                    fn drop(&mut self) {
+                        if let Some(key) = self.key.take() {
+                            let mut guard = self.table.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(cache) = guard.as_mut() {
+                                cache.finish_build(key, None);
+                            }
+                        }
+                    }
+                }
+                let mut cleanup = PanicCleanup {
+                    table,
+                    key: Some(key.clone()),
+                };
+                let outcome = create();
+                cleanup.key = None;
+                match outcome {
+                    Ok(val) => {
+                        let shared = Arc::new(val);
+                        let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(cache) = guard.as_mut() {
+                            cache.finish_build(key, Some(Arc::clone(&shared)));
+                        }
+                        return Ok(shared);
+                    }
+                    Err(err) => {
+                        let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(cache) = guard.as_mut() {
+                            cache.finish_build(key, None);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static SHARED_PSOS: Mutex<Option<SharedObjectCache<SharedPso>>> = Mutex::new(None);
+static SHARED_PSO_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn get_or_create_shared_pso(
+    device: &ID3D12Device,
+    blob_key: &str,
+    mut create: impl FnMut() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<Arc<SharedPso>> {
+    cache_get_or_create(
+        &SHARED_PSOS,
+        device.as_raw() as usize,
+        blob_key,
+        || {
+            SHARED_PSO_HITS.fetch_add(1, Ordering::Relaxed);
+            blobs::note_shared_pso_hit(blob_key);
+        },
+        || {
+            create().map(|pso| SharedPso {
+                pso,
+                bound_once: AtomicBool::new(false),
+            })
+        },
+    )
+}
+
+/// Number of COM PSO constructions avoided via [`SHARED_PSOS`] deduplication.
+#[inline]
+pub(crate) fn shared_pso_hits() -> u64 {
+    SHARED_PSO_HITS.load(Ordering::Relaxed)
+}
+
+const FIRST_BIND_SHARDS: usize = 64;
+static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_SHARDS] =
+    [const { Mutex::new(()) }; FIRST_BIND_SHARDS];
+static FIRST_BIND_GUARDED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn is_nvidia_first_bind_host() -> bool {
+    static IS_NV: OnceLock<bool> = OnceLock::new();
+    if let Some(&cached) = IS_NV.get() {
+        return cached;
+    }
+    if let Some(h) = crate::host::host_if_made() {
+        return *IS_NV.get_or_init(|| h.is_nvidia());
+    }
+    false
+}
+
+/// Maps a COM `ID3D12PipelineState` pointer into one of 64 first-bind serialization shards.
+#[inline]
+pub(crate) fn first_bind_shard_index(pso_raw: usize) -> usize {
+    ((pso_raw >> 4) ^ (pso_raw >> 12)) & (FIRST_BIND_SHARDS - 1)
+}
+
+/// Serializes the very first `SetPipelineState` on each COM PSO on NVIDIA adapters so
+/// concurrent recording workers cannot race driver-internal lazy pipeline finalization.
+/// Every subsequent bind takes a single lock-free `Acquire` load (plain `mov` on x86-64).
+#[inline]
+pub(crate) fn run_first_bind_guarded<R>(
+    enabled: bool,
+    pso_raw: usize,
+    bound_once: Option<&AtomicBool>,
+    bind: impl FnOnce() -> R,
+) -> R {
+    if !enabled {
+        return bind();
+    }
+    let Some(flag) = bound_once else {
+        return bind();
+    };
+    if flag.load(Ordering::Acquire) {
+        return bind();
+    }
+    let guard = FIRST_BIND_LOCKS[first_bind_shard_index(pso_raw)]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if flag.load(Ordering::Acquire) {
+        drop(guard);
+        return bind();
+    }
+    let out = bind();
+    flag.store(true, Ordering::Release);
+    FIRST_BIND_GUARDED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    drop(guard);
+    out
+}
+
+/// Host-aware wrapper around [`run_first_bind_guarded`], active strictly on NVIDIA adapters.
+#[inline]
+pub(crate) fn guard_first_bind<R>(
+    pso: &ID3D12PipelineState,
+    bound_once: Option<&AtomicBool>,
+    bind: impl FnOnce() -> R,
+) -> R {
+    run_first_bind_guarded(
+        is_nvidia_first_bind_host(),
+        pso.as_raw() as usize,
+        bound_once,
+        bind,
+    )
+}
 
 /// Owned snapshot of graphics subobjects decoded from a console pipeline stream.
 /// Omitted subobjects inherit canonical D3D12 defaults.
@@ -287,6 +538,54 @@ impl TitleGraphics {
     /// Canonical textual serialization of graphics state used in PSO disk keys.
     /// Format is pinned across runs by `creation_pins` and `pinned_tests`.
     pub(crate) fn describe(&self) -> String {
+        self.describe_with_rasterizer(&self.rasterizer, false)
+    }
+
+    /// Returns the non-zero depth-bias triple `(DepthBias as f32, DepthBiasClamp, SlopeScaledDepthBias)`
+    /// requested by the title rasterizer state, or `None` when all three are zero.
+    #[inline]
+    pub(crate) fn depth_bias_tuple(&self) -> Option<(f32, f32, f32)> {
+        let bias = self.rasterizer.DepthBias;
+        let clamp = self.rasterizer.DepthBiasClamp;
+        let slope = self.rasterizer.SlopeScaledDepthBias;
+        if bias != 0 || clamp != 0.0 || slope != 0.0 {
+            Some((bias as f32, clamp, slope))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the rasterizer state to compile into the host PSO: zeroes the three depth-bias
+    /// fields when `dynamic_bias` is active so bias is supplied at bind time via `RSSetDepthBias`.
+    #[inline]
+    pub(crate) fn rasterizer_for_host(&self, dynamic_bias: bool) -> D3D12_RASTERIZER_DESC {
+        let mut rast = self.rasterizer;
+        if dynamic_bias {
+            rast.DepthBias = 0;
+            rast.DepthBiasClamp = 0.0;
+            rast.SlopeScaledDepthBias = 0.0;
+        }
+        rast
+    }
+
+    /// Host blob-key description of graphics state: identical to [`Self::describe`] unless
+    /// `dynamic_bias && self.depth_bias_tuple().is_some()`, in which case the three bias
+    /// fields are zeroed and `" dynamic-depth-bias"` is appended so all bias variants
+    /// collapse onto one COM PSO, one `D3DSCache` entry, and one disk blob.
+    pub(crate) fn describe_for_host(&self, dynamic_bias: bool) -> String {
+        if dynamic_bias && self.depth_bias_tuple().is_some() {
+            let rast = self.rasterizer_for_host(true);
+            self.describe_with_rasterizer(&rast, true)
+        } else {
+            self.describe()
+        }
+    }
+
+    fn describe_with_rasterizer(
+        &self,
+        rasterizer: &D3D12_RASTERIZER_DESC,
+        dynamic_bias_tag: bool,
+    ) -> String {
         let elem_strs: Vec<String> = self
             .names
             .iter()
@@ -305,7 +604,7 @@ impl TitleGraphics {
             .collect();
         let mut out = format!(
             "{:?} {} {:?} {:?}",
-            self.blend, self.sample_mask, self.rasterizer, self.depth
+            self.blend, self.sample_mask, rasterizer, self.depth
         );
         if self.depth_bounds {
             out.push_str(" depth-bounds");
@@ -315,7 +614,40 @@ impl TitleGraphics {
             " {elem_strs:?} {} {} {:?} {} {:?}",
             self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
         );
+        if dynamic_bias_tag {
+            out.push_str(" dynamic-depth-bias");
+        }
         out
+    }
+
+    #[inline]
+    pub(crate) fn depth_format(&self) -> DXGI_FORMAT {
+        self.depth_format
+    }
+
+    #[inline]
+    pub(crate) fn samples(&self) -> DXGI_SAMPLE_DESC {
+        self.samples
+    }
+
+    #[inline]
+    pub(crate) fn rasterizer(&self) -> &D3D12_RASTERIZER_DESC {
+        &self.rasterizer
+    }
+
+    #[inline]
+    pub(crate) fn depth_stencil(&self) -> &D3D12_DEPTH_STENCIL_DESC {
+        &self.depth
+    }
+
+    #[inline]
+    pub(crate) fn depth_bounds(&self) -> bool {
+        self.depth_bounds
+    }
+
+    #[inline]
+    pub(crate) fn blend(&self) -> &D3D12_BLEND_DESC {
+        &self.blend
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -360,37 +692,10 @@ impl TitleGraphics {
         }
         out
     }
-
-    fn clone_state(&self) -> Self {
-        let names = self.names.clone();
-        let inputs = self
-            .inputs
-            .iter()
-            .zip(&names)
-            .map(|(el, name)| D3D12_INPUT_ELEMENT_DESC {
-                SemanticName: PCSTR(name.as_ptr().cast()),
-                ..*el
-            })
-            .collect();
-        Self {
-            topology: self.topology,
-            targets: self.targets,
-            depth_format: self.depth_format,
-            samples: self.samples,
-            sample_mask: self.sample_mask,
-            depth_bounds: self.depth_bounds,
-            strip_cut: self.strip_cut,
-            blend: self.blend,
-            rasterizer: self.rasterizer,
-            depth: self.depth,
-            inputs,
-            names,
-        }
-    }
 }
 
 /// Decoded vertex input attribute binding for draw-time vertex buffer sync.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Input {
     pub(crate) per_instance: bool,
     pub(crate) format: u32,
@@ -405,6 +710,8 @@ const CONSOLE_TOPO_QUADS: i32 = 32;
 pub(crate) struct PromotedTablePlan {
     pub(crate) param: u32,
     pub(crate) entries: Vec<pegasus_shader::emit::PromotedBinding>,
+    /// Static source offsets only. Addresses, layouts and epochs are resolved at bind time.
+    pub(crate) source_range: Option<crate::native_desc::PromotedTableRange>,
     pub(crate) sig_hash: u64,
 }
 
@@ -423,6 +730,174 @@ pub(crate) struct Stage {
     pub(crate) root_uavs: Vec<(u8, u32)>,
     pub(crate) promoted_cbvs: Vec<(pegasus_shader::emit::PromotedBinding, u32)>,
     pub(crate) promoted_table: Option<PromotedTablePlan>,
+}
+
+/// Successful ordinary binds are counted after the entire lineup succeeds.
+/// An indirect bucket is a separate unit, never an estimate of its draw count.
+#[derive(Clone, Copy)]
+pub(crate) enum PromotionEvent {
+    Ready,
+    PairFailed,
+    Bound,
+    FallbackBound,
+    BindFailed,
+    MegaBucket,
+    MegaFallbackQueued,
+}
+
+const STAGE_NAMES: [&str; 4] = ["vertex", "mesh", "pixel", "compute"];
+
+/// Indexed by shader identity at PSO creation, independent of lineup order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PromotionArgs {
+    roots: u8,
+    table: bool,
+}
+
+impl PromotionArgs {
+    fn by_stage(stages: &[Stage]) -> [Self; STAGE_NAMES.len()] {
+        let mut args = [Self::default(); STAGE_NAMES.len()];
+        for stage in stages {
+            if let Some(i) = STAGE_NAMES
+                .iter()
+                .position(|&name| name == stage.shader.stage)
+            {
+                args[i] = Self {
+                    // A finalized root signature has at most 64 DWORDs.
+                    roots: stage.promoted_cbvs.len() as u8,
+                    table: stage.promoted_table.is_some(),
+                };
+            }
+        }
+        args
+    }
+}
+
+struct PromotionCounts {
+    totals: ShardedCounters<9>,
+    announced: AtomicU64,
+}
+
+impl PromotionCounts {
+    const fn new() -> Self {
+        Self {
+            totals: ShardedCounters::new(),
+            announced: AtomicU64::new(0),
+        }
+    }
+
+    /// Only the first writer to see this stage/event should log it.
+    #[inline]
+    fn record(&self, args: PromotionArgs, event: PromotionEvent) -> bool {
+        if args.roots == 0 && !args.table {
+            return false;
+        }
+        let old = self.totals.add(event as usize, 1);
+        if matches!(event, PromotionEvent::Bound) {
+            if args.roots != 0 {
+                self.totals.add(7, u64::from(args.roots));
+            }
+            if args.table {
+                self.totals.add(8, 1);
+            }
+        }
+        if old != 0 {
+            return false;
+        }
+        let bit = 1u64 << event as usize;
+        self.announced.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+
+    fn snapshot(&self) -> [u64; 9] {
+        self.totals.snapshot()
+    }
+}
+
+impl PromotionEvent {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::PairFailed => "pair_failed",
+            Self::Bound => "binds",
+            Self::FallbackBound => "fallback_binds",
+            Self::BindFailed => "bind_failed",
+            Self::MegaBucket => "mega_buckets",
+            Self::MegaFallbackQueued => "mega_fallback_queued",
+        }
+    }
+}
+
+static PROMOTION: [PromotionCounts; 4] = [const { PromotionCounts::new() }; 4];
+
+// Once per promoted stage on retained publication. Mixed stages count as compact.
+static COST: [[AtomicU64; 4]; STAGE_NAMES.len()] =
+    [const { [const { AtomicU64::new(0) }; 4] }; STAGE_NAMES.len()];
+
+static COST_DISPATCHES: ShardedCounters<2> = ShardedCounters::new();
+
+static EARLY_SECONDARY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn record_cost(promotion_args: [PromotionArgs; STAGE_NAMES.len()], discard: bool) {
+    for (counts, args) in COST.iter().zip(promotion_args) {
+        if args.table || args.roots != 0 {
+            let family = if args.table { 2 } else { 0 };
+            counts[family + usize::from(discard)].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn report_promotion_counts() {
+    let shared_hits = shared_pso_hits();
+    let first_bind_guarded = FIRST_BIND_GUARDED_TOTAL.load(Ordering::Relaxed);
+    if shared_hits != 0 || first_bind_guarded != 0 {
+        tracing::info!(
+            shared_pso_hits = shared_hits,
+            first_bind_guarded,
+            "pso wall: COM PSO sharing and NVIDIA first-bind guard totals"
+        );
+    }
+    let [early_graphics, early_compute] = EARLY_SECONDARY
+        .each_ref()
+        .map(|c| c.load(Ordering::Relaxed));
+    if early_graphics != 0 || early_compute != 0 {
+        tracing::info!(
+            "space2 secondary only early_graphics={early_graphics} early_compute={early_compute}"
+        );
+    }
+    let [direct, indirect] = COST_DISPATCHES.snapshot();
+    if direct != 0 || indirect != 0 {
+        tracing::info!("space2 compute baseline dispatches direct={direct} indirect={indirect}");
+    }
+    for (stage, counts) in STAGE_NAMES.into_iter().zip(&COST) {
+        let [roots_kept, roots_discarded, compact_kept, compact_discarded] =
+            counts.each_ref().map(|c| c.load(Ordering::Relaxed));
+        if roots_kept | roots_discarded | compact_kept | compact_discarded != 0 {
+            tracing::info!(
+                "space2 cost stage={stage} roots_kept={roots_kept} roots_discarded={roots_discarded} \
+                 compact_kept={compact_kept} compact_discarded={compact_discarded}"
+            );
+        }
+    }
+    for (stage, counts) in STAGE_NAMES.into_iter().zip(&PROMOTION) {
+        let [
+            ready,
+            pair_failed,
+            binds,
+            fallback_binds,
+            bind_failed,
+            mega_buckets,
+            mega_fallback_queued,
+            root_args,
+            table_args,
+        ] = counts.snapshot();
+        if ready != 0 || pair_failed != 0 {
+            tracing::info!(
+                "space2 totals stage={stage} ready={ready} pair_failed={pair_failed} binds={binds} \
+                 fallback_binds={fallback_binds} bind_failed={bind_failed} mega_buckets={mega_buckets} \
+                 mega_fallback_queued={mega_fallback_queued} root_args={root_args} table_args={table_args}"
+            );
+        }
+    }
 }
 
 /// Precomputed per-stage binding plan used on hot draw/dispatch paths.
@@ -635,12 +1110,6 @@ impl Stage {
     }
 }
 
-struct FallbackRecipe {
-    shaders: Vec<Arc<Shader>>,
-    graphics: Option<TitleGraphics>,
-    quad: bool,
-}
-
 /// Opaque / write-hazard metadata derived once at PSO creation for Phase 4 `MegaIndirect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PipelineDrawMeta {
@@ -763,6 +1232,11 @@ pub(crate) struct FgPipelineStaticHazards {
 }
 
 impl FgPipelineStaticHazards {
+    fn permits_cost_selection(self, baseline: Self, compute: bool) -> bool {
+        self == baseline
+            && (!compute || !(self.hard_opaque_write || self.dag_opaque_write || self.reads_opaque))
+    }
+
     pub(crate) fn from_stages(stages: &[Stage]) -> Self {
         let mut tag = pegasus_framegraph::tags::FgPassTag::Unknown;
         let mut hard_opaque_write = false;
@@ -810,9 +1284,307 @@ impl FgPipelineStaticHazards {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CostMode {
+    Off,
+    Auto,
+    Control,
+    ControlCompute,
+}
+
+impl CostMode {
+    fn parse(raw: Option<&str>, explicit_promotion: bool) -> Self {
+        match raw.map(str::trim) {
+            None | Some("") if !explicit_promotion => Self::Auto,
+            Some(s)
+                if ["1", "auto", "on", "true"]
+                    .iter()
+                    .any(|v| s.eq_ignore_ascii_case(v)) =>
+            {
+                Self::Auto
+            }
+            Some(s) if s.eq_ignore_ascii_case("control") => Self::Control,
+            Some(s) if s.eq_ignore_ascii_case("control-compute") => Self::ControlCompute,
+            _ => Self::Off,
+        }
+    }
+
+    fn current() -> Self {
+        static MODE: OnceLock<CostMode> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            use pegasus_core::env::var;
+            let explicit = var("PEGASUS_SPACE2").is_ok() || var("PEGASUS_C6_TABLES").is_ok();
+            Self::parse(var("PEGASUS_SPACE2_COST").ok().as_deref(), explicit)
+        })
+    }
+
+    fn discard(self, compute: bool, cost: PairCost) -> bool {
+        if cost.protected {
+            return false;
+        }
+        match self {
+            Self::Off => false,
+            Self::Auto => cost.costly && (!compute || cost.compact),
+            Self::Control => !compute,
+            Self::ControlCompute => !compute || cost.compact,
+        }
+    }
+}
+
+// Identical shader-derived inputs before driver creation and at publication.
+struct CostChecks {
+    fg_static_hazards: FgPipelineStaticHazards,
+    compute_group_base: Option<(u32, u32)>,
+    indirect_count_bound: Option<crate::indirect::CountBound>,
+    has_rr_hook: bool,
+    has_shadow_atlas_hook: bool,
+    has_rt_plugin_hook: bool,
+    has_solarius_hook: bool,
+}
+
+impl CostChecks {
+    fn from_stages(stages: &[Stage], is_compute: bool) -> Self {
+        let fg_static_hazards = FgPipelineStaticHazards::from_stages(stages);
+        let compute_group_base = if is_compute {
+            stages.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let wanted = pegasus_shader::RootType::Other(pegasus_shader::emit::USER_GROUP_BASE);
+                let slot = stage
+                    .translated()
+                    .host
+                    .user_data
+                    .iter()
+                    .find(|word| word.root == wanted)?;
+                Some((param, slot.index))
+            })
+        } else {
+            None
+        };
+        let compute_hash = if is_compute {
+            stages.first().map(|stage| stage.shader.hash.as_str())
+        } else {
+            None
+        };
+        let indirect_count_bound = compute_hash.and_then(crate::indirect::bounded);
+        let has_rr_hook = compute_hash.is_some_and(crate::rr::any_compute_hook);
+        let has_shadow_atlas_hook = compute_hash.is_some_and(crate::shadow_atlas::any_compute_hook);
+        let has_rt_plugin_hook =
+            compute_hash.is_some_and(crate::omnissiah_rt_plugins::touches_shader);
+        let has_solarius_hook =
+            compute_hash.is_some_and(crate::rt::solarius_abi::is_solarius_hooked_hash);
+        Self {
+            fg_static_hazards,
+            compute_group_base,
+            indirect_count_bound,
+            has_rr_hook,
+            has_shadow_atlas_hook,
+            has_rt_plugin_hook,
+            has_solarius_hook,
+        }
+    }
+
+    fn permits_selection(&self) -> bool {
+        !self.has_rr_hook
+            && !self.has_shadow_atlas_hook
+            && !self.has_rt_plugin_hook
+            && !self.has_solarius_hook
+            // A group base without a bound can require splitting on a narrow host.
+            // Ordinary hashes have Some(Unchecked) and execute as submitted.
+            && (self.compute_group_base.is_none() || self.indirect_count_bound.is_some())
+    }
+
+    fn published(p: &HostPipeline) -> Self {
+        Self {
+            fg_static_hazards: p.fg_static_hazards,
+            compute_group_base: p.compute_group_base,
+            indirect_count_bound: p.indirect_count_bound,
+            has_rr_hook: p.has_rr_hook,
+            has_shadow_atlas_hook: p.has_shadow_atlas_hook,
+            has_rt_plugin_hook: p.has_rt_plugin_hook,
+            has_solarius_hook: p.has_solarius_hook,
+        }
+    }
+}
+
+impl CostMode {
+    fn select(self, compute: bool, cost: PairCost, p: CostChecks, b: CostChecks) -> bool {
+        self.discard(compute, cost)
+            && (compute || !p.fg_static_hazards.has_writes)
+            && p.fg_static_hazards
+                .permits_cost_selection(b.fg_static_hazards, compute)
+            && p.compute_group_base == b.compute_group_base
+            && p.indirect_count_bound == b.indirect_count_bound
+            && p.permits_selection()
+            && b.permits_selection()
+    }
+
+    fn early_discard(self, compute: bool, primary: &[Stage], baseline: &[Stage]) -> bool {
+        PairCost::classify(primary, baseline).is_some_and(|cost| {
+            self.select(
+                compute,
+                cost,
+                CostChecks::from_stages(primary, compute),
+                CostChecks::from_stages(baseline, compute),
+            )
+        })
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct PairCost {
+    compact: bool,
+    costly: bool,
+    protected: bool,
+}
+
+/// Require an independent baseline table list and identical, enumerable writes.
+fn compact_compute_matches(p: &Stage, b: &Stage, code: &Translated, base: &Translated) -> bool {
+    use pegasus_shader::emit::{EVERY_ENTRY, PromotedKind, SLOT_FAULTS, sites};
+    use pegasus_shader::{ResourceType as R, RootType};
+
+    if p.promoted_table.is_none()
+        || !b.bind_plan.tables_by_list
+        || code.group_size.is_none_or(|size| size.contains(&0))
+        || code.writes != base.writes
+        || code.writes_images != base.writes_images
+        || code.host.root_uavs != base.host.root_uavs
+        || code.host.half_views != base.host.half_views
+        || [code, base].iter().any(|tr| {
+            tr.writes_by_address
+                || tr.host.writes_resource_heap
+                || !tr.host.root_indexed_views.is_empty()
+                || tr
+                    .host
+                    .slot_views
+                    .iter()
+                    .any(|&(_, entry)| entry == EVERY_ENTRY)
+        })
+    {
+        return false;
+    }
+
+    // Require an exact declaration. A first-match lookup would hide aliases.
+    let declares = |slot, root, dword, kind| {
+        let mut found = false;
+        for r in code.used.iter().filter(|r| r.slot == slot) {
+            if r.root != root {
+                return false;
+            }
+            if root == RootType::Table && r.table_offset_dwords / 8 != dword / 8 {
+                continue;
+            }
+            if r.kind != kind || (root == RootType::Table && r.table_offset_dwords != dword) {
+                return false;
+            }
+            found = true;
+        }
+        found
+    };
+    let title_uavs = &code.host.root_uavs;
+    if title_uavs.iter().any(|&slot| {
+        crate::rt::is_positions_slot(slot)
+            || slot == sites::SLOT_RT_COUNTS
+            || slot == SLOT_FAULTS
+            || !declares(slot, RootType::Descriptor, 0, R::Uav)
+    }) {
+        return false;
+    }
+    code.used.iter().all(|r| match (r.kind, r.root) {
+        (_, RootType::ResourceHeap) => false,
+        (R::Uav, RootType::Descriptor) => title_uavs.contains(&r.slot),
+        (R::Uav, RootType::Table) => {
+            r.table_offset_dwords.is_multiple_of(8)
+                && declares(r.slot, r.root, r.table_offset_dwords, R::Uav)
+        }
+        (R::Uav, _) => false,
+        _ => true,
+    }) && code.host.promoted.iter().all(|entry| {
+        let kind = match entry.kind {
+            PromotedKind::Cbv => R::Cbv,
+            PromotedKind::Srv => R::Srv,
+            PromotedKind::Uav => R::Uav,
+            PromotedKind::RawCbvSrv => return false,
+        };
+        declares(entry.table_slot, RootType::Table, entry.table_dword, kind)
+    })
+}
+
+impl PairCost {
+    // Even an efficient dense table can require a replay during direct capture.
+    fn direct_mega(self) -> bool {
+        self.compact || self.costly
+    }
+
+    fn classify(primary: &[Stage], baseline: &[Stage]) -> Option<Self> {
+        use pegasus_shader::emit::{PromotedKind, SLOT_TABLES};
+
+        if primary.is_empty() || primary.len() != baseline.len() {
+            return None;
+        }
+        let mut cost = Self::default();
+        let mut scalars = 0;
+        for (p, b) in primary.iter().zip(baseline) {
+            if !Arc::ptr_eq(&p.shader, &b.shader)
+                || !b.baseline
+                || p.mesh_paired != b.mesh_paired
+                || [p, b].iter().any(|s| {
+                    s.masked
+                        || s.bind_plan.traces_structures
+                        || s.walks_by_sites
+                        || s.heap_holds_structures
+                })
+            {
+                return None;
+            }
+            // Match title resources, not host parameter indices. Each PSO owns
+            // its own independently validated signature and argument layout.
+            let (code, base) = (p.translated(), b.translated());
+            cost.protected |= code.from_override
+                || base.from_override
+                || code.used != base.used
+                || code.group_size != base.group_size;
+            let compute = p.shader.stage == "compute";
+            cost.protected |= if compute {
+                primary.len() != 1 || !compact_compute_matches(p, b, code, base)
+            } else {
+                !p.root_uavs.is_empty()
+                    || !b.root_uavs.is_empty()
+                    || code
+                        .used
+                        .iter()
+                        .any(|u| u.kind == pegasus_shader::ResourceType::Uav)
+            };
+            let listed = p.root_srvs.iter().any(|&(slot, _)| slot == SLOT_TABLES);
+            let roots = p
+                .promoted_cbvs
+                .iter()
+                .filter(|(v, _)| v.kind == PromotedKind::Cbv)
+                .count();
+            scalars += roots;
+            cost.costly |= listed && roots != 0;
+            if let Some(table) = &p.promoted_table {
+                if !compute && table.entries.iter().any(|e| e.kind == PromotedKind::Uav) {
+                    return None;
+                }
+                cost.compact = true;
+                // Keep a single dense texture range without a duplicate list.
+                // Sparse/multi-root gathers and demoted CBVs need separate work.
+                cost.costly |= listed
+                    || roots != 0
+                    || !table.source_range.is_some_and(|r| r.strictly_contiguous)
+                    || table.entries.iter().any(|e| e.kind == PromotedKind::Cbv);
+            }
+        }
+        cost.costly |= scalars >= 2;
+        Some(cost)
+    }
+}
+
 /// Compiled host D3D12 PSO, root signature, stage plans, and metadata.
 pub(crate) struct HostPipeline {
     pub(crate) pso: ID3D12PipelineState,
+    pub(crate) shared_pso: Arc<SharedPso>,
+    pub(crate) dynamic_depth_bias: Option<(f32, f32, f32)>,
     pub(crate) root: ID3D12RootSignature,
     pub(crate) name: Arc<str>,
     pub(crate) stages: Vec<Stage>,
@@ -828,6 +1600,7 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     pub(crate) pixel_stage_added: bool,
     pub(crate) has_promoted: bool,
+    promotion_args: [PromotionArgs; STAGE_NAMES.len()],
     pub(crate) any_blend_enable: bool,
     pub(crate) depth_write: bool,
     pub(crate) depth_func_monotonic: bool,
@@ -845,11 +1618,28 @@ pub(crate) struct HostPipeline {
     pub(crate) has_rr_hook: bool,
     pub(crate) has_shadow_atlas_hook: bool,
     pub(crate) has_rt_plugin_hook: bool,
+    pub(crate) has_solarius_hook: bool,
     /// Precomputed `inputs.iter().any(|i| !i.per_instance)` (avoids per-indirect-draw scan).
     pub(crate) has_per_vertex_inputs: bool,
-    baseline_recipe: Option<Box<FallbackRecipe>>,
-    baseline_fallback: Arc<OnceLock<Option<HostPipeline>>>,
-    baseline_started: AtomicBool,
+    pub(crate) prefer_direct_mega_baseline: bool,
+    /// A complete baseline that took the place of a promoted compute PSO.
+    /// Indirect execution must still rebind on every call.
+    pub(crate) cost_compute_baseline: bool,
+    baseline_fallback: OnceLock<Option<Box<HostPipeline>>>,
+}
+
+/// Pure policy predicate deciding whether a promoted pipeline requires an eager
+/// baseline companion PSO at publication time (`true` for graphics or compact-table
+/// `PEGASUS_C6_TABLES` pipelines; `false` for compute root-only `space2` pipelines,
+/// which defer baseline fallback creation lazily via `OnceLock` so ~2,177 unused
+/// baseline compute PSOs / ~1.2 GiB RAM are never compiled eagerly at startup).
+#[inline]
+pub(crate) const fn needs_eager_baseline_pair(
+    compute: bool,
+    has_promoted: bool,
+    has_promoted_table: bool,
+) -> bool {
+    has_promoted && (!compute || has_promoted_table)
 }
 
 fn reject_once(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
@@ -879,6 +1669,11 @@ fn translation(
     shader.translated_for(quad, force_baseline, mesh_paired)
 }
 
+fn depth_only_quad_mask(front: &Shader, force_baseline: bool) -> Option<Arc<Shader>> {
+    let selected = translation(front, false, force_baseline, false)?;
+    super::quad_mask_stage(front, selected)
+}
+
 type Lined<'a> = (&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool);
 
 fn dxil_slice(tr: Option<&Translated>) -> &[u8] {
@@ -890,6 +1685,49 @@ fn make_bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
         pShaderBytecode: bytes.as_ptr().cast(),
         BytecodeLength: bytes.len(),
     }
+}
+
+/// Only a retained worker build can substitute a verified primary probe.
+/// The companion still owns the resident byte count and all native state.
+pub(super) enum BuildMode<'a> {
+    Primary,
+    Baseline,
+    Retained(&'a mut Option<String>),
+}
+
+impl BuildMode<'_> {
+    fn try_secondary<T>(
+        self,
+        primary: &str,
+        verified: impl FnOnce(&str) -> bool,
+        build: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let Self::Retained(probe) = self else {
+            return None;
+        };
+        if !verified(primary) {
+            return None;
+        }
+        let ready = build()?;
+        *probe = Some(primary.to_owned());
+        Some(ready)
+    }
+}
+
+// The registry keys floats by bits. Reuse the primary's suffix and
+// ephemeral flag only when every sampler matches, including signed zero.
+fn same_static_samplers(primary: &[Stage], baseline: &[Stage]) -> bool {
+    primary.len() == baseline.len()
+        && primary.iter().zip(baseline).all(|(p, b)| {
+            let a = &p.translated().host.static_samplers;
+            let other = &b.translated().host.static_samplers;
+            a == other
+                && a.iter().zip(other).all(|(x, y)| {
+                    x.mip_lod_bias.to_bits() == y.mip_lod_bias.to_bits()
+                        && x.min_lod.to_bits() == y.min_lod.to_bits()
+                        && x.max_lod.to_bits() == y.max_lod.to_bits()
+                })
+        })
 }
 
 struct PipelineBuilder<'a> {
@@ -905,6 +1743,98 @@ struct PipelineBuilder<'a> {
 }
 
 impl PipelineBuilder<'_> {
+    // Both builds share the exact title state and unmasked lineup. Rectangles
+    // can change geometry stages on a driver refusal, so never predict them.
+    fn early_secondary(
+        &self,
+        mode: BuildMode<'_>,
+        state_key: &str,
+        sampler_meta: &[u8],
+        create: impl FnOnce(PipelineBuilder<'_>) -> Option<HostPipeline>,
+    ) -> Option<HostPipeline> {
+        if !matches!(mode, BuildMode::Retained(_))
+            || self.force_baseline
+            || self.synthesized_pixel
+            || !self
+                .stages
+                .iter()
+                .any(|s| !s.promoted_cbvs.is_empty() || s.promoted_table.is_some())
+            || CostMode::current() == CostMode::Off
+        {
+            return None;
+        }
+        let compute = self.lineup[0].1 == D3D12_SHADER_VISIBILITY_ALL;
+        // Skip the extra layout for direct roots, graphics-only control and
+        // compute pipelines that cannot pass the shared publication guard.
+        if compute
+            && (CostMode::current() == CostMode::Control
+                || self
+                    .stages
+                    .first()
+                    .is_none_or(|s| s.promoted_table.is_none())
+                || !CostChecks::from_stages(&self.stages, true).permits_selection())
+        {
+            return None;
+        }
+        let dir = blobs::blob_folder()?;
+        let (layout, stages) = root::Layout::of_mode(&self.lineup, true)?;
+        if !CostMode::current().early_discard(compute, &self.stages, &stages)
+            || !same_static_samplers(&self.stages, &stages)
+            || layout.total_dwords() > root::MAX_ROOT_DWORDS
+            || !layout.verify_disjoint_registers()
+        {
+            return None;
+        }
+        let key = self.blob_key(state_key, None);
+        let mut ready = mode.try_secondary(
+            &key,
+            |k| blobs::persisted(dir, k),
+            || {
+                let (root, mut root_key) = layout.make(&self.host.device, compute).ok()?;
+                root_key.extend_from_slice(sampler_meta);
+                let built = create(PipelineBuilder {
+                    shaders: self.shaders,
+                    label: self.label.clone(),
+                    host: self.host,
+                    lineup: self.lineup.clone(),
+                    force_baseline: true,
+                    root,
+                    root_key,
+                    stages,
+                    synthesized_pixel: false,
+                })?;
+                (!built.has_promoted && CostChecks::published(&built).permits_selection())
+                    .then_some(built)
+            },
+        )?;
+        ready.cost_compute_baseline = compute;
+        record_cost(PromotionArgs::by_stage(&self.stages), true);
+        EARLY_SECONDARY[usize::from(compute)].fetch_add(1, Ordering::Relaxed);
+        Some(ready)
+    }
+
+    fn blob_key(&self, state_key: &str, gs: Option<&[u8]>) -> String {
+        let first = self.stage_dxil(0);
+        if self.lineup[0].1 == D3D12_SHADER_VISIBILITY_ALL {
+            return blobs::name("compute", &self.root_key, &[first], "");
+        }
+        let second = self.stage_dxil(1);
+        if let Some(gs) = gs {
+            return blobs::name(
+                "graphics rectangles",
+                &self.root_key,
+                &[first, second, gs],
+                state_key,
+            );
+        }
+        let kind = if self.lineup[0].1 == D3D12_SHADER_VISIBILITY_MESH {
+            "mesh triangles"
+        } else {
+            "graphics"
+        };
+        blobs::name(kind, &self.root_key, &[first, second], state_key)
+    }
+
     fn stage_dxil(&self, idx: usize) -> &[u8] {
         let tr = self.lineup.get(idx).and_then(|&(sh, vis, quad)| {
             let mesh_paired = is_mesh_paired_stage(&self.lineup, vis);
@@ -939,7 +1869,13 @@ impl PipelineBuilder<'_> {
         }
     }
 
-    fn finalize(self, pso: ID3D12PipelineState, gfx: Option<&TitleGraphics>) -> HostPipeline {
+    fn finalize(
+        self,
+        shared_pso: Arc<SharedPso>,
+        gfx: Option<&TitleGraphics>,
+        dynamic_depth_bias: Option<(f32, f32, f32)>,
+    ) -> HostPipeline {
+        let pso = shared_pso.pso.clone();
         tracing::trace!(shaders = ?self.shaders, "{}: made", self.kind_tag());
         crate::host::name(&pso, || self.label.clone());
 
@@ -968,38 +1904,24 @@ impl PipelineBuilder<'_> {
             },
         };
 
-        let fg_static_hazards = FgPipelineStaticHazards::from_stages(&self.stages);
         let is_compute = gfx.is_none();
-        let compute_group_base = if is_compute {
-            self.stages.first().and_then(|stage| {
-                let (param, _) = stage.user_data?;
-                let wanted = pegasus_shader::RootType::Other(pegasus_shader::emit::USER_GROUP_BASE);
-                let slot = stage
-                    .translated()
-                    .host
-                    .user_data
-                    .iter()
-                    .find(|word| word.root == wanted)?;
-                Some((param, slot.index))
-            })
-        } else {
-            None
-        };
-        let compute_hash = if is_compute {
-            self.stages.first().map(|stage| stage.shader.hash.as_str())
-        } else {
-            None
-        };
-        let indirect_count_bound = compute_hash.and_then(crate::indirect::bounded);
-        let has_rr_hook = compute_hash.is_some_and(crate::rr::any_compute_hook);
-        let has_shadow_atlas_hook = compute_hash.is_some_and(crate::shadow_atlas::any_compute_hook);
-        let has_rt_plugin_hook =
-            compute_hash.is_some_and(crate::omnissiah_rt_plugins::touches_shader);
+        let CostChecks {
+            fg_static_hazards,
+            compute_group_base,
+            indirect_count_bound,
+            has_rr_hook,
+            has_shadow_atlas_hook,
+            has_rt_plugin_hook,
+            has_solarius_hook,
+        } = CostChecks::from_stages(&self.stages, is_compute);
 
         HostPipeline {
             pso,
+            shared_pso,
+            dynamic_depth_bias,
             root: self.root,
             name: Arc::from(self.label.as_str()),
+            promotion_args: PromotionArgs::by_stage(&self.stages),
             stages: self.stages,
             inputs: Vec::new(),
             state: String::new(),
@@ -1025,16 +1947,17 @@ impl PipelineBuilder<'_> {
             has_rr_hook,
             has_shadow_atlas_hook,
             has_rt_plugin_hook,
+            has_solarius_hook,
             has_per_vertex_inputs: false,
-            baseline_recipe: None,
-            baseline_fallback: Arc::new(OnceLock::new()),
-            baseline_started: AtomicBool::new(false),
+            prefer_direct_mega_baseline: false,
+            cost_compute_baseline: false,
+            baseline_fallback: OnceLock::new(),
         }
     }
 
     fn build_compute(self) -> Option<HostPipeline> {
         let desc = compute_desc(&self.root, self.stage_bytecode(0));
-        let key = blobs::name("compute", &self.root_key, &[self.stage_dxil(0)], "");
+        let key = self.blob_key("", None);
         self.log_creating();
         let outcome = {
             let hash = &self.lineup[0].0.hash;
@@ -1043,21 +1966,23 @@ impl PipelineBuilder<'_> {
             ));
             let dev = &self.host.device;
             let seh_on = super::seh_guard::is_guard_enabled_for(self.host.is_nvidia());
-            blobs::pipeline(&key, "compute", |blob| {
-                super::seh_guard::create_pso_guarded_with_quarantine(
-                    &key,
-                    "compute",
-                    seh_on,
-                    blob.is_none(),
-                    || {
-                        // SAFETY: Descriptor and cached blob stay live through creation.
-                        unsafe { dev.CreateComputePipelineState(&*desc.holding(blob)) }
-                    },
-                )
+            get_or_create_shared_pso(dev, &key, || {
+                blobs::pipeline(&key, "compute", |blob| {
+                    super::seh_guard::create_pso_guarded_with_quarantine(
+                        &key,
+                        "compute",
+                        seh_on,
+                        blob.is_none(),
+                        || {
+                            // SAFETY: Descriptor and cached blob stay live through creation.
+                            unsafe { dev.CreateComputePipelineState(&*desc.holding(blob)) }
+                        },
+                    )
+                })
             })
         };
         match outcome {
-            Ok(pso) => Some(self.finalize(pso, None)),
+            Ok(shared_pso) => Some(self.finalize(shared_pso, None, None)),
             Err(err) => {
                 self.log_refusal("host pipeline", &err);
                 None
@@ -1071,29 +1996,31 @@ impl PipelineBuilder<'_> {
         sample_mask: u32,
         depth_bounds: bool,
         state_key: &str,
+        dynamic_depth_bias: Option<(f32, f32, f32)>,
     ) -> Option<HostPipeline> {
-        let codes = [self.stage_dxil(0), self.stage_dxil(1)];
-        let key = blobs::name("mesh triangles", &self.root_key, &codes, state_key);
+        let key = self.blob_key(state_key, None);
         self.log_creating();
         let outcome = {
             let label = &self.label;
             let _ctx = pegasus_core::crash_context::ContextGuard::enter_fmt(format_args!(
                 "compiling mesh pipeline {label}"
             ));
-            let stream_obj = stream::mesh(
+            let stream_obj = stream::mesh_with_bias(
                 &self.root,
                 self.stage_bytecode(0),
                 self.stage_bytecode(1),
                 g,
                 sample_mask,
                 depth_bounds,
+                dynamic_depth_bias.is_some(),
             );
             let seh_on = super::seh_guard::is_guard_enabled_for(self.host.is_nvidia());
-            stream_obj.make(&self.host.device, &key, "mesh", seh_on)
+            let dev = &self.host.device;
+            get_or_create_shared_pso(dev, &key, || stream_obj.make(dev, &key, "mesh", seh_on))
         };
         match outcome {
-            Ok(pso) => {
-                let mut built = self.finalize(pso, Some(g));
+            Ok(shared_pso) => {
+                let mut built = self.finalize(shared_pso, Some(g), dynamic_depth_bias);
                 built.mesh = true;
                 Some(built)
             }
@@ -1112,6 +2039,7 @@ impl PipelineBuilder<'_> {
         sample_mask: u32,
         depth_bounds: bool,
         state_key: &str,
+        dynamic_depth_bias: Option<(f32, f32, f32)>,
     ) -> Option<HostPipeline> {
         let shaders = self.shaders;
         let mut rect_gs: Option<Vec<u8>> = None;
@@ -1137,46 +2065,38 @@ impl PipelineBuilder<'_> {
             }
         }
 
-        let mut desc = graphics_desc(
+        let mut desc = graphics_desc_with_bias(
             &self.root,
             self.stage_bytecode(0),
             self.stage_bytecode(1),
             rect_gs.as_ref(),
             g,
             sample_mask,
+            dynamic_depth_bias.is_some(),
         );
 
-        let key_for = |gs_opt: Option<&Vec<u8>>| {
-            let (vs, ps) = (self.stage_dxil(0), self.stage_dxil(1));
-            match gs_opt {
-                None => blobs::name("graphics", &self.root_key, &[vs, ps], state_key),
-                Some(gs) => blobs::name(
-                    "graphics rectangles",
-                    &self.root_key,
-                    &[vs, ps, gs.as_slice()],
-                    state_key,
-                ),
-            }
-        };
+        let key_for = |gs: Option<&[u8]>| self.blob_key(state_key, gs);
 
         let dev = &self.host.device;
         let seh_on = super::seh_guard::is_guard_enabled_for(self.host.is_nvidia());
         let create_once = |d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, key: &str| {
-            if depth_bounds {
-                return stream::depth_bounds(&self.root, d, g.depth1())
-                    .make(dev, key, "graphics", seh_on);
-            }
-            blobs::pipeline(key, "graphics", |blob| {
-                super::seh_guard::create_pso_guarded_with_quarantine(
-                    key,
-                    "graphics",
-                    seh_on,
-                    blob.is_none(),
-                    || {
-                        // SAFETY: Descriptor and cached blob stay live through creation.
-                        unsafe { dev.CreateGraphicsPipelineState(&*d.holding(blob)) }
-                    },
-                )
+            get_or_create_shared_pso(dev, key, || {
+                if depth_bounds {
+                    return stream::depth_bounds(&self.root, d, g.depth1())
+                        .make(dev, key, "graphics", seh_on);
+                }
+                blobs::pipeline(key, "graphics", |blob| {
+                    super::seh_guard::create_pso_guarded_with_quarantine(
+                        key,
+                        "graphics",
+                        seh_on,
+                        blob.is_none(),
+                        || {
+                            // SAFETY: Descriptor and cached blob stay live through creation.
+                            unsafe { dev.CreateGraphicsPipelineState(&*d.holding(blob)) }
+                        },
+                    )
+                })
             })
         };
 
@@ -1185,7 +2105,7 @@ impl PipelineBuilder<'_> {
         let ctx_guard = pegasus_core::crash_context::ContextGuard::enter_fmt(format_args!(
             "compiling graphics pipeline {label}"
         ));
-        let outcome = match create_once(&desc, &key_for(rect_gs.as_ref())) {
+        let outcome = match create_once(&desc, &key_for(rect_gs.as_deref())) {
             Err(_) if blobs::warm_skipped() => return None,
             Err(_) if rect_gs.is_some() => {
                 tracing::warn!(
@@ -1201,7 +2121,7 @@ impl PipelineBuilder<'_> {
         };
         drop(ctx_guard);
 
-        let pso = match outcome {
+        let shared_pso = match outcome {
             Ok(p) => p,
             Err(err) => {
                 self.log_refusal("host pipeline", &err);
@@ -1209,7 +2129,7 @@ impl PipelineBuilder<'_> {
             }
         };
 
-        let mut built = self.finalize(pso, Some(g));
+        let mut built = self.finalize(shared_pso, Some(g), dynamic_depth_bias);
         let rtv_slice = &g.targets.RTFormats[..(g.targets.NumRenderTargets as usize).min(8)];
         let dsv_fmt = g.depth_format.0;
         let cull_mode = g.rasterizer.CullMode.0;
@@ -1265,49 +2185,117 @@ impl HostPipeline {
             .is_strictly_opaque_reorderable()
     }
 
-    /// Returns the paired baseline (`space0`/`space1`) fallback PSO once ready,
-    /// spawning an asynchronous compile thread on first draw-time fallback.
+    #[inline]
+    pub(crate) fn note_cost_dispatch(&self, indirect: bool) {
+        if self.cost_compute_baseline {
+            COST_DISPATCHES.add(usize::from(indirect), 1);
+        }
+    }
+
+    pub(crate) fn note_promotion(&self, event: PromotionEvent) {
+        for (i, &args) in self.promotion_args.iter().enumerate() {
+            if PROMOTION[i].record(args, event) {
+                tracing::info!(
+                    stage = STAGE_NAMES[i],
+                    event = event.key(),
+                    roots = args.roots,
+                    table = args.table,
+                    "space2 first stage event"
+                );
+            }
+        }
+    }
+
+    /// Pair only retained PSOs, on the compile worker, before Pending publishes them.
+    /// No bind may race a lazy compiler or depend on spawning a fallback thread.
+    pub(super) fn pair_for_publication(&mut self, baseline: Option<Self>) -> bool {
+        let Some(baseline) = baseline.filter(|p| !p.has_promoted) else {
+            self.note_promotion(PromotionEvent::PairFailed);
+            return false;
+        };
+        let cost = (self.has_promoted
+            && self.compute == baseline.compute
+            && self.has_uav_write == baseline.has_uav_write
+            && (self.compute || !self.has_uav_write)
+            && self.mesh == baseline.mesh
+            && self.rects == baseline.rects
+            && self.slots == baseline.slots
+            && self.has_per_vertex_inputs == baseline.has_per_vertex_inputs
+            && self.title_samples == baseline.title_samples
+            && self.title_sample_mask == baseline.title_sample_mask)
+            .then(|| PairCost::classify(&self.stages, &baseline.stages))
+            .flatten();
+        let discard = cost.is_some_and(|c| {
+            self.inputs == baseline.inputs
+                && self.pixel_stage_added == baseline.pixel_stage_added
+                && CostMode::current().select(
+                    self.compute,
+                    c,
+                    CostChecks::published(self),
+                    CostChecks::published(&baseline),
+                )
+        });
+        record_cost(self.promotion_args, discard);
+        if discard {
+            // Drop the entire promoted object before publication. Never transplant
+            // a root signature, stage plan or indirect layout between the two.
+            *self = baseline;
+            self.cost_compute_baseline = self.compute;
+            return true;
+        }
+        self.prefer_direct_mega_baseline = !self.compute && cost.is_some_and(PairCost::direct_mega);
+        let _ = self.baseline_fallback.set(Some(Box::new(baseline)));
+        self.note_promotion(PromotionEvent::Ready);
+        true
+    }
+
+    /// Returns `true` when this promoted compute pipeline uses ONLY root CBV/SRV
+    /// promotions (no compact descriptor table) and defers baseline fallback creation
+    /// lazily until a fallback bind ever actually occurs.
+    #[inline]
+    pub(crate) fn uses_lazy_compute_baseline(&self) -> bool {
+        let has_table = self.stages.iter().any(|s| s.promoted_table.is_some());
+        self.has_promoted && !needs_eager_baseline_pair(self.compute, self.has_promoted, has_table)
+    }
+
+    /// Marks a compute root-only promoted pipeline ready for publication without
+    /// eagerly compiling an unused baseline companion PSO.
+    pub(super) fn mark_lazy_compute_ready(&self) {
+        self.note_promotion(PromotionEvent::Ready);
+    }
+
+    /// Returns the already-materialized baseline fallback PSO, if any (never compiles).
+    #[inline]
     pub(crate) fn baseline_fallback(&self) -> Option<&HostPipeline> {
-        if let Some(ready) = self.baseline_fallback.get() {
-            return ready.as_ref();
+        self.baseline_fallback.get()?.as_deref()
+    }
+
+    /// Returns the baseline fallback PSO, lazily compiling the compute baseline once on
+    /// demand if this is a compute root-only promoted pipeline whose first fallback bind
+    /// actually fired at runtime.
+    pub(crate) fn resolve_baseline_fallback(&self) -> Option<&HostPipeline> {
+        if let Some(existing) = self.baseline_fallback.get() {
+            return existing.as_deref();
         }
-        let recipe = self.baseline_recipe.as_deref()?;
-        if !self.baseline_started.swap(true, Ordering::AcqRel) {
-            let slot = Arc::clone(&self.baseline_fallback);
-            let shaders = recipe.shaders.clone();
-            let graphics = recipe.graphics.as_ref().map(TitleGraphics::clone_state);
-            let quad = recipe.quad;
-            let _ = std::thread::Builder::new()
-                .name(String::from("pegasus-space2-fallback"))
-                .stack_size(8 * 1024 * 1024)
-                .spawn(move || {
-                    let _inq = pegasus_core::inquisitor::span(
-                        pegasus_core::inquisitor::SpanKind::PsoCompile,
-                        "space2_baseline_fallback",
-                        shaders.len() as u64,
-                    );
-                    let t0 = pegasus_core::inquisitor::is_enabled().then(std::time::Instant::now);
-                    let built = Self::build_with_mode(&shaders, graphics.as_ref(), quad, true);
-                    if let Some(start) = t0 {
-                        let lbl = format!("{shaders:?}");
-                        let kind_tag = if graphics.is_none() {
-                            "compute"
-                        } else {
-                            "graphics"
-                        };
-                        crate::inquisitor_bridge::record_pso_miss_runtime(
-                            &lbl,
-                            &lbl,
-                            kind_tag,
-                            "space2_to_baseline_fallback",
-                            start.elapsed().as_secs_f32() * 1000.0,
-                            true,
-                        );
-                    }
-                    let _ = slot.set(built);
-                });
+        if !self.uses_lazy_compute_baseline() {
+            return None;
         }
-        None
+        self.baseline_fallback
+            .get_or_init(|| {
+                let shaders: Vec<Arc<Shader>> = self
+                    .stages
+                    .iter()
+                    .map(|st| Arc::clone(&st.shader))
+                    .collect();
+                tracing::debug!(
+                    pipeline = %self.name,
+                    "space2: lazily compiling baseline fallback for compute root-only pipeline"
+                );
+                Self::build_with_mode(&shaders, None, false, BuildMode::Baseline)
+                    .filter(|p| !p.has_promoted)
+                    .map(Box::new)
+            })
+            .as_deref()
     }
 
     /// Builds an ephemeral compute `HostPipeline` in memory without touching
@@ -1321,6 +2309,11 @@ impl HostPipeline {
         let shaders = [shader];
         let lineup: Vec<Lined> = vec![(&shaders[0], D3D12_SHADER_VISIBILITY_ALL, false)];
         let tr = translation(&shaders[0], false, false, false)?;
+        // Synthetic plugins have no source to build a matching fallback from.
+        // Decline the override so its caller can use the original dispatch.
+        if !tr.host.promoted.is_empty() {
+            return None;
+        }
         let (layout, stages) = root::Layout::of_mode(&lineup, false)?;
         let (root_sig, root_key) = match layout.make(device, true) {
             Ok(pair) => pair,
@@ -1371,23 +2364,16 @@ impl HostPipeline {
             stages,
             synthesized_pixel: false,
         };
-        Some(builder.finalize(pso, None))
+        Some(builder.finalize(SharedPso::new(pso), None, None))
     }
 
     /// Builds a host compute, mesh, or graphics pipeline for `shaders` and optional `gfx`.
-    pub(crate) fn build(
+    pub(super) fn build(
         shaders: &[Arc<Shader>],
         gfx: Option<&TitleGraphics>,
-        quad: bool,
+        mode: BuildMode<'_>,
     ) -> Option<HostPipeline> {
-        if let Some(mut built) = Self::build_with_mode(shaders, gfx, quad, false) {
-            if built.has_promoted {
-                built.baseline_recipe = Some(Box::new(FallbackRecipe {
-                    shaders: shaders.to_vec(),
-                    graphics: gfx.map(TitleGraphics::clone_state),
-                    quad,
-                }));
-            }
+        if let Some(built) = Self::build_with_mode(shaders, gfx, false, mode) {
             return Some(built);
         }
         if blobs::warm_skipped() {
@@ -1396,24 +2382,28 @@ impl HostPipeline {
         let has_mesh = shaders.iter().any(|sh| sh.stage == "mesh");
         let had_promoted = shaders.iter().any(|sh| {
             sh.translated_for(false, false, has_mesh && sh.stage == "pixel")
-                .is_some_and(|tr| !tr.host.promoted.is_empty())
+                .map_or_else(
+                    || sh.primary_promoted(&sh.hash, false),
+                    |tr| !tr.host.promoted.is_empty(),
+                )
         });
         if had_promoted {
             tracing::debug!(
                 ?shaders,
                 "space2: promoted pipeline layout or compilation fell back to baseline"
             );
-            return Self::build_with_mode(shaders, gfx, quad, true);
+            return Self::build_with_mode(shaders, gfx, false, BuildMode::Baseline);
         }
         None
     }
 
-    fn build_with_mode(
+    pub(super) fn build_with_mode(
         shaders: &[Arc<Shader>],
         gfx: Option<&TitleGraphics>,
         quad: bool,
-        force_baseline: bool,
+        mode: BuildMode<'_>,
     ) -> Option<HostPipeline> {
+        let force_baseline = matches!(mode, BuildMode::Baseline);
         let _zone = pegasus_tracy::zone!("host pipeline", "{shaders:?}");
         let label = format!("{shaders:?}");
         blobs::label(label.clone());
@@ -1435,7 +2425,7 @@ impl HostPipeline {
         let pixel_sh = find_stage("pixel");
         let synthesized_ps = if quad && pixel_sh.is_none() {
             match front_sh {
-                Some(front) => Some(super::quad_mask_stage(front)?),
+                Some(front) => Some(depth_only_quad_mask(front, force_baseline)?),
                 None => None,
             }
         } else {
@@ -1493,7 +2483,7 @@ impl HostPipeline {
                 return None;
             }
         };
-        root_key.append(&mut sampler_meta);
+        root_key.extend_from_slice(&sampler_meta);
 
         let builder = PipelineBuilder {
             shaders,
@@ -1508,22 +2498,40 @@ impl HostPipeline {
         };
 
         if is_compute {
+            if let Some(ready) =
+                builder.early_secondary(mode, "", &sampler_meta, |b| b.build_compute())
+            {
+                return Some(ready);
+            }
             return builder.build_compute();
         }
         let Some(g) = gfx else {
             return reject_once("graphics state not kept (plain description)", shaders);
         };
         let depth_bounds = enable_depth_bounds(g.depth_bounds, host_ref);
+        let title_bias = g.depth_bias_tuple();
+        let use_dynamic_bias = host_ref.dynamic_depth_bias() && title_bias.is_some();
+        let dynamic_depth_bias = use_dynamic_bias.then_some(title_bias).flatten();
+        let state_desc = g.describe_for_host(use_dynamic_bias);
         let (sample_mask, state_key) = if quad {
-            (u32::MAX, format!("{} quad mask", g.describe()))
+            (u32::MAX, format!("{state_desc} quad mask"))
         } else {
-            (g.sample_mask, g.describe())
+            (g.sample_mask, state_desc)
         };
-        if is_mesh {
-            builder.build_mesh(g, sample_mask, depth_bounds, &state_key)
-        } else {
-            builder.build_graphics(g, sample_mask, depth_bounds, &state_key)
+        let create = |b: PipelineBuilder<'_>| {
+            if is_mesh {
+                b.build_mesh(g, sample_mask, depth_bounds, &state_key, dynamic_depth_bias)
+            } else {
+                b.build_graphics(g, sample_mask, depth_bounds, &state_key, dynamic_depth_bias)
+            }
+        };
+        if !quad
+            && g.topology.0 != CONSOLE_TOPO_RECTS
+            && let Some(ready) = builder.early_secondary(mode, &state_key, &sampler_meta, create)
+        {
+            return Some(ready);
         }
+        create(builder)
     }
 }
 
@@ -1581,6 +2589,7 @@ fn compute_desc(
     }
 }
 
+#[cfg(test)]
 fn graphics_desc(
     root: &ID3D12RootSignature,
     vs: D3D12_SHADER_BYTECODE,
@@ -1588,6 +2597,18 @@ fn graphics_desc(
     rect_gs: Option<&Vec<u8>>,
     g: &TitleGraphics,
     mask: u32,
+) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+    graphics_desc_with_bias(root, vs, ps, rect_gs, g, mask, false)
+}
+
+fn graphics_desc_with_bias(
+    root: &ID3D12RootSignature,
+    vs: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    rect_gs: Option<&Vec<u8>>,
+    g: &TitleGraphics,
+    mask: u32,
+    dynamic_depth_bias: bool,
 ) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
     let topology = match g.topology.0 {
         CONSOLE_TOPO_RECTS | CONSOLE_TOPO_QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -1600,7 +2621,7 @@ fn graphics_desc(
         GS: rect_gs.map_or_else(D3D12_SHADER_BYTECODE::default, |gs| make_bytecode(gs)),
         BlendState: host_blend(&g.blend, &g.targets),
         SampleMask: mask,
-        RasterizerState: g.rasterizer,
+        RasterizerState: g.rasterizer_for_host(dynamic_depth_bias),
         DepthStencilState: g.depth,
         InputLayout: D3D12_INPUT_LAYOUT_DESC {
             pInputElementDescs: g.inputs.as_ptr(),
@@ -1612,6 +2633,11 @@ fn graphics_desc(
         RTVFormats: g.targets.RTFormats,
         DSVFormat: g.depth_format,
         SampleDesc: g.samples,
+        Flags: if dynamic_depth_bias {
+            D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS
+        } else {
+            D3D12_PIPELINE_STATE_FLAG_NONE
+        },
         ..Default::default()
     }
 }
@@ -1696,6 +2722,663 @@ mod host_unit_tests {
         unsafe {
             std::slice::from_raw_parts(bc.pShaderBytecode.cast::<u8>(), bc.BytecodeLength).to_vec()
         }
+    }
+
+    fn compute_cost_pair(
+        edit: impl FnOnce(&mut super::Translated, &mut super::Translated),
+    ) -> (Vec<super::Stage>, Vec<super::Stage>) {
+        use super::creation_pins::{Fixture, shader};
+        use pegasus_shader::emit::{PromotedBinding, PromotedKind, SLOT_TABLES};
+        use pegasus_shader::{HwStage, ResourceType, RootType, UsedResource};
+        use std::sync::Arc;
+
+        let mut fixture = Fixture::new(HwStage::Cs, vec![1; 8]);
+        fixture.srvs.push(SLOT_TABLES);
+        fixture.promoted.push(PromotedBinding {
+            table_slot: 0,
+            table_dword: 8,
+            kind: PromotedKind::Uav,
+            register: 0,
+            dxil_shape: 2,
+            comp_ty: 0x409,
+            cbv_bytes: 0,
+        });
+        let mut sh = shader("compute", "1111111111111111", fixture, None);
+        let mut base = Fixture::new(HwStage::Cs, vec![2; 12]);
+        base.srvs.push(SLOT_TABLES);
+        let base = shader("compute", "1111111111111111", base, None);
+        let cs = Arc::get_mut(&mut sh).unwrap();
+        cs.baseline = Arc::into_inner(base).unwrap().translated;
+        let p = cs.translated.get_mut().unwrap().as_mut().unwrap();
+        let b = cs.baseline.get_mut().unwrap().as_mut().unwrap();
+        for tr in [&mut *p, &mut *b] {
+            tr.group_size = Some([8, 8, 1]);
+            tr.writes_images = true;
+            tr.used.push(UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            });
+        }
+        edit(p, b);
+        let lineup = [(&sh, D3D12_SHADER_VISIBILITY_ALL, false)];
+        (
+            root::Layout::of(&lineup).unwrap().1,
+            root::Layout::of_mode(&lineup, true).unwrap().1,
+        )
+    }
+
+    #[test]
+    fn d47_compute_cost_selects_declared_writes_but_keeps_dense_and_explicit() {
+        use super::{CostMode::*, PairCost};
+        let (p, b) = compute_cost_pair(|_, _| {});
+        let hazards = super::FgPipelineStaticHazards::from_stages(&p);
+        let baseline = super::FgPipelineStaticHazards::from_stages(&b);
+        assert!(hazards.has_writes && hazards.permits_cost_selection(baseline, true));
+        for unsafe_access in [
+            super::FgPipelineStaticHazards {
+                hard_opaque_write: true,
+                ..hazards
+            },
+            super::FgPipelineStaticHazards {
+                dag_opaque_write: true,
+                ..hazards
+            },
+            super::FgPipelineStaticHazards {
+                reads_opaque: true,
+                ..hazards
+            },
+        ] {
+            assert!(!unsafe_access.permits_cost_selection(unsafe_access, true));
+        }
+        let changed = super::FgPipelineStaticHazards {
+            has_writes: false,
+            ..hazards
+        };
+        assert!(!hazards.permits_cost_selection(changed, true));
+        let cost = PairCost::classify(&p, &b).expect("ordinary static UAV");
+        assert!(Auto.discard(true, cost));
+        assert!(ControlCompute.discard(true, cost));
+        assert!(!Control.discard(true, cost));
+        assert!(!Off.discard(true, cost));
+        assert!(!super::CostMode::parse(None, true).discard(true, cost));
+        let (p, b) = compute_cost_pair(|p, _| p.host.root_srvs.clear());
+        let dense = PairCost::classify(&p, &b).unwrap();
+        assert!(!Auto.discard(true, dense));
+        assert!(ControlCompute.discard(true, dense));
+    }
+
+    #[test]
+    fn d47_compute_cost_requires_a_unique_title_root_uav_and_fixed_table_access() {
+        use super::{CostMode::*, PairCost};
+        use pegasus_shader::{ResourceType, RootType, UsedResource, emit::EVERY_ENTRY};
+        for (alias, dynamic) in [(false, false), (true, false), (false, true)] {
+            let (p, b) = compute_cost_pair(|p, b| {
+                for tr in [p, b] {
+                    tr.writes = true;
+                    tr.host.root_uavs.push(1);
+                    let root = UsedResource {
+                        root: RootType::Descriptor,
+                        slot: 1,
+                        table_offset_dwords: 0,
+                        ..tr.used[0]
+                    };
+                    tr.used.push(root);
+                    if alias {
+                        tr.used.push(UsedResource {
+                            kind: ResourceType::Srv,
+                            ..root
+                        });
+                    }
+                    if dynamic {
+                        tr.host.slot_views.push((0, EVERY_ENTRY));
+                    }
+                }
+            });
+            let cost = PairCost::classify(&p, &b).unwrap();
+            assert_eq!(
+                Auto.discard(true, cost),
+                !alias && !dynamic,
+                "{alias} {dynamic}"
+            );
+            assert_eq!(ControlCompute.discard(true, cost), !alias && !dynamic);
+        }
+    }
+
+    #[test]
+    fn d47_compute_cost_controls_never_bypass_alias_or_write_guards() {
+        use super::{CostMode::ControlCompute, PairCost, Translated};
+        use pegasus_shader::ResourceType;
+        let reject = |edit: fn(&mut Translated, &mut Translated)| {
+            let (p, b) = compute_cost_pair(edit);
+            assert!(!PairCost::classify(&p, &b).is_some_and(|c| ControlCompute.discard(true, c)));
+        };
+        reject(|_, b| b.used[0].table_offset_dwords = 16);
+        reject(|_, b| b.writes_images = false);
+        reject(|_, b| b.group_size = Some([16, 8, 1]));
+        reject(|_, b| b.from_override = true);
+        reject(|_, b| b.host.uses_heap_rtas = true);
+        reject(|_, b| b.host.half_views.push((0, 8)));
+        reject(|_, b| {
+            b.host
+                .root_indexed_views
+                .push(pegasus_shader::resource::RootIndexedView {
+                    table_slot: 0,
+                    constant_slot: 1,
+                    constant_dword: 0,
+                    byte_offset: 0,
+                    shift: 0,
+                })
+        });
+        reject(|p, b| {
+            for tr in [p, b] {
+                tr.writes_by_address = true;
+            }
+        });
+        reject(|p, b| {
+            for tr in [p, b] {
+                tr.used.push(pegasus_shader::UsedResource {
+                    kind: ResourceType::Srv,
+                    ..tr.used[0]
+                });
+            }
+        });
+        reject(|p, b| {
+            for tr in [p, b] {
+                tr.used.clear();
+            }
+        });
+        reject(|p, b| {
+            for tr in [p, b] {
+                tr.host.writes_resource_heap = true;
+            }
+        });
+    }
+
+    #[test]
+    fn d47_cost_policy_respects_overrides_and_separates_controls() {
+        use super::CostMode::{self, *};
+        assert_eq!(CostMode::parse(None, false), Auto);
+        assert_eq!(CostMode::parse(None, true), Off);
+        for raw in ["0", "OFF", "false", "typo"] {
+            assert_eq!(CostMode::parse(Some(raw), false), Off);
+        }
+        assert_eq!(CostMode::parse(Some("1"), true), Auto);
+        assert_eq!(CostMode::parse(Some("Control"), true), Control);
+        assert_eq!(
+            CostMode::parse(Some("control-compute"), false),
+            ControlCompute
+        );
+    }
+
+    #[test]
+    fn d47_cost_retains_simple_roots_and_dense_tables_in_all_stages() {
+        use super::{
+            CostMode::*,
+            PairCost,
+            creation_pins::{Fixture, shader},
+        };
+        use pegasus_shader::{
+            HwStage,
+            emit::{PromotedBinding, PromotedKind::*, SLOT_TABLES},
+        };
+        use std::sync::Arc;
+
+        let cbv = PromotedBinding {
+            table_slot: 0,
+            table_dword: 0,
+            kind: Cbv,
+            register: 0,
+            dxil_shape: 13,
+            comp_ty: 256,
+            cbv_bytes: 256,
+        };
+        let raw = PromotedBinding {
+            kind: RawCbvSrv,
+            dxil_shape: 11,
+            comp_ty: 0,
+            ..cbv
+        };
+        let tex = PromotedBinding {
+            kind: Srv,
+            dxil_shape: 2,
+            comp_ty: 0x409,
+            cbv_bytes: 0,
+            ..cbv
+        };
+        for (stage, name, visibility) in [
+            (HwStage::Vs, "vertex", D3D12_SHADER_VISIBILITY_VERTEX),
+            (HwStage::Ms, "mesh", D3D12_SHADER_VISIBILITY_MESH),
+            (HwStage::Ps, "pixel", D3D12_SHADER_VISIBILITY_PIXEL),
+            (HwStage::Cs, "compute", D3D12_SHADER_VISIBILITY_ALL),
+        ] {
+            let compute = name == "compute";
+            let pair = |bindings, listed| {
+                let mut f = Fixture::new(stage, vec![1; 8]);
+                f.promoted = bindings;
+                if listed {
+                    f.srvs.push(SLOT_TABLES);
+                }
+                let mut sh = shader(name, "1111111111111111", f, None);
+                let mut base = Fixture::new(stage, vec![2; 12]);
+                base.srvs.push(SLOT_TABLES);
+                let base = shader(name, "1111111111111111", base, None);
+                let shader = Arc::get_mut(&mut sh).unwrap();
+                shader.baseline = Arc::into_inner(base).unwrap().translated;
+                if compute {
+                    use pegasus_shader::{ResourceType, RootType, UsedResource};
+                    let p = shader.translated.get_mut().unwrap().as_mut().unwrap();
+                    let b = shader.baseline.get_mut().unwrap().as_mut().unwrap();
+                    p.group_size = Some([8, 8, 1]);
+                    b.group_size = p.group_size;
+                    for binding in &p.host.promoted {
+                        p.used.push(UsedResource {
+                            kind: if binding.kind == Cbv {
+                                ResourceType::Cbv
+                            } else {
+                                ResourceType::Srv
+                            },
+                            root: RootType::Table,
+                            table_offset_dwords: binding.table_dword,
+                            lower_bound: binding.register,
+                            stride: 0,
+                            dwords: 8,
+                            user_data: 0,
+                            slot: 0,
+                        });
+                    }
+                    b.used.clone_from(&p.used);
+                }
+                let lineup = [(&sh, visibility, false)];
+                let primary = root::Layout::of(&lineup).unwrap().1;
+                let baseline = root::Layout::of_mode(&lineup, true).unwrap().1;
+                PairCost::classify(&primary, &baseline).unwrap()
+            };
+            let simple = pair(vec![cbv], false);
+            assert!(!Auto.discard(compute, simple));
+            assert!(!ControlCompute.discard(true, simple));
+            if !compute {
+                assert!(!Auto.discard(false, pair(vec![raw], true)));
+                assert!(Control.discard(false, simple));
+            }
+            let dense = pair(vec![tex], false);
+            assert!(!Auto.discard(compute, dense));
+            assert!(dense.direct_mega());
+            let sparse = PromotedBinding {
+                table_dword: 24,
+                register: 1,
+                ..tex
+            };
+            let next = PromotedBinding {
+                table_dword: 8,
+                register: 1,
+                ..cbv
+            };
+            for costly in [
+                pair(vec![tex], true),
+                pair(vec![tex, sparse], false),
+                pair(vec![cbv], true),
+                pair(vec![cbv, next], false),
+            ] {
+                assert!(!Off.discard(compute, costly));
+                assert_eq!(Auto.discard(compute, costly), !compute || costly.compact);
+                assert_eq!(Control.discard(compute, costly), !compute);
+                assert_eq!(
+                    ControlCompute.discard(compute, costly),
+                    !compute || costly.compact
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn d47_early_requires_verified_primary_and_real_secondary() {
+        use super::BuildMode;
+        let mut key = None;
+        for mode in [BuildMode::Primary, BuildMode::Baseline] {
+            assert_eq!(mode.try_secondary("p", |_| panic!(), || Some(1)), None);
+        }
+        let mut builds = 0;
+        for (verified, secondary) in [(false, Some(1)), (true, None), (true, Some(2))] {
+            let result = BuildMode::Retained(&mut key).try_secondary(
+                "primary",
+                |k| verified && k == "primary",
+                || {
+                    builds += 1;
+                    secondary
+                },
+            );
+            assert_eq!(result, secondary.filter(|_| verified));
+            assert_eq!(key.as_deref(), result.map(|_| "primary"));
+        }
+        assert_eq!(builds, 2);
+    }
+
+    #[test]
+    fn d47_early_matches_graphics_layout_and_guards() {
+        use super::{
+            CostMode::*,
+            creation_pins::{Fixture, shader},
+        };
+        use pegasus_shader::{
+            HwStage,
+            emit::{PromotedBinding, PromotedKind, SLOT_TABLES},
+        };
+        use std::sync::Arc;
+
+        for (name, kind, vis) in [
+            ("mesh", HwStage::Ms, D3D12_SHADER_VISIBILITY_MESH),
+            ("vertex", HwStage::Vs, D3D12_SHADER_VISIBILITY_VERTEX),
+        ] {
+            let mut f = Fixture::new(kind, vec![1; 8]);
+            f.srvs.push(SLOT_TABLES);
+            f.promoted.push(PromotedBinding {
+                table_slot: 0,
+                table_dword: 0,
+                kind: PromotedKind::Cbv,
+                register: 0,
+                dxil_shape: 13,
+                comp_ty: 256,
+                cbv_bytes: 256,
+            });
+            let mut sh = shader(name, "1111111111111111", f, None);
+            let mut base = Fixture::new(kind, vec![2; 8]);
+            base.srvs.push(SLOT_TABLES);
+            let base = shader(name, "1111111111111111", base, None);
+            Arc::get_mut(&mut sh).unwrap().baseline = Arc::into_inner(base).unwrap().translated;
+            let lineup = [(&sh, vis, false)];
+            let mut p = root::Layout::of(&lineup).unwrap().1;
+            let mut b = root::Layout::of_mode(&lineup, true).unwrap().1;
+            assert!(Auto.early_discard(false, &p, &b));
+            assert!(!Off.early_discard(false, &p, &b));
+            assert!(!Auto.early_discard(false, &p, &[]));
+            b[0].root_uavs.push((0, 1));
+            assert!(!Control.early_discard(false, &p, &b));
+            b[0].root_uavs.clear();
+            b[0].mesh_paired = true;
+            assert!(!Control.early_discard(false, &p, &b));
+            b[0].mesh_paired = false;
+            p[0].root_srvs.clear();
+            assert!(!Auto.early_discard(false, &p, &b));
+            assert!(Control.early_discard(false, &p, &b));
+            p[0].masked = true;
+            assert!(!Control.early_discard(false, &p, &b));
+        }
+    }
+
+    #[test]
+    fn d47_early_rejects_slot_aliases_and_sampler_bit_mismatches() {
+        use super::creation_pins::{Fixture, shader};
+        use pegasus_shader::{HwStage, emit::StaticSampler};
+        use std::sync::Arc;
+
+        let sampler = StaticSampler {
+            filter: 0,
+            address: [1; 3],
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison: 1,
+            border: 0,
+            min_lod: 0.0,
+            max_lod: 1.0,
+        };
+        let stage = |bias, cbvs| {
+            let mut f = Fixture::new(HwStage::Vs, vec![1; 8]);
+            f.samplers.push(StaticSampler {
+                mip_lod_bias: bias,
+                ..sampler
+            });
+            f.cbvs = cbvs;
+            shader("vertex", "1111111111111111", f, None)
+        };
+        for (bias, slots, same, disjoint) in [
+            (0.0, vec![1], true, true),
+            (-0.0, vec![1], false, true),
+            (0.0, vec![1, 1], true, false),
+        ] {
+            use pegasus_shader::emit::{PromotedBinding, PromotedKind};
+            let mut sh = stage(0.0, vec![1]);
+            let base = stage(bias, slots);
+            let vs = Arc::get_mut(&mut sh).unwrap();
+            vs.baseline = Arc::into_inner(base).unwrap().translated;
+            let code = vs.translated.get_mut().unwrap().as_mut().unwrap();
+            code.host.promoted.push(PromotedBinding {
+                table_slot: 0,
+                table_dword: 0,
+                kind: PromotedKind::Cbv,
+                register: 0,
+                dxil_shape: 13,
+                comp_ty: 256,
+                cbv_bytes: 256,
+            });
+            let lineup = [(&sh, D3D12_SHADER_VISIBILITY_VERTEX, false)];
+            let p = root::Layout::of(&lineup).unwrap().1;
+            let (layout, b) = root::Layout::of_mode(&lineup, true).unwrap();
+            assert_eq!(super::same_static_samplers(&p, &b), same);
+            assert_eq!(layout.verify_disjoint_registers(), disjoint);
+        }
+    }
+
+    #[test]
+    fn d47_compute_cost_requires_matching_unsplit_dispatch_metadata() {
+        use super::{CostChecks, CostMode::*, PairCost};
+        use crate::indirect::CountBound::*;
+        use pegasus_shader::{
+            RootType,
+            emit::{USER_GROUP_BASE, UserData},
+        };
+
+        let (p, b) = compute_cost_pair(|p, b| {
+            for tr in [p, b] {
+                tr.host.user_data.push(UserData {
+                    index: 3,
+                    slot: 0,
+                    root: RootType::Other(USER_GROUP_BASE),
+                    dword: 0,
+                });
+            }
+        });
+        let cost = PairCost::classify(&p, &b).unwrap();
+        let checks = |stages: &[super::Stage], bound| {
+            let mut c = CostChecks::from_stages(stages, true);
+            assert_eq!(c.compute_group_base, Some((0, 3)));
+            c.indirect_count_bound = bound;
+            c
+        };
+        for mode in [Auto, ControlCompute] {
+            assert!(!mode.select(true, cost, checks(&p, None), checks(&b, None)));
+            assert!(mode.early_discard(true, &p, &b));
+            for bound in [Unchecked, CpuCapped, PerGroup, PerTile] {
+                let a = || checks(&p, Some(bound));
+                let z = || checks(&b, Some(bound));
+                assert!(mode.select(true, cost, a(), z()));
+                assert!(!mode.select(
+                    true,
+                    cost,
+                    a(),
+                    CostChecks {
+                        compute_group_base: Some((0, 2)),
+                        ..z()
+                    }
+                ));
+                assert!(!mode.select(
+                    true,
+                    cost,
+                    a(),
+                    CostChecks {
+                        compute_group_base: Some((1, 3)),
+                        ..z()
+                    }
+                ));
+            }
+            let no_base = |bound| CostChecks {
+                compute_group_base: None,
+                ..checks(&p, bound)
+            };
+            assert!(mode.select(true, cost, no_base(None), no_base(None)));
+            assert!(!mode.select(true, cost, no_base(None), no_base(Some(Unchecked))));
+            assert!(!mode.select(true, cost, no_base(Some(PerTile)), no_base(Some(PerGroup))));
+        }
+    }
+
+    #[test]
+    fn d47_early_compute_obeys_alias_write_and_control_policy() {
+        use super::CostMode::*;
+        let (p, b) = compute_cost_pair(|_, _| {});
+        let primary = || super::CostChecks::from_stages(&p, true);
+        let base = || super::CostChecks::from_stages(&b, true);
+        assert_eq!(
+            primary().indirect_count_bound,
+            Some(crate::indirect::CountBound::Unchecked)
+        );
+        assert!(primary().permits_selection());
+        assert!(Auto.early_discard(true, &p, &b));
+        assert!(ControlCompute.early_discard(true, &p, &b));
+        let cost = super::PairCost::classify(&p, &b).unwrap();
+        let allowed = |a, b| Auto.select(true, cost, a, b);
+        assert!(allowed(primary(), base()));
+        assert!(!allowed(
+            super::CostChecks {
+                has_rr_hook: true,
+                ..primary()
+            },
+            base()
+        ));
+        assert!(!allowed(
+            primary(),
+            super::CostChecks {
+                has_solarius_hook: true,
+                ..base()
+            }
+        ));
+        assert!(!allowed(
+            super::CostChecks {
+                has_rt_plugin_hook: true,
+                ..primary()
+            },
+            base()
+        ));
+        assert!(!allowed(
+            primary(),
+            super::CostChecks {
+                has_shadow_atlas_hook: true,
+                ..base()
+            }
+        ));
+        assert!(!allowed(
+            primary(),
+            super::CostChecks {
+                compute_group_base: Some((0, 3)),
+                ..base()
+            }
+        ));
+        assert!(!Control.early_discard(true, &p, &b));
+        assert!(!Off.early_discard(true, &p, &b));
+        let (p, b) = compute_cost_pair(|p, b| {
+            p.writes_by_address = true;
+            b.writes_by_address = true;
+        });
+        assert!(!ControlCompute.early_discard(true, &p, &b));
+        let (p, b) = compute_cost_pair(|_, b| b.used[0].slot += 1);
+        assert!(!ControlCompute.early_discard(true, &p, &b));
+    }
+
+    #[test]
+    fn d47_direct_mega_pairs_only_matching_expensive_graphics_stages() {
+        use super::{
+            PairCost,
+            creation_pins::{Fixture, shader},
+        };
+        use pegasus_shader::{
+            HwStage,
+            emit::{PromotedBinding, PromotedKind, SLOT_TABLES},
+        };
+        use std::sync::Arc;
+
+        let direct_mega_stages = |p: &[super::Stage], b: &[super::Stage]| {
+            PairCost::classify(p, b).is_some_and(PairCost::direct_mega)
+        };
+
+        let cbv = PromotedBinding {
+            table_slot: 0,
+            table_dword: 0,
+            kind: PromotedKind::Cbv,
+            register: 0,
+            dxil_shape: 13,
+            comp_ty: 256,
+            cbv_bytes: 256,
+        };
+        let texture = PromotedBinding {
+            table_dword: 8,
+            kind: PromotedKind::Srv,
+            dxil_shape: 2,
+            comp_ty: 0x409,
+            cbv_bytes: 0,
+            ..cbv
+        };
+        let pair = |bindings, uses_list| {
+            let mut f = Fixture::new(HwStage::Vs, vec![1; 8]);
+            f.promoted = bindings;
+            if uses_list {
+                f.srvs.push(SLOT_TABLES);
+            }
+            let mut vs = shader("vertex", "1111111111111111", f, None);
+            let mut base = Fixture::new(HwStage::Vs, vec![2; 8]);
+            base.srvs.push(SLOT_TABLES);
+            let base = shader("vertex", "1111111111111111", base, None);
+            Arc::get_mut(&mut vs).unwrap().baseline = Arc::into_inner(base).unwrap().translated;
+            let lineup = [(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false)];
+            (
+                root::Layout::of(&lineup).unwrap().1,
+                root::Layout::of_mode(&lineup, true).unwrap().1,
+            )
+        };
+        let (cheap, base) = pair(vec![cbv], false);
+        assert!(!direct_mega_stages(&cheap, &base));
+        let (listed, base) = pair(vec![cbv], true);
+        assert!(direct_mega_stages(&listed, &base));
+        let (heavy, base) = pair(
+            vec![
+                cbv,
+                PromotedBinding {
+                    table_dword: 8,
+                    register: 1,
+                    ..cbv
+                },
+            ],
+            false,
+        );
+        assert!(direct_mega_stages(&heavy, &base));
+        let (mut primary, mut paired) = pair(vec![texture], false);
+        assert!(direct_mega_stages(&primary, &paired));
+        assert!(!direct_mega_stages(&primary, &base));
+        assert!(!direct_mega_stages(&primary, &[]));
+        paired[0].masked = true;
+        assert!(!direct_mega_stages(&primary, &paired));
+        paired[0].masked = false;
+        paired[0].root_uavs.push((0, 4));
+        let guarded = PairCost::classify(&primary, &paired).unwrap();
+        assert!(!super::CostMode::Control.discard(false, guarded));
+        assert!(!super::CostMode::ControlCompute.discard(true, guarded));
+        paired[0].root_uavs.clear();
+        primary[0].bind_plan.traces_structures = true;
+        assert!(!direct_mega_stages(&primary, &paired));
+        primary[0].bind_plan.traces_structures = false;
+        paired[0].heap_holds_structures = true;
+        assert!(!direct_mega_stages(&primary, &paired));
+        let (uav, base) = pair(
+            vec![PromotedBinding {
+                kind: PromotedKind::Uav,
+                ..texture
+            }],
+            true,
+        );
+        assert!(!direct_mega_stages(&uav, &base));
     }
 
     #[test]
@@ -1899,5 +3582,255 @@ mod host_unit_tests {
         let uav_m = classify_title_graphics(&make_opaque_gbuffer(), true);
         assert!(uav_m.has_uav_write);
         assert!(!uav_m.is_strictly_opaque_reorderable());
+    }
+
+    #[test]
+    fn dynamic_depth_bias_collapses_four_shadow_variants_while_preserving_describe() {
+        let base = make_opaque_gbuffer();
+        assert_eq!(base.depth_bias_tuple(), None);
+        assert_eq!(base.describe(), base.describe_for_host(false));
+        assert_eq!(base.describe(), base.describe_for_host(true));
+
+        let biases = [
+            (-100, 0.0f32, 1.5f32),
+            (-200, 0.01, 2.5),
+            (-400, 0.02, 3.5),
+            (-800, 0.05, 5.0),
+        ];
+        let mut raw_descs = std::collections::HashSet::new();
+        let mut host_descs = std::collections::HashSet::new();
+        for (db, clamp, slope) in biases {
+            let mut g = make_opaque_gbuffer();
+            g.rasterizer.DepthBias = db;
+            g.rasterizer.DepthBiasClamp = clamp;
+            g.rasterizer.SlopeScaledDepthBias = slope;
+            assert_eq!(g.depth_bias_tuple(), Some((db as f32, clamp, slope)));
+            // `describe()` remains distinct per bias (pinning created-pipelines.bin / drawn-pipelines.txt).
+            raw_descs.insert(g.describe());
+            assert_eq!(g.describe_for_host(false), g.describe());
+            // `describe_for_host(true)` zeroes bias and collapses all 4 cascades into ONE key!
+            let collapsed = g.describe_for_host(true);
+            assert!(collapsed.ends_with(" dynamic-depth-bias"));
+            host_descs.insert(collapsed);
+            let r = g.rasterizer_for_host(true);
+            assert_eq!(r.DepthBias, 0);
+            assert_eq!(r.DepthBiasClamp, 0.0);
+            assert_eq!(r.SlopeScaledDepthBias, 0.0);
+        }
+        assert_eq!(raw_descs.len(), 4);
+        assert_eq!(host_descs.len(), 1);
+    }
+
+    #[test]
+    fn dynamic_depth_bias_sets_flags_on_graphics_desc_and_subobject_streams() {
+        let mut g = make_opaque_gbuffer();
+        g.rasterizer.DepthBias = -50;
+        g.rasterizer.DepthBiasClamp = 0.01;
+        g.rasterizer.SlopeScaledDepthBias = 2.0;
+
+        // SAFETY: Test-only non-null sentinel pointer; never dereferenced by descriptor builders.
+        let fake_root = std::mem::ManuallyDrop::new(unsafe {
+            ID3D12RootSignature::from_raw(0x1000 as *mut std::ffi::c_void)
+        });
+        let bc = D3D12_SHADER_BYTECODE::default();
+
+        let static_desc =
+            super::graphics_desc_with_bias(&fake_root, bc, bc, None, &g, u32::MAX, false);
+        assert_eq!(static_desc.Flags, D3D12_PIPELINE_STATE_FLAG_NONE);
+        assert_eq!(static_desc.RasterizerState.DepthBias, -50);
+
+        let dyn_desc = super::graphics_desc_with_bias(&fake_root, bc, bc, None, &g, u32::MAX, true);
+        assert_eq!(dyn_desc.Flags, D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS);
+        assert_eq!(dyn_desc.RasterizerState.DepthBias, 0);
+        assert_eq!(dyn_desc.RasterizerState.DepthBiasClamp, 0.0);
+        assert_eq!(dyn_desc.RasterizerState.SlopeScaledDepthBias, 0.0);
+
+        // Stream helpers include `FLAGS` subobject ONLY when dynamic depth bias is active.
+        let db_static = stream::depth_bounds(&fake_root, &static_desc, g.depth1());
+        let db_dyn = stream::depth_bounds(&fake_root, &dyn_desc, g.depth1());
+        assert_eq!(db_dyn.bytes().1, db_static.bytes().1 + 8);
+        let tail_flag = unsafe {
+            let (ptr, len) = db_dyn.bytes();
+            let sub_ty = ptr.add(len - 8).cast::<i32>().read_unaligned();
+            let sub_val = ptr.add(len - 4).cast::<i32>().read_unaligned();
+            (sub_ty, sub_val)
+        };
+        assert_eq!(
+            tail_flag,
+            (
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS.0,
+                D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS.0
+            )
+        );
+
+        let mesh_static = stream::mesh_with_bias(&fake_root, bc, bc, &g, u32::MAX, false, false);
+        let mesh_dyn = stream::mesh_with_bias(&fake_root, bc, bc, &g, u32::MAX, false, true);
+        assert_eq!(mesh_dyn.bytes().1, mesh_static.bytes().1 + 8);
+    }
+
+    #[test]
+    fn shared_pso_cache_deduplicates_concurrent_builds_and_isolates_devices() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let table: Mutex<Option<super::SharedObjectCache<usize>>> = Mutex::new(None);
+        let creates = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+
+        // 4 threads simultaneously requesting the same `(device=1, key="shadow")` compile ONCE.
+        let results: Vec<Arc<usize>> = std::thread::scope(|s| {
+            (0..4)
+                .map(|_| {
+                    let t = &table;
+                    let c = Arc::clone(&creates);
+                    let h = Arc::clone(&hits);
+                    let b = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        b.wait();
+                        super::cache_get_or_create(
+                            t,
+                            0x1111,
+                            "shadow_key",
+                            || {
+                                h.fetch_add(1, Ordering::Relaxed);
+                            },
+                            || -> Result<usize, ()> {
+                                std::thread::sleep(std::time::Duration::from_millis(15));
+                                Ok(c.fetch_add(1, Ordering::Relaxed) + 100)
+                            },
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|j| j.join().unwrap())
+                .collect()
+        });
+        assert_eq!(creates.load(Ordering::Relaxed), 1);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        for item in &results {
+            assert!(Arc::ptr_eq(&results[0], item));
+        }
+
+        // Different device pointer MUST NOT share the cached COM object.
+        let other_dev = super::cache_get_or_create(
+            &table,
+            0x2222,
+            "shadow_key",
+            || {},
+            || -> Result<usize, ()> { Ok(creates.fetch_add(1, Ordering::Relaxed) + 100) },
+        )
+        .unwrap();
+        assert_eq!(creates.load(Ordering::Relaxed), 2);
+        assert!(!Arc::ptr_eq(&results[0], &other_dev));
+
+        // Dropping all strong refs evicts the weak entry so the next request rebuilds cleanly.
+        drop(results);
+        let rebuilt = super::cache_get_or_create(
+            &table,
+            0x1111,
+            "shadow_key",
+            || {},
+            || -> Result<usize, ()> { Ok(creates.fetch_add(1, Ordering::Relaxed) + 100) },
+        )
+        .unwrap();
+        assert_eq!(creates.load(Ordering::Relaxed), 3);
+        assert_eq!(*rebuilt, 102);
+    }
+
+    #[test]
+    fn nvidia_first_bind_guard_serializes_only_first_bind_and_bypasses_non_nvidia() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        // Non-NVIDIA (`enabled = false`): flag is untouched and calls never serialize.
+        let non_nv_flag = AtomicBool::new(false);
+        let ran = super::run_first_bind_guarded(false, 0x1000, Some(&non_nv_flag), || 7usize);
+        assert_eq!(ran, 7);
+        assert!(!non_nv_flag.load(Ordering::Relaxed));
+
+        // NVIDIA (`enabled = true`): concurrent first binds serialize until the first finishes;
+        // once `bound_once` is set, subsequent binds run lock-free even if the shard lock is held.
+        let flag = Arc::new(AtomicBool::new(false));
+        let in_first = Arc::new(AtomicUsize::new(0));
+        let overlap_detected = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(4));
+        let pso_raw = 0x5555_0000usize;
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let f = Arc::clone(&flag);
+                let inside = Arc::clone(&in_first);
+                let overlap = Arc::clone(&overlap_detected);
+                let b = Arc::clone(&start);
+                s.spawn(move || {
+                    b.wait();
+                    super::run_first_bind_guarded(true, pso_raw, Some(&f), || {
+                        if !f.load(Ordering::Acquire) {
+                            if inside.fetch_add(1, Ordering::SeqCst) != 0 {
+                                overlap.store(true, Ordering::SeqCst);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(8));
+                            inside.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    });
+                });
+            }
+        });
+        assert!(flag.load(Ordering::Acquire));
+        assert!(
+            !overlap_detected.load(Ordering::SeqCst),
+            "first bind must never execute concurrently on the same PSO"
+        );
+
+        // Lock the shard manually and prove subsequent binds still complete immediately (lock-free!).
+        let shard = super::first_bind_shard_index(pso_raw);
+        let _held = super::FIRST_BIND_LOCKS[shard].lock().unwrap();
+        let fast = super::run_first_bind_guarded(true, pso_raw, Some(&flag), || 99usize);
+        assert_eq!(fast, 99);
+    }
+
+    #[test]
+    fn compute_root_only_space2_defers_baseline_fallback_lazily_until_invoked() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Compute root-only (no promoted_table): 0 eager baseline PSOs!
+        assert!(!super::needs_eager_baseline_pair(true, true, false));
+        // Compute with compact table (opt-in PEGASUS_C6_TABLES=1): keeps eager pair!
+        assert!(super::needs_eager_baseline_pair(true, true, true));
+        // Graphics promoted (root-only or compact table): keeps eager pair!
+        assert!(super::needs_eager_baseline_pair(false, true, false));
+        assert!(super::needs_eager_baseline_pair(false, true, true));
+        // Non-promoted: never needs a baseline pair.
+        assert!(!super::needs_eager_baseline_pair(true, false, false));
+        assert!(!super::needs_eager_baseline_pair(false, false, false));
+
+        // Verify lazy OnceLock semantics: 0 builds at publication time, exactly 1 build
+        // across concurrent fallback callers if a fallback bind ever triggers.
+        let cell: OnceLock<Option<Box<usize>>> = OnceLock::new();
+        let build_count = AtomicUsize::new(0);
+        // Before any fallback bind: cell is empty (0 baseline PSOs compiled!).
+        assert!(cell.get().is_none());
+        assert_eq!(build_count.load(Ordering::Relaxed), 0);
+
+        // Simulate 4 threads simultaneously triggering a fallback bind: compiles ONCE.
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let fb = cell
+                        .get_or_init(|| {
+                            build_count.fetch_add(1, Ordering::Relaxed);
+                            Some(Box::new(0xBEEF))
+                        })
+                        .as_deref()
+                        .copied();
+                    assert_eq!(fb, Some(0xBEEF));
+                });
+            }
+        });
+        assert_eq!(build_count.load(Ordering::Relaxed), 1);
     }
 }

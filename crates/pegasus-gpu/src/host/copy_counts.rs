@@ -1,6 +1,7 @@
 //! What the copy queue was given, counted between two frame lines, and the
 //! copies themselves as callers hand them to [`super::Host::copy_send`].
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -55,6 +56,14 @@ pub(super) const COPY_SIGNAL_COUNT: usize = COPY_COUNTS.len() - 1;
 /// signalled behind them; the next host submission whose queue must wait
 /// for them signals it ([`super::Host::behind_copies`]).
 pub(super) static COPIES_UNSIGNALLED: AtomicBool = AtomicBool::new(false);
+
+/// Monotonic count of copy-queue list batches booked since startup, paired with
+/// [`COPY_SIGNALLED_SEQ`] and [`COPY_SIGNAL_LOCK`] so cross-thread callers
+/// (`Host::native_book_submitted_ticket` + submission threads) serialize
+/// `copy_queue.Signal` without ever losing a signal or racing `take_copy_wait`.
+pub(super) static COPY_WORK_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(super) static COPY_SIGNALLED_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(super) static COPY_SIGNAL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Since the last frame line: host submissions put behind copies their queue
 /// was not yet behind ([`super::Host::behind_copies`]), and how many of

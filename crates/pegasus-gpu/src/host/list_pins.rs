@@ -509,7 +509,18 @@ fn dirty_mask_tracks_all_optional_fields_skips_untouched_and_clears_dirty_on_for
     list.mark_dirty(DIRTY_SCRATCH);
     assert!(list.is_dirty(DIRTY_SCRATCH));
 
-    // All 13 bits are now set; `forget_recording` must clear every single one.
+    // 11. DIRTY_CONST_EPOCHS via `ensure_const_epoch_pinned`.
+    let synth_const_heap =
+        crate::native_book::CachedConstHeap::new_synthetic(4096, 0x9000_0000, true);
+    list.ensure_const_epoch_pinned(&synth_const_heap, 1);
+    assert!(list.is_dirty(DIRTY_CONST_EPOCHS));
+    assert_eq!(list.const_epoch_last.load(Ordering::Relaxed), 1);
+    assert_eq!(list.const_epochs.lock().unwrap().as_slice(), &[1]);
+    assert!(!list.is_gpu_empty());
+    assert!(!list.is_direct_gpu_empty());
+    assert!(!list.is_pure_barrier_only());
+
+    // All 14 bits are now set; `forget_recording` must clear every single one.
     let all_bits = DIRTY_NAMED
         | DIRTY_BARRIER_BUFFERS
         | DIRTY_ENTRIES
@@ -522,7 +533,8 @@ fn dirty_mask_tracks_all_optional_fields_skips_untouched_and_clears_dirty_on_for
         | DIRTY_CARD_FILLS
         | DIRTY_CARD_CONSTANTS
         | DIRTY_NOTES
-        | DIRTY_SCRATCH;
+        | DIRTY_SCRATCH
+        | DIRTY_CONST_EPOCHS;
     assert_eq!(list.dirty_mask.load(Ordering::Acquire), all_bits);
 
     list.forget_recording();
@@ -543,6 +555,10 @@ fn dirty_mask_tracks_all_optional_fields_skips_untouched_and_clears_dirty_on_for
     assert!(list.card_reads.lock().unwrap().is_empty());
     assert!(list.card_fills.lock().unwrap().is_empty());
     assert!(list.notes.lock().unwrap().is_empty());
+    assert_eq!(list.const_epoch_last.load(Ordering::Relaxed), 0);
+    assert!(list.const_epochs.lock().unwrap().is_empty());
+    // Balance synthetic pin (offline unit test has no global `Host` const heap).
+    synth_const_heap.unpin_epoch(1);
     let (_, cc_used, cc_readable) = list
         .card_constants
         .lock()
@@ -554,6 +570,36 @@ fn dirty_mask_tracks_all_optional_fields_skips_untouched_and_clears_dirty_on_for
     assert_eq!(list.scratch.lock().unwrap().current, 0);
     assert_eq!(list.scratch.lock().unwrap().used, 0);
     assert!(list.untouched());
+    assert!(list.is_gpu_empty());
+    assert!(list.is_direct_gpu_empty());
+}
+
+#[test]
+fn const_heap_defer_fill_disqualifies_empty_pure_barrier_and_fill_chunk_returns_none() {
+    let (list, _journal) = mock_host_list();
+    let heap = crate::native_book::CachedConstHeap::new_synthetic(4096, 0x9100_0000, true);
+    let slice = heap.alloc_for_list(&list, 256, 256).expect("slice");
+
+    // Pinning an epoch alone MUST mark the list non-empty and non-pure-barrier-only.
+    assert!(list.is_dirty(DIRTY_CONST_EPOCHS));
+    assert!(!list.is_gpu_empty());
+    assert!(!list.is_direct_gpu_empty());
+    assert!(!list.is_pure_barrier_only());
+
+    // Passing a `CachedConstHeap` `cpu_ptr` into `defer_fill` records a normal `Step::UploadFill`,
+    // and `fill_chunk` cleanly returns `None` (so `card_order::fill` falls back to `AfterLanding`).
+    let src = [0x5Au8; 64];
+    list.defer_fill(
+        slice.cpu_ptr,
+        src.as_ptr(),
+        src.len(),
+        crate::host::StepSource::TableFill,
+    );
+    assert!(list.fill_chunk(slice.cpu_ptr as usize, src.len()).is_none());
+    assert_eq!(steps(&list), 1);
+
+    list.forget_recording();
+    heap.unpin_epoch(1);
     assert!(list.is_gpu_empty());
     assert!(list.is_direct_gpu_empty());
 }

@@ -564,6 +564,7 @@ impl Host {
             bury(newest);
         }
         crate::pegasus_async::reclaim_completed();
+        self.tick_native_book_fences();
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Relaxed);
     }
 

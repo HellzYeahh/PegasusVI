@@ -123,16 +123,25 @@ extern "system" fn hook_create_buffer(buf: usize, init: usize) -> u64 {
     // SAFETY: Caller passed live title pointers.
     let created = unsafe { create_buffer_body(buf, init) };
 
-    if report_wcheap {
-        if created {
-            // SAFETY: Buffer succeeded and remains live across notification.
-            let post = unsafe { crate::title_hooks::read_buffer_desc(buf as *const u8) };
+    if created {
+        // SAFETY: Buffer succeeded and remains live across notification.
+        let post = unsafe { crate::title_hooks::read_buffer_desc(buf as *const u8) };
+        if report_wcheap {
             if allocates_mem {
                 pegasus_hle::wcheap::created(post, has_src_bytes);
             } else {
                 pegasus_hle::wcheap::created_borrowed(post);
             }
         }
+        crate::title_hooks::native_seams::on_buffer_created(
+            post.address as u64,
+            post.bytes as u64,
+            post.memory_flags,
+            post.bind_flags,
+            allocates_mem,
+        );
+    }
+    if report_wcheap {
         pegasus_hle::wcheap::create_ended(created);
     }
 

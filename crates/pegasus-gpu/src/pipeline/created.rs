@@ -66,9 +66,12 @@ const SHADER_STORE_FILE: &str = "created-shaders.bin";
 const SHADER_STORE_MAGIC: &[u8; 8] = b"VICPSHD1";
 const QUAD_LIST_FILE: &str = "quad-pipelines.txt";
 const DRAWN_LIST_FILE: &str = "drawn-pipelines.txt";
+const USED_LOG_FILE: &str = "used.log";
 
 /// What this run put aside; made by the first note.
 static QUEUE: Mutex<Option<saving::Queue>> = Mutex::new(None);
+/// Chronologically ordered graphics pipeline keys drawn in this session for `used.log`.
+static USED_QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// What the files hold, as this run's saves know it; held over a save.
 static INDEX: Mutex<Option<saving::Index>> = Mutex::new(None);
@@ -122,15 +125,26 @@ pub(crate) fn note_quad(pipeline: &str) {
 /// once per pipeline and run).
 pub(crate) fn note_drawn(pipeline: &str) {
     queue_up(|queue| queue.note_drawn(pipeline));
+    if super::blobs::cache_root().is_some() {
+        USED_QUEUE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(pipeline.to_owned());
+    }
 }
 
 /// Whether anything is put aside for a save.
 pub(crate) fn catalogs_pending() -> bool {
-    QUEUE
+    let main_pending = QUEUE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
-        .is_some_and(saving::Queue::has_queued)
+        .is_some_and(saving::Queue::has_queued);
+    main_pending
+        || !USED_QUEUE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
 }
 
 /// Appends what was put aside and the files lack, containers before the
@@ -139,6 +153,23 @@ pub(crate) fn catalogs_pending() -> bool {
 /// aside. What a failed write left out is put aside again.
 pub(crate) fn save() -> Option<Saved> {
     let folder = super::blobs::cache_root()?;
+    let used_batch = {
+        let mut guard = USED_QUEUE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if !used_batch.is_empty()
+        && let Err(err) = lines::append_used(&folder.join(USED_LOG_FILE), &used_batch)
+    {
+        tracing::warn!(reason = %err, "failed appending used.log MRU draw order");
+        let mut guard = USED_QUEUE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tail = std::mem::take(&mut *guard);
+        *guard = used_batch;
+        guard.extend(tail);
+    }
     let mut index = INDEX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -178,6 +209,14 @@ pub(crate) fn drawn() -> KeySet {
     };
     let on_disk = std::fs::read(folder.join(DRAWN_LIST_FILE)).unwrap_or_default();
     lines::drawn_keys(&on_disk).0
+}
+
+/// Keys of graphics pipelines ordered most-recently-drawn first (`used.log`).
+pub(crate) fn used_mru() -> Vec<String> {
+    let Some(folder) = super::blobs::cache_root() else {
+        return Vec::new();
+    };
+    lines::read_used_mru(folder, USED_LOG_FILE)
 }
 
 #[cfg(test)]

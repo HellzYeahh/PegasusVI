@@ -39,6 +39,7 @@ pub(super) struct Fixture {
     pub(super) uavs: Vec<u8>,
     pub(super) samplers: Vec<StaticSampler>,
     pub(super) promoted: Vec<PromotedBinding>,
+    pub(super) uses_heap_rtas: bool,
 }
 
 impl Fixture {
@@ -52,6 +53,7 @@ impl Fixture {
             uavs: Vec::new(),
             samplers: Vec::new(),
             promoted: Vec::new(),
+            uses_heap_rtas: false,
         }
     }
 
@@ -81,6 +83,7 @@ impl Fixture {
             slot_views: Vec::new(),
             promoted: self.promoted,
             writes_resource_heap: false,
+            uses_heap_rtas: self.uses_heap_rtas,
         }
     }
 }
@@ -117,6 +120,47 @@ pub(super) fn shader(
         mesh_baseline: OnceLock::new(),
         mesh_masked: OnceLock::new(),
     })
+}
+
+#[test]
+fn d47_space2_unpromoted_mesh_pixel_reuses_its_existing_translation() {
+    let mut pixel = shader(
+        "pixel",
+        "2222222222222222",
+        Fixture::new(HwStage::Ps, vec![]),
+        None,
+    );
+    let sh = Arc::get_mut(&mut pixel).unwrap();
+    sh.mesh_pixel = OnceLock::from(Some(translated(Fixture::new(HwStage::Ps, vec![42]))));
+    // A separate mesh baseline is unavailable and unnecessary for this stage.
+    sh.mesh_baseline = OnceLock::from(None);
+    let selected = sh.mesh_baseline_translated().unwrap();
+    assert!(std::ptr::eq(selected, sh.mesh_translated().unwrap()));
+}
+
+#[test]
+fn d47_space2_depth_quad_uses_the_selected_baseline_signature() {
+    // A one-part DXBC with an OSG1 containing just SV_Position.
+    let mut dxbc = vec![0u8; 20];
+    dxbc[..4].copy_from_slice(b"DXBC");
+    let osg1 = u32::from_le_bytes(*b"OSG1");
+    for word in [1u32, 96, 1, 36, osg1, 52, 1, 8, 0, 40, 0, 1, 3, 0, 15, 0] {
+        dxbc.extend_from_slice(&word.to_le_bytes());
+    }
+    dxbc.extend_from_slice(b"SV_Position\0");
+    for (name, stage) in [("vertex", HwStage::Vs), ("mesh", HwStage::Ms)] {
+        let mut front = shader(name, "1111111111111111", Fixture::new(stage, vec![]), None);
+        let sh = Arc::get_mut(&mut front).unwrap();
+        sh.translated = OnceLock::from(None);
+        sh.baseline = OnceLock::from(Some(translated(Fixture::new(stage, dxbc.clone()))));
+        assert!(sh.translated_baseline().is_some());
+        assert!(super::depth_only_quad_mask(sh, false).is_none());
+        let ps = super::depth_only_quad_mask(sh, true).expect("baseline must retain the quad mask");
+        assert_eq!(
+            ps.translated().unwrap().host.user_data[0].root,
+            RootType::Other(pegasus_shader::emit::USER_QUAD_MASK)
+        );
+    }
 }
 
 fn sampler(filter: u32, border: u32) -> StaticSampler {
@@ -714,6 +758,136 @@ fn promoted_uav(table_slot: u8, table_dword: u32, register: u32) -> PromotedBind
 }
 
 #[test]
+fn d47_space2_precomputed_span_preserves_sparse_and_mixed_tables() {
+    use crate::native_desc::PromotedTableRange;
+    for (other_slot, expected) in [
+        (
+            2,
+            Some(PromotedTableRange {
+                table_slot: 2,
+                first_dword: 8,
+                slot_count: 3,
+                strictly_contiguous: false,
+            }),
+        ),
+        (3, None),
+    ] {
+        let mut ps = Fixture::new(HwStage::Ps, vec![1; 8]);
+        ps.promoted = vec![
+            promoted_cbv(2, 0, 0),
+            promoted_srv(2, 8, 0),
+            promoted_srv(other_slot, 24, 1),
+        ];
+        let ps = shader("pixel", "2222222222222222", ps, None);
+        let (_, stages) =
+            super::root::Layout::of(&[(&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)]).unwrap();
+        let plan = stages[0].promoted_table.as_ref().unwrap();
+        assert_eq!(plan.source_range, expected);
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(stages[0].promoted_cbvs.len(), 1);
+    }
+}
+
+#[test]
+fn d47_space2_binds_count_only_promoted_stages_after_success() {
+    use super::{PromotionArgs, PromotionCounts, PromotionEvent};
+    let mut front = Fixture::new(HwStage::Ms, vec![1; 8]);
+    front.promoted = vec![promoted_cbv(0, 0, 0), promoted_srv(0, 8, 0)];
+    let ms = shader("mesh", "1111111111111111", front, None);
+    let ps = shader(
+        "pixel",
+        "2222222222222222",
+        Fixture::new(HwStage::Ps, vec![2; 8]),
+        None,
+    );
+    let (_, stages) = super::root::Layout::of(&[
+        (&ms, D3D12_SHADER_VISIBILITY_MESH, false),
+        (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false),
+    ])
+    .unwrap();
+    let args = PromotionArgs::by_stage(&stages);
+    let mut reversed = stages;
+    reversed.reverse();
+    assert_eq!(args, PromotionArgs::by_stage(&reversed));
+    let [vertex, mesh, pixel, compute] = args;
+    let counts = PromotionCounts::new();
+    for absent in [vertex, pixel, compute] {
+        assert!(!counts.record(absent, PromotionEvent::Bound));
+    }
+    assert!(counts.record(mesh, PromotionEvent::Ready));
+    assert!(counts.record(mesh, PromotionEvent::FallbackBound));
+    assert!(counts.record(mesh, PromotionEvent::MegaBucket));
+    assert_eq!(counts.snapshot(), [1, 0, 0, 1, 0, 1, 0, 0, 0]);
+    assert!(counts.record(mesh, PromotionEvent::Bound));
+    assert_eq!(counts.snapshot(), [1, 0, 1, 1, 0, 1, 0, 1, 1]);
+}
+
+#[test]
+fn d47_space2_shards_emit_one_first_event_across_writers() {
+    use super::{PromotionArgs, PromotionCounts, PromotionEvent};
+    let counts = PromotionCounts::new();
+    let args = PromotionArgs {
+        roots: 3,
+        table: true,
+    };
+    let first = std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| counts.record(args, PromotionEvent::Bound)))
+            .collect();
+        writers
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum::<usize>()
+    });
+    assert_eq!(first, 1);
+    assert_eq!(counts.snapshot(), [0, 0, 4, 0, 0, 0, 0, 12, 4]);
+}
+
+#[test]
+fn d47_space2_paired_layout_requires_baseline_bytecode() {
+    let mut primary = Fixture::new(HwStage::Vs, vec![1; 8]);
+    primary.promoted = vec![promoted_cbv(0, 0, 0)];
+    let vs = shader("vertex", "1111111111111111", primary, None);
+    let lineup = [(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false)];
+    let (_, promoted) = super::root::Layout::of_mode(&lineup, false).unwrap();
+    assert_eq!(promoted[0].promoted_cbvs.len(), 1);
+    // A stale baseline entry must never reuse promoted DXIL under a space0/1 signature.
+    let mut stale = Fixture::new(HwStage::Vs, vec![2; 8]);
+    stale.promoted = vec![promoted_cbv(0, 0, 0)];
+    assert!(vs.baseline.set(Some(translated(stale))).is_ok());
+    assert!(super::root::Layout::of_mode(&lineup, true).is_none());
+}
+
+#[test]
+fn d47_space2_invalid_reflection_rejects_the_whole_graphics_layout() {
+    for invalid in [
+        vec![promoted_srv(0, 8, 0), promoted_cbv(0, 8, 0)],
+        vec![PromotedBinding {
+            cbv_bytes: 0,
+            ..promoted_cbv(0, 0, 0)
+        }],
+        vec![PromotedBinding {
+            dxil_shape: 5,
+            ..promoted_uav(0, 0, 0)
+        }],
+    ] {
+        let mut vs = Fixture::new(HwStage::Vs, vec![1; 8]);
+        vs.promoted = vec![promoted_cbv(0, 0, 0)];
+        let mut ps = Fixture::new(HwStage::Ps, vec![2; 8]);
+        ps.promoted = invalid;
+        let vs = shader("vertex", "1111111111111111", vs, None);
+        let ps = shader("pixel", "2222222222222222", ps, None);
+        assert!(
+            super::root::Layout::of(&[
+                (&vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false),
+            ])
+            .is_none()
+        );
+    }
+}
+
+#[test]
 fn space2_cross_stage_arbitration_demotes_cleanly_at_64_dw_boundary() {
     // Baseline B = 56 DW: VS 28 user DW + PS 28 user DW = 56 DW.
     // Promoted: VS has 2 CBVs (b0,b1) + 1 SRV (t0), PS has 2 CBVs (b0,b1) + 1 SRV (t0).
@@ -754,6 +928,13 @@ fn space2_cross_stage_arbitration_demotes_cleanly_at_64_dw_boundary() {
     assert_eq!(ps_table.entries[0].kind, PromotedKind::Srv);
     assert_eq!(ps_table.entries[1].kind, PromotedKind::Cbv);
     assert_eq!(ps_table.entries[1].register, 1);
+    // Only the demoted CBV joins the texture in the final source range.
+    let range = ps_table.source_range.unwrap();
+    assert_eq!(
+        (range.table_slot, range.first_dword, range.slot_count),
+        (2, 8, 2)
+    );
+    assert!(!range.strictly_contiguous);
     // Serializes cleanly via D3D12SerializeVersionedRootSignature.
     assert!(!layout.serialize(false).expect("serializes").is_empty());
     // BindPlan preserves baseline table_lists for promoted-only stages (zero black-shirt regression).
@@ -933,5 +1114,112 @@ fn direct_iron_raw_cbv_srv_is_strictly_root_only_and_falls_back_cleanly_over_64_
         ])
         .is_none(),
         "over-budget RawCbvSrv pipeline must fail closed to baseline instead of demoting to PromotedTable"
+    );
+}
+
+#[test]
+fn uses_heap_rtas_propagates_to_stage_without_shader_replace() {
+    let mut cs = Fixture::new(HwStage::Cs, vec![1; 16]);
+    cs.user_dwords = 8;
+    cs.srvs = vec![
+        SLOT_TABLES,
+        pegasus_shader::emit::SLOT_SHIFTS,
+        sites::SLOT_RTAS,
+    ];
+    cs.uses_heap_rtas = true;
+    let cs_sh = shader("compute", "abcdef0123456789", cs, None);
+    let (_, stages) = super::root::Layout::of(&[(&cs_sh, D3D12_SHADER_VISIBILITY_ALL, false)])
+        .expect("compute layout with heap RTAS must succeed");
+    assert_eq!(stages.len(), 1);
+    assert!(
+        stages[0].heap_holds_structures,
+        "native HostShader::uses_heap_rtas must set Stage::heap_holds_structures even without shader replacements"
+    );
+}
+
+#[test]
+fn c6_all_stage_mesh_pixel_scalar_cbv_and_texture_tables_fit_64_dw_with_volatile_flags() {
+    // Mesh (24 DW user + 2 scalar CBVs + 2 SRVs) + Pixel (24 DW user + 4 scalar CBVs + 2 SRVs + 1 UAV).
+    // Baseline = 48 DW. Full Tier-1 would cost 48 + (4+1) + (8+1) = 62 DW <= 64 DW!
+    let mut ms = Fixture::new(HwStage::Ms, vec![1; 12]);
+    ms.user_dwords = 24;
+    ms.promoted = vec![
+        promoted_cbv(0, 0, 0),
+        promoted_cbv(0, 8, 1),
+        promoted_srv(0, 16, 0),
+        promoted_srv(0, 24, 1),
+    ];
+    let mut ps = Fixture::new(HwStage::Ps, vec![2; 12]);
+    ps.user_dwords = 24;
+    ps.promoted = vec![
+        promoted_cbv(1, 0, 0),
+        promoted_cbv(1, 8, 1),
+        promoted_cbv(1, 16, 2),
+        promoted_cbv(1, 24, 3),
+        promoted_srv(1, 32, 0),
+        promoted_srv(1, 40, 1),
+        promoted_uav(1, 48, 0),
+    ];
+    let ms_sh = shader("mesh", "c600000000000001", ms, None);
+    let ps_sh = shader("pixel", "c600000000000002", ps, None);
+    let (layout, stages) = super::root::Layout::of(&[
+        (&ms_sh, D3D12_SHADER_VISIBILITY_MESH, false),
+        (&ps_sh, D3D12_SHADER_VISIBILITY_PIXEL, false),
+    ])
+    .expect("MS+PS all-stage scalar-cache CBV + texture tables must lay out within 64 DW");
+    assert_eq!(layout.total_dwords(), 62);
+    assert_eq!(stages[0].promoted_cbvs.len(), 2);
+    assert_eq!(stages[1].promoted_cbvs.len(), 4);
+    assert_eq!(stages[0].promoted_table.as_ref().unwrap().entries.len(), 2);
+    assert_eq!(stages[1].promoted_table.as_ref().unwrap().entries.len(), 3);
+    for r in layout.promoted_ranges() {
+        assert_eq!(r.RegisterSpace, PROMOTED_SPACE);
+        assert_eq!(
+            r.Flags,
+            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+        );
+    }
+    assert!(
+        !layout
+            .serialize(false)
+            .expect("MS+PS root sig serializes")
+            .is_empty()
+    );
+
+    // Push baseline to 56 DW (28 + 28): excess CBVs cleanly demote into the stage tables to stay == 64 DW!
+    let mut ms_tight = Fixture::new(HwStage::Ms, vec![3; 12]);
+    ms_tight.user_dwords = 28;
+    ms_tight.promoted = vec![
+        promoted_cbv(0, 0, 0),
+        promoted_cbv(0, 8, 1),
+        promoted_srv(0, 16, 0),
+    ];
+    let mut ps_tight = Fixture::new(HwStage::Ps, vec![4; 12]);
+    ps_tight.user_dwords = 28;
+    ps_tight.promoted = vec![
+        promoted_cbv(1, 0, 0),
+        promoted_cbv(1, 8, 1),
+        promoted_cbv(1, 16, 2),
+        promoted_cbv(1, 24, 3),
+        promoted_srv(1, 32, 0),
+    ];
+    let ms_t = shader("mesh", "c600000000000003", ms_tight, None);
+    let ps_t = shader("pixel", "c600000000000004", ps_tight, None);
+    let (layout_t, stages_t) = super::root::Layout::of(&[
+        (&ms_t, D3D12_SHADER_VISIBILITY_MESH, false),
+        (&ps_t, D3D12_SHADER_VISIBILITY_PIXEL, false),
+    ])
+    .expect("tight 56-DW MS+PS must demote excess scalar CBVs into PromotedTable to cap at 64 DW");
+    assert_eq!(layout_t.total_dwords(), 64);
+    assert_eq!(
+        stages_t[0].promoted_cbvs.len() + stages_t[1].promoted_cbvs.len(),
+        3
+    );
+    assert!(
+        !layout_t
+            .serialize(false)
+            .expect("demoted MS+PS root sig serializes")
+            .is_empty()
     );
 }

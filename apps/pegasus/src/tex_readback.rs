@@ -305,6 +305,7 @@ extern "system" fn hook_free_readback_copy_dest(item_ptr: u64) -> u64 {
         let dst_addr = TitleImage::read::<u64>(item + 0x50);
         if dst_addr != 0 {
             if !cb_buf::item_free(dst_addr as usize) {
+                crate::title_hooks::native_seams::on_readback_item_released(dst_addr);
                 let _ = env_ref.img.call1(env_ref.table.calls.free, dst_addr);
             }
             TitleImage::write::<u64>(item + 0x50, 0);

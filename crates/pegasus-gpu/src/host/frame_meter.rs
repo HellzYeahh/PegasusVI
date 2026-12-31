@@ -653,6 +653,10 @@ impl Meter {
         crate::rt::report_superbatch_line(report_frames);
         crate::pegasus_submit::report_line(report_frames);
         crate::pegasus_async::report_line(report_frames);
+        crate::native_book::report_line(report_frames);
+        crate::native_desc::report_line(report_frames);
+        crate::direct_native::report_line(report_frames);
+        crate::hyperion_pieces::report_line(report_frames);
         crate::csm_stagger::report_line();
         crate::shadow_atlas::report_rr_bypass_line();
         cardzones::report();

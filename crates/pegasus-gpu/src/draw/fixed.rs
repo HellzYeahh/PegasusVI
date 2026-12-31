@@ -323,8 +323,7 @@ pub(crate) fn viewports(list: &HostList, wanted: &[D3D12_VIEWPORT]) {
     if target.coalesce.push_viewports(target, wanted) {
         return;
     }
-    // SAFETY: an open graphics list.
-    unsafe { target.d3d_list().RSSetViewports(wanted) };
+    target.direct_set_viewports(wanted);
 }
 
 pub(crate) fn scissors(list: &HostList, wanted: &[RECT]) {
@@ -332,23 +331,15 @@ pub(crate) fn scissors(list: &HostList, wanted: &[RECT]) {
     if target.coalesce.push_scissors(target, wanted) {
         return;
     }
-    // SAFETY: an open graphics list.
-    unsafe { target.d3d_list().RSSetScissorRects(wanted) };
+    target.direct_set_scissors(wanted);
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
-    const DEFAULT_BLEND: [f32; 4] = [1.0; 4];
     let Some(target) = drawing(list) else { return };
     if target.coalesce.push_blend_factor(target, factor.copied()) {
         return;
     }
-    // SAFETY: an open graphics list; pass explicit `[1.0; 4]` when `None` to avoid
-    // NULL-pointer dereference in NVIDIA `nvwgf2umx.dll`.
-    unsafe {
-        target
-            .d3d_list()
-            .OMSetBlendFactor(Some(factor.unwrap_or(&DEFAULT_BLEND)))
-    };
+    target.direct_set_blend_factor(factor);
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
@@ -360,8 +351,7 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     if target.coalesce.push_stencil_ref(target, reference) {
         return;
     }
-    // SAFETY: an open graphics list.
-    unsafe { target.d3d_list().OMSetStencilRef(reference) };
+    target.direct_set_stencil_ref(reference);
 }
 
 /// Devices without the depth-bounds test get no call: the bounds only let
@@ -379,7 +369,7 @@ pub(crate) fn depth_bounds(list: &HostList, low: f32, high: f32) {
         }
         // SAFETY: an open list, through its version 7 interface, on a device
         // with the test.
-        unsafe { target.d3d_list_v7().OMSetDepthBounds(low, high) };
+        unsafe { target.d3d_list_v7_direct().OMSetDepthBounds(low, high) };
     }
 }
 
@@ -402,8 +392,7 @@ fn send_topology(list: &HostList, topology: u32) {
     if target.coalesce.push_topology(target, host.0) {
         return;
     }
-    // SAFETY: an open graphics list.
-    unsafe { target.d3d_list().IASetPrimitiveTopology(host) };
+    target.direct_set_topology(host);
 }
 
 #[cfg(test)]

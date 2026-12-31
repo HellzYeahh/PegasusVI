@@ -26,7 +26,7 @@ unsafe extern "C" {
     fn __llvm_profile_write_file() -> std::ffi::c_int;
 }
 
-const ENV_NATIVE_GAME_EXE: &str = "PEGASUS_NATIVE_GAME_EXE";
+pub(crate) const ENV_NATIVE_GAME_EXE: &str = "PEGASUS_NATIVE_GAME_EXE";
 const ENV_NATIVE_UNIMPL: &str = "PEGASUS_NATIVE_UNIMPL";
 const ENV_NATIVE_STRICT: &str = "PEGASUS_NATIVE_STRICT";
 const ENV_NATIVE_CONSOLE: &str = "PEGASUS_NATIVE_CONSOLE";
@@ -76,6 +76,8 @@ fn spawn_timed_exit_watcher() {
             tracing::info!(secs, "graceful timed exit (PEGASUS_EXIT_AFTER_S)");
             pegasus_hle::modules::xgamesave::flush_pending_commits();
             pegasus_hle::modules::gameinput::shutdown();
+            // process::exit bypasses Drop and the normal session teardown.
+            let _ = pegasus_gpu::hyperion_pieces::flush_recorded_pieces();
             #[cfg(feature = "pgo-gen")]
             {
                 // SAFETY: Linked from LLVM `profiler_builtins` under `-C profile-generate`.
@@ -217,15 +219,24 @@ fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
         STARTF_USESTDHANDLES, STARTUPINFOW, WaitForSingleObject,
     };
 
-    let config = pegasus_core::Config::load()?;
+    let mut config = pegasus_core::Config::load()?;
+    let (cache_key, cache_root) = crate::prepare::native_cache_env(&config.cache_dir)?;
+    config.cache_dir = cache_root;
     let bin_dir = pegasus_core::runtime_bin_dir()
         .context("unable to resolve PegasusVI bin directory for Native PE launch")?;
     let host_exe = pegasus_core::runtime_exe_path().unwrap_or_else(|_| bin_dir.join("pegasus.exe"));
     let orig_exe = std::path::absolute(opts.exe).unwrap_or_else(|_| opts.exe.to_path_buf());
     let title_dir = orig_exe.parent().unwrap_or_else(|| Path::new("."));
 
-    let cached =
-        pegasus_native_pe::ensure_cached_native_pe(&orig_exe, &config.cache_dir, &bin_dir)?;
+    // Refuse to stage or start the gameplay image while Prepare owns this cache.
+    // The child also acquires its own shared handle for its entire lifetime.
+    let _cache_access = opts
+        .execute
+        .then(|| crate::prepare::run_access(&config))
+        .transpose()?;
+    let launch =
+        pegasus_native_pe::cache::prepare_native_launch(&orig_exe, &config.cache_dir, &bin_dir)?;
+    let cached = &launch.cached;
     println!(
         "phoenix        native PE {} ({})",
         cached.native_exe_path.display(),
@@ -252,6 +263,7 @@ fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
         unsafe { std::env::remove_var(key) };
     };
 
+    set_env(cache_key, config.cache_dir.as_os_str());
     set_env(ENV_NATIVE_GAME_EXE, orig_exe.as_os_str());
     set_env(ENV_BIN_DIR, bin_dir.as_os_str());
     set_env(ENV_HOST_EXE, host_exe.as_os_str());
@@ -312,8 +324,7 @@ fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
     let to_wide =
         |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
     let app_wide = to_wide(cached.native_exe_path.as_os_str());
-    let cmd_str = build_windows_command_line(&orig_exe, opts.title_args);
-    let mut cmd_wide = to_wide(std::ffi::OsStr::new(&cmd_str));
+    let mut cmd_wide = to_wide(&build_windows_command_line(&orig_exe, opts.title_args));
     let cwd_wide = to_wide(title_dir.as_os_str());
 
     let dup_inheritable = |std_id: u32| -> (HANDLE, bool) {
@@ -394,6 +405,8 @@ fn launch_native_pe(opts: LaunchOptions<'_>) -> Result<()> {
         code
     };
 
+    // The child may delay-load Agility after CreateProcessW returns.
+    drop(launch);
     if exit_code != 0 {
         bail!("native title exited with non-zero code {exit_code:#010x} ({exit_code})");
     }
@@ -405,15 +418,28 @@ fn launch_native_pe(_opts: LaunchOptions<'_>) -> Result<()> {
     bail!("Native PE runner is only supported on Windows")
 }
 
-/// Formats a Win32 command line `"<orig_exe>" <escaped_args...>` so direct OS
-/// `GetCommandLineW` inside the native title process reports the retail executable path.
-fn build_windows_command_line(orig_exe: &Path, args: &[String]) -> String {
-    let mut out = String::new();
-    push_win32_arg(&mut out, &orig_exe.to_string_lossy());
-    for arg in args {
-        out.push(' ');
-        push_win32_arg(&mut out, arg);
+/// Keep argv[0] in the same lossless OS encoding as the launch environment.
+/// Win32 executable paths cannot contain quotes or end in a separator.
+fn build_windows_command_line(orig_exe: &Path, args: &[String]) -> std::ffi::OsString {
+    let mut out = std::ffi::OsString::new();
+    let quote = orig_exe
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|&b| matches!(b, b' ' | b'\t'));
+    if quote {
+        out.push("\"");
     }
+    out.push(orig_exe);
+    if quote {
+        out.push("\"");
+    }
+    let mut tail = String::new();
+    for arg in args {
+        tail.push(' ');
+        push_win32_arg(&mut tail, arg);
+    }
+    out.push(tail);
     out
 }
 
@@ -505,8 +531,30 @@ fn parse_cli_console_env(raw: Option<&str>) -> Option<CliConsole> {
 
 fn flush_runtime_blackbox(reason: &str) {
     pegasus_gpu::sentinel::flush_crash_blackbox(reason);
+    let _ = pegasus_gpu::hyperion_pieces::flush_recorded_pieces();
     pegasus_core::inquisitor::flush_reports();
     pegasus_core::inquisitor::shutdown();
+}
+
+fn native_game_exe(
+    game_exe: Option<std::ffi::OsString>,
+    argv0: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    // launch_native_pe supplies the retail path as argv[0], even though
+    // Windows loads the cached PE. An inherited variable alone is insufficient.
+    let game = game_exe
+        .map(PathBuf::from)
+        .context("PEGASUS_NATIVE_GAME_EXE is not set in native PE environment")?;
+    if !game.is_absolute() || argv0.as_deref() != Some(game.as_os_str()) {
+        bail!("native launch context does not match the title command line");
+    }
+    Ok(game)
+}
+
+fn pin_native_cache(access: Result<std::fs::File>) -> Result<()> {
+    NATIVE_CACHE_LOCK
+        .set(access?)
+        .map_err(|_| anyhow::anyhow!("native cache access already initialized"))
 }
 
 /// Full ordered Native PE bootstrap invoked by `pegasus_runtime.dll!pegasus_runtime_bootstrap`
@@ -519,9 +567,27 @@ fn flush_runtime_blackbox(reason: &str) {
 pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Result<()> {
     use pegasus_hle::modules::{d3d12x as hle_d3d12x, placement as hle_place, xmem as hle_xmem};
 
+    let orig_exe = native_game_exe(
+        pegasus_core::env::var_os(ENV_NATIVE_GAME_EXE),
+        std::env::args_os().next(),
+    )?;
+    let config = pegasus_core::Config::load()?;
+    if !config.cache_dir.is_absolute() {
+        bail!("native launch requires an absolute cache directory");
+    }
+    pin_native_cache(crate::prepare::run_access(&config))?;
+
     attach_console_if_unredirected();
     pegasus_core::logging::init();
     pegasus_tracy::thread_name("title-main");
+    if let Ok(image) = std::env::current_exe() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "native gameplay pid={} image={}",
+            std::process::id(),
+            image.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
     pegasus_tracy::wait_for_profiler();
 
     let lang_override = pegasus_core::env::var(ENV_NATIVE_LANG).ok();
@@ -532,7 +598,6 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
     }
 
     pegasus_hle::modules::lifecycle::wait_for_previous();
-    let config = pegasus_core::Config::load()?;
 
     // Arm VEH/UEF + `logs\crashes.log` + sentinel & inquisitor blackbox before any D3D12/mod loads.
     pegasus_loader::log_crashes_to(resolve_runtime_crash_log(&config.data_dir));
@@ -547,13 +612,6 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
     // `query_mapped_pages_nonblocking`) execute before any statically bound Xbox export runs.
     let _ = pegasus_hle::registry();
 
-    if let Ok(lock_file) = crate::prepare::run_access(&config) {
-        let _ = NATIVE_CACHE_LOCK.set(lock_file);
-    }
-
-    let orig_exe = pegasus_core::env::var_os(ENV_NATIVE_GAME_EXE)
-        .map(PathBuf::from)
-        .context("PEGASUS_NATIVE_GAME_EXE is not set in native PE environment")?;
     let strict = pegasus_core::env::var(ENV_NATIVE_STRICT)
         .ok()
         .is_some_and(|v| v.trim() == "1");
@@ -723,6 +781,7 @@ pub unsafe fn bootstrap_native_pe(live_base: usize, orig_entry_rva: u32) -> Resu
     struct InquisitorGuard;
     impl Drop for InquisitorGuard {
         fn drop(&mut self) {
+            let _ = pegasus_gpu::hyperion_pieces::flush_recorded_pieces();
             pegasus_core::inquisitor::flush_reports();
             pegasus_core::inquisitor::shutdown();
         }
@@ -909,6 +968,7 @@ fn launch_classic(opts: LaunchOptions<'_>) -> Result<()> {
     struct InquisitorGuard;
     impl Drop for InquisitorGuard {
         fn drop(&mut self) {
+            let _ = pegasus_gpu::hyperion_pieces::flush_recorded_pieces();
             pegasus_core::inquisitor::flush_reports();
             pegasus_core::inquisitor::shutdown();
         }
@@ -1424,7 +1484,10 @@ mod run_unit_tests {
     use pegasus_game::prompts::{PromptPreference, Style};
     use pegasus_hle::modules::gameinput::mouse::ControlsMode;
 
-    use super::{build_windows_command_line, choose_initial_prompt_style, parse_timed_exit_secs};
+    use super::{
+        PathBuf, build_windows_command_line, choose_initial_prompt_style, native_game_exe,
+        parse_timed_exit_secs, pin_native_cache,
+    };
 
     #[test]
     fn exit_after_s_parses_positive_seconds_and_rejects_zero_or_invalid() {
@@ -1472,6 +1535,65 @@ mod run_unit_tests {
             super::resolve_runtime_crash_log(custom),
             std::path::PathBuf::from(r"C:\CustomRoot\state\logs\crashes.log")
         );
+    }
+
+    #[test]
+    fn prepare_cannot_be_misrouted_into_native_gameplay() {
+        let title = std::ffi::OsString::from(r"C:\Game Files\game_scarlett_master.exe");
+        assert!(native_game_exe(None, Some(title.clone())).is_err());
+        assert!(native_game_exe(Some(title.clone()), None).is_err());
+        for other in [
+            "prepare",
+            "pegasus.exe",
+            r"C:\other\game_scarlett_master.exe",
+        ] {
+            assert!(native_game_exe(Some(title.clone()), Some(other.into())).is_err());
+        }
+        assert!(native_game_exe(Some("relative.exe".into()), Some("relative.exe".into())).is_err());
+        assert_eq!(
+            native_game_exe(Some(title.clone()), Some(title.clone())).unwrap(),
+            PathBuf::from(title)
+        );
+    }
+
+    #[test]
+    fn prepare_exclusive_lock_failure_blocks_native_bootstrap() {
+        let busy = std::io::Error::from_raw_os_error(32);
+        let result = pin_native_cache(Err(busy.into()));
+        let err = result.expect_err("native boot must propagate the cache sharing violation");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(32)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_native_argv0_round_trips_unpaired_utf16() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        for surrogate in [0xd800, 0xdc01] {
+            let mut raw: Vec<u16> = r"C:\Game Files\".encode_utf16().collect();
+            raw.push(surrogate);
+            raw.extend(r"\game_scarlett_master.exe".encode_utf16());
+            let title = OsString::from_wide(&raw);
+            let line = build_windows_command_line(
+                std::path::Path::new(&title),
+                &["two words".into(), r#"quote"inside"#.into()],
+            );
+            let wide = OsStr::new(&line).encode_wide().collect::<Vec<_>>();
+            assert_eq!(wide[0], u16::from(b'"'));
+            let arg0 = OsString::from_wide(&wide[1..=raw.len()]);
+            assert_eq!(
+                native_game_exe(Some(title.clone()), Some(arg0)).unwrap(),
+                PathBuf::from(title)
+            );
+            assert_eq!(
+                String::from_utf16(&wide[raw.len() + 1..]).unwrap(),
+                r#"" "two words" "quote\"inside""#
+            );
+        }
     }
 
     #[test]

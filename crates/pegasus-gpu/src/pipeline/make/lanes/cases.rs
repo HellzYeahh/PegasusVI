@@ -154,3 +154,53 @@ fn a_thread_raises_itself_for_a_pipeline_asked_before_it_took_it() {
     assert!(!gates[1].raise_on_take(&taken_second, || panic!("not asked for")));
     assert_eq!(gates[1].state_for_tests(), CLEAR_FOR_TESTS);
 }
+
+#[test]
+fn sustained_compute_does_not_starve_graphics() {
+    let mut lanes = Lanes::new();
+    let gfx = one_shader("vertex", "streamed", 8);
+    lanes.push(&gfx, QUEUED);
+    for _ in 0..8 {
+        lanes.push(&one_shader("compute", "incoming", 8), QUEUED);
+        if Arc::ptr_eq(&lanes.take(0).unwrap(), &gfx) {
+            return;
+        }
+    }
+    panic!("continuously supplied compute starved graphics");
+}
+
+#[test]
+fn demanded_then_hot_mesh_and_graphics_ahead_of_cold_backlog() {
+    let mut lanes = Lanes::new();
+    let cold = one_shader("vertex", "cold", 1);
+    let mesh = one_shader("mesh", "mesh", 1);
+    let gfx = one_shader("vertex", "gfx", 1);
+    let draw = one_shader("pixel", "draw", 1);
+    let compute = one_shader("compute", "compute", 1);
+    for p in [&cold, &gfx, &draw, &compute] {
+        assert_eq!(lanes.push(p, QUEUED), Some(true));
+    }
+    assert_eq!(lanes.push(&mesh, HOT), Some(true));
+    assert_eq!(lanes.push(&gfx, HOT), Some(false));
+    assert_eq!(lanes.push(&draw, HOT), Some(false));
+    assert_eq!(lanes.push(&draw, ASKED), Some(false));
+    assert_eq!(
+        drain_names(&mut lanes),
+        ["draw", "mesh", "gfx", "compute", "cold"]
+    );
+}
+
+#[test]
+fn continuous_hot_work_leaves_slots_for_both_cold_lanes() {
+    let mut lanes = Lanes::new();
+    let gfx = one_shader("vertex", "streamed", 8);
+    let cmp = one_shader("compute", "async", 8);
+    lanes.push(&gfx, QUEUED);
+    lanes.push(&cmp, QUEUED);
+    for _ in 0..16 {
+        lanes.push(&one_shader("mesh", "hot", 8), HOT);
+        lanes.take(0).unwrap();
+    }
+    assert_eq!(gfx.place.load(Ordering::Relaxed), TAKEN);
+    assert_eq!(cmp.place.load(Ordering::Relaxed), TAKEN);
+}

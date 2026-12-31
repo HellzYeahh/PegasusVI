@@ -498,6 +498,7 @@ mod unit_tests {
             u32,
         ) -> i32;
 
+        type RawProc = unsafe extern "system" fn() -> isize;
         let wait_fn: Option<WaitOnAddressFn> =
             [c"api-ms-win-core-synch-l1-2-0.dll", c"kernelbase.dll"]
                 .into_iter()
@@ -511,9 +512,8 @@ mod unit_tests {
                     if h.is_null() {
                         return None;
                     }
-                    GetProcAddress(h, c"WaitOnAddress".as_ptr().cast()).map(|sym| {
-                std::mem::transmute::<unsafe extern "system" fn() -> isize, WaitOnAddressFn>(sym)
-            })
+                    GetProcAddress(h, c"WaitOnAddress".as_ptr().cast())
+                        .map(|sym| std::mem::transmute::<RawProc, WaitOnAddressFn>(sym))
                 });
         let Some(wait_on_address) = wait_fn else {
             return;

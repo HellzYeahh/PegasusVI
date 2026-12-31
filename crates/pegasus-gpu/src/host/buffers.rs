@@ -181,17 +181,11 @@ impl Host {
         self.mapped_card_buffer(ledger, bytes, false)
     }
 
-    /// [`Host::card_mapped_buffer`]; with `writable`, shaders may write it too.
-    /// Whether the host has GPU upload heaps (`GPUUploadHeapSupported`,
-    /// which takes a large BAR) is asked once.
-    pub(crate) fn mapped_card_buffer(
-        &self,
-        ledger: HostPool,
-        bytes: u64,
-        writable: bool,
-    ) -> Option<Mapped> {
+    /// Returns whether the live adapter supports ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// heaps (probed once via `OPTIONS16`, respecting `AnvilSim` non-ReBAR clamping).
+    pub(crate) fn rebar_supported(&self) -> bool {
         static UPLOAD_HEAPS: OnceLock<bool> = OnceLock::new();
-        let upload_heaps = *UPLOAD_HEAPS.get_or_init(|| {
+        *UPLOAD_HEAPS.get_or_init(|| {
             if pegasus_core::sim::no_rebar() {
                 tracing::info!(
                     target: "anvilsim",
@@ -202,8 +196,19 @@ impl Host {
             let mut sixteen = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             ask_feature(&self.device, D3D12_FEATURE_D3D12_OPTIONS16, &mut sixteen)
                 && sixteen.GPUUploadHeapSupported.as_bool()
-        });
-        if !upload_heaps {
+        })
+    }
+
+    /// [`Host::card_mapped_buffer`]; with `writable`, shaders may write it too.
+    /// Whether the host has GPU upload heaps (`GPUUploadHeapSupported`,
+    /// which takes a large BAR) is asked once.
+    pub(crate) fn mapped_card_buffer(
+        &self,
+        ledger: HostPool,
+        bytes: u64,
+        writable: bool,
+    ) -> Option<Mapped> {
+        if !self.rebar_supported() {
             return None;
         }
         let _stall = crate::stall_prof::scope(crate::stall_prof::StallBucket::ResidentBarUpload);

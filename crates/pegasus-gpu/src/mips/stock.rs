@@ -58,15 +58,20 @@ pub(super) struct Name {
 /// read and `shifted` of the handle that brought it.
 pub(super) type Hashes = BTreeMap<Piece, (u64, RangeKind, bool)>;
 
-/// Lock-free mirrors of `Stock::idle.len()`, `Stock::idle_bytes`, and the
-/// last frame checked so idle submissions and telemetry skip `LAYER.lock()`.
+/// Lock-free mirrors of `Stock::idle.len()`, `Stock::idle_bytes`, deferred
+/// `given_up` count/bytes, and the last frame checked so idle submissions and
+/// telemetry skip `LAYER.lock()`.
 static STOCK_IDLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static STOCK_IDLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static GIVEN_UP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static GIVEN_UP_BYTES: AtomicU64 = AtomicU64::new(0);
 static STOCK_LAST_CHECK_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[inline]
-pub(super) fn sync_idle_mirrors(stock: &Stock) {
+pub(super) fn sync_idle_mirrors(stock: &Stock, given_up_count: usize, given_up_bytes: u64) {
     STOCK_IDLE_BYTES.store(stock.idle_bytes, Relaxed);
+    GIVEN_UP_BYTES.store(given_up_bytes, Relaxed);
+    GIVEN_UP_COUNT.store(given_up_count, Relaxed);
     STOCK_LAST_CHECK_FRAME.store(stock.looked_at.unwrap_or(u64::MAX), Relaxed);
     STOCK_IDLE_COUNT.store(stock.idle.len(), Release);
 }
@@ -264,6 +269,55 @@ impl Stock {
         }
     }
 
+    /// Refreshes and returns the unified VRAM retention ceiling (covering both
+    /// idle `Stock` textures and live deferred-shrink `given_up` top mips),
+    /// strictly honoring `low_vram` 8 GB and `resident` pressure budgets.
+    pub(super) fn unified_ceiling(&mut self) -> u64 {
+        #[cfg(test)]
+        if let Some(forced) = super::given_up::TEST_CEILING.with(std::cell::Cell::get) {
+            self.ceiling = forced;
+            return forced;
+        }
+        let Some(card) = crate::cardmem::figures() else {
+            self.ceiling = 0;
+            return 0;
+        };
+        let vram_pressure = crate::resident::vram_pressure();
+        let host_pressure = crate::resident::host_memory_pressure();
+        let avail_phys = crate::resident::last_avail_phys();
+        let commit_spare = crate::resident::last_commit_spare();
+        let total_phys = crate::host::total_physical_ram().unwrap_or(0);
+        self.ceiling = if crate::low_vram::is_active() {
+            let base =
+                crate::low_vram::kept_mip_ceiling(card.budget_bytes, card.in_use, cap_from_env());
+            low_vram_ceiling_for_split(base, vram_pressure, avail_phys, commit_spare)
+        } else {
+            ceiling_for_split(
+                card.working_ceiling(),
+                total_phys,
+                cap_from_env(),
+                crate::resident::is_active(),
+                vram_pressure,
+                host_pressure,
+                avail_phys,
+                commit_spare,
+            )
+        };
+        self.ceiling
+    }
+
+    /// Evicts oldest idle `Stock` entries until `idle_bytes + given_up_bytes <= ceiling`.
+    pub(super) fn trim_idle_for_unified_cap(&mut self, given_up_bytes: u64, ceiling: u64) {
+        let frame = crate::frame::frame_index();
+        while !self.idle.is_empty()
+            && (ceiling == 0 || self.idle_bytes.saturating_add(given_up_bytes) > ceiling)
+        {
+            if self.evict_oldest(frame).is_none() {
+                break;
+            }
+        }
+    }
+
     /// Drops kept textures, oldest first, until the host texture heaps have
     /// the free space the card's budget asks for. The card is asked once a
     /// frame; the ceiling holds at every keep, as one frame can release many.
@@ -320,7 +374,15 @@ impl Stock {
             return;
         };
         let mut free = heap_size.saturating_sub(heap_used) + still_counted;
-        while free < wanted {
+        let min_floor = if crate::low_vram::is_active()
+            && vram_pressure < crate::resident::Pressure::EmergencyEvict
+            && self.ceiling >= crate::low_vram::SURVIVAL_KEPT_MIP_FLOOR_BYTES
+        {
+            crate::low_vram::SURVIVAL_KEPT_MIP_FLOOR_BYTES
+        } else {
+            0
+        };
+        while free < wanted && self.idle_bytes > min_floor {
             match self.evict_oldest(frame) {
                 Some(bytes) => free += bytes,
                 None => break,
@@ -515,17 +577,22 @@ pub(crate) fn store_idle_bytes() -> u64 {
 }
 
 /// The store looks at the card once per submission (`Host::mips_send`).
-/// Skips acquiring `LAYER` completely when no idle kept textures exist or
-/// the store was already evaluated this frame.
+/// Skips acquiring `LAYER` completely when no idle kept textures or deferred
+/// mip shrinks exist or the store was already evaluated this frame.
 pub(crate) fn store_check() {
-    if STOCK_IDLE_COUNT.load(Acquire) == 0 {
+    if STOCK_IDLE_COUNT.load(Acquire) == 0 && GIVEN_UP_COUNT.load(Relaxed) == 0 {
         return;
     }
     let frame = crate::frame::frame_index();
     if STOCK_LAST_CHECK_FRAME.load(Acquire) == frame {
         return;
     }
-    with_layer(|layer| layer.store.look());
+    let shrink_jobs = with_layer(|layer| {
+        layer.store.look();
+        let ceiling = layer.store.unified_ceiling();
+        super::changes::collect_overflow_shrink_jobs(layer, ceiling, 8)
+    });
+    super::given_up::dispatch_async_shrinks(shrink_jobs);
 }
 
 /// (kept textures, their bytes, all stored textures).

@@ -308,6 +308,11 @@ impl Layout {
                 baseline_dwords = baseline_dwords
                     .saturating_add(entry_dwords(entry_for(D3D12_ROOT_PARAMETER_TYPE_UAV, reg)));
             }
+            if !program.promoted.is_empty()
+                && (force_baseline || quad || runs.from_override || !program.valid_promotions())
+            {
+                return None;
+            }
             if !force_baseline && !program.promoted.is_empty() {
                 any_promoted = true;
                 per_stage_promoted.push(StagePromoted::from_bindings(&program.promoted)?);
@@ -423,9 +428,12 @@ impl Layout {
                     seen_by,
                 );
                 let sig_hash = promoted_table_sig_hash(seen_by, &entries);
+                let source_range =
+                    crate::native_desc::ContiguousTableResolver::analyze_promoted_entries(&entries);
                 stage.promoted_table = Some(PromotedTablePlan {
                     param,
                     entries,
+                    source_range,
                     sig_hash,
                 });
             }
@@ -463,7 +471,7 @@ impl Layout {
 
     /// Verifies that no two root parameters or descriptor ranges overlap on the
     /// same `(resource_class, space, register)` for any shared shader visibility.
-    fn verify_disjoint_registers(&self) -> bool {
+    pub(super) fn verify_disjoint_registers(&self) -> bool {
         let mut occupied: HashMap<(u8, u32, u32), u8> = HashMap::new();
         let mut claim = |mask: u8, class: u8, space: u32, reg: u32| -> bool {
             let slot = occupied.entry((class, space, reg)).or_insert(0);
@@ -579,7 +587,8 @@ impl Layout {
             baseline: force_baseline,
             mesh_paired,
             walks_by_sites: in_sites_table && !binds_structure,
-            heap_holds_structures: crate::shader_replace::heap_structures(hash),
+            heap_holds_structures: program.uses_heap_rtas
+                || crate::shader_replace::heap_structures(hash),
             bind_plan: BindPlan::of(runs),
             user_data: None,
             root_cbvs: Vec::new(),

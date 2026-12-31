@@ -243,20 +243,31 @@ fn install(exe: &Path, session: &mut Session<impl Write>) -> Result<PathBuf> {
     Ok(exe.parent().ok_or(invalid)?.to_owned())
 }
 
-fn portable(path: Option<&Path>) -> Result<Option<Catalog>> {
+/// Only the CLI host prepares recipes. The cached gameplay image can dispatch
+/// title TLS callbacks before the runtime bootstrap gets control.
+fn host_catalog(image: &Path, native_context: bool) -> Result<PathBuf> {
+    let invalid = End::Error("invalid_context");
+    let name = image.file_name().ok_or(invalid)?.to_string_lossy();
+    if native_context
+        || name
+            .to_ascii_lowercase()
+            .starts_with("game_scarlett_native_")
+    {
+        return Err(invalid);
+    }
+    Ok(image.with_file_name("prepare.recipes"))
+}
+
+fn portable(path: Option<&Path>, sibling: &Path) -> Result<Option<Catalog>> {
     let bad = End::Error("invalid_catalog");
-    let sibling;
     let file = match path {
         Some(file) if file.is_absolute() => file,
         Some(_) => return Err(bad),
         None => {
-            sibling = std::env::current_exe()
-                .map_err(|_| bad)?
-                .with_file_name("prepare.recipes");
             if !sibling.try_exists().map_err(|_| bad)? {
                 return Ok(None);
             }
-            &sibling
+            sibling
         }
     };
     Catalog::read(file).map(Some).map_err(|_| bad)
@@ -394,6 +405,12 @@ fn cache_access(dir: &Path, exclusive: bool) -> io::Result<fs::File> {
         .open(dir.join(".pegasus-cache.lock"))
 }
 
+pub(crate) fn native_cache_env(root: &Path) -> io::Result<(&'static str, PathBuf)> {
+    // CreateProcessW switches to the title directory. Resolve the override in
+    // the launcher before taking the first lock, then inherit the same root.
+    Ok(("PEGASUS_CACHE_DIR", std::path::absolute(root)?))
+}
+
 pub(crate) fn run_access(config: &Config) -> anyhow::Result<fs::File> {
     use anyhow::Context;
     cache_access(&config.cache_subdir("pipelines")?, false)
@@ -402,12 +419,30 @@ pub(crate) fn run_access(config: &Config) -> anyhow::Result<fs::File> {
 
 fn prepare(options: &Options, session: &mut Session<impl Write>) -> Result<()> {
     session.advance("validate", 0, 0)?;
+    let image = std::env::current_exe().map_err(|_| End::Error("invalid_context"))?;
+    let sibling = host_catalog(
+        &image,
+        std::env::var_os(crate::run::ENV_NATIVE_GAME_EXE).is_some(),
+    )?;
     if options.check && !pegasus_gpu::pipeline::prepare::disable_device_for_check() {
         return Err(End::Error("unexpected_device"));
     }
     let root = install(&options.exe, session)?;
     let config = Config::load().map_err(|_| End::Error("cache_unavailable"))?;
-    let catalog = portable(options.catalog.as_deref())?;
+    let catalog = portable(options.catalog.as_deref(), &sibling)?;
+    if !options.check {
+        let _ = writeln!(
+            io::stderr(),
+            "prepare host pid={} image={} catalog={} (offline cache only, gameplay warms its own pipelines)",
+            std::process::id(),
+            image.file_name().unwrap_or_default().to_string_lossy(),
+            if catalog.is_some() {
+                "loaded"
+            } else {
+                "absent"
+            },
+        );
+    }
     // Graphics state replay can query adapter format support. Configure
     // caches and the requested console before replay. A check has no writes.
     let _access = if options.check {
@@ -463,6 +498,19 @@ fn prepare(options: &Options, session: &mut Session<impl Write>) -> Result<()> {
         }
         plan = plan.smoke_sample();
         incomplete = Some(End::Partial("smoke_only"));
+    }
+    if !options.check {
+        let attempts = pegasus_gpu::pipeline::prepare::inspect_attempts_journal(
+            &config.cache_dir.join("pipelines"),
+        );
+        if !attempts.quarantined.is_empty() || !attempts.suspects.is_empty() {
+            let _ = writeln!(
+                io::stderr(),
+                "prepare crash-bisect journal: quarantined={} suspects={}",
+                attempts.quarantined.len(),
+                attempts.suspects.len(),
+            );
+        }
     }
     session.advance("shaders", 0, plan.counts().0)?;
     plan.build(options.jobs.map(usize::from), &mut |progress| {
@@ -531,6 +579,22 @@ mod tests {
     }
 
     #[test]
+    fn prepare_only_uses_host_catalog_outside_native_gameplay() {
+        let host = Path::new(r"C:\lab\bin\pegasus.exe");
+        let native = Path::new(r"C:\lab\cache\native\game_scarlett_native_0123456789abcdef.exe");
+        assert_eq!(
+            host_catalog(host, false).unwrap(),
+            Path::new(r"C:\lab\bin\prepare.recipes")
+        );
+        for (image, context) in [(native, true), (native, false), (host, true)] {
+            assert_eq!(
+                host_catalog(image, context),
+                Err(End::Error("invalid_context"))
+            );
+        }
+    }
+
+    #[test]
     fn prepare_requires_a_known_install_and_rejects_execution_flags() {
         #[derive(clap::Parser)]
         struct PrepareProbeCli {
@@ -564,6 +628,50 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn prepare_native_relative_cache_blocks_prepare_under_both_launch_locks() {
+        let relative = PathBuf::from(format!("prepare-native-{}", std::process::id()));
+        let cwd = std::env::current_dir().unwrap();
+        let parent = cwd.join(&relative);
+        let child_cwd = cwd.join("different title directory");
+        let (key, exported) = native_cache_env(&relative).unwrap();
+        assert_eq!(key, "PEGASUS_CACHE_DIR");
+        assert_eq!(exported, parent);
+        let child = child_cwd.join(&exported);
+        assert_eq!(child, parent);
+
+        // Use the real lock primitive against disposable directories, without
+        // changing this test process's environment or working directory.
+        fs::create_dir(&parent).unwrap();
+        let dir = parent.join("pipelines");
+        fs::create_dir(&dir).unwrap();
+        let launch = cache_access(&dir, false).unwrap();
+        assert_eq!(
+            cache_access(&dir, true).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        let boot = cache_access(&child.join("pipelines"), false).unwrap();
+        drop(launch);
+        assert_eq!(
+            cache_access(&dir, true).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        drop(boot);
+        let owner = cache_access(&dir, true).unwrap();
+        for root in [&parent, &child] {
+            assert_eq!(
+                cache_access(&root.join("pipelines"), false)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
+        }
+        drop(owner);
+        fs::remove_file(dir.join(".pegasus-cache.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(parent).unwrap();
     }
 
     #[test]
@@ -603,7 +711,7 @@ mod tests {
             Err(End::Partial("incomplete_catalog"))
         ));
         assert!(matches!(
-            portable(Some(&path)),
+            portable(Some(&path), &root.join("prepare.recipes")),
             Err(End::Error("invalid_catalog"))
         ));
         assert_eq!(fs::read(&path).unwrap(), b"cut");

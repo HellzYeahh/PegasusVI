@@ -277,6 +277,7 @@ fn a_bind_plan_is_laid_out_from_the_program() {
         slot_views: vec![(2, 1), (2, 130), (5, EVERY_ENTRY)],
         promoted: Vec::new(),
         writes_resource_heap: false,
+        uses_heap_rtas: false,
     };
     let translated = Translated {
         host,

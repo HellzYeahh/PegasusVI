@@ -851,6 +851,17 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             tasks.push(task);
             continue;
         }
+        // Phase 4A `bvh_empty_scene`: on `non-empty -> empty` TLAS transition, clear
+        // `PERFORM_UPDATE` so D3D12 executes a full 0-instance TLAS build immediately and
+        // releases stale BLAS GPU VAs before occlusion-proxy shaders can wild-read them.
+        if task.top
+            && matches!(
+                super::empty_scene::on_tlas_build(dest, task.count),
+                super::empty_scene::EmptySceneAction::ForceZeroInstanceBuild { .. }
+            )
+        {
+            task.flags &= !PERFORM_UPDATE;
+        }
         size_job(setup, &mut task);
         // An update writes where its source stands and needs the source's bytes (D3D12: the
         // output of an update needs the same memory as its input), not a full build's: the
@@ -1023,13 +1034,15 @@ pub(crate) fn built(title_list: usize, entries: u32, batch: *const u8) {
             }
         }
         if tasks.iter().all(|t| t.top) {
-            // Never defer first-time TLAS builds inside superbatch so `RECORDS` and view-heap
-            // slots publish immediately on first encounter; steady-state rebuilds still fuse.
-            let all_known_tops = map_read().as_ref().is_some_and(|records| {
-                tasks
-                    .iter()
-                    .all(|t| records.get(&t.target_name).is_some_and(|e| e.is_top))
-            });
+            // Never defer first-time TLAS builds or 0-instance empty-scene transitions inside
+            // superbatch so `RECORDS`, view-heap slots, and 0-instance TLAS clears publish immediately.
+            let has_empty_tlas = tasks.iter().any(|t| t.count == 0);
+            let all_known_tops = !has_empty_tlas
+                && map_read().as_ref().is_some_and(|records| {
+                    tasks
+                        .iter()
+                        .all(|t| records.get(&t.target_name).is_some_and(|e| e.is_top))
+                });
             if !all_known_tops {
                 super::superbatch::flush_pending_blas(
                     title_list,
@@ -1351,6 +1364,7 @@ pub(crate) fn rehydrated(title_list: usize, entries_n: u32, batch: *const u8, he
     let omm_policy = super::omm::active_policy();
     let omm_allow_bakes = setup.omm_baker.is_some();
     for (entry, at, dest) in entries {
+        super::static_index_cache::retire(dest);
         let Some(mut task) = job_from(dest, header(at + 8), true) else {
             continue;
         };
@@ -1480,8 +1494,7 @@ pub(crate) fn rehydrated(title_list: usize, entries_n: u32, batch: *const u8, he
         record(title_list, tasks, true);
     }
     if !reclaim_spans.is_empty() {
-        let pages = crate::uma_reclaim::whole_page_runs(reclaim_spans);
-        crate::uma_reclaim::reclaim_runs(crate::uma_reclaim::AssetClass::DehydratedBlas, &pages);
+        crate::uma_reclaim::enqueue_blas_reclaim(reclaim_spans);
     }
 }
 
@@ -1502,10 +1515,18 @@ fn dehydrated_header_and_span(
     } else {
         title::<u64>(cpu_headers + 8 * entry).filter(|&a| a >= 0x10000)?
     };
-    if crate::regions::touches_taken(header_at as usize, 0x38) {
-        return None;
-    }
-    let hdr = title::<[u32; 14]>(header_at)?;
+    // Phase 4A `packed-bvh-facts`: serve RAGE's 3 CPU header words directly from compact
+    // offline BVH facts when registered, without requiring full console BVH bytes in RAM.
+    let hdr = if let Some(facts) =
+        super::packed_bvh_facts::lookup_for_dehydrated(dehydrated, header_at)
+    {
+        facts.to_dehydrated_header14()
+    } else {
+        if crate::regions::touches_taken(header_at as usize, 0x38) {
+            return None;
+        }
+        title::<[u32; 14]>(header_at)?
+    };
     let leaves = hdr[3];
     let arrays = u64::from(hdr[13]);
     let span = (|| {
@@ -1540,6 +1561,10 @@ pub(crate) fn copied(title_list: usize, into: u64, from_name: u64, copy_mode: u3
     const COMPACTING: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     const CLONE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32;
     let Some(setup) = ready() else { return };
+    super::static_index_cache::retire(into);
+    if copy_mode == COMPACTING {
+        super::static_index_cache::retire(from_name);
+    }
     if crate::list::has_pending_blas(title_list as crate::object::This) {
         super::superbatch::flush_pending_blas(
             title_list,
@@ -2984,14 +3009,138 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], at: &mut usize, wanted: usize) -
 }
 
 /// Runs the decode passes for the call's packed indices and quantised positions into one
-/// buffer and points the geometries at the results. `Ok(None)`: nothing to decode;
-/// `Err(())`: no buffer, and the tasks that needed one were dropped (their records end).
+/// buffer and points the geometries at the results.
+///
+/// With Phase 4A `static-index-decode` active (`PEGASUS_STATIC_INDEX_DECODE=1`), full
+/// `ALLOW_UPDATE` BLAS builds cache their decoded `R16_UINT` meshlet index buffers keyed
+/// by BLAS GPU VA (`target_name`), and subsequent `PERFORM_UPDATE` refits reuse those
+/// cached GPU buffers directly with zero index-decode compute dispatches.
+///
+/// Returns `Ok((transient_buf, ran_any_compute))` or `Err(())` on allocation failure.
 fn decode_inputs(
     setup: &Setup,
+    hl: &HostList,
     cmd: &ID3D12GraphicsCommandList,
     tasks: &mut Vec<Job>,
     rdna2_safe: bool,
-) -> Result<Option<ID3D12Resource>, ()> {
+) -> Result<(Option<ID3D12Resource>, bool), ()> {
+    let cache_enabled = super::static_index_cache::is_enabled();
+    let mut ran_cached_decodes = false;
+
+    // Step 1: Resolve `PERFORM_UPDATE` refit cache hits & retire stale entries on full rebuilds.
+    let mut cache_targets: Vec<(usize, ID3D12Resource, u64)> = Vec::new();
+    for (task_idx, task) in tasks.iter_mut().enumerate() {
+        if task.top {
+            continue;
+        }
+        if !task.updating() {
+            // Full BLAS build: always retire any prior cached index buffer at this BLAS VA.
+            super::static_index_cache::retire(task.target_name);
+            if cache_enabled && (task.flags & ALLOW_UPDATE) != 0 && !task.packed_streams.is_empty()
+            {
+                let bytes: u64 = task
+                    .packed_streams
+                    .iter()
+                    .map(|p| decoded_indices(p.triangles))
+                    .sum();
+                if bytes > 0
+                    && let Some(buf) = buffer(
+                        bytes,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        "ray tracing cached decoded indices",
+                    )
+                {
+                    cache_targets.push((task_idx, buf, bytes));
+                }
+            }
+            continue;
+        }
+        // `PERFORM_UPDATE` refit: reuse cached decoded `R16_UINT` index buffer if all streams match.
+        if cache_enabled && !task.packed_streams.is_empty() {
+            let expected: Vec<(usize, u64, u32, u32, bool)> = task
+                .packed_streams
+                .iter()
+                .map(|p| (p.geometry, p.source, p.bias, p.triangles, p.swap_corners))
+                .collect();
+            if let Some((cached_buf, decoded_addrs)) =
+                super::static_index_cache::lookup_refit(task.target_name, &expected)
+            {
+                hl.keep(&cached_buf);
+                for (geom_idx, decoded_gpu) in decoded_addrs {
+                    task.host_geometries[geom_idx]
+                        .Anonymous
+                        .Triangles
+                        .IndexBuffer = decoded_gpu;
+                }
+                task.packed_streams.clear();
+            }
+        }
+    }
+
+    let dispatch = |constants: [u32; 4], source: u64, into: u64, groups: u32| {
+        // SAFETY: an open list; the source copy is held by the list, the output by the caller.
+        unsafe {
+            cmd.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            cmd.SetComputeRootShaderResourceView(1, source);
+            cmd.SetComputeRootUnorderedAccessView(2, into);
+            cmd.Dispatch(groups, 1, 1);
+        }
+    };
+
+    // Step 2: Decode packed indices for newly cached `ALLOW_UPDATE` full BLAS builds into
+    // their dedicated cache buffers, transition UAV -> NON_PIXEL_SHADER_RESOURCE, and insert.
+    if !cache_targets.is_empty() {
+        setup.decode.bind_on(cmd);
+        ran_cached_decodes = true;
+        let mut transitions: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(cache_targets.len());
+        for (task_idx, cached_buf, total_bytes) in cache_targets {
+            let task = &mut tasks[task_idx];
+            // SAFETY: live D3D12 buffer.
+            let base_gpu = unsafe { cached_buf.GetGPUVirtualAddress() };
+            let mut offset = 0u64;
+            let mut specs = Vec::with_capacity(task.packed_streams.len());
+            for p in &task.packed_streams {
+                let target = base_gpu + offset;
+                dispatch(
+                    [p.triangles, u32::from(p.swap_corners), p.bias, 0],
+                    p.source,
+                    target,
+                    p.triangles.div_ceil(2).div_ceil(64).max(1),
+                );
+                task.host_geometries[p.geometry]
+                    .Anonymous
+                    .Triangles
+                    .IndexBuffer = target;
+                specs.push(super::static_index_cache::CachedStreamSpec {
+                    geometry: p.geometry,
+                    source: p.source,
+                    bias: p.bias,
+                    triangles: p.triangles,
+                    swap_corners: p.swap_corners,
+                    decoded_gpu: target,
+                });
+                offset += decoded_indices(p.triangles);
+                Counted::IndicesDecoded.note();
+            }
+            task.packed_streams.clear();
+            transitions.push(transition(
+                &cached_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ));
+            hl.keep(&cached_buf);
+            super::static_index_cache::insert_full_build(
+                task.target_name,
+                cached_buf,
+                total_bytes,
+                specs,
+            );
+        }
+        // SAFETY: `cmd` is open and every transitioned buffer is kept alive on `hl`.
+        unsafe { cmd.ResourceBarrier(&transitions) };
+    }
+
+    // Step 3: Decode any remaining uncached packed streams & all quantised vertex streams.
     let vertex_bytes = |v: u32| (u64::from(v) * 12).next_multiple_of(256);
     let total: u64 = tasks
         .iter()
@@ -3008,7 +3157,7 @@ fn decode_inputs(
         })
         .sum();
     if total == 0 {
-        return Ok(None);
+        return Ok((None, ran_cached_decodes));
     }
     let Some(out) = buffer(
         total,
@@ -3028,18 +3177,11 @@ fn decode_inputs(
     // SAFETY: a live buffer.
     let out_base = unsafe { out.GetGPUVirtualAddress() };
     let mut out_offset = 0u64;
-    let dispatch = |constants: [u32; 4], source: u64, into: u64, groups: u32| {
-        // SAFETY: an open list; the source copy is held by the list, the output by the caller.
-        unsafe {
-            cmd.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            cmd.SetComputeRootShaderResourceView(1, source);
-            cmd.SetComputeRootUnorderedAccessView(2, into);
-            cmd.Dispatch(groups, 1, 1);
-        }
-    };
     let mut ran_packed = false;
     if tasks.iter().any(|task| !task.packed_streams.is_empty()) {
-        setup.decode.bind_on(cmd);
+        if !ran_cached_decodes {
+            setup.decode.bind_on(cmd);
+        }
         ran_packed = true;
     }
     for task in tasks.iter_mut() {
@@ -3086,7 +3228,7 @@ fn decode_inputs(
             Counted::PositionVertices.note_n(u64::from(q.vertices));
         }
     }
-    Ok(Some(out))
+    Ok((Some(out), true))
 }
 
 /// What a top level's build reads of the instance pass: the rewritten instances' address, and
@@ -3512,12 +3654,12 @@ fn record_jobs_on(
         // SAFETY: an open command list.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    let decoded_buf = match decode_inputs(setup, cmd, &mut tasks, rdna2_safe) {
-        Ok(Some(decoded)) => {
-            ran_pass = true;
-            Some(decoded)
+    let decoded_buf = match decode_inputs(setup, hl, cmd, &mut tasks, rdna2_safe) {
+        Ok((decoded, ran_decode)) => {
+            ran_pass |= ran_decode;
+            decoded
         }
-        _ => None,
+        Err(()) => None,
     };
 
     // Execute DXR 1.2 OMM GPU compute baking & `OPACITY_MICROMAP_ARRAY` builds on DIRECT lists.

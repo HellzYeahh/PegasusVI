@@ -487,7 +487,7 @@ fn decommit_evicted_spans(evicted: &[(usize, usize)]) -> usize {
         .fetch_add(decommitted as u64, Ordering::Relaxed);
     let _ = TELEMETRY
         .committed_now
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             Some(cur.saturating_sub(decommitted as u64))
         });
     decommitted

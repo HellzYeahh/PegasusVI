@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(feature = "diagnostics")]
 use windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
+    ID3D12GraphicsCommandList9, ID3D12Resource,
 };
 
 use super::steps::Deferred;
@@ -34,6 +35,7 @@ pub(super) const DIRTY_CARD_FILLS: u16 = 1 << 9;
 pub(super) const DIRTY_CARD_CONSTANTS: u16 = 1 << 10;
 pub(super) const DIRTY_NOTES: u16 = 1 << 11;
 pub(super) const DIRTY_SCRATCH: u16 = 1 << 12;
+pub(super) const DIRTY_CONST_EPOCHS: u16 = 1 << 13;
 
 /// How many places `HostList::held_lately` has.
 pub(super) const HELD_LATELY: usize = 64;
@@ -68,6 +70,11 @@ pub(crate) struct HostList {
     /// `list` cast once, when it is made, to the interface that records
     /// enhanced barriers (`Barrier`, `crate::barriers`).
     pub(super) list_v7: ID3D12GraphicsCommandList7,
+    /// `list` lazily cast on first use to `ID3D12GraphicsCommandList9` for
+    /// `RSSetDepthBias` (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
+    /// Lazily populated so unit-test mock command lists never receive unexpected
+    /// `QueryInterface` calls during `HostList::assemble`.
+    pub(super) list_v9: OnceLock<Option<ID3D12GraphicsCommandList9>>,
     /// Recorded from `allocators::COMPUTE` for host queue `queues::COMPUTE`
     /// (else the direct ones).
     pub(super) compute: bool,
@@ -87,6 +94,12 @@ pub(crate) struct HostList {
     /// Chunks of upload memory the list's draws fill (expanded vertices and
     /// the like), kept for the next recording.
     pub(super) scratch: Mutex<Scratch>,
+    /// Last `native_book::CachedConstHeap` epoch pinned by this recording (`0` = none),
+    /// enabling a lock-free fast path on repeat constant allocations within the same frame.
+    pub(super) const_epoch_last: AtomicU64,
+    /// All distinct `CachedConstHeap` epochs pinned by this recording, unpinned once the
+    /// list's GPU work completes and `forget_recording()` / `Drop` runs.
+    pub(super) const_epochs: Mutex<Vec<u64>>,
     /// By host copy, the title textures the list names: through a command
     /// of the title's (`HostList::uses`) or a barrier of the title's
     /// (`HostList::stated`). The list moves none of them itself
@@ -125,6 +138,20 @@ pub(crate) struct HostList {
     /// command lists (collapses PostFX 6-9 consecutive zero-work texture/global `Barrier()`
     /// calls into ONE parallel call while upholding `#1328`/`#1331`/`#1334`/aliasing legality).
     pub(super) native_barrier_batcher: Mutex<crate::barriers::ZeroWorkBarrierBatcher>,
+    /// Stage `43C`: lock-free indicator that `direct_state` currently holds tracked hardware
+    /// state on the open `ID3D12GraphicsCommandList7` (lets `d3d_list()` / `d3d_list_v7()`
+    /// layer-injection invalidation finish in 1 Acquire load when already invalid).
+    pub(super) direct_state_active: AtomicBool,
+    /// Stage `43C`: inline hardware-bound D3D12 state cache eliding redundant direct-mode
+    /// `SetDescriptorHeaps`/`Set*RootSignature`/`SetPipelineState`/`IASetPrimitiveTopology`/
+    /// `OMSetStencilRef`/`OMSetBlendFactor`/`RSSetViewports`/`RSSetScissorRects`/`IASetIndexBuffer`.
+    pub(super) direct_state: Mutex<crate::direct_native::DirectStateTracker>,
+    /// Stage `43C`: per-list count of commands recorded straight onto `ID3D12GraphicsCommandList7`
+    /// without pushing into `CmdStream` (flushed to global telemetry on close/reset).
+    pub(super) direct_cmds_avoided: AtomicU64,
+    /// Stage `43C`: per-list count of redundant direct-mode COM state calls elided inline
+    /// (flushed to global telemetry on close/reset).
+    pub(super) direct_state_elided_local: AtomicU64,
     /// The list belongs to a title command list (`crate::list`). The
     /// layer's own lists (`present`, `rt`, `capture`, `passrec`) record
     /// straight into the command list, with nothing deferred.
@@ -282,6 +309,26 @@ impl HostList {
     #[inline]
     pub(super) fn is_dirty(&self, bits: u16) -> bool {
         (self.dirty_mask.load(Ordering::Acquire) & bits) != 0
+    }
+
+    /// Pins `epoch` on `heap` once per `(HostList, epoch)` so concurrent frame seals
+    /// cannot reclaim constant-heap slices before this list completes on the GPU.
+    #[inline]
+    pub(crate) fn ensure_const_epoch_pinned(
+        &self,
+        heap: &crate::native_book::CachedConstHeap,
+        epoch: u64,
+    ) {
+        if self.const_epoch_last.load(Ordering::Relaxed) == epoch {
+            return;
+        }
+        let mut pinned = self.const_epochs.lock().unwrap_or_else(|e| e.into_inner());
+        if !pinned.contains(&epoch) {
+            heap.pin_epoch(epoch);
+            pinned.push(epoch);
+            self.mark_dirty(DIRTY_CONST_EPOCHS);
+        }
+        self.const_epoch_last.store(epoch, Ordering::Relaxed);
     }
 }
 

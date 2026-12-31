@@ -4,20 +4,19 @@
 //! to emit monotonic simulation, submit, and present latency markers, and polls
 //! true hardware PC Latency via `NvAPI_D3D_GetLatency` at HUD cadence (`<= 4 Hz`).
 //!
-//! **Zero-Sawtooth Reflex / Async Frame Generation Pacing:**
+//! **Detour 43 (Zero-Sawtooth Reflex/FG Pacing):**
 //! - Both `ReflexMode::On` and `ReflexMode::Boost` configure NVAPI's
 //!   `NV_SET_SLEEP_MODE_PARAMS` with `enable_low_latency = 1`, `enable_markers = 1`,
 //!   and `enable_min_queue = 1` (`bUseMinQueueTime = true`, falling back cleanly to
 //!   `0` on older drivers).
 //! - On the **direct non-FG present path**, `RenderSubmitEnd` + `FramePresentStart`
 //!   + `FramePresentEnd` bracket the real `IDXGISwapChain::Present` call.
-//! - On the **Async Frame Generation path** (`dlssfg`), `rage-render-main` closes
-//!   the in-band Reflex frame (`RenderSubmitEnd` + `FramePresentStart` +
-//!   `FramePresentEnd`) immediately after the FG eval command list submits so
-//!   `NvAPI_D3D_Sleep` tracks true native GPU cadence without positive-feedback
-//!   pacing lag. `pegasus-frame-pacer` brackets all asynchronous blits & presents
-//!   (`FrameSlot::Synth` and `FrameSlot::Native`) with `OutOfBandRenderSubmit*` /
-//!   `OutOfBandPresent*` (`PEGASUS_REFLEX_OOB=0` opt-out).
+//! - On the **Async Frame Generation path** (`dlssfg`), `rage-render-main` emits
+//!   ONLY `RenderSubmitEnd` after the FG eval command list submits (never a fake
+//!   present). `pegasus-frame-pacer` then brackets synthesized (`FrameSlot::Synth`)
+//!   blits & presents with `OutOfBandRenderSubmit*` / `OutOfBandPresent*` by default
+//!   (`PEGASUS_REFLEX_OOB=0` opt-out) and brackets the real `FrameSlot::Native`
+//!   present with `FramePresentStart` / `FramePresentEnd`.
 //! - Cross-vendor `sim_start_us -> present_end_us` tracking runs alongside the same
 //!   frame token whenever the HUD, Sentinel, or Inquisitor is active (zero overhead
 //!   when off, works across NVIDIA, AMD, and Intel).

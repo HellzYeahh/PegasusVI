@@ -40,20 +40,105 @@ pub(super) fn mirror(at: u64, by: MirrorCause) {
     }
 }
 
+/// Lock-free invalidation of one shader-visible title slot in `native_desc`.
+#[inline]
+pub(super) fn invalidate_native_slot(at: u64) {
+    if !crate::native_desc::enabled() || at == 0 {
+        return;
+    }
+    if let Some((heap, slot)) = shader_slot(at)
+        && let Some(mirror_heap) = made_host(heap)
+    {
+        mirror_heap.invalidate_native_slot(slot);
+    }
+}
+
+/// Pre-resolved destination target for per-slot `native_desc` invalidation inside
+/// [`super::methods::copy_simple`] while each slot's seqlock (`writing`) is held.
+#[derive(Clone, Copy)]
+pub(super) enum NativeCopyTarget {
+    /// Destination does not touch a shader-visible heap (or `native_desc` is disabled).
+    None,
+    /// Entire `[dst .. dst + count * step)` lies inside one initialized shader-visible heap.
+    SingleHeap(
+        &'static HostHeap,
+        &'static crate::native_desc::NativeHeapMapping,
+        u32,
+    ),
+    /// Host heap not yet initialized or copy spans a heap boundary; check per slot.
+    PerSlot,
+}
+
+/// Resolves the destination shader-visible [`NativeHeapMapping`] once before
+/// [`super::methods::copy_simple`]'s slot loop so each slot can invalidate its
+/// bitmap & block epoch inside the `writing(...)` seqlock critical section without
+/// per-slot heap-registry lookups on the hot path.
+#[inline]
+pub(super) fn native_copy_target(dst: u64, count: u32, step: u64) -> NativeCopyTarget {
+    if !crate::native_desc::enabled() || dst == 0 || count == 0 || step == 0 {
+        return NativeCopyTarget::None;
+    }
+    if let Some((heap, first)) = shader_slot(dst) {
+        if let Some(mirror_heap) = made_host(heap)
+            && let Some(map) = mirror_heap.native_map()
+            && u64::from(map.title_stride()) == step
+            && first
+                .checked_add(count)
+                .is_some_and(|end| end <= map.desc().title_count)
+        {
+            return NativeCopyTarget::SingleHeap(mirror_heap, map, first);
+        }
+        return NativeCopyTarget::PerSlot;
+    }
+    if shader_slot(dst + u64::from(count - 1) * step).is_none() {
+        return NativeCopyTarget::None;
+    }
+    NativeCopyTarget::PerSlot
+}
+
+/// Lock-free range invalidation of `count` contiguous shader-visible title slots
+/// starting at `first_va` (called on `tablefill::filled` transient table fills).
+#[inline]
+pub(crate) fn invalidate_native_range(first_va: u64, count: u32) {
+    if !crate::native_desc::enabled() || first_va == 0 || count == 0 {
+        return;
+    }
+    if let Some((heap, first_slot)) = shader_slot(first_va)
+        && let Some(mirror_heap) = made_host(heap)
+    {
+        mirror_heap.invalidate_native_range(first_slot, count);
+    }
+}
+
 /// Batch-mirrors `count` contiguous destination slots starting at `dst`
-/// (`step` bytes apart) after `CopyDescriptorsSimple`, resolving `shader_slot`
-/// once instead of `count` times and delegating to `HostHeap::mirror_copy_batch`.
-pub(super) fn mirror_copy_range(dst: u64, count: u32, step: u64) {
+/// (`step` bytes apart) after `CopyDescriptorsSimple`, accelerating eligible
+/// shader-visible-to-shader-visible subranges via hardware `CopyDescriptorsSimple`
+/// (from CPU-only shadow backing heaps, strictly parameterized by `host_inc`) and
+/// delegating any remaining slots to `HostHeap::mirror_copy_batch`.
+pub(super) fn mirror_copy_range_from(
+    dst: u64,
+    src: u64,
+    count: u32,
+    step: u64,
+    target: NativeCopyTarget,
+) {
     if count == 0 {
         return;
     }
-    if count == 1 || step == 0 {
+    if step == 0 {
         for k in 0..count {
             mirror(dst + u64::from(k) * step, MirrorCause::Write);
         }
         return;
     }
-    let Some((heap, first_slot)) = shader_slot(dst) else {
+    // Only a single pre-resolved mapping proves that every destination
+    // slot was invalidated under its title seqlock. Late host creation and
+    // boundary cases still go through the normal lookup and range barrier.
+    if let NativeCopyTarget::SingleHeap(host, _, first) = target {
+        mirror_into_host(host, first, dst, src, count, step);
+        return;
+    }
+    let Some((dst_heap, dst_first)) = shader_slot(dst) else {
         // Non-shader-visible CPU heap destination: verify last slot isn't in another heap.
         if shader_slot(dst + u64::from(count - 1) * step).is_none() {
             return;
@@ -63,23 +148,83 @@ pub(super) fn mirror_copy_range(dst: u64, count: u32, step: u64) {
         }
         return;
     };
-    if let Some(made) = heap.host.get() {
+    let dispatch_to_host = |dst_host: &HostHeap| {
+        dst_host.invalidate_native_range(dst_first, count);
+        mirror_into_host(dst_host, dst_first, dst, src, count, step);
+    };
+    if let Some(made) = dst_heap.host.get() {
         if let Some(mirror_heap) = made {
-            mirror_heap.mirror_copy_batch(first_slot, dst, count, step);
+            dispatch_to_host(mirror_heap);
         }
         return;
     }
-    let mut waiting = heap
+    let mut waiting = dst_heap
         .pending
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(made) = heap.host.get() else {
-        waiting.extend(first_slot..first_slot + count);
+    let Some(made) = dst_heap.host.get() else {
+        waiting.extend(dst_first..dst_first + count);
         return;
     };
     drop(waiting);
     if let Some(mirror_heap) = made {
-        mirror_heap.mirror_copy_batch(first_slot, dst, count, step);
+        dispatch_to_host(mirror_heap);
+    }
+}
+
+fn mirror_into_host(
+    dst_host: &HostHeap,
+    dst_first: u32,
+    dst: u64,
+    src: u64,
+    count: u32,
+    step: u64,
+) {
+    if crate::native_desc::enabled()
+        && src != 0
+        && dst_host.has_shadow_heap()
+        && dst_host.native_map().is_some()
+        && let Some((src_heap, src_first)) = shader_slot(src)
+        && let Some(src_host) = made_host(src_heap)
+        && src_host.sampler == dst_host.sampler
+        && src_host.has_shadow_heap()
+        && let Some(src_map) = src_host.native_map()
+    {
+        let same_heap = std::ptr::eq(src_host, dst_host);
+        let runs = crate::native_desc::plan_copy_runs(
+            src_map,
+            src_first,
+            dst_host.count(),
+            dst_first,
+            count,
+            same_heap,
+        );
+        for run in runs {
+            let dst_sub = dst_first + run.offset;
+            let dst_rec = dst + u64::from(run.offset) * step;
+            match run.kind {
+                crate::native_desc::CopyRunKind::Direct => {
+                    dst_host.copy_direct_from(
+                        src_host,
+                        src_first + run.offset,
+                        dst_sub,
+                        dst_rec,
+                        run.len,
+                        step,
+                    );
+                }
+                crate::native_desc::CopyRunKind::Fallback => {
+                    crate::native_desc::note_direct_copy_fallback(run.len);
+                    dst_host.mirror_copy_batch(dst_sub, dst_rec, run.len, step);
+                }
+            }
+        }
+        return;
+    }
+    if count == 1 {
+        dst_host.mirror_by(dst_first, dst, MirrorCause::Write);
+    } else {
+        dst_host.mirror_copy_batch(dst_first, dst, count, step);
     }
 }
 
@@ -99,6 +244,7 @@ pub(crate) fn mirror_now(at: u64) {
 /// has to happen before the free, since the pool may give the slot to the
 /// next view any thread creates.
 pub fn view_slot_freeing(at: u64) {
+    invalidate_native_slot(at);
     crate::texevents::slot_freed(at);
 }
 
@@ -114,6 +260,7 @@ pub fn view_slot_freed(at: u64) {
     if let Some((heap, slot)) = shader_slot(at)
         && let Some(mirror_heap) = made_host(heap)
     {
+        mirror_heap.invalidate_native_slot(slot);
         mirror_heap.buffer_slot_freed(slot);
     }
 }
@@ -132,9 +279,11 @@ pub fn view_slot_freed(at: u64) {
 pub(crate) fn view_slot_returning(at: u64) {
     if let Some((heap, slot)) = shader_slot(at)
         && let Some(mirror_heap) = made_host(heap)
-        && mirror_heap.keeps(slot)
     {
-        mirror_now(at);
+        mirror_heap.invalidate_native_slot(slot);
+        if mirror_heap.keeps(slot) {
+            mirror_now(at);
+        }
     }
 }
 
@@ -245,4 +394,72 @@ pub(super) fn apart_from_makings<R>(at: u64, write: impl FnOnce() -> R) -> R {
     let result = write();
     drop(waiting);
     result
+}
+
+#[cfg(test)]
+#[test]
+fn d47_copy_simple_mirrors_each_slot_across_direct_fallback_direct_runs() {
+    use super::heap_registry::{SAMPLERS, SHADER_VISIBLE};
+    use super::{copy_simple, create_heap, create_sampler, heap, read_record};
+    use crate::native_desc::{CopyRunKind, ViewClass, plan_copy_runs};
+    use crate::object::{S_OK, This, release_boxed};
+    use std::ptr::null;
+
+    if !crate::native_desc::enabled() || crate::host::host().is_none() {
+        eprintln!("skipping mixed descriptor copy: native D3D12 host unavailable");
+        return;
+    }
+
+    struct ReleaseHeap(This);
+    impl Drop for ReleaseHeap {
+        fn drop(&mut self) {
+            release_boxed::<Heap>(self.0);
+        }
+    }
+
+    // Title HeapDesc followed by a zero placement. Use disjoint ranges of
+    // one real shader-visible sampler heap, including its CPU shadow.
+    let desc = [SAMPLERS, 8, SHADER_VISIBLE, 0, 0, 0, 0, 0];
+    let mut raw = null();
+    assert_eq!(
+        create_heap(
+            null(),
+            desc.as_ptr().cast(),
+            &crate::resource::PAGEABLE_IIDS[0],
+            &mut raw,
+        ),
+        S_OK
+    );
+    let _release = ReleaseHeap(raw);
+    let heap = heap(raw);
+    let host = heap.host().expect("sampler heap");
+    let map = host.native_map().expect("native sampler mapping");
+    let at = |slot| heap.handle(slot).unwrap();
+    for k in 0..3 {
+        // Point filtering, distinct addressing modes and comparison NEVER.
+        let sampler = [0, k + 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0];
+        create_sampler(null(), &sampler, at(k));
+        assert!(!map.is_slot_valid(4 + k));
+    }
+    // Keep the middle title record intact so fallback must rebuild it.
+    map.invalidate_slot(1);
+    let runs = plan_copy_runs(map, 0, host.count(), 4, 3, true);
+    assert_eq!(
+        runs.iter().map(|run| run.kind).collect::<Vec<_>>(),
+        [
+            CopyRunKind::Direct,
+            CopyRunKind::Fallback,
+            CopyRunKind::Direct
+        ]
+    );
+
+    copy_simple(null(), 3, at(4), at(0), SAMPLERS);
+    for k in 0..3 {
+        let dst = 4 + k;
+        assert_eq!(read_record::<3>(at(dst)), read_record::<3>(at(k)));
+        assert!(map.is_slot_valid(dst), "host slot {dst} was skipped");
+        assert_eq!(map.view_class(dst), ViewClass::Sampler);
+        assert!(map.is_slot_direct_copyable(dst));
+    }
+    assert!(!map.is_slot_valid(7));
 }

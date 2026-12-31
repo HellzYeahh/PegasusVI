@@ -63,6 +63,15 @@ pub enum HyperionError {
     #[error("zlib compression/decompression failed: {reason}")]
     Zlib { reason: &'static str },
 
+    #[error("LZ4 HC4 block decompression failed: {reason}")]
+    Lz4 { reason: &'static str },
+
+    #[error("retail PE verification failed for {path}: {reason}")]
+    InvalidRetailPe { path: PathBuf, reason: String },
+
+    #[error("invalid retail .rpf archive {path}: {reason}")]
+    InvalidRpf9 { path: PathBuf, reason: String },
+
     #[error("Xbox BCPack decode failed for BC{bc_format}: {message}")]
     BcPackDecode { bc_format: u8, message: String },
 
@@ -81,6 +90,23 @@ pub enum HyperionError {
         mip_level: u16,
         array_slice: u16,
     },
+
+    #[error(
+        "conflicting duplicate piece hash ({content_hash:#018x}, raw_size={raw_size} B) with differing BLAKE3 payload"
+    )]
+    DuplicatePieceHash { content_hash: u64, raw_size: u32 },
+
+    #[error(
+        "piece payload BLAKE3 checksum mismatch in {path} for hash {content_hash:#018x} ({raw_size} B)"
+    )]
+    PieceChecksumMismatch {
+        path: PathBuf,
+        content_hash: u64,
+        raw_size: u32,
+    },
+
+    #[error("invalid geometry piece input: {reason}")]
+    InvalidPieceInput { reason: String },
 
     #[error("invalid Hyperion manifest JSON: {reason}")]
     InvalidManifest { reason: String },

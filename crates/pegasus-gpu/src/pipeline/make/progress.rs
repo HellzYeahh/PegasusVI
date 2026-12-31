@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 use super::{Pending, TALLY, resident, settings};
 
 const EMPTY_FOR: Duration = Duration::from_secs(3);
-/// How often the progress thread looks.
+/// How often the progress thread looks when idle or holding.
 const TICK_EVERY: Duration = Duration::from_millis(250);
+/// Tighter polling interval while background predictive warming has queued items.
+const TICK_EVERY_PREDICT: Duration = Duration::from_millis(20);
 /// After the hold, batches smaller than this get no bar: a handful built
 /// in play would only flash it.
 const BAR_FROM: u64 = 10;
@@ -27,6 +29,26 @@ static HOLDING: AtomicBool = AtomicBool::new(false);
 static LIST_QUEUED: AtomicBool = AtomicBool::new(false);
 /// The title stands in [`all_made`]; its watchdog is fed meanwhile.
 static AT_RENDER_PHASES: AtomicBool = AtomicBool::new(false);
+
+// Only admit speculative work once world-load compilation and its trim
+// have finished. Without the title hook, stick to normal priorities.
+static RENDER_READY: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` once world-load render-phase compilation has completed and active
+/// gameplay is running (used by `pipeline_jobs` to pass loading screens through at
+/// full speed while isolating runtime PSO compiles off RAGE's Queue-0 frame workers).
+#[inline]
+pub fn gameplay_active() -> bool {
+    RENDER_READY.load(Ordering::Acquire) && !holding() && !title_waits_for_all()
+}
+
+pub(super) fn can_predict() -> bool {
+    RENDER_READY.load(Ordering::Acquire)
+        && !holding()
+        && !title_waits_for_all()
+        && LIST_QUEUED.load(Ordering::Acquire)
+        && !super::super::dxcache_trim::in_progress()
+}
 
 pub(super) fn holding() -> bool {
     HOLDING.load(Ordering::Relaxed)
@@ -63,7 +85,13 @@ pub(super) fn all_made() {
     let began = Instant::now();
     let queued_then = TALLY.queued.load(Ordering::Relaxed);
     super::waits::start_feeding();
-    AT_RENDER_PHASES.store(true, Ordering::Relaxed);
+    {
+        // Serialize the idle check and queue insertion against the start
+        // of a new phase. Never hold this lock during drain or DXCache trim.
+        let _lanes = super::lanes::lock();
+        AT_RENDER_PHASES.store(true, Ordering::Relaxed);
+        RENDER_READY.store(false, Ordering::Release);
+    }
     while TALLY.queued.load(Ordering::Relaxed) != 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -76,12 +104,17 @@ pub(super) fn all_made() {
     // Trim cold driver shader-cache mapped pages accumulated during render-phase PSO loads
     // asynchronously so we never delay the title thread returning to world load.
     if super::super::dxcache_trim::enabled() {
-        let _ = std::thread::Builder::new()
+        let trim = std::thread::Builder::new()
             .name("pegasus-dxcache-trim".into())
             .spawn(|| {
                 let _ = super::super::dxcache_trim::trim_cold_shader_caches("post-render-phases");
+                RENDER_READY.store(true, Ordering::Release);
             });
+        if trim.is_ok() {
+            return;
+        }
     }
+    RENDER_READY.store(true, Ordering::Release);
 }
 
 /// At the title's first pipeline creation: queue everything earlier runs
@@ -99,8 +132,9 @@ pub(super) fn queue_listed() {
         let want_variant = super::super::created::quads();
         let drawn_keys = super::super::created::drawn();
         let keep_all = resident::keep_all_graphics();
-        // [0] = queued pipelines, [1] = queued quad variants, [2] = deferred by Smart/Fast/Off tier.
-        let mut counted = [0u64; 3];
+        // [0] = queued pipelines, [1] = queued quad variants, [2] = deferred by Smart/Fast/Off tier,
+        // [3] = pruned unreachable Scaleform/UI permutations.
+        let mut counted = [0u64; 4];
         // What is read here also seeds the first save of the list
         // (`created::seed`), so the blob writer never truncates `created-pipelines.bin`
         // even when `Smart` / `Fast` / `Off` skips eager startup queueing.
@@ -108,6 +142,16 @@ pub(super) fn queue_listed() {
             super::super::created::read_catalog(dir, |listed| {
                 let p = super::shared(listed);
                 let is_drawn = drawn_keys.contains(p.run_key());
+                if !is_drawn
+                    && super::super::ui_prune::prune_unreachable_ui_pso(
+                        &p.shaders,
+                        p.state.as_deref(),
+                    )
+                    .is_some()
+                {
+                    counted[3] += 1;
+                    return p;
+                }
                 let queue_now = settings::should_prewarm_listed(
                     tier,
                     p.is_compute(),
@@ -116,13 +160,28 @@ pub(super) fn queue_listed() {
                     keep_all,
                 );
                 if queue_now {
-                    super::offer(&p);
+                    super::offer(&p, is_drawn && !settings::preload_run());
                     counted[0] += 1;
-                    if p.state.is_some() && want_variant.contains(p.run_key()) {
-                        super::offer(&super::shared(Pending::quad_of(&p)));
-                        counted[1] += 1;
+                    if p.state.is_some()
+                        && !super::super::ui_prune::should_skip_ui_quad_variant(&p.shaders)
+                    {
+                        if want_variant.contains(p.run_key()) {
+                            super::offer(
+                                &super::shared(Pending::quad_of(&p)),
+                                !settings::preload_run(),
+                            );
+                            counted[1] += 1;
+                        } else if is_drawn
+                            && !settings::preload_run()
+                            && p.shaders.iter().any(|s| s.stage == "mesh")
+                        {
+                            // Proactively warm quad fade variants of previously drawn
+                            // mesh pipelines in background Priority 0 before a fade draw hits.
+                            super::predict::seed_drawn_quad(super::shared(Pending::quad_of(&p)));
+                        }
                     }
                 } else {
+                    super::predict::remember(&p);
                     counted[2] += 1;
                 }
                 p
@@ -142,9 +201,10 @@ pub(super) fn queue_listed() {
         };
         tracing::info!(
             tier = tier.as_str(),
-            listed = counted[0] + counted[2] + missing_shader,
+            listed = counted[0] + counted[2] + counted[3] + missing_shader,
             queued = counted[0],
             deferred_by_tier = counted[2],
+            pruned_ui = counted[3],
             quad_variants = counted[1],
             no_stored_shader = missing_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -169,20 +229,31 @@ fn start_bar() {
             let mut on_screen: Option<(u64, u64)> = None;
             let mut commit = resident::Watch::start();
             loop {
-                std::thread::sleep(TICK_EVERY);
+                let fast_predict = !holding() && super::predict::has_pending_work();
+                if fast_predict {
+                    super::predict::wait_for_tick(TICK_EVERY_PREDICT);
+                } else {
+                    std::thread::sleep(TICK_EVERY);
+                }
                 commit.tick();
                 let queued = TALLY.queued.load(Ordering::Relaxed);
+                let pred_active = super::predict::active_count();
+                let external_queued = queued.saturating_sub(pred_active);
                 let done = TALLY
                     .finished
                     .load(Ordering::Relaxed)
                     .saturating_sub(batch_start);
-                let total = done + queued;
+                let total = done + external_queued;
                 let held = holding();
-                if queued != 0 {
+                if external_queued != 0 {
                     drained_at = None;
                 } else {
                     let since = *drained_at.get_or_insert_with(Instant::now);
-                    if held && LIST_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= EMPTY_FOR {
+                    if held
+                        && queued == 0
+                        && LIST_QUEUED.load(Ordering::Relaxed)
+                        && since.elapsed() >= EMPTY_FOR
+                    {
                         end_hold(done);
                     }
                     if !holding() {
@@ -190,6 +261,9 @@ fn start_bar() {
                         if on_screen.take().is_some() {
                             crate::overlay::clear_top_card()
                         }
+                        // Background predictive warming stays silent (never flashes the
+                        // top-screen compile bar during gameplay).
+                        super::predict::tick();
                         continue;
                     }
                 }

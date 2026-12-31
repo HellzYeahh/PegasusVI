@@ -120,9 +120,14 @@ pub(super) struct Ledger {
     pub(super) waiting: VecDeque<(u64, Waiting)>,
     /// Copies queued for the next submission.
     pub(super) queued: super::Uploads,
+    /// Monotonic queue sequence counter ordering `shared`, `dedicated`, and `direct_dma` writes.
+    pub(super) upload_seq: u64,
     /// `(piece_address, making)` pairs whose initial upload copies sit in `queued` and await
     /// fence stamping when `pieces::take()` submits them.
     pub(super) queued_pieces: Vec<(u64, u64)>,
+    /// Disjoint dirty spans, keyed by live piece address and first title byte.
+    pub(super) refills: BTreeMap<(u64, usize), super::Refill>,
+    pub(super) retry_cursor: (u64, usize),
     /// GPU-fence-verified guest CPU page trim queue for immutable placed/vertex shadows.
     pub(super) pending_trim: crate::uma_reclaim::FenceGatedReclaimQueue,
     pub(super) staging: Option<super::upload_memory::Shared>,
@@ -184,15 +189,19 @@ impl Ledger {
         super::SOONEST_TRIM_FENCE.store(soonest, std::sync::atomic::Ordering::Release);
     }
 
+    pub(super) fn stamp_piece(&mut self, addr: u64, making: u64, fence: u64) {
+        if let Some(p) = self.live.get_mut(&addr)
+            && p.making == making
+            && p.upload_mark == 0
+        {
+            p.upload_mark = fence;
+        }
+    }
+
     /// Stamps all queued unsubmitted pieces and pending trims with `upload_fence`.
     pub(super) fn stamp_submitted_uploads(&mut self, upload_fence: u64) {
-        for (addr, making) in self.queued_pieces.drain(..) {
-            if let Some(p) = self.live.get_mut(&addr)
-                && p.making == making
-                && p.upload_mark == 0
-            {
-                p.upload_mark = upload_fence;
-            }
+        while let Some((addr, making)) = self.queued_pieces.pop() {
+            self.stamp_piece(addr, making, upload_fence);
         }
         self.pending_trim.stamp_unsubmitted(upload_fence);
         self.publish_trim_wait();
@@ -235,6 +244,30 @@ impl Ledger {
             if !still_safe {
                 continue;
             }
+            // A bulk queue stamp is only a wakeup. Another piece may have
+            // triggered it while this generation was still awaiting a copy.
+            let mark = self.live[&entry.id].upload_mark;
+            if mark == 0 || mark.saturating_add(entry.settle_submissions) > completed_fence {
+                let candidate = crate::uma_reclaim::FenceVerifiedCandidate {
+                    candidate: crate::uma_reclaim::ReclaimCandidate {
+                        base: entry.base,
+                        len: entry.len,
+                        class: entry.class,
+                        writable: false,
+                        shadow_fed: false,
+                        cpu_read_needed: false,
+                        window_evictable: false,
+                    },
+                    upload_fence: mark,
+                    settle_submissions: entry.settle_submissions,
+                    dirty: false,
+                    dynamic: false,
+                    readback: false,
+                };
+                self.pending_trim
+                    .enqueue(entry.id, entry.generation, candidate);
+                continue;
+            }
             match entry.class {
                 AssetClass::PlacedGeometry => {
                     placed_verified.push((entry.id, entry.base, end));
@@ -248,6 +281,7 @@ impl Ledger {
             }
         }
 
+        self.publish_trim_wait();
         let placed_pages = whole_page_runs(placed_spans);
         for (piece_addr, at, end) in placed_verified {
             if placed_pages.iter().any(|&(pf, pl)| at < pl && end > pf)
@@ -444,6 +478,7 @@ impl Ledger {
         let Some(piece) = self.live.remove(&address) else {
             return;
         };
+        self.cancel_refills(address);
         let _ = self.pending_trim.invalidate_id(address);
         let _ = self.pending_trim.invalidate_range(
             piece.source,

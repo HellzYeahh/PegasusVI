@@ -14,9 +14,9 @@ use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_TIMESTAMP;
 use super::TIMESTAMP_SLOTS;
 use super::steps::Deferred;
 use super::{
-    DIRTY_BARRIER_BUFFERS, DIRTY_CARD_FILLS, DIRTY_CARD_READS, DIRTY_NAMED, DIRTY_NOTES,
-    DIRTY_PENDING_TLAS_READS, DIRTY_PIPELINES, DIRTY_SCRATCH, DIRTY_TLAS_BUILDS, DIRTY_TWINS,
-    HostList, ResubmitMarks, dred_on,
+    DIRTY_BARRIER_BUFFERS, DIRTY_CARD_FILLS, DIRTY_CARD_READS, DIRTY_CONST_EPOCHS, DIRTY_NAMED,
+    DIRTY_NOTES, DIRTY_PENDING_TLAS_READS, DIRTY_PIPELINES, DIRTY_SCRATCH, DIRTY_TLAS_BUILDS,
+    DIRTY_TWINS, HostList, ResubmitMarks, dred_on,
 };
 
 /// The guard of `cell`, also when a thread panicked while holding it (what
@@ -402,7 +402,7 @@ impl HostList {
     pub(crate) fn is_direct_gpu_empty(&self) -> bool {
         // Strictly monotonic fields: dirty bit guarantees non-empty without locking.
         const MONOTONIC_NON_EMPTY: u16 =
-            DIRTY_PIPELINES | DIRTY_TWINS | DIRTY_CARD_READS | DIRTY_NAMED;
+            DIRTY_PIPELINES | DIRTY_TWINS | DIRTY_CARD_READS | DIRTY_NAMED | DIRTY_CONST_EPOCHS;
         if self.has_barrier.load(Relaxed)
             || self.coalesce.is_non_pure_barrier()
             || self.coalesce.has_pending_barriers()
@@ -449,8 +449,12 @@ impl HostList {
     /// True when this list recorded zero GPU commands (ignoring CPU-landed `deferred.writes`).
     pub(super) fn is_gpu_empty(&self) -> bool {
         // Strictly monotonic fields: dirty bit guarantees non-empty without locking.
-        const MONOTONIC_NON_EMPTY: u16 =
-            DIRTY_TWINS | DIRTY_PIPELINES | DIRTY_CARD_READS | DIRTY_SCRATCH | DIRTY_NAMED;
+        const MONOTONIC_NON_EMPTY: u16 = DIRTY_TWINS
+            | DIRTY_PIPELINES
+            | DIRTY_CARD_READS
+            | DIRTY_SCRATCH
+            | DIRTY_NAMED
+            | DIRTY_CONST_EPOCHS;
         if self.has_barrier.load(Relaxed)
             || self.coalesce.is_non_pure_barrier()
             || self.coalesce.has_pending_barriers()
@@ -489,7 +493,7 @@ impl HostList {
     pub(super) fn is_pure_barrier_only(&self) -> bool {
         // Strictly monotonic disqualifiers (`DIRTY_NAMED` is allowed for texture barriers).
         const MONOTONIC_DISQUALIFIERS: u16 =
-            DIRTY_TWINS | DIRTY_PIPELINES | DIRTY_CARD_READS | DIRTY_SCRATCH;
+            DIRTY_TWINS | DIRTY_PIPELINES | DIRTY_CARD_READS | DIRTY_SCRATCH | DIRTY_CONST_EPOCHS;
         if !self.coalesce.has_pending_barriers()
             || self.coalesce.is_non_pure_barrier()
             || self.async_rt.has_recording()

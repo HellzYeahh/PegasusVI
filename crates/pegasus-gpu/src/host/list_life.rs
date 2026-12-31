@@ -6,17 +6,23 @@
 //! is opened on a fresh lease of this thread's and tells the lease when
 //! it is closed.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_INDEX_BUFFER_VIEW, D3D12_VIEWPORT, ID3D12DescriptorHeap, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList9, ID3D12PipelineState, ID3D12RootSignature,
+};
+use windows::core::Interface;
 
 use super::clock::next_unique_id;
 use super::{
     DIRTY_AWAY, DIRTY_BARRIER_BUFFERS, DIRTY_CARD_CONSTANTS, DIRTY_CARD_FILLS, DIRTY_CARD_READS,
-    DIRTY_ENTRIES, DIRTY_NAMED, DIRTY_NOTES, DIRTY_PENDING_TLAS_READS, DIRTY_PIPELINES,
-    DIRTY_SCRATCH, DIRTY_TLAS_BUILDS, DIRTY_TWINS, HostList, LIST_SLOT, end_on_gpu_failure,
-    give_chunks,
+    DIRTY_CONST_EPOCHS, DIRTY_ENTRIES, DIRTY_NAMED, DIRTY_NOTES, DIRTY_PENDING_TLAS_READS,
+    DIRTY_PIPELINES, DIRTY_SCRATCH, DIRTY_TLAS_BUILDS, DIRTY_TWINS, HostList, LIST_SLOT,
+    end_on_gpu_failure, give_chunks,
 };
 
 /// `mutex` locked, taken over if a panicking holder poisoned it.
@@ -90,24 +96,413 @@ impl HostList {
         }
     }
 
+    /// Invalidates all cached direct-mode hardware state on this list (`DirectStateTracker`).
+    /// Fast path when already inactive is a single Acquire load (zero `LOCK` instructions).
+    #[inline]
+    pub(crate) fn invalidate_direct_state(&self) {
+        if self.direct_state_active.load(Ordering::Acquire)
+            && self.direct_state_active.swap(false, Ordering::AcqRel)
+        {
+            seize(&self.direct_state).invalidate_for_layer_injection();
+        }
+    }
+
+    /// Synchronizes this list's inline [`crate::direct_native::DirectStateTracker`] from the
+    /// exact hardware state left on `self.list` after `CmdStream::replay_onto` materializes.
+    #[inline]
+    pub(crate) fn sync_direct_state_from_replay(
+        &self,
+        snapshot: crate::direct_native::DirectStateTracker,
+    ) {
+        if self.for_title
+            && crate::direct_native::active_for_direct_state()
+            && snapshot.has_tracked_state()
+        {
+            *seize(&self.direct_state) = snapshot;
+            self.direct_state_active.store(true, Ordering::Release);
+        } else {
+            self.invalidate_direct_state();
+        }
+    }
+
+    /// Flushes this list's local Stage `43C` direct-recording & state-elision counters into
+    /// process-wide telemetry once per recording lifecycle (zero per-draw cross-thread RMWs).
+    #[inline]
+    pub(crate) fn flush_direct_native_counters(&self) {
+        let direct = self.direct_cmds_avoided.swap(0, Ordering::Relaxed);
+        if direct != 0 {
+            self.coalesce
+                .had_direct_access
+                .store(true, Ordering::Relaxed);
+        }
+        let avoided = self.coalesce.take_cutoff_commands() as u64;
+        let elided = self.direct_state_elided_local.swap(0, Ordering::Relaxed);
+        if crate::direct_native::enabled() {
+            crate::direct_native::add_direct_accesses(direct);
+            crate::direct_native::add_replay_cmds_avoided(avoided);
+            crate::direct_native::add_direct_state_elided(elided);
+        }
+    }
+
+    /// Total command count already recorded directly onto `self.list` (early materialized
+    /// prefix + direct zero-replay commands) for accurate `Host::gather` merge budgets.
+    #[inline]
+    pub(crate) fn effective_materialized_cmds(&self) -> usize {
+        crate::direct_native::effective_materialized_cmds_for(
+            crate::direct_native::enabled(),
+            self.coalesce.early_materialized_cmds(),
+            self.direct_cmds_avoided.load(Ordering::Relaxed),
+        )
+        .max(
+            self.coalesce
+                .early_materialized_cmds()
+                .saturating_add(self.coalesce.native_push_count()),
+        )
+    }
+
+    /// Same submit-time population as the original direct_lists metric.
+    /// A pre-replayed prefix qualifies even if it saved no replay.
+    pub(crate) fn direct_submission(&self, deferred: bool) -> bool {
+        self.records_for_title()
+            && crate::direct_native::enabled()
+            && !self.coalesce.is_stream_capturing()
+            && (deferred
+                || self.coalesce.early_materialized_cmds() > 0
+                || self.coalesce.had_direct_access.load(Ordering::Relaxed)
+                || self.direct_cmds_avoided.load(Ordering::Relaxed) > 0
+                || self.coalesce.native_push_count() > 0)
+    }
+
+    /// Direct handle / setter accesses used to budget further coalescing.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn direct_cmds_avoided_count(&self) -> u64 {
+        self.direct_cmds_avoided.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn direct_state_elided_count(&self) -> u64 {
+        self.direct_state_elided_local.load(Ordering::Relaxed)
+    }
+
     /// Returns the underlying `ID3D12GraphicsCommandList`, auto-materializing any
-    /// captured micro-stream first so direct D3D12 commands never reorder ahead of it.
+    /// captured micro-stream first and invalidating [`HostList::direct_state`] so any
+    /// out-of-band layer injection (`Solarius`, `DLSS-RR`, `Sentinel`, `OMM`, `RT builds`,
+    /// `WarpForge`, `hudless`, `overlay`, `card_constant_slot`, `diag_snapshot`, etc.)
+    /// can never leave stale cached state behind.
     #[inline]
     pub(crate) fn d3d_list(&self) -> &ID3D12GraphicsCommandList {
+        self.coalesce.expose_native_handle();
         self.materialize_stream();
         self.invalidate_native_global_barrier();
+        self.invalidate_direct_state();
         &self.list
     }
 
     /// Returns the underlying `ID3D12GraphicsCommandList7`, auto-materializing any
-    /// captured micro-stream first.
+    /// captured micro-stream first and invalidating [`HostList::direct_state`].
     #[inline]
     pub(crate) fn d3d_list_v7(
         &self,
     ) -> &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7 {
+        self.coalesce.expose_native_handle();
         self.materialize_stream();
         self.invalidate_native_global_barrier();
+        self.invalidate_direct_state();
         &self.list_v7
+    }
+
+    /// Increments the per-list direct command counter without an atomic RMW (`LOCK XADD`).
+    /// D3D12 command lists are strictly single-threaded while open; `flush_direct_native_counters`
+    /// only swaps to zero after recording completes on close/reset.
+    #[inline]
+    fn bump_direct_cmds_avoided(&self) {
+        let n = self.direct_cmds_avoided.load(Ordering::Relaxed);
+        self.direct_cmds_avoided
+            .store(n.wrapping_add(1), Ordering::Relaxed);
+    }
+
+    /// Direct title command-list handle for commands that do NOT mutate tracked
+    /// [`crate::direct_native::DirectStateTracker`] slots (draws, dispatches, root args,
+    /// vertex buffers, render targets, standard clears/copies, standard `ExecuteIndirect`).
+    #[inline]
+    pub(crate) fn d3d_list_direct(&self) -> &ID3D12GraphicsCommandList {
+        self.materialize_stream();
+        self.invalidate_native_global_barrier();
+        if self.for_title && crate::direct_native::enabled() {
+            self.bump_direct_cmds_avoided();
+        }
+        &self.list
+    }
+
+    /// Direct `ID3D12GraphicsCommandList7` handle for title commands that do NOT mutate
+    /// tracked [`crate::direct_native::DirectStateTracker`] slots (`DispatchMesh`, `OMSetDepthBounds`).
+    #[inline]
+    pub(crate) fn d3d_list_v7_direct(
+        &self,
+    ) -> &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7 {
+        self.materialize_stream();
+        self.invalidate_native_global_barrier();
+        if self.for_title && crate::direct_native::enabled() {
+            self.bump_direct_cmds_avoided();
+        }
+        &self.list_v7
+    }
+
+    /// Direct `SetDescriptorHeaps` with optional inline [`crate::direct_native::DirectStateTracker`] elision.
+    pub(crate) fn direct_set_descriptor_heaps(&self, heaps: &[Option<ID3D12DescriptorHeap>]) {
+        self.materialize_stream();
+        if self.for_title && crate::direct_native::active_for_direct_state() {
+            let mut raw_pair = [0usize; 2];
+            let mut count = 0u8;
+            for h in heaps.iter().flatten() {
+                if usize::from(count) < 2 {
+                    raw_pair[usize::from(count)] = h.as_raw() as usize;
+                }
+                count = count.saturating_add(1);
+            }
+            self.bump_direct_cmds_avoided();
+            let mut tracker = seize(&self.direct_state);
+            if tracker.try_elide_descriptor_heaps(count, raw_pair) {
+                self.direct_state_elided_local
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.direct_state_active.store(true, Ordering::Release);
+            drop(tracker);
+            self.invalidate_native_global_barrier();
+            // SAFETY: open list and live shader-visible descriptor heaps.
+            unsafe { self.list.SetDescriptorHeaps(heaps) };
+            return;
+        }
+        // SAFETY: open list and live shader-visible descriptor heaps.
+        unsafe { self.d3d_list_direct().SetDescriptorHeaps(heaps) };
+    }
+
+    /// Direct `SetGraphicsRootSignature` / `SetComputeRootSignature` with optional inline state elision.
+    pub(crate) fn direct_set_root_signature(&self, compute: bool, root: &ID3D12RootSignature) {
+        self.materialize_stream();
+        if self.for_title && crate::direct_native::active_for_direct_state() {
+            let raw = root.as_raw() as usize;
+            self.bump_direct_cmds_avoided();
+            let mut tracker = seize(&self.direct_state);
+            if tracker.try_elide_root_signature(compute, raw) {
+                self.direct_state_elided_local
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.direct_state_active.store(true, Ordering::Release);
+            drop(tracker);
+            self.invalidate_native_global_barrier();
+            // SAFETY: open list and live root signature.
+            unsafe {
+                if compute {
+                    self.list.SetComputeRootSignature(root);
+                } else {
+                    self.list.SetGraphicsRootSignature(root);
+                }
+            }
+            return;
+        }
+        let cmd = self.d3d_list_direct();
+        // SAFETY: open list and live root signature.
+        unsafe {
+            if compute {
+                cmd.SetComputeRootSignature(root);
+            } else {
+                cmd.SetGraphicsRootSignature(root);
+            }
+        }
+    }
+
+    /// Direct `SetPipelineState` with optional inline state elision.
+    pub(crate) fn direct_set_pipeline_state(&self, pso: &ID3D12PipelineState) {
+        self.direct_set_pipeline_state_guarded(pso, None);
+    }
+
+    /// Direct `SetPipelineState` with inline state elision and the one-shot NVIDIA
+    /// 64-shard first-bind serialization guard (`bound_once`).
+    pub(crate) fn direct_set_pipeline_state_guarded(
+        &self,
+        pso: &ID3D12PipelineState,
+        bound_once: Option<&AtomicBool>,
+    ) {
+        self.materialize_stream();
+        if self.for_title && crate::direct_native::active_for_direct_state() {
+            let raw = pso.as_raw() as usize;
+            self.bump_direct_cmds_avoided();
+            let mut tracker = seize(&self.direct_state);
+            if tracker.try_elide_pipeline_state(raw) {
+                self.direct_state_elided_local
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.direct_state_active.store(true, Ordering::Release);
+            drop(tracker);
+            self.invalidate_native_global_barrier();
+            crate::pipeline::host::guard_first_bind(pso, bound_once, || {
+                // SAFETY: open list and live pipeline state.
+                unsafe { self.list.SetPipelineState(pso) };
+            });
+            return;
+        }
+        let cmd = self.d3d_list_direct();
+        crate::pipeline::host::guard_first_bind(pso, bound_once, || {
+            // SAFETY: open list and live pipeline state.
+            unsafe { cmd.SetPipelineState(pso) };
+        });
+    }
+
+    /// Direct `ID3D12GraphicsCommandList9::RSSetDepthBias` for pipelines compiled with
+    /// `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`.
+    pub(crate) fn direct_set_depth_bias(&self, bias: f32, clamp: f32, slope: f32) {
+        self.materialize_stream();
+        self.invalidate_native_global_barrier();
+        if self.for_title && crate::direct_native::enabled() {
+            self.bump_direct_cmds_avoided();
+        }
+        if let Some(v9) = self.raw_d3d_list_v9() {
+            // SAFETY: open graphics command list supporting ID3D12GraphicsCommandList9.
+            unsafe { v9.RSSetDepthBias(bias, clamp, slope) };
+        }
+    }
+
+    /// Direct `IASetPrimitiveTopology` with optional inline state elision.
+    pub(crate) fn direct_set_topology(&self, topology: D3D_PRIMITIVE_TOPOLOGY) {
+        self.materialize_stream();
+        if self.for_title && crate::direct_native::active_for_direct_state() {
+            self.bump_direct_cmds_avoided();
+            let mut tracker = seize(&self.direct_state);
+            if tracker.try_elide_topology(topology.0) {
+                self.direct_state_elided_local
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.direct_state_active.store(true, Ordering::Release);
+            drop(tracker);
+            self.invalidate_native_global_barrier();
+            // SAFETY: open graphics list.
+            unsafe { self.list.IASetPrimitiveTopology(topology) };
+            return;
+        }
+        // SAFETY: open graphics list.
+        unsafe { self.d3d_list_direct().IASetPrimitiveTopology(topology) };
+    }
+
+    /// Direct `OMSetStencilRef` with optional inline state elision.
+    pub(crate) fn direct_set_stencil_ref(&self, reference: u32) {
+        self.materialize_stream();
+        if self.for_title && crate::direct_native::active_for_direct_state() {
+            self.bump_direct_cmds_avoided();
+            let mut tracker = seize(&self.direct_state);
+            if tracker.try_elide_stencil_ref(reference) {
+                self.direct_state_elided_local
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.direct_state_active.store(true, Ordering::Release);
+            drop(tracker);
+            self.invalidate_native_global_barrier();
+            // SAFETY: open graphics list.
+            unsafe { self.list.OMSetStencilRef(reference) };
+            return;
+        }
+        // SAFETY: open graphics list.
+        unsafe { self.d3d_list_direct().OMSetStencilRef(reference) };
+    }
+
+    /// Direct `OMSetBlendFactor` with optional inline state elision (always passing non-null
+    /// `[1.0; 4]` when `None` to avoid NVIDIA driver NULL dereference).
+    pub(crate) fn direct_set_blend_factor(&self, factor: Option<&[f32; 4]>) {
+        self.materialize_stream();
+        let effective = factor.unwrap_or(&crate::direct_native::DEFAULT_BLEND_FACTOR);
+        if self.for_title && crate::direct_native::active_for_direct_state() {
+            self.bump_direct_cmds_avoided();
+            let mut tracker = seize(&self.direct_state);
+            if tracker.try_elide_blend_factor(factor.copied()) {
+                self.direct_state_elided_local
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.direct_state_active.store(true, Ordering::Release);
+            drop(tracker);
+            self.invalidate_native_global_barrier();
+            // SAFETY: open graphics list; non-null 4-float slice.
+            unsafe { self.list.OMSetBlendFactor(Some(effective)) };
+            return;
+        }
+        // SAFETY: open graphics list; non-null 4-float slice.
+        unsafe { self.d3d_list_direct().OMSetBlendFactor(Some(effective)) };
+    }
+
+    /// Direct `RSSetViewports` with optional inline state elision.
+    pub(crate) fn direct_set_viewports(&self, vps: &[D3D12_VIEWPORT]) {
+        self.materialize_stream();
+        if self.for_title && crate::direct_native::active_for_direct_state() {
+            self.bump_direct_cmds_avoided();
+            let mut tracker = seize(&self.direct_state);
+            if tracker.try_elide_viewports(vps) {
+                self.direct_state_elided_local
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.direct_state_active.store(true, Ordering::Release);
+            drop(tracker);
+            self.invalidate_native_global_barrier();
+            // SAFETY: open graphics list.
+            unsafe { self.list.RSSetViewports(vps) };
+            return;
+        }
+        // SAFETY: open graphics list.
+        unsafe { self.d3d_list_direct().RSSetViewports(vps) };
+    }
+
+    /// Direct `RSSetScissorRects` with optional inline state elision.
+    pub(crate) fn direct_set_scissors(&self, rects: &[RECT]) {
+        self.materialize_stream();
+        if self.for_title && crate::direct_native::active_for_direct_state() {
+            self.bump_direct_cmds_avoided();
+            let mut tracker = seize(&self.direct_state);
+            if tracker.try_elide_scissors(rects) {
+                self.direct_state_elided_local
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.direct_state_active.store(true, Ordering::Release);
+            drop(tracker);
+            self.invalidate_native_global_barrier();
+            // SAFETY: open graphics list.
+            unsafe { self.list.RSSetScissorRects(rects) };
+            return;
+        }
+        // SAFETY: open graphics list.
+        unsafe { self.d3d_list_direct().RSSetScissorRects(rects) };
+    }
+
+    /// Direct `IASetIndexBuffer` with optional inline state elision.
+    pub(crate) fn direct_set_index_buffer(&self, view: Option<&D3D12_INDEX_BUFFER_VIEW>) {
+        self.materialize_stream();
+        if self.for_title && crate::direct_native::active_for_direct_state() {
+            self.bump_direct_cmds_avoided();
+            let mut tracker = seize(&self.direct_state);
+            if tracker.try_elide_index_buffer(view) {
+                self.direct_state_elided_local
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.direct_state_active.store(true, Ordering::Release);
+            drop(tracker);
+            self.invalidate_native_global_barrier();
+            // SAFETY: open graphics list and live index buffer view.
+            unsafe { self.list.IASetIndexBuffer(view.map(std::ptr::from_ref)) };
+            return;
+        }
+        // SAFETY: open graphics list and live index buffer view.
+        unsafe {
+            self.d3d_list_direct()
+                .IASetIndexBuffer(view.map(std::ptr::from_ref))
+        };
     }
 
     /// Emits enhanced barriers onto `self.list_v7` on the native (non-stream-captured)
@@ -122,7 +517,9 @@ impl HostList {
         textures: &[crate::barriers::TextureBarrier],
     ) {
         self.materialize_stream();
-        if !crate::perf_flags::opt_prune_redundant_barriers() {
+        if self.coalesce.native_handle_exposed()
+            || !crate::perf_flags::opt_prune_redundant_barriers()
+        {
             self.invalidate_native_global_barrier();
             crate::barriers::record_all_raw(&self.list_v7, globals, buffers, textures);
             return;
@@ -157,6 +554,15 @@ impl HostList {
         &self,
     ) -> &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7 {
         &self.list_v7
+    }
+
+    /// Raw underlying `ID3D12GraphicsCommandList9` (cached lazily via `QueryInterface` once
+    /// per list) without triggering materialization.
+    #[inline]
+    pub(crate) fn raw_d3d_list_v9(&self) -> Option<&ID3D12GraphicsCommandList9> {
+        self.list_v9
+            .get_or_init(|| self.list.cast::<ID3D12GraphicsCommandList9>().ok())
+            .as_ref()
     }
 
     #[inline]
@@ -222,6 +628,7 @@ impl HostList {
                 unsafe { self.list.EndEvent() };
             }
         }
+        self.coalesce.finish_native_tail(self);
         let pure_barrier = allow_defer
             && self.for_title
             && crate::perf_flags::opt_coalesce_lists()
@@ -275,6 +682,8 @@ impl HostList {
         if !self.coalesce.claim_close() {
             return;
         }
+        self.flush_direct_native_counters();
+        self.invalidate_direct_state();
         self.flush_native_barriers_pending();
         crate::cardzones::close(self);
         #[cfg(feature = "diagnostics")]
@@ -293,6 +702,8 @@ impl HostList {
     /// without recording closing timestamps (used for skipped, folded, or unsubmitted lists).
     pub(crate) fn finish_close_discard(&self) {
         self.coalesce.set_deferred_close(false);
+        self.flush_direct_native_counters();
+        self.invalidate_direct_state();
         self.clear_native_barriers();
         crate::cardzones::discard(self);
         if !self.coalesce.claim_close() {
@@ -434,6 +845,9 @@ impl HostList {
         if side == LIST_SLOT {
             self.list_open.store(true, Ordering::Release);
             self.recorded_into.store(true, Ordering::Relaxed);
+            self.invalidate_direct_state();
+            self.direct_cmds_avoided.store(0, Ordering::Relaxed);
+            self.direct_state_elided_local.store(0, Ordering::Relaxed);
             self.coalesce.mark_opened(self.should_capture_stream());
         }
         Ok(())
@@ -491,6 +905,8 @@ impl HostList {
             flag.store(false, Ordering::Relaxed);
         }
         self.clear_native_barriers();
+        self.flush_direct_native_counters();
+        self.invalidate_direct_state();
         self.coalesce.clear_recording();
         self.has_pending_indirect.store(false, Ordering::Relaxed);
         self.has_pending_blas.store(false, Ordering::Relaxed);
@@ -539,6 +955,25 @@ impl HostList {
             // run): the chunks go back for the next list that asks.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
+        if (dirty & DIRTY_CONST_EPOCHS) != 0 {
+            self.release_const_epochs();
+        }
+    }
+
+    fn release_const_epochs(&self) {
+        self.const_epoch_last.store(0, Ordering::Relaxed);
+        let epochs = {
+            let mut pinned = seize(&self.const_epochs);
+            if pinned.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *pinned)
+        };
+        if let Some(heap) = crate::native_book::global_const_heap() {
+            for epoch in epochs {
+                heap.unpin_epoch(epoch);
+            }
+        }
     }
 
     /// Attaches draws and dispatches recorded on a worker thread onto this host list for
@@ -568,6 +1003,9 @@ impl Drop for HostList {
     fn drop(&mut self) {
         if !self.coalesce.is_host_closed() && !self.given_back() {
             self.finish_close_discard();
+        }
+        if self.is_dirty(DIRTY_CONST_EPOCHS) {
+            self.release_const_epochs();
         }
     }
 }

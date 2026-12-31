@@ -91,4 +91,54 @@ impl Host {
             bounds
         })
     }
+
+    /// Whether the host adapter supports `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`
+    /// and `ID3D12GraphicsCommandList9::RSSetDepthBias` (`OPTIONS16::DynamicDepthBiasSupported`),
+    /// gated by the `PEGASUS_DYNAMIC_DEPTH_BIAS=0` opt-out switch.
+    pub(crate) fn dynamic_depth_bias(&self) -> bool {
+        static ANSWER: OnceLock<bool> = OnceLock::new();
+        *ANSWER.get_or_init(|| {
+            let env_allowed = dynamic_depth_bias_allowed_by_env(
+                pegasus_core::env::var("PEGASUS_DYNAMIC_DEPTH_BIAS")
+                    .ok()
+                    .as_deref(),
+            );
+            let mut sixteen = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            let hw = ask_feature(&self.device, D3D12_FEATURE_D3D12_OPTIONS16, &mut sixteen)
+                && sixteen.DynamicDepthBiasSupported.as_bool();
+            let enabled = env_allowed && hw;
+            tracing::info!(
+                supported = enabled,
+                hw,
+                env_allowed,
+                "host device: dynamic depth bias"
+            );
+            enabled
+        })
+    }
+}
+
+/// Pure env-switch parser for `PEGASUS_DYNAMIC_DEPTH_BIAS` (enabled by default unless
+/// explicitly set to `0` / `off` / `false` / `no`).
+pub(crate) fn dynamic_depth_bias_allowed_by_env(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dynamic_depth_bias_allowed_by_env;
+
+    #[test]
+    fn dynamic_depth_bias_env_defaults_on_and_honors_opt_out() {
+        assert!(dynamic_depth_bias_allowed_by_env(None));
+        assert!(dynamic_depth_bias_allowed_by_env(Some("")));
+        assert!(dynamic_depth_bias_allowed_by_env(Some("1")));
+        assert!(dynamic_depth_bias_allowed_by_env(Some("true")));
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!dynamic_depth_bias_allowed_by_env(Some(off)), "{off}");
+        }
+    }
 }

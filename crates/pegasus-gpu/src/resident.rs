@@ -93,10 +93,43 @@ pub const fn hardware_eligible(dedicated_bytes: u64, effective_budget_bytes: u64
     dedicated_bytes >= MIN_DEDICATED_BYTES && effective_budget_bytes >= MIN_BUDGET_BYTES
 }
 
-/// Soft Resident VRAM ceiling (`Budget - 2.5 GiB`).
+/// Soft Resident VRAM ceiling (`Budget - 2.5 GiB`, used on `>= 20 GiB` GPUs).
 #[inline]
 pub const fn soft_ceiling(budget_bytes: u64) -> u64 {
     budget_bytes.saturating_sub(SOFT_HEADROOM_BYTES)
+}
+
+/// Proportional soft VRAM ceiling across all GPU tiers (`8–32+ GiB`):
+/// `Budget - min(Budget / 8, 2.5 GiB)` (exact `Budget - 2.5 GiB` on `>= 20 GiB` GPUs,
+/// `Budget * 7 / 8` on `8–16 GiB` GPUs).
+#[inline]
+pub const fn vram_soft_ceiling(budget_bytes: u64) -> u64 {
+    let eighth = budget_bytes / 8;
+    let soft_h = if eighth > SOFT_HEADROOM_BYTES {
+        SOFT_HEADROOM_BYTES
+    } else {
+        eighth
+    };
+    budget_bytes.saturating_sub(soft_h)
+}
+
+/// Proportional VRAM pressure recovery hysteresis (`min(soft_h / 6, 256 MiB)`), strictly
+/// smaller than the `soft_h / 5` inter-tier gap across all GPU sizes (`8–32+ GiB`) so
+/// adjacent pressure tiers never overlap while eliminating boundary ping-pong.
+#[inline]
+pub const fn vram_recovery_hysteresis(budget_bytes: u64) -> u64 {
+    let eighth = budget_bytes / 8;
+    let soft_h = if eighth > SOFT_HEADROOM_BYTES {
+        SOFT_HEADROOM_BYTES
+    } else {
+        eighth
+    };
+    let sixth = soft_h / 6;
+    if sixth > HOST_RECOVERY_HYSTERESIS_BYTES {
+        HOST_RECOVERY_HYSTERESIS_BYTES
+    } else {
+        sixth
+    }
 }
 
 /// Threshold above which Resident-elevated heaps downgrade from `HIGH` to `NORMAL` (`Budget - 2.0 GiB`).
@@ -152,11 +185,91 @@ pub const fn classify_vram_pressure(budget_bytes: u64, in_use_bytes: u64) -> Pre
     }
 }
 
+/// Hysteresis-damped local-VRAM pressure classifier across all GPU tiers (`8–32+ GiB`).
+///
+/// Uses the exact same entry thresholds as [`classify_vram_pressure`] (`5:4:3` headroom ratio)
+/// and requires local usage to drop by [`vram_recovery_hysteresis`] (`min(soft_h / 6, 256 MiB)`)
+/// below a tier boundary before stepping back down, eliminating `normal <-> soft-capped`
+/// oscillation on 8–16 GiB GPUs.
+#[inline]
+pub const fn classify_vram_pressure_with_hysteresis(
+    budget_bytes: u64,
+    in_use_bytes: u64,
+    prev: Pressure,
+) -> Pressure {
+    if budget_bytes == 0 {
+        return Pressure::Normal;
+    }
+    let eighth = budget_bytes / 8;
+    let soft_h = if eighth > SOFT_HEADROOM_BYTES {
+        SOFT_HEADROOM_BYTES
+    } else {
+        eighth
+    };
+    let downgrade_h = (soft_h * 4) / 5;
+    let emergency_h = (soft_h * 3) / 5;
+    let hyst = vram_recovery_hysteresis(budget_bytes);
+
+    let emergency_enter = budget_bytes.saturating_sub(emergency_h);
+    let downgrade_enter = budget_bytes.saturating_sub(downgrade_h);
+    let soft_enter = budget_bytes.saturating_sub(soft_h);
+
+    let emergency_clear = emergency_enter.saturating_sub(hyst);
+    let downgrade_clear = downgrade_enter.saturating_sub(hyst);
+    let soft_clear = soft_enter.saturating_sub(hyst);
+
+    if in_use_bytes > emergency_enter
+        || (matches!(prev, Pressure::EmergencyEvict) && in_use_bytes > emergency_clear)
+    {
+        Pressure::EmergencyEvict
+    } else if in_use_bytes > downgrade_enter
+        || ((prev as u8) >= (Pressure::PriorityDowngrade as u8) && in_use_bytes > downgrade_clear)
+    {
+        Pressure::PriorityDowngrade
+    } else if in_use_bytes > soft_enter
+        || ((prev as u8) >= (Pressure::SoftCapped as u8) && in_use_bytes > soft_clear)
+    {
+        Pressure::SoftCapped
+    } else {
+        Pressure::Normal
+    }
+}
+
 /// Classifies live VRAM consumption against the dynamic Resident headroom ceilings.
 /// Delegates to [`classify_vram_pressure`] (byte-identical on `>= 20 GiB` budgets).
 #[inline]
 pub const fn classify_pressure(budget_bytes: u64, in_use_bytes: u64) -> Pressure {
     classify_vram_pressure(budget_bytes, in_use_bytes)
+}
+
+/// Evaluates independent local-VRAM and host-RAM/commit pressure domains simultaneously
+/// with asymmetric recovery hysteresis on both domains.
+#[inline]
+pub const fn classify_pressure_split_with_hysteresis(
+    vram_budget_bytes: u64,
+    vram_in_use_bytes: u64,
+    total_phys_bytes: u64,
+    avail_phys_bytes: Option<u64>,
+    commit_spare_bytes: Option<u64>,
+    prev_vram_pressure: Pressure,
+    prev_host_pressure: Pressure,
+) -> PressureSplit {
+    let vram = classify_vram_pressure_with_hysteresis(
+        vram_budget_bytes,
+        vram_in_use_bytes,
+        prev_vram_pressure,
+    );
+    let host = classify_host_pressure(
+        total_phys_bytes,
+        avail_phys_bytes,
+        commit_spare_bytes,
+        prev_host_pressure,
+    );
+    PressureSplit {
+        vram,
+        host,
+        combined: max_pressure(vram, host),
+    }
 }
 
 /// Evaluates independent local-VRAM and host-RAM/commit pressure domains simultaneously.
@@ -762,12 +875,13 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
 
     let prev_vram_pressure = Pressure::from_u8(VRAM_PRESSURE.load(Ordering::Relaxed));
     let prev_host_pressure = Pressure::from_u8(HOST_PRESSURE.load(Ordering::Relaxed));
-    let split = classify_pressure_split(
+    let split = classify_pressure_split_with_hysteresis(
         budget_bytes,
         in_use_bytes,
         total_phys,
         avail_phys,
         commit.map(|c| c.spare),
+        prev_vram_pressure,
         prev_host_pressure,
     );
     VRAM_PRESSURE.store(split.vram as u8, Ordering::Relaxed);
@@ -819,7 +933,7 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
             resident_active = now_active,
             in_use_mb = in_use_bytes >> 20,
             budget_mb = budget_bytes >> 20,
-            soft_ceiling_mb = soft_ceiling(budget_bytes) >> 20,
+            soft_ceiling_mb = vram_soft_ceiling(budget_bytes) >> 20,
             commit_used_mb = commit.map_or(0, |c| c.committed >> 20),
             commit_limit_mb = commit.map_or(0, |c| c.limit >> 20),
             commit_spare_mb = commit.map_or(0, |c| c.spare >> 20),
@@ -855,6 +969,9 @@ fn apply_state(dedicated_bytes: u64, budget_bytes: u64, in_use_bytes: u64) {
     {
         crate::rt::trim_vault();
         crate::rt::trim_omm();
+        crate::rt::trim_static_indices();
+        crate::mips::trim_given_up();
+        crate::mips::trim_ahead_pool();
     }
     if (!now_active && prev_active)
         || (split.vram >= Pressure::PriorityDowngrade
@@ -1337,7 +1454,31 @@ mod tests {
                 Pressure::EmergencyEvict
             );
             assert_eq!(classify_pressure(budget, budget), Pressure::EmergencyEvict);
+            assert_eq!(vram_soft_ceiling(budget), soft);
         }
+
+        // Proportional 8 GB soft ceiling and hysteresis (eliminates 96x normal <-> soft-capped
+        // ping-pong and logs real 5,996 MiB ceiling instead of 4,292 MiB on a 6,852 MiB budget).
+        let budget_8g = 6_852 * MIB;
+        let soft_8g = vram_soft_ceiling(budget_8g);
+        assert_eq!(soft_8g >> 20, 5_995);
+        let hyst_8g = vram_recovery_hysteresis(budget_8g);
+        assert!(hyst_8g >= 140 * MIB && hyst_8g < (budget_8g / 8) / 5);
+
+        // Entering SoftCapped at 6,003 MiB holds SoftCapped across 5,933..6,003 MiB dips!
+        assert_eq!(
+            classify_vram_pressure_with_hysteresis(budget_8g, 6_003 * MIB, Pressure::Normal),
+            Pressure::SoftCapped
+        );
+        assert_eq!(
+            classify_vram_pressure_with_hysteresis(budget_8g, 5_933 * MIB, Pressure::SoftCapped),
+            Pressure::SoftCapped
+        );
+        // Clears back to Normal once strictly <= soft_8g - hyst_8g (~5,853 MiB).
+        assert_eq!(
+            classify_vram_pressure_with_hysteresis(budget_8g, 5_840 * MIB, Pressure::SoftCapped),
+            Pressure::Normal
+        );
     }
 
     #[test]

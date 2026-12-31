@@ -182,7 +182,7 @@ fn pack_progress(hyp: &HyperionUiState) -> (String, Option<f32>) {
     let badge = match hs.badge {
         PackBadge::Absent => "Optional",
         PackBadge::Partial => "Incomplete",
-        PackBadge::Ready => "Ready",
+        PackBadge::Ready => "Textures ready",
         PackBadge::Stale => "Refresh recommended",
         PackBadge::Corrupt => "Rebuild needed",
     };
@@ -241,7 +241,7 @@ fn draw_texture_packs(
         "Pause and Cancel take effect after the current pack. Completed packs stay available."
     } else if hyp.verifying {
         "Checking pack headers, texture entries and hashes against the game files."
-    } else if !disk.sufficient_space {
+    } else if !hs.sufficient_space_for(hyp.bake_mode) {
         "Not enough free space. Change folders, free space or choose a smaller format or scope."
     } else if hyp.selected_codec_needs_dstorage() && !hyp.selected_codec_supported() {
         if hs.ds_gdeflate_ready && hyp.selected_codec == PgtxCodec::Zstd {
@@ -273,16 +273,24 @@ fn draw_texture_packs(
         }
         ctx.draw_button(cancel, "Cancel", ActionId::HyperionCancel, true, true);
     } else {
-        let label = if hs.badge == PackBadge::Absent {
+        let label = if hyp.bake_mode.include_pieces() && hs.can_offer_learning() {
+            "Start learning"
+        } else if !hs.needs_native_preparation() {
+            "Run bake"
+        } else if hs.badge == PackBadge::Absent {
             "Bake texture packs"
         } else {
             "Resume bake"
         };
         let enabled = state.display_has_title()
-            && disk.sufficient_space
+            && hs.sufficient_space_for(hyp.bake_mode)
             && hyp.selected_codec_supported()
             && !hyp.installing_ds;
-        ctx.draw_gold_button(r, label, ActionId::HyperionStartBake, enabled, false);
+        if !hs.needs_native_preparation() {
+            ctx.draw_button(r, label, ActionId::HyperionStartBake, enabled, false);
+        } else {
+            ctx.draw_gold_button(r, label, ActionId::HyperionStartBake, enabled, false);
+        }
     }
     y += ROW;
 
@@ -329,11 +337,68 @@ fn draw_texture_packs(
     );
     y += ROW;
 
+    let pieces = &hs.pieces;
+    let mut detail = format!(
+        "{} · {} entries · {} on disk",
+        pieces.summary(),
+        format_thousands(pieces.entry_count),
+        DiskSpaceEstimate::format_bytes(pieces.existing_bytes)
+    );
+    if pieces.staged_capture_files > 0 {
+        detail.push_str(&format!(
+            " · {}/{} captures covered",
+            pieces.covered_capture_files, pieces.staged_capture_files
+        ));
+    }
+    let r = setting_row(
+        ctx,
+        x,
+        y,
+        w,
+        "Bake mode · Textures + Geometry enables learning",
+        &detail,
+        CONTROL,
+    );
+    let modes = [
+        (
+            HyperionBakeMode::TexturesOnly.label(),
+            HyperionBakeMode::TexturesOnly,
+        ),
+        ("Textures + Geometry", HyperionBakeMode::TexturesAndPieces),
+    ];
+    picker(
+        ctx,
+        r,
+        &modes.map(|(name, m)| (name, ActionId::HyperionSetBakeMode(m), hyp.bake_mode == m)),
+    );
+    y += ROW;
+
+    let (title, action) = if pieces.learning_enabled {
+        (
+            "Geometry learning on · Stopping keeps existing packs",
+            "Stop learning",
+        )
+    } else {
+        (
+            "Geometry learning off · Record static geometry during play",
+            "Start learning",
+        )
+    };
+    let r = setting_row(ctx, x, y, w, title, LEARNING_LIMITS, CONTROL);
+    ctx.draw_button(
+        r,
+        action,
+        ActionId::HyperionSetLearning(!pieces.learning_enabled),
+        !hyp.is_busy(),
+        false,
+    );
+    y += ROW;
+
     let custom = state.config.configured_hyperion_packs_dir().is_some();
     let label = if custom {
-        "Pack folder · Custom"
+        "Texture folder · Custom"
     } else {
-        "Pack folder"
+        "Texture folder"
     };
     let path = path_label(&state.displayed_hyperion_packs_dir(), w - 300.0);
     let r = setting_row(ctx, x, y, w, label, &path, 278.0);
@@ -377,10 +442,14 @@ fn draw_texture_packs(
         .available_disk_bytes
         .map(DiskSpaceEstimate::format_bytes)
         .unwrap_or_else(|| "Unknown".into());
+    let needed = hs.effective_required_bytes(hyp.bake_mode);
+    let used_total = disk
+        .existing_pack_bytes
+        .saturating_add(hs.pieces.existing_bytes);
     let space = format!(
         "{} used · About {} more needed · {free} free",
-        DiskSpaceEstimate::format_bytes(disk.existing_pack_bytes),
-        DiskSpaceEstimate::format_bytes(disk.estimated_required_bytes)
+        DiskSpaceEstimate::format_bytes(used_total),
+        DiskSpaceEstimate::format_bytes(needed)
     );
     let r = setting_row(ctx, x, y, w, &label, &space, 312.0);
     let [refresh, rest] = split(r, 82.0);

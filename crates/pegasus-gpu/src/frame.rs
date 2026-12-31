@@ -351,11 +351,44 @@ mod win_timer {
             }
         });
     }
+
+    pub(super) fn coarse_wait_abortable(
+        deadline: Instant,
+        spin_tail: Duration,
+        mut now: Instant,
+        mut should_abort: impl FnMut() -> bool,
+    ) -> bool {
+        LOCAL_CLOCK.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let timer = borrow.get_or_insert_with(WaitableClock::open);
+            let tail = match timer.as_ref() {
+                Some(clk) if clk.high_res => spin_tail,
+                _ => spin_tail.max(FALLBACK_SPIN_TAIL),
+            };
+            while deadline > now {
+                if should_abort() {
+                    return true;
+                }
+                let left = deadline - now;
+                if left <= tail {
+                    break;
+                }
+                // Cap individual timer sleeps at 1 ms so early-ready next frames or
+                // drain signals wake the pacer promptly without polling busy-loops.
+                let sleep_span = (left - tail).min(Duration::from_millis(1));
+                if !timer.as_ref().is_some_and(|clk| clk.wait_for(sleep_span)) {
+                    std::thread::sleep(sleep_span);
+                }
+                now = Instant::now();
+            }
+            should_abort()
+        })
+    }
 }
 
 #[cfg(unix)]
 mod unix_timer {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::FALLBACK_SPIN_TAIL;
 
@@ -368,6 +401,27 @@ mod unix_timer {
             std::thread::sleep(left - FALLBACK_SPIN_TAIL);
             now = Instant::now();
         }
+    }
+
+    pub(super) fn coarse_wait_abortable(
+        deadline: Instant,
+        spin_tail: Duration,
+        mut now: Instant,
+        mut should_abort: impl FnMut() -> bool,
+    ) -> bool {
+        let tail = spin_tail.max(FALLBACK_SPIN_TAIL);
+        while deadline > now {
+            if should_abort() {
+                return true;
+            }
+            let left = deadline - now;
+            if left <= tail {
+                break;
+            }
+            std::thread::sleep((left - tail).min(Duration::from_millis(1)));
+            now = Instant::now();
+        }
+        should_abort()
     }
 }
 
@@ -388,6 +442,45 @@ pub(crate) fn sleep_until_precise(deadline: Instant) {
     while Instant::now() < deadline {
         std::hint::spin_loop();
     }
+}
+
+/// Abortable high-resolution wait tailored for the `+2` FG pacer thread:
+/// uses `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` with a short spin tail (`<= 250 µs`
+/// instead of `1.2 ms`) and periodically polls `should_abort()` so draining or
+/// early-ready native frames never burn a priority-`+2` core unnecessarily.
+/// Returns `true` if aborted early before `deadline`.
+pub(crate) fn sleep_until_fg_slot(
+    deadline: Instant,
+    spin_tail: Duration,
+    mut should_abort: impl FnMut() -> bool,
+) -> bool {
+    let now = Instant::now();
+    if should_abort() {
+        return true;
+    }
+    if now >= deadline {
+        return false;
+    }
+
+    #[cfg(windows)]
+    let aborted = win_timer::coarse_wait_abortable(deadline, spin_tail, now, &mut should_abort);
+
+    #[cfg(unix)]
+    let aborted = unix_timer::coarse_wait_abortable(deadline, spin_tail, now, &mut should_abort);
+
+    if aborted {
+        return true;
+    }
+
+    let mut spins = 0u32;
+    while Instant::now() < deadline {
+        spins = spins.wrapping_add(1);
+        if (spins & 63) == 0 && should_abort() {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    should_abort()
 }
 
 /// Configures an explicit PC frame-rate cap (`0` disables the explicit override).

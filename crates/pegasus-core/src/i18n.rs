@@ -416,4 +416,106 @@ mod i18n_tests {
             }
         }
     }
+
+    #[test]
+    fn solarius_gi_has_seven_locale_parity_and_opsec_clean_copy() {
+        const FORBIDDEN_SUBSTRINGS: &[&str] = &[
+            "0x",
+            "34fb51b8",
+            "a53a7977",
+            "#4656",
+            "#4781",
+            "#4666",
+            "#5046",
+            "cs_screenprobes",
+            "ic_shade",
+        ];
+        const FORBIDDEN_WORDS: &[&str] = &["rage", "tlas", "srv", "uav", "cbv"];
+        let en = &LOCALE_TABLES[DEFAULT_LOCALE_IDX];
+        assert_eq!(
+            en.get("setting.solarius_gi.label"),
+            Some("Solarius RT Overdrive"),
+            "missing or outdated English setting.solarius_gi.label"
+        );
+        let en_about = en
+            .get("setting.solarius_gi.about")
+            .expect("missing English setting.solarius_gi.about");
+
+        for tbl in LOCALE_TABLES {
+            let label = tbl
+                .get("setting.solarius_gi.label")
+                .unwrap_or_else(|| panic!("{}: missing setting.solarius_gi.label", tbl.code));
+            let about = tbl
+                .get("setting.solarius_gi.about")
+                .unwrap_or_else(|| panic!("{}: missing setting.solarius_gi.about", tbl.code));
+            assert!(!label.trim().is_empty(), "{}: empty label", tbl.code);
+            assert!(!about.trim().is_empty(), "{}: empty about", tbl.code);
+            if tbl.code != "en" {
+                assert_ne!(
+                    about, en_about,
+                    "{}: setting.solarius_gi.about must be translated, not English fallback",
+                    tbl.code
+                );
+            }
+            for text in [label, about] {
+                let lower = text.to_ascii_lowercase();
+                for token in FORBIDDEN_SUBSTRINGS {
+                    assert!(
+                        !lower.contains(token),
+                        "{}: OpSec leak token {token:?} in {text:?}",
+                        tbl.code
+                    );
+                }
+                for word in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+                    assert!(
+                        !FORBIDDEN_WORDS.contains(&word),
+                        "{}: OpSec leak word {word:?} in {text:?}",
+                        tbl.code
+                    );
+                    let is_hex_hash =
+                        word.len() == 8 && word.chars().all(|c| c.is_ascii_hexdigit());
+                    assert!(
+                        !is_hex_hash,
+                        "{}: possible hex hash {word:?} in {text:?}",
+                        tbl.code
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hyperion_pieces_has_seven_locale_parity_and_translated_copy() {
+        const KEYS: &[&str] = &[
+            "hyperion.bake_mode.label",
+            "hyperion.bake_mode.textures_only",
+            "hyperion.bake_mode.textures_and_pieces",
+            "hyperion.bake_mode.textures_only_hint",
+            "hyperion.bake_mode.textures_and_pieces_hint",
+            "hyperion.pieces.label",
+            "hyperion.pieces.status_zero_bake",
+            "hyperion.pieces.status_ready",
+            "hyperion.pieces.status_corrupt",
+            "hyperion.pieces.estimate",
+            "hyperion.pieces.confirm_note",
+        ];
+        let en = &LOCALE_TABLES[DEFAULT_LOCALE_IDX];
+        for &key in KEYS {
+            let en_val = en.get(key).unwrap_or_else(|| panic!("en: missing {key:?}"));
+            assert!(!en_val.trim().is_empty(), "en: empty {key:?}");
+            for tbl in LOCALE_TABLES {
+                let val = tbl
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{}: missing {key:?}", tbl.code));
+                assert!(!val.trim().is_empty(), "{}: empty {key:?}", tbl.code);
+                if tbl.code != "en" {
+                    assert_ne!(
+                        val, en_val,
+                        "{}: {key:?} must be translated, not English fallback",
+                        tbl.code
+                    );
+                }
+            }
+        }
+    }
 }

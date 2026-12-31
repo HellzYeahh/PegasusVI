@@ -976,6 +976,19 @@ pub(crate) fn freed_held(slot: u64, record_view: Option<&View>, by_bind: bool) -
     !written_over
 }
 
+/// Clears any freed-held registry keep on `slot` when a direct native copy overwrites
+/// `slot` with a live non-registry view (fast lock-free no-op when `KEPT` is empty).
+#[inline]
+pub(crate) fn clear_freed_held_overwrite(slot: u64) {
+    let Some(mut kept) = KEPT.lock_if_any() else {
+        return;
+    };
+    if kept.contains_key(&slot) {
+        KEPT.take_in(&mut kept, slot);
+        add(FREED_WRITTEN_OVER, 1);
+    }
+}
+
 /// Report data: the most submissions and frames a hold lasted since the
 /// last report, and the holds now.
 #[cfg(feature = "diagnostics")]

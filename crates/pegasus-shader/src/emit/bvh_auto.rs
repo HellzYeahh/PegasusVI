@@ -539,8 +539,9 @@ fn discover_walks(a: &Analysis<'_>) -> Vec<WalkAnchor> {
 }
 
 /// Traces backward through SSA def-use from the walk's TLAS base register to find the
-/// unique `s_load_dwordx4` from a static 32-byte-aligned `RootType::Table` slot.
-fn find_tlas_view_load(a: &Analysis<'_>, anchor: &WalkAnchor) -> Option<usize> {
+/// unique `s_load_dwordx4` from a 32-byte-aligned `RootType::Table` or `RootType::ResourceHeap` slot,
+/// returning `(view_byte_offset, is_heap_tlas)`.
+fn find_tlas_view_load(a: &Analysis<'_>, anchor: &WalkAnchor) -> Option<(usize, bool)> {
     let bvh_inst = a.inst(anchor.top_bvh);
     let mut work: Vec<Value> = Vec::new();
     match (&bvh_inst.fields, anchor.bottom_bvh) {
@@ -589,7 +590,7 @@ fn find_tlas_view_load(a: &Analysis<'_>, anchor: &WalkAnchor) -> Option<usize> {
         _ => return None,
     }
 
-    let is_static_table_tlas = |coord: (usize, usize)| -> bool {
+    let is_tlas_view_load = |coord: (usize, usize)| -> bool {
         let inst = a.inst(coord);
         if inst.name() != "s_load_dwordx4" {
             return false;
@@ -600,7 +601,9 @@ fn find_tlas_view_load(a: &Analysis<'_>, anchor: &WalkAnchor) -> Option<usize> {
         let Some(rp) = a.native.layout.get(addr.param) else {
             return false;
         };
-        rp.root == RootType::Table && addr.dynamic.is_none() && addr.offset.is_multiple_of(32)
+        addr.offset.is_multiple_of(32)
+            && ((rp.root == RootType::Table && addr.dynamic.is_none())
+                || rp.root == RootType::ResourceHeap)
     };
 
     let is_vcc_reg = |r: Reg| -> bool {
@@ -630,7 +633,7 @@ fn find_tlas_view_load(a: &Analysis<'_>, anchor: &WalkAnchor) -> Option<usize> {
             continue;
         };
         let inst = a.inst(coord);
-        if is_static_table_tlas(coord) {
+        if is_tlas_view_load(coord) {
             if !found.contains(&coord) {
                 found.push(coord);
             }
@@ -673,7 +676,14 @@ fn find_tlas_view_load(a: &Analysis<'_>, anchor: &WalkAnchor) -> Option<usize> {
         let dom = a.dominates(b, anchor.entry_b);
         (!dom, std::cmp::Reverse(a.rpo_pos[b]), std::cmp::Reverse(i))
     });
-    found.first().map(|&c| a.inst(c).machine.offset)
+    found.first().map(|&c| {
+        let is_heap = a
+            .scalar_addr
+            .get(&c)
+            .and_then(|addr| a.native.layout.get(addr.param))
+            .is_some_and(|rp| rp.root == RootType::ResourceHeap);
+        (a.inst(c).machine.offset, is_heap)
+    })
 }
 
 /// Extracts `[tmax, ox, oy, oz, dx, dy, dz]` from the primary `image_bvh*` instruction.
@@ -2117,6 +2127,62 @@ fn compute_post_walk_reachable_reads(a: &Analysis<'_>, exit_b: usize) -> HashSet
     reads
 }
 
+/// Backward VGPR liveness at `exit_b` ignoring reads inside other walk anchors
+/// (which will be replaced by host ray-query markers, e.g. downstream walks whose
+/// `Candidate` op supplies `CommittedHitKind` fresh rather than reading an upstream walk's VGPR).
+fn compute_post_walk_live_outside_walks(
+    a: &Analysis<'_>,
+    anchors: &[WalkAnchor],
+    exit_b: usize,
+) -> HashSet<u8> {
+    let n = a.prog.blocks.len();
+    let in_any_walk = |b: usize| anchors.iter().any(|w| w.in_walk[b]);
+    let mut live_in: Vec<HashSet<u8>> = vec![HashSet::new(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in a.rpo.iter().rev() {
+            if let Some(w) = anchors.iter().find(|w| w.entry_b == b) {
+                // Across another walk, pass through post-walk liveness (conservative for
+                // registers preserved across it; skips internal dead reads inside the walk).
+                let cur = live_in[w.exit_b].clone();
+                if cur != live_in[b] {
+                    live_in[b] = cur;
+                    changed = true;
+                }
+                continue;
+            }
+            if in_any_walk(b) {
+                continue;
+            }
+            let mut cur = HashSet::new();
+            for succ in a.prog.blocks[b].exit.successors() {
+                cur.extend(live_in[succ].iter().copied());
+            }
+            for inst in a.prog.blocks[b].insts.iter().rev() {
+                let ops = ir::operand_reads(a.prog, inst);
+                for &(r, _) in &inst.writes {
+                    if let Reg::V(v) = r
+                        && !ops.contains(&r)
+                    {
+                        cur.remove(&v);
+                    }
+                }
+                for r in ops {
+                    if let Reg::V(v) = r {
+                        cur.insert(v);
+                    }
+                }
+            }
+            if cur != live_in[b] {
+                live_in[b] = cur;
+                changed = true;
+            }
+        }
+    }
+    live_in[exit_b].clone()
+}
+
 /// Standard backward liveness of VGPRs starting from `exit_b` through the rest of the CFG.
 fn compute_post_walk_live_vgprs(a: &Analysis<'_>, exit_b: usize) -> HashSet<u8> {
     let n = a.prog.blocks.len();
@@ -3312,6 +3378,8 @@ fn build_candidate_body(
             candidates.push((reg, Meaning::T));
         } else if tri.cand_hk_vgpr.is_some_and(|hv| reg == Reg::V(hv)) {
             candidates.push((reg, Meaning::HitKind));
+        } else if tri.out_hk_vgpr.is_some_and(|hv| reg == Reg::V(hv)) {
+            candidates.push((reg, Meaning::CommittedHitKind));
         } else if tri.cand_ccw_vgpr.is_some_and(|cv| reg == Reg::V(cv)) {
             candidates.push((reg, Meaning::Zero));
         } else if let Some((bi, _)) = tri.cand_bary_vgprs
@@ -4114,7 +4182,7 @@ pub(crate) fn recognize_diagnosed(
         let ray = extract_ray_vgprs(&a, anchor).ok_or_else(|| {
             format!("site {idx} (E={e_off:#x} X={x_off:#x}): extract_ray_vgprs failed")
         })?;
-        let view = find_tlas_view_load(&a, anchor).ok_or_else(|| {
+        let (view, heap_tlas) = find_tlas_view_load(&a, anchor).ok_or_else(|| {
             format!("site {idx} (E={e_off:#x} X={x_off:#x}): find_tlas_view_load failed")
         })?;
         let tri = analyze_triangle_and_body(&a, anchor, ray).ok_or_else(|| {
@@ -4149,6 +4217,7 @@ pub(crate) fn recognize_diagnosed(
         // Build committed outputs list using EXEC-safe reachable reads so narrowed-EXEC
         // overwrites after `exit_b` never falsely drop committed outputs (`HitKind`, `Bary`, `Count`).
         let live_at_exit = compute_post_walk_reachable_reads(&a, anchor.exit_b);
+        let strict_live_at_exit = compute_post_walk_live_outside_walks(&a, &anchors, anchor.exit_b);
         let out_hit = tri.out_hit_vgpr.ok_or_else(|| {
             format!(
                 "site {idx} (E={e_off:#x} X={x_off:#x}): out_hit_vgpr is None (has_body={} cand_t={:?})",
@@ -4173,7 +4242,14 @@ pub(crate) fn recognize_diagnosed(
         if let Some(hv) = tri.out_hk_vgpr
             && live_at_exit.contains(&hv)
         {
-            push_out(hv, Meaning::HitKind);
+            let used_as_cand_comm_hk = body.as_ref().is_some_and(|cb| {
+                cb.candidates
+                    .iter()
+                    .any(|&(r, m)| r == Reg::V(hv) && m == Meaning::CommittedHitKind)
+            });
+            if !used_as_cand_comm_hk || strict_live_at_exit.contains(&hv) {
+                push_out(hv, Meaning::HitKind);
+            }
         }
         if let Some(bi) = tri.out_bary_i
             && live_at_exit.contains(&bi)
@@ -4224,6 +4300,7 @@ pub(crate) fn recognize_diagnosed(
             body,
             pair: None,
             pos_bank: None,
+            heap_tlas,
         });
         raw_bodies.push(tri.body_span);
     }
@@ -5400,11 +5477,178 @@ mod recon_tests {
             }),
             pair: None,
             pos_bank: None,
+            heap_tlas: false,
         };
         let res = validate_sites(0, vec![site], None, Vec::new(), &native, &prog);
         assert!(
             res.is_err(),
             "BDD audit MUST reject candidate body containing un-de-scalarized bare v_readfirstlane_b32"
+        );
+    }
+
+    const LOCAL_SHADOW_HASHES: &[&str] = &[
+        "002e93a6cc2aa355",
+        "07c93bfb77fecebb",
+        "0e64f14fae060d04",
+        "96ccb14ef981fd85",
+        "dbdbf36298727135",
+    ];
+
+    fn load_hashes_from_created_bin(
+        bin_path: &Path,
+        hashes: &[&str],
+    ) -> std::collections::HashMap<String, Vec<u8>> {
+        let want: std::collections::HashSet<&str> = hashes.iter().copied().collect();
+        let bytes = std::fs::read(bin_path).expect("read created-shaders.bin");
+        assert!(
+            bytes.starts_with(b"VICPSHD1"),
+            "bad created-shaders.bin magic"
+        );
+        let mut rest = &bytes[8..];
+        let mut found = std::collections::HashMap::new();
+        while let Some((hdr, after_hdr)) = rest.split_at_checked(4) {
+            let len = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+            let Some((slice, tail)) = after_hdr.split_at_checked(len) else {
+                break;
+            };
+            rest = tail;
+            let hash = blake3::hash(slice).to_hex()[..16].to_owned();
+            if want.contains(hash.as_str()) {
+                found.insert(hash, slice.to_vec());
+            }
+        }
+        found
+    }
+
+    #[test]
+    #[ignore = "Pass 37 G1b 5 local-shadow RT shaders corpus + 6-profile dxil.dll verification"]
+    fn verify_local_shadow_5_corpus() {
+        let bin = std::env::var_os("PEGASUS_CORPUS_BIN")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .expect("set PEGASUS_CORPUS_BIN");
+        let dump_dir = std::env::var_os("PEGASUS_P37_DUMP_DIR")
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let found = load_hashes_from_created_bin(&bin, LOCAL_SHADOW_HASHES);
+        assert_eq!(
+            found.len(),
+            LOCAL_SHADOW_HASHES.len(),
+            "missing local-shadow shaders in {}",
+            bin.display()
+        );
+
+        let val_path = crate::emit::validator::Validator::default_path()
+            .expect("dxil.dll default_path must resolve");
+        let dxc_exe = val_path
+            .parent()
+            .expect("dxil.dll parent dir")
+            .join("dxc.exe");
+        assert!(dxc_exe.exists(), "dxc.exe must exist next to dxil.dll");
+        let mut validator =
+            crate::emit::validator::Validator::load(Some(&val_path)).expect("dxil.dll must load");
+
+        const PROFILES: &[(&str, u32, u32, bool, u32, u32)] = &[
+            ("nv-1m-w32", 32, 32, true, 999_999, 999_996),
+            ("amd-2m-w64", 32, 64, false, 2_097_151, 2_097_148),
+            ("intel-1m-w8", 8, 32, false, 999_999, 999_996),
+            ("intel-2m-w8", 8, 32, false, 2_097_151, 2_097_148),
+            ("intel-1m-w16", 16, 32, false, 999_999, 999_996),
+            ("intel-2m-w16", 16, 32, false, 2_097_151, 2_097_148),
+        ];
+
+        let mut total_validated = 0usize;
+        for &h in LOCAL_SHADOW_HASHES {
+            let bytes = &found[h];
+            if let Some(dir) = &dump_dir {
+                std::fs::create_dir_all(dir).expect("mkdir dump_dir");
+                std::fs::write(dir.join(format!("{h}.cdxil")), bytes).expect("write cdxil");
+            }
+            let dxbc = Container::parse(bytes).expect("parse dxbc");
+            let native = extract_stage_program(&dxbc).expect("extract native");
+            let prog = spill::build(&native).expect("build ir");
+            let rec = super::recognize_diagnosed(&native, &prog)
+                .unwrap_or_else(|e| panic!("{h}: recognize failed: {e}"));
+            assert!(
+                rec.sites.iter().any(|s| s.heap_tlas) && rec.sites.iter().any(|s| !s.heap_tlas),
+                "{h}: expected both heap_tlas and static-table TLAS sites"
+            );
+            let plan =
+                sites::validate_sites(0, rec.sites, rec.lds_init, rec.pos_gadgets, &native, &prog)
+                    .unwrap_or_else(|e| panic!("{h}: validate_sites failed: {e}"));
+
+            for &(label, min_w, max_w, is_nv, heap_lim, title_lim) in PROFILES {
+                emit::set_host_min_wave(min_w);
+                emit::set_host_max_wave(max_w);
+                emit::set_host_nvidia(is_nv);
+                emit::set_view_heap_limit(heap_lim);
+                emit::set_view_title_limit(title_lim);
+
+                let mut host = emit::translate(bytes)
+                    .unwrap_or_else(|e| panic!("{h} [{label}]: translate failed: {e}"));
+                assert!(
+                    host.uses_heap_rtas,
+                    "{h} [{label}]: uses_heap_rtas must be true"
+                );
+                assert!(
+                    host.root_srvs.contains(&sites::SLOT_RTAS),
+                    "{h} [{label}]: missing SLOT_RTAS (t248)"
+                );
+                assert!(
+                    host.root_srvs.contains(&emit::SLOT_SHIFTS),
+                    "{h} [{label}]: missing SLOT_SHIFTS (t253)"
+                );
+                assert!(
+                    !host.root_srvs.contains(&emit::SLOT_MEMORY),
+                    "{h} [{label}]: must not fall back to SLOT_MEMORY (t254)"
+                );
+                validator
+                    .validate(&mut host.dxil)
+                    .unwrap_or_else(|e| panic!("{h} [{label}]: dxil.dll rejected: {e:?}"));
+                total_validated += 1;
+
+                if label == "nv-1m-w32" {
+                    let (guarded_ops, proceed_loops) = audit_dxil_guards_and_callbacks(
+                        &dxc_exe,
+                        &host.dxil,
+                        &format!("{h}_{label}"),
+                    )
+                    .unwrap_or_else(|e| panic!("{h} [{label}]: DXIL guard audit failed: {e}"));
+                    let samp_hex: Vec<String> = host
+                        .samplers
+                        .iter()
+                        .map(|w| format!("{:08x} {:08x} {:08x} {:08x}", w[0], w[1], w[2], w[3]))
+                        .collect();
+                    let mut base = emit::translate_baseline(bytes).unwrap_or_else(|e| {
+                        panic!("{h} [{label}]: baseline translate failed: {e}")
+                    });
+                    assert!(
+                        base.uses_heap_rtas,
+                        "{h} [{label}]: baseline uses_heap_rtas must be true"
+                    );
+                    validator.validate(&mut base.dxil).unwrap_or_else(|e| {
+                        panic!("{h} [{label}]: baseline dxil.dll rejected: {e:?}")
+                    });
+                    eprintln!(
+                        "PASS {h}: sites={} dxil={}B baseline={}B srvs={:?} promoted={} guarded_ops={guarded_ops} proceed_loops={proceed_loops} samplers={samp_hex:?}",
+                        plan.len(),
+                        host.dxil.len(),
+                        base.dxil.len(),
+                        host.root_srvs,
+                        host.promoted.len(),
+                    );
+                }
+            }
+        }
+        emit::set_host_min_wave(32);
+        emit::set_host_max_wave(32);
+        emit::set_host_nvidia(false);
+        emit::set_view_heap_limit(0);
+        emit::set_view_title_limit(0);
+        assert_eq!(total_validated, LOCAL_SHADOW_HASHES.len() * PROFILES.len());
+        eprintln!(
+            "ALL 5 LOCAL-SHADOW SHADERS PASSED: {total_validated}/{} dxil.dll validations + guard audit + baseline!",
+            LOCAL_SHADOW_HASHES.len() * PROFILES.len()
         );
     }
 }

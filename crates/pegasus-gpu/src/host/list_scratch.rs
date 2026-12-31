@@ -91,6 +91,22 @@ unsafe fn take_budget_notes(words: *mut u32) {
 }
 
 impl HostList {
+    /// Pooled 512-byte-aligned (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`) upload
+    /// slice cut from the list's reusable scratch chunks for `CopyTextureRegion`
+    /// uploads `<= SCRATCH_CHUNK` (`4 MiB`), avoiding per-call `CreatePlacedResource`
+    /// and `Release` BAR churn (`D46-P3`).
+    pub(crate) fn scratch_texture_upload(
+        &self,
+        bytes: u64,
+    ) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        if bytes > SCRATCH_CHUNK {
+            return None;
+        }
+        let (place, _, cpu) = self.scratch_at_aligned(bytes, 512, true)?;
+        let (lent, offset) = place?;
+        Some((lent.to_owned(), offset, cpu))
+    }
+
     /// A mapped write-only upload buffer of `bytes` bytes that the list holds
     /// until its reset (one buffer per call). Routes to ReBAR `GPU_UPLOAD` VRAM
     /// when Resident Mode has headroom (strictly CPU-write-only via `Step::UploadFill`),

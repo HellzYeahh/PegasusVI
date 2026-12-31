@@ -109,7 +109,8 @@ mod list_pools;
 use list_pools::{COPY_LISTS, SMALL_LISTS, Small, keep_copy, keep_small, keep_small_for};
 mod copy_counts;
 use copy_counts::{
-    COPIES_UNSIGNALLED, COPY_CLASSES, COPY_COUNTS, COPY_LIST_COUNT, COPY_SIGNAL_COUNT, COPY_WAITS,
+    COPIES_UNSIGNALLED, COPY_CLASSES, COPY_COUNTS, COPY_LIST_COUNT, COPY_SIGNAL_COUNT,
+    COPY_SIGNAL_LOCK, COPY_SIGNALLED_SEQ, COPY_WAITS, COPY_WORK_SEQ,
 };
 pub(crate) use copy_counts::{SendKind, UploadCopy, UploadCopyRef, copy_line};
 mod upkeep;
@@ -269,9 +270,9 @@ mod list_textures;
 pub(crate) use list_state::TIMESTAMP_SLOTS;
 use list_state::{
     BEHIND_SLOT, DIRTY_AWAY, DIRTY_BARRIER_BUFFERS, DIRTY_CARD_CONSTANTS, DIRTY_CARD_FILLS,
-    DIRTY_CARD_READS, DIRTY_ENTRIES, DIRTY_NAMED, DIRTY_NOTES, DIRTY_PENDING_TLAS_READS,
-    DIRTY_PIPELINES, DIRTY_SCRATCH, DIRTY_TLAS_BUILDS, DIRTY_TWINS, HELD_LATELY, PRELUDE_SLOT,
-    Prelude, TextureUse,
+    DIRTY_CARD_READS, DIRTY_CONST_EPOCHS, DIRTY_ENTRIES, DIRTY_NAMED, DIRTY_NOTES,
+    DIRTY_PENDING_TLAS_READS, DIRTY_PIPELINES, DIRTY_SCRATCH, DIRTY_TLAS_BUILDS, DIRTY_TWINS,
+    HELD_LATELY, PRELUDE_SLOT, Prelude, TextureUse,
 };
 pub(crate) use list_state::{HostList, LIST_SLOT, ResubmitMarks};
 mod card_back;
@@ -541,6 +542,72 @@ impl Host {
     #[track_caller]
     pub(crate) fn new_closed_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
         self.counted_list(false, compute)
+    }
+
+    /// Captures the live 6-queue submitted fence watermarks (`Direct`, `Compute`,
+    /// `Copy`, `AsyncRt`, `DirectStorage`, `DirectStorageZstd`) for Stage `43A`
+    /// retirement ticketing.
+    ///
+    /// Flushes any pending unsignalled copy-queue work (`COPIES_UNSIGNALLED`)
+    /// through the leaf `COPY_SIGNAL_LOCK` first so retired resources can never
+    /// outrun an unsignalled copy batch.
+    pub(crate) fn native_book_submitted_ticket(&self) -> crate::native_book::FenceTicket {
+        self.signal_copy_work();
+        let direct = self.signalled[crate::queues::MAIN].load(Ordering::Acquire);
+        let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+        let copy = self.copy_sent.load(Ordering::Acquire);
+        let async_rt = crate::pegasus_async::submitted();
+        let ds = crate::hyperion_dstorage::fence_watermarks();
+        crate::native_book::FenceTicket::new([
+            direct,
+            compute,
+            copy,
+            async_rt,
+            ds.primary_submitted,
+            ds.zstd_submitted,
+        ])
+    }
+
+    /// Samples live GPU-completed fence watermarks across all 6 queues.
+    pub(crate) fn native_book_completed_marks(&self) -> [u64; crate::native_book::QUEUE_COUNT] {
+        // SAFETY: Plain `GetCompletedValue` queries on live `Host` fences.
+        let direct = unsafe { self.fences[crate::queues::MAIN].GetCompletedValue() };
+        let compute = unsafe { self.fences[crate::queues::COMPUTE].GetCompletedValue() };
+        let copy = unsafe { self.copy_fence.GetCompletedValue() };
+        let async_rt = if crate::pegasus_async::is_active() {
+            crate::pegasus_async::completed()
+        } else {
+            0
+        };
+        let ds = crate::hyperion_dstorage::fence_watermarks();
+        [
+            direct,
+            compute,
+            copy,
+            async_rt,
+            ds.primary_completed,
+            ds.zstd_completed,
+        ]
+    }
+
+    /// Advances Stage `43A`'s 6-queue retirement ring on host submission completion.
+    pub(crate) fn tick_native_book_fences(&self) {
+        if !crate::native_book::enabled() {
+            return;
+        }
+        let completed = self.native_book_completed_marks();
+        let _ = crate::native_book::advance_fences(completed);
+    }
+
+    /// Advances Stage `43A`'s 6-queue retirement ring and seals the active
+    /// `CachedConstHeap` frame epoch at frame present.
+    pub(crate) fn on_native_book_frame_present(&self) {
+        if !crate::native_book::enabled() {
+            return;
+        }
+        let submitted = self.native_book_submitted_ticket();
+        let completed = self.native_book_completed_marks();
+        crate::native_book::on_frame_present(submitted, completed);
     }
 }
 

@@ -999,6 +999,7 @@ fn engine() -> Option<&'static AsyncRtEngine> {
             // SAFETY: standard D3D12 compute queue, fence, and auto-reset event creation.
             let made = unsafe {
                 let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&desc).ok()?;
+                crate::host::name(&queue, || "Pegasus ASYNC_RT".into());
                 let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let idle_event = CreateEventW(None, false, false, None).ok()?;
                 Some(AsyncRtEngine {
@@ -1146,6 +1147,15 @@ pub(crate) fn record_auto_async_stream(
         calls,
         dxr_builds: 0,
     })
+}
+
+/// Highest submitted/planned fence value on `ASYNC_RT` (`0` when inactive).
+#[inline]
+pub(crate) fn submitted() -> u64 {
+    let Some(Some(eng)) = ENGINE.get() else {
+        return 0;
+    };
+    eng.pending_atomic.load(Ordering::Acquire)
 }
 
 /// Current GPU-completed fence value on `ASYNC_RT` (`u64::MAX` when inactive).
@@ -1752,6 +1762,10 @@ pub(crate) fn wait_idle() {
         {
             WaitForSingleObject(eng.idle_event, INFINITE);
         }
+    }
+    {
+        let mut st = eng.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.main_waited_rt = st.main_waited_rt.max(target);
     }
     reclaim_completed();
 }

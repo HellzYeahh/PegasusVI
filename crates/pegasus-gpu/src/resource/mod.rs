@@ -70,6 +70,9 @@ struct Resource {
     /// `crate::regions::take` so host shadow copies stay strictly in VRAM with zero
     /// per-frame GPU->CPU readback mirrors (e.g. native FidelityFX scratch buffers).
     gpu_only_taken: bool,
+    /// One claim per emulated texture, even when both creation seams observe it.
+    /// Only the generation tag is stored here, never a COM reference.
+    native_texture: std::sync::Mutex<crate::native_book::NativeHandle>,
 }
 
 impl Resource {
@@ -121,6 +124,34 @@ pub(crate) fn texture_memory(ptr: This) -> Option<(*const u8, ResourceDesc)> {
         return None;
     }
     Some((res.data().cast_const(), res.desc))
+}
+
+/// Look up the key before reading even the object header. Keep the live read
+/// guard through claim publication. Final Release removes the key and drains
+/// this guard before it can take exclusive ownership of the resource.
+pub(crate) fn with_title_texture<R>(
+    ptr: This,
+    visit: impl FnOnce((u64, u64, u32), &mut crate::native_book::NativeHandle) -> R,
+) -> Option<R> {
+    with_live_texture(ptr as usize, || {
+        let res = resource(ptr);
+        if matches!(res.backing, Backing::Handle(_)) {
+            return None;
+        }
+        let bytes = footprint(&res.desc)?.size;
+        if bytes == 0 {
+            return None;
+        }
+        // Same lock order as first use: the side, then the generation tag.
+        // A copy made before the title seam is linked here without remaking it.
+        let mut side = res.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handle = res.native_texture.lock().unwrap_or_else(|e| e.into_inner());
+        let result = visit((res.data() as u64, bytes, res.desc.flags), &mut handle);
+        if let Some(binding) = side.as_mut() {
+            binding.link(*handle);
+        }
+        Some(result)
+    })?
 }
 
 /// Returns a linear buffer's mutable console-memory slice base and byte length.

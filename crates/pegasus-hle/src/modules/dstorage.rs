@@ -1073,9 +1073,10 @@ impl IoScheduler {
             return Some(DispatchedWork::Single(lead));
         }
 
+        let mut lead = Some(lead);
         let mut merged: Option<Vec<WorkItem>> = None;
         loop {
-            let current_len = merged.as_ref().map_or(1, |v| 1 + v.len());
+            let current_len = merged.as_ref().map_or(1, Vec::len);
             if current_len >= max_items {
                 break;
             }
@@ -1126,18 +1127,18 @@ impl IoScheduler {
                 Some(vec) => vec.push(extra),
                 None => {
                     let mut vec = Vec::with_capacity(4);
+                    if let Some(first_item) = lead.take() {
+                        vec.push(first_item);
+                    }
                     vec.push(extra);
                     merged = Some(vec);
                 }
             }
         }
 
-        let Some(mut extras) = merged else {
-            return Some(DispatchedWork::Single(lead));
+        let Some(items) = merged else {
+            return lead.map(DispatchedWork::Single);
         };
-        let mut items = Vec::with_capacity(1 + extras.len());
-        items.push(lead);
-        items.append(&mut extras);
 
         let count = items.len() as u64;
         COALESCED_BATCHES.fetch_add(1, atomic::Ordering::Relaxed);
@@ -1511,28 +1512,45 @@ fn worker_main(pool: &'static WorkerPool) {
                     );
                     execute_coalesced_batch(&batch)
                 };
-                let mut wake_workers = false;
-                for (item, result) in batch.items.iter_mut().zip(results) {
-                    if matches!(item.target, Some(ReadTarget::Buffer(_))) && item.staging_bytes > 0
+                // Pass 1: release all `Buffer` staging footprints under a SINGLE `pool.lock_sched()`
+                // before GPU mip landing (eliminating per-item mutex churn on coalesced batches).
+                let has_buffer_staging = batch.items.iter().any(|it| {
+                    matches!(it.target, Some(ReadTarget::Buffer(_))) && it.staging_bytes > 0
+                });
+                if has_buffer_staging {
+                    let mut freed_any = false;
                     {
                         let mut guard = pool.lock_sched();
-                        if guard.release_staging_early(item) {
-                            pool.work_ready.notify_all();
+                        for item in &mut batch.items {
+                            if matches!(item.target, Some(ReadTarget::Buffer(_)))
+                                && item.staging_bytes > 0
+                            {
+                                freed_any |= guard.release_staging_early(item);
+                            }
                         }
                     }
+                    if freed_any {
+                        pool.work_ready.notify_all();
+                    }
+                }
+                // Pass 2 (unlocked): land GPU mip destinations and record telemetry.
+                for (item, result) in batch.items.iter_mut().zip(results.iter()) {
                     if let Some(dest) = item.target.take() {
                         gpu_mips::landed(dest, result.is_ok());
                     }
                     let outcome = result.unwrap_or(Outcome::Errored);
                     telemetry::record_completion(&item.request, outcome);
-                    let mut guard = pool.lock_sched();
-                    wake_workers |= guard.complete_work(item, result.map(|_| ()));
+                }
+                // Pass 3: commit all completions under ONE `pool.lock_sched()` reused as `sched`.
+                sched = pool.lock_sched();
+                let mut wake_workers = false;
+                for (item, result) in batch.items.iter_mut().zip(results) {
+                    wake_workers |= sched.complete_work(item, result.map(|_| ()));
                 }
                 if wake_workers {
                     pool.work_ready.notify_all();
                 }
                 pool.work_done.notify_all();
-                sched = pool.lock_sched();
             }
         }
     }
@@ -1650,6 +1668,46 @@ fn execute_coalesced_batch(batch: &CoalescedBatch) -> Vec<Result<Outcome, HRESUL
             .collect();
     }
 
+    // Pre-probe the persistent disk cache for compressed requests BEFORE touching the
+    // source archive so 100% cache-hit batches pay zero OS archive `seek_read` I/O, and
+    // partial-hit batches narrow their OS read window strictly to the cache misses.
+    let mut pre_results: Vec<Option<Result<Outcome, HRESULT>>> = vec![None; batch.items.len()];
+    let mut need_start = u64::MAX;
+    let mut need_end = 0u64;
+    let verify_cache = disk_cache::verify_mode();
+    for (idx, item) in batch.items.iter().enumerate() {
+        let req = &item.request;
+        if !verify_cache && (req.bc_format() != 0 || req.uses_zlib()) {
+            let cache_lookup = disk_cache::probe(req, open_file_tag(req));
+            let cached = cache_lookup
+                .as_ref()
+                .and_then(|lookup| telemetry::measure_stage(Stage::CacheIo, || lookup.fetch()));
+            if let Some(payload) = cached {
+                let dst_len = req.destination_size as usize;
+                let cached_bytes = payload.as_slice();
+                let copy_len = cached_bytes.len().min(dst_len);
+                let res = telemetry::measure_stage(Stage::DestWrite, || {
+                    write_destination(req, item.target.as_ref(), dst_len, |out| {
+                        out[..copy_len].copy_from_slice(&cached_bytes[..copy_len]);
+                        Ok(copy_len)
+                    })
+                })
+                .map(|()| Outcome::CacheHit);
+                pre_results[idx] = Some(res);
+                continue;
+            }
+        }
+        need_start = need_start.min(req.offset);
+        need_end = need_end.max(req.offset.saturating_add(u64::from(req.source_size)));
+    }
+    if need_start >= need_end {
+        return pre_results
+            .into_iter()
+            .map(|r| r.unwrap_or(Ok(Outcome::CacheHit)))
+            .collect();
+    }
+    let read_len = (need_end - need_start) as usize;
+
     // SAFETY: all coalesced items share a live `ComObject<OpenFile>` held open until completion.
     let file_handle = &unsafe { &*first.request.source.cast::<ComObject<OpenFile>>() }
         .inner
@@ -1657,11 +1715,11 @@ fn execute_coalesced_batch(batch: &CoalescedBatch) -> Vec<Result<Outcome, HRESUL
 
     COALESCE_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
-        if buf.len() < total_len {
-            buf.resize(total_len, 0);
+        if buf.len() < read_len {
+            buf.resize(read_len, 0);
         }
         let read_res = telemetry::measure_stage(Stage::SourceRead, || {
-            read_file_window_partial(file_handle, batch.window_start, &mut buf[..total_len])
+            read_file_window_partial(file_handle, need_start, &mut buf[..read_len])
         });
 
         let Ok(bytes_read) = read_res else {
@@ -1670,7 +1728,10 @@ fn execute_coalesced_batch(batch: &CoalescedBatch) -> Vec<Result<Outcome, HRESUL
             return batch
                 .items
                 .iter()
-                .map(|item| execute_request(&item.request, item.target.as_ref()))
+                .zip(pre_results)
+                .map(|(item, pre)| {
+                    pre.unwrap_or_else(|| execute_request(&item.request, item.target.as_ref()))
+                })
                 .collect();
         };
 
@@ -1678,9 +1739,13 @@ fn execute_coalesced_batch(batch: &CoalescedBatch) -> Vec<Result<Outcome, HRESUL
         batch
             .items
             .iter()
-            .map(|item| {
+            .zip(pre_results)
+            .map(|(item, pre)| {
+                if let Some(done) = pre {
+                    return done;
+                }
                 let req = &item.request;
-                let rel_start = (req.offset.saturating_sub(batch.window_start)) as usize;
+                let rel_start = (req.offset.saturating_sub(need_start)) as usize;
                 let rel_end = rel_start.saturating_add(req.source_size as usize);
                 if rel_end > bytes_read {
                     return Err(report_request_error(

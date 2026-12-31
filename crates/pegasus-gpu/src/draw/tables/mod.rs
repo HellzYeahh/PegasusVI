@@ -47,9 +47,9 @@ pub(super) use marks::{Bits, Ready};
 pub(super) use readable::CastTextures;
 use readable::readable;
 
+pub(crate) use constants::IRON_BIND_IDENTITY;
 #[cfg(test)]
 pub(super) use constants::entries_in;
-pub(crate) use constants::{IRON_BIND_IDENTITY, report_space2_raw_srv_line};
 pub(in crate::draw) use constants::{
     PromotedCbvFetch, note_raw_srv_cache_hit, note_raw_srv_fallback, note_raw_srv_zero_null,
     promoted_cbv_source, promoted_raw_cbv_srv_source, promoted_zero_cbv_va,
@@ -57,6 +57,15 @@ pub(in crate::draw) use constants::{
 #[cfg(test)]
 pub(super) use readable::lasts_of;
 pub(in crate::draw) use readable::readable as make_readable;
+
+static UNREAD_OWED_SKIPS: crate::native_desc::telemetry::ShardedCounters<1> =
+    crate::native_desc::telemetry::ShardedCounters::new();
+
+pub(crate) fn report_space2_raw_srv_line(frames: f64) {
+    constants::report_space2_raw_srv_line(frames);
+    let [skipped] = UNREAD_OWED_SKIPS.snapshot();
+    tracing::info!("descriptor table totals table_unread_owed_skip={skipped}");
+}
 
 /// Bits of an entry in [`TableList::entries`] above the slot index and the
 /// layout class `crate::tablefill` writes into the low 18 bits.
@@ -288,6 +297,9 @@ impl Home {
 #[derive(Default)]
 pub(super) struct TableList {
     pub(super) made: bool,
+    /// The current bind may use these words, but an ordered GPU copy
+    /// must be taken again even when no descriptor or epoch changes.
+    pub(super) has_snapshot: bool,
     pub(super) home: Home,
     pub(super) epochs: Epochs,
     /// How many slots the table has.
@@ -319,6 +331,11 @@ pub(super) struct TableList {
     /// During a rebuild from the fill before: the slots found anew, whose
     /// readable work the rebuild already did.
     pub(super) found: Vec<u64>,
+    /// Stage `43B` native descriptor table tracking: title table VA, source kind,
+    /// and 64-slot block-mutation epoch stamp captured before reading records.
+    pub(super) native_table_addr: u64,
+    pub(super) native_source: TableSource,
+    pub(super) native_epoch: Option<crate::native_desc::NativeTableEpochStamp>,
 }
 
 /// The most bytes of room each plain vector of a [`TableList`] keeps over a reset
@@ -490,8 +507,10 @@ impl TableList {
     /// Drops the words and marks, keeping where the list stood (a rebuild
     /// does not look at it once `made` and `prior` are off).
     pub(super) fn drop_words(&mut self) {
+        self.has_snapshot = false;
         if !self.made
             && !self.prior
+            && self.native_epoch.is_none()
             && self.entries.capacity() == 0
             && self.words.capacity() == 0
             && self.records.capacity() == 0
@@ -503,6 +522,8 @@ impl TableList {
         {
             self.layout_hdr = 0;
             self.owed = 0;
+            self.native_table_addr = 0;
+            self.native_source = TableSource::Unknown;
             return;
         }
         let TableList {
@@ -518,9 +539,15 @@ impl TableList {
             records,
             before_bytes,
             found,
+            native_table_addr,
+            native_source,
+            native_epoch,
             ..
         } = self;
         (*made, *prior, *layout_hdr, *owed) = (false, false, 0, 0);
+        *native_table_addr = 0;
+        *native_source = TableSource::Unknown;
+        *native_epoch = None;
         shrink_empty(entries);
         shrink_empty(owing);
         shrink_empty(at);
@@ -533,6 +560,12 @@ impl TableList {
 
     /// Recounts `owed` and `owing` from the entries' marks.
     pub(super) fn owe(&mut self) {
+        self.update_owed(|_| {});
+    }
+
+    /// Apply any lapse while recounting, so the marks are visited only once.
+    #[inline]
+    fn update_owed(&mut self, mut update: impl FnMut(&mut u32)) {
         let TableList {
             entries,
             owing,
@@ -541,11 +574,12 @@ impl TableList {
             ..
         } = self;
         let mut count = 0u32;
-        for slot in entries
-            .iter()
-            .filter(|&&e| mark::owed(e))
-            .map(|&e| mark::slot(e))
-        {
+        for entry in entries {
+            update(entry);
+            if !mark::owed(*entry) {
+                continue;
+            }
+            let slot = mark::slot(*entry);
             // The bitmap is laid out afresh at the first owed entry, and left
             // empty when none is.
             if count == 0 {
@@ -561,11 +595,57 @@ impl TableList {
         *owed = count;
     }
 
+    #[inline]
+    fn reusable(&self) -> bool {
+        self.made && !self.has_snapshot
+    }
+
+    /// A snapshot cannot seed either a persistent or a newly filled table.
+    fn take_carry(&mut self) -> (bool, bool) {
+        let snapshot = std::mem::take(&mut self.has_snapshot);
+        let made = std::mem::take(&mut self.made);
+        let prior = std::mem::take(&mut self.prior);
+        (made && !snapshot, prior && !snapshot)
+    }
+
     /// Made where `home` says, under the counters `now`, with nothing owed:
     /// a bind can read the list as it stands.
     #[inline]
     fn stands_clean(&self, home: &Home, now: &Epochs) -> bool {
-        self.made && self.owed == 0 && self.home == *home && self.epochs == *now
+        self.reusable() && self.owed == 0 && self.home == *home && self.epochs == *now
+    }
+
+    /// For a fixed read set, `pay_owed` would visit exactly the intersection
+    /// below. Leave every other bit for later stages. This proof applies to
+    /// this call only and cannot admit a partially owed table to the stage cache.
+    #[inline]
+    fn stands_for_stage(
+        &self,
+        home: &Home,
+        now: &Epochs,
+        table: u64,
+        source: TableSource,
+        tp: &crate::pipeline::host::TableBinds,
+    ) -> bool {
+        self.reusable()
+            && self.home == *home
+            && self.epochs == *now
+            && self.native_table_addr == table
+            && self.native_source == source
+            && self.found.is_empty()
+            && tp.root_picked.is_empty()
+            && tp.half_entry_dwords.is_empty()
+            && tp.half_entries.is_empty()
+            && !tp.all_slot_only
+            && !tp.named_mask.is_empty()
+            && tp.entry_kinds.len() <= self.count as usize
+            && tp.named_mask.len() == tp.entry_kinds.len().div_ceil(64)
+            && self.owing.len() == self.words.len().div_ceil(64)
+            && !tp
+                .named_mask
+                .iter()
+                .zip(&self.owing)
+                .any(|(r, o)| r & o != 0)
     }
 
     /// Whether table slot `k` is owed.
@@ -837,6 +917,7 @@ impl State {
         self.alive.clear();
         self.root_uav_slots.clear();
         self.promoted_tables.clear();
+        self.promoted_table_epochs.clear();
         self.promoted_cbvs.clear();
         self.promoted_cbv_fast_len = 0;
         self.promoted_cbv_fast_cursor = 0;
@@ -1274,10 +1355,18 @@ impl State {
         };
         let untouched = !matches!(described, TableSource::Unknown)
             && bind.fast
-            && self
-                .tables
-                .find(compute, list_owner)
-                .is_some_and(|l| l.stands_clean(&home, &bind.now));
+            && self.tables.find(compute, list_owner).is_some_and(|tl| {
+                if tl.owed == 0 {
+                    return tl.stands_clean(&home, &bind.now);
+                }
+                if super::bind_opt_enabled()
+                    && tl.stands_for_stage(&home, &bind.now, table, described, tp)
+                {
+                    UNREAD_OWED_SKIPS.add(0, 1);
+                    return true;
+                }
+                false
+            });
         if untouched {
             tally(Tally::StandingClean, 1);
             tally(Tally::StandingUnread, 1);
@@ -1310,7 +1399,7 @@ impl State {
         let len = tl.words.len();
         let tl_clean_for_cache = !matches!(described, TableSource::Unknown)
             && tl.owed == 0
-            && tl.made
+            && tl.reusable()
             && tp.root_picked.is_empty()
             && tp.half_entry_dwords.is_empty();
         // Byte-place entries the stage reads whose word its program takes as
@@ -1575,6 +1664,148 @@ enum TableCacheInfo {
 #[cfg(test)]
 pub(super) fn walked(e: u32, found: &Walk, recorded: bool) -> u32 {
     mark::stamp(e, found.kind, found.owed, found.keeps, recorded)
+}
+
+#[cfg(test)]
+mod standing_tests {
+    use super::*;
+    use crate::pipeline::host::TableBinds;
+
+    fn plan(slots: &[usize]) -> TableBinds {
+        let len = slots.iter().max().map_or(0, |&k| k + 1);
+        let mut entry_kinds = vec![None; len];
+        let mut named_mask = vec![0; len.div_ceil(64)];
+        for &k in slots {
+            entry_kinds[k] = Some(ResourceType::Srv);
+            named_mask[k / 64] |= 1u64 << (k % 64);
+        }
+        TableBinds {
+            table_slot: 0,
+            used: vec![],
+            entry_kinds,
+            named_mask,
+            root_picked: vec![],
+            half_entries: vec![],
+            half_entry_dwords: vec![],
+            slot_only_mask: vec![],
+            all_slot_only: false,
+            #[cfg(feature = "diagnostics")]
+            constant_view_reads: vec![],
+        }
+    }
+
+    fn standing() -> TableList {
+        let mut tl = TableList {
+            made: true,
+            count: 130,
+            words: vec![0; 130],
+            entries: vec![
+                0,
+                1 | mark::OWED,
+                63,
+                64 | mark::OWED,
+                65,
+                128,
+                129 | mark::OWED,
+            ],
+            native_table_addr: 0x2000,
+            native_source: TableSource::Global(3),
+            ..Default::default()
+        };
+        tl.owe();
+        tl
+    }
+
+    #[test]
+    fn d47_standing_skips_only_disjoint_reads_and_preserves_later_work() {
+        let tl = standing();
+        let skip = |slots: &[usize]| {
+            tl.stands_for_stage(
+                &tl.home,
+                &tl.epochs,
+                0x2000,
+                TableSource::Global(3),
+                &plan(slots),
+            )
+        };
+        assert!(skip(&[0]));
+        assert!(skip(&[0, 63, 65, 128]));
+        for slot in 0..130 {
+            assert_eq!(skip(&[slot]), ![1, 64, 129].contains(&slot));
+        }
+        assert!(!skip(&[0, 63, 64, 128]));
+        assert!(!skip(&[63, 65, 129]));
+        assert!(!skip(&[130]));
+        assert!(!skip(&[]));
+        assert_eq!((tl.owed, tl.owing.as_slice()), (3, &[2, 1, 2][..]));
+        assert!(!tl.stands_clean(&tl.home, &tl.epochs));
+    }
+
+    #[test]
+    fn d47_standing_rejects_picks_halves_and_wildcards() {
+        let tl = standing();
+        let mut tp = plan(&[63]);
+        let skip = |tp: &TableBinds| {
+            tl.stands_for_stage(&tl.home, &tl.epochs, 0x2000, tl.native_source, tp)
+        };
+        assert!(skip(&tp));
+        tp.root_picked
+            .push(pegasus_shader::resource::RootIndexedView {
+                table_slot: 0,
+                constant_slot: 1,
+                constant_dword: 0,
+                byte_offset: 64 * 32,
+                shift: 5,
+            });
+        assert!(!skip(&tp));
+        tp.root_picked.clear();
+        tp.half_entries.push(64);
+        tp.half_entry_dwords.push(64 * 8);
+        assert!(!skip(&tp));
+        tp.half_entries.clear();
+        tp.half_entry_dwords.clear();
+        tp.all_slot_only = true;
+        assert!(!skip(&tp));
+    }
+
+    #[test]
+    fn d47_standing_rechecks_identity_epochs_and_snapshot() {
+        let mut tl = standing();
+        let tp = plan(&[0, 128]);
+        let (home, now, source) = (tl.home, tl.epochs, tl.native_source);
+        let skip = |tl: &TableList| tl.stands_for_stage(&home, &now, 0x2000, source, &tp);
+        assert!(skip(&tl));
+        assert!(!tl.stands_for_stage(&home, &now, 0x2020, source, &tp));
+        assert!(!tl.stands_for_stage(&home, &now, 0x2000, TableSource::Global(4), &tp));
+        let mut short_mask = plan(&[0, 129]);
+        short_mask.named_mask.pop();
+        assert!(!tl.stands_for_stage(&home, &now, 0x2000, source, &short_mask));
+        tl.found.push(1);
+        assert!(!skip(&tl));
+        tl.found.clear();
+        tl.home.writes += 1;
+        assert!(!skip(&tl));
+        tl.home = home;
+        for epoch in [
+            Epochs { moved: 1, ..now },
+            Epochs { textures: 1, ..now },
+            Epochs { buffers: 1, ..now },
+            Epochs { objects: 1, ..now },
+        ] {
+            tl.epochs = epoch;
+            assert!(!skip(&tl));
+        }
+        tl.epochs = now;
+        tl.owing.pop();
+        assert!(!skip(&tl));
+        tl.owe();
+        assert!(skip(&tl));
+        tl.has_snapshot = true;
+        assert!(!skip(&tl));
+        tl.has_snapshot = false;
+        tl.made = false;
+        assert!(!skip(&tl));
+    }
 }
 
 #[cfg(test)]

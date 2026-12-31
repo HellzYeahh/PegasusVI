@@ -3,7 +3,10 @@
 
 use super::host::MirrorCause;
 use super::records::{record, writing};
-use super::routes::{apart_from_makings, mirror, mirror_copy_range};
+use super::routes::{
+    NativeCopyTarget, apart_from_makings, invalidate_native_slot, mirror, mirror_copy_range_from,
+    native_copy_target,
+};
 use super::table::{normalize_placed_desc, words_for, words_for_placed_normalized};
 use super::{VIEWS_KIND, View, increment, stage, write_words};
 use crate::object::This;
@@ -204,6 +207,10 @@ pub(crate) extern "system" fn copy_simple(
     let step = u64::from(increment(heap_type).unwrap_or(0));
     let slots = u64::from(count);
     let bytes = step * slots;
+    // Resolve the destination shader-visible heap mapping once before copying so each
+    // slot invalidation runs while `_counted = writing(dst + offset)` is still held,
+    // preserving linearizable seqlock + block-epoch ordering with `write_words`.
+    let dst_native = native_copy_target(dst, count, step);
     // Slot by slot, each write counted in its stripe ([`writing`]); from the
     // last slot down when the destination starts inside the source, as a
     // copy of the whole range would.
@@ -220,8 +227,15 @@ pub(crate) extern "system" fn copy_simple(
                 step as usize,
             )
         };
+        match dst_native {
+            NativeCopyTarget::None => {}
+            NativeCopyTarget::SingleHeap(_, dst_map, dst_first) => {
+                dst_map.invalidate_slot(dst_first + slot as u32);
+            }
+            NativeCopyTarget::PerSlot => invalidate_native_slot(dst + offset),
+        }
     }
-    mirror_copy_range(dst, count, step);
+    mirror_copy_range_from(dst, src, count, step, dst_native);
     // Copies into a view heap are the only way the title fills its
     // persistent tables, so the table fill tracker hears of each one.
     if heap_type == VIEWS_KIND {

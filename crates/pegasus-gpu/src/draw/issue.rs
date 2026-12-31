@@ -287,8 +287,12 @@ impl State {
                     ) {
                         // SAFETY: the list is open and the draw's state is set.
                         unsafe {
-                            list.d3d_list()
-                                .DrawInstanced(count, instances, start, first_instance)
+                            list.d3d_list_direct().DrawInstanced(
+                                count,
+                                instances,
+                                start,
+                                first_instance,
+                            )
                         };
                     }
                 },
@@ -383,7 +387,7 @@ impl State {
                     ) {
                         // SAFETY: the list is open and the draw's state is set.
                         unsafe {
-                            list.d3d_list().DrawIndexedInstanced(
+                            list.d3d_list_direct().DrawIndexedInstanced(
                                 indices,
                                 instances,
                                 first,
@@ -472,10 +476,10 @@ impl State {
                 || format!("mesh {gx}x{gy}x{gz}"),
                 || {
                     if !list.coalesce.push_dispatch_mesh(list, gx, gy, gz) {
-                        // SAFETY: the list is open, `d3d_list_v7()` materializes any
+                        // SAFETY: the list is open, `d3d_list_v7_direct()` materializes any
                         // captured stream and inherits `List6::DispatchMesh`, and the
                         // draw's state is set.
-                        unsafe { list.d3d_list_v7().DispatchMesh(gx, gy, gz) };
+                        unsafe { list.d3d_list_v7_direct().DispatchMesh(gx, gy, gz) };
                     }
                 },
             );
@@ -625,7 +629,10 @@ impl State {
         };
         if !list.coalesce.push_vertex_buffers(list, slot, &[view]) {
             // SAFETY: the list is open and the view covers live scratch memory.
-            unsafe { list.d3d_list().IASetVertexBuffers(slot, Some(&[view])) };
+            unsafe {
+                list.d3d_list_direct()
+                    .IASetVertexBuffers(slot, Some(&[view]))
+            };
         }
         true
     }
@@ -718,6 +725,20 @@ impl State {
             {
                 return;
             }
+            if (!fast_indirect || host.has_solarius_hook) && crate::rt::solarius::is_active() {
+                match crate::rt::solarius_abi::classify_hook_hash(hash) {
+                    crate::rt::solarius_abi::SolariusHookKind::CaptureLightsAndSky
+                    | crate::rt::solarius_abi::SolariusHookKind::CaptureHitRecords => {
+                        crate::rt::solarius::on_capture_compute(list, self, host, hash);
+                    }
+                    crate::rt::solarius_abi::SolariusHookKind::TemporalResolve => {
+                        crate::rt::solarius::on_pre_dispatch_temporal_resolve(
+                            list, self, host, hash,
+                        );
+                    }
+                    crate::rt::solarius_abi::SolariusHookKind::None => {}
+                }
+            }
         }
         let asked = [wide, high, deep];
         let groups = match in_threads {
@@ -754,16 +775,22 @@ impl State {
                         .push_root_constant(list, true, root, first_group, word)
                     {
                         unsafe {
-                            list.d3d_list()
-                                .SetComputeRoot32BitConstant(root, first_group, word);
+                            list.d3d_list_direct().SetComputeRoot32BitConstant(
+                                root,
+                                first_group,
+                                word,
+                            );
                         }
                     }
                     if !list.coalesce.push_dispatch(list, slice, rows, layers) {
-                        unsafe { list.d3d_list().Dispatch(slice, rows, layers) };
+                        unsafe { list.d3d_list_direct().Dispatch(slice, rows, layers) };
                     }
                 }
                 if !list.coalesce.push_root_constant(list, true, root, 0, word) {
-                    unsafe { list.d3d_list().SetComputeRoot32BitConstant(root, 0, word) };
+                    unsafe {
+                        list.d3d_list_direct()
+                            .SetComputeRoot32BitConstant(root, 0, word)
+                    };
                 }
                 // The word was changed behind the sent-argument cache.
                 self.on_list.forget(true, root);
@@ -774,7 +801,7 @@ impl State {
                 }
                 if !list.coalesce.push_dispatch(list, width, rows, layers) {
                     // SAFETY: the list is open with the dispatch's state set.
-                    unsafe { list.d3d_list().Dispatch(width, rows, layers) };
+                    unsafe { list.d3d_list_direct().Dispatch(width, rows, layers) };
                 }
             }
         }
@@ -789,6 +816,7 @@ impl State {
             crate::rr::after_compute(list, self, hash);
         }
         self.counts.dispatches += 1;
+        host.note_cost_dispatch(false);
         if let Some(hash) = program {
             crate::sentinel::note_compute_shader(hash);
         }

@@ -190,6 +190,7 @@ pub(super) extern "system" fn barrier(this: This, count: u32, given: *const Barr
     if recorded.is_empty() {
         return 0;
     }
+    host.coalesce.note_mixed_work();
     host.barrier_recorded();
     host.mark_non_pure_barrier();
     #[cfg(feature = "diagnostics")]
@@ -263,6 +264,40 @@ fn in_buffer(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     }
     // SAFETY: inside the buffer, as checked.
     Some(unsafe { base.add(offset as usize) })
+}
+
+/// Both ranges belong to the same buffer. The caller retains the scratch
+/// resource and has checked the offsets and length.
+unsafe fn record_in_place_copy(
+    host: &HostList,
+    buffer: &ID3D12Resource,
+    between: &ID3D12Resource,
+    read_at: u64,
+    write_at: u64,
+    len: u64,
+    aliased: bool,
+) {
+    host.coalesce.note_mixed_work();
+    // SAFETY: an open list; both ranges are inside live buffers, as
+    // checked, and the list keeps `between`.
+    unsafe {
+        let cmd = host.d3d_list();
+        cmd.CopyBufferRegion(between, 0, buffer, read_at, len);
+        cmd.ResourceBarrier(&[crate::host::transition(
+            between,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        if aliased {
+            crate::barriers::wait(host, OwnWait::BetweenCopies);
+        } else {
+            crate::barriers::copy_buffer_between(host, buffer);
+        }
+        // A wait can queue an enhanced barrier. Reacquire to drain both
+        // the stream and the native batch before the dependent write.
+        host.d3d_list()
+            .CopyBufferRegion(buffer, write_at, between, 0, len);
+    }
 }
 
 /// Records a GPU copy of the title's (`len` bytes from title address `src`
@@ -358,22 +393,17 @@ fn copy_on_card(host: &HostList, dst: u64, src: u64, len: u64) -> bool {
             crate::regions::refused(FellBack::Copy, to, n_bytes);
             return true;
         };
-        // SAFETY: an open list; both ranges are inside live buffers, as
-        // checked, and the list keeps `between`.
+        // SAFETY: ranges checked above. The list retains both buffers.
         unsafe {
-            let cmd = host.d3d_list();
-            cmd.CopyBufferRegion(&between, 0, &source.buffer, read_at, len);
-            cmd.ResourceBarrier(&[crate::host::transition(
+            record_in_place_copy(
+                host,
+                &source.buffer,
                 &between,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            if aliased {
-                crate::barriers::wait(host, OwnWait::BetweenCopies);
-            } else {
-                crate::barriers::copy_buffer_between(host, &source.buffer);
-            }
-            cmd.CopyBufferRegion(&target.buffer, write_at, &between, 0, len);
+                read_at,
+                write_at,
+                len,
+                aliased,
+            );
         }
         host.keep(&between);
     } else {
@@ -387,7 +417,7 @@ fn copy_on_card(host: &HostList, dst: u64, src: u64, len: u64) -> bool {
         ) {
             // SAFETY: an open list; the ranges lie in the live buffers.
             unsafe {
-                host.d3d_list().CopyBufferRegion(
+                host.d3d_list_direct().CopyBufferRegion(
                     &target.buffer,
                     write_at,
                     &source.buffer,
@@ -483,7 +513,7 @@ pub(super) extern "system" fn copy_resource(this: This, dst: This, src: This) {
         host.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         if !host.coalesce.push_copy_resource(host, to, from) {
             // SAFETY: an open list and live textures.
-            unsafe { host.d3d_list().CopyResource(to, from) };
+            unsafe { host.d3d_list_direct().CopyResource(to, from) };
         }
         return;
     }
@@ -538,6 +568,23 @@ fn source_region(given: *const [u32; 6]) -> Option<*const D3D12_BOX> {
     (!given.is_null()).then(|| given.cast::<D3D12_BOX>())
 }
 
+/// Emit a validated texture copy, including uploads and readbacks.
+///
+/// # Safety
+/// The list is open. Both locations name live resources and the optional
+/// source box is valid for the duration of the call.
+unsafe fn record_texture_copy(
+    host: &HostList,
+    dst: *const D3D12_TEXTURE_COPY_LOCATION,
+    [x, y, z]: [u32; 3],
+    src: *const D3D12_TEXTURE_COPY_LOCATION,
+    region: Option<*const D3D12_BOX>,
+) {
+    host.coalesce.note_mixed_work();
+    // SAFETY: the caller validated both locations and the box.
+    unsafe { host.d3d_list().CopyTextureRegion(dst, x, y, z, src, region) };
+}
+
 /// `CopyTextureRegion`: texture to texture on the card; buffer to texture
 /// through an upload buffer filled at submission (or the buffer's host
 /// copy, for memory the GPU owns); texture to buffer as a read back
@@ -582,12 +629,21 @@ pub(super) extern "system" fn copy_texture_region(
             // card.
             owned_source(host, gpu, bytes as u64, len)
         } else {
-            // The list owns this mapped upload buffer. Wine can report its
-            // address as free memory, so it is filled the host-upload way.
-            host.upload(gpu, len).map(|(upload, staging)| {
-                host.defer_fill(staging, bytes, len as usize, StepSource::FootprintFill);
-                (upload, 0)
-            })
+            // Sub-allocate `<= 4 MiB` texture copy footprints out of the list's pooled
+            // 512B-aligned scratch chunks (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`) to
+            // eliminate per-call `CreatePlacedResource` + `Release` BAR churn; large
+            // uploads fall back to a dedicated upload buffer.
+            host.scratch_texture_upload(len)
+                .map(|(upload, offset, staging)| {
+                    host.defer_fill(staging, bytes, len as usize, StepSource::FootprintFill);
+                    (upload, offset)
+                })
+                .or_else(|| {
+                    host.upload(gpu, len).map(|(upload, staging)| {
+                        host.defer_fill(staging, bytes, len as usize, StepSource::FootprintFill);
+                        (upload, 0)
+                    })
+                })
         };
         let Some((buffer, start)) = placed else {
             return;
@@ -638,10 +694,7 @@ pub(super) extern "system" fn copy_texture_region(
     }
     // SAFETY: an open list; both locations in the host's layout naming live
     // resources; the box is the title's, in the same layout.
-    unsafe {
-        host.d3d_list()
-            .CopyTextureRegion(into.for_host(), x, y, z, from.for_host(), region)
-    };
+    unsafe { record_texture_copy(host, into.for_host(), [x, y, z], from.for_host(), region) };
     drop(source_buffer);
 }
 
@@ -717,6 +770,7 @@ fn owned_source(
         crate::regions::refused(FellBack::Copy, at as usize, len as usize);
         return None;
     };
+    host.coalesce.note_mixed_work();
     // SAFETY: an open list; the range is inside the live copy, as checked;
     // `aligned` is new and so in the common state until this copy.
     unsafe {
@@ -802,10 +856,7 @@ fn read_back(
         // and name a live texture and the live host copy, which the list
         // keeps; the footprint is inside the copy, as checked; the box is
         // the title's own.
-        unsafe {
-            host.d3d_list()
-                .CopyTextureRegion(into.for_host(), 0, 0, 0, from.for_host(), region)
-        };
+        unsafe { record_texture_copy(host, into.for_host(), [0; 3], from.for_host(), region) };
         crate::barriers::wait(host, OwnWait::BehindCopy);
         return Ok(());
     }
@@ -828,10 +879,7 @@ fn read_back(
     // SAFETY: an open list; both locations in the host's layout naming a
     // live texture and our buffer, which the list keeps until its reset;
     // the box is the title's.
-    unsafe {
-        host.d3d_list()
-            .CopyTextureRegion(into.for_host(), 0, 0, 0, from.for_host(), region)
-    };
+    unsafe { record_texture_copy(host, into.for_host(), [0; 3], from.for_host(), region) };
     host.defer_read_back(
         staging,
         bytes,
@@ -875,8 +923,7 @@ pub(crate) fn copy_to_block(
         from.pResource = std::mem::transmute_copy(texture);
         from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         from.Anonymous.SubresourceIndex = subresource;
-        host.d3d_list()
-            .CopyTextureRegion(&into, 0, 0, 0, &from, None);
+        record_texture_copy(host, &into, [0; 3], &from, None);
     }
     host.keep(buffer);
     true
@@ -927,6 +974,7 @@ pub(super) extern "system" fn resolve(
     crate::texture::host_written(dst);
     #[cfg(feature = "diagnostics")]
     host.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
+    host.coalesce.note_mixed_work();
     // SAFETY: an open list and live textures; the region lies in both.
     unsafe {
         let into = to.GetDesc();
@@ -996,6 +1044,10 @@ pub(super) extern "system" fn clear_rtv(
         return;
     };
     let rects = clear_rects(count, rects);
+    let is_zero = colour.iter().all(|&c| c == 0.0);
+    if super::wide_clear::should_skip_clear(view.resource as usize, is_zero, rects.is_some()) {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
@@ -1020,7 +1072,10 @@ pub(super) extern "system" fn clear_rtv(
     }
     let target = gpu.rtv(0, Some(texture), desc.as_ref());
     // SAFETY: an open list and a new view of a live texture.
-    unsafe { host.d3d_list().ClearRenderTargetView(target, colour, rects) };
+    unsafe {
+        host.d3d_list_direct()
+            .ClearRenderTargetView(target, colour, rects)
+    };
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count,
@@ -1092,7 +1147,7 @@ pub(super) extern "system" fn clear_dsv(
     let target = gpu.dsv(texture, depth_desc.as_ref());
     // SAFETY: an open list and a new view of a live texture.
     unsafe {
-        host.d3d_list()
+        host.d3d_list_direct()
             .ClearDepthStencilView(target, which, depth, stencil, effective_rects)
     };
 }
@@ -1189,6 +1244,13 @@ fn clear_uav_common(
     };
     let view = crate::descriptor::view(cpu_handle).or_else(|| crate::descriptor::view(gpu_handle));
     let rects = clear_rects(count, rects).unwrap_or(&[]);
+    let is_zero = match values {
+        ClearUavValues::Uint(v) => v.iter().all(|&x| x == 0),
+        ClearUavValues::Float(v) => v.iter().all(|&x| x == 0.0),
+    };
+    if super::wide_clear::should_skip_clear(resource as usize, is_zero, !rects.is_empty()) {
+        return;
+    }
     let as_float = matches!(values, ClearUavValues::Float(_));
     super::with_state_for_draw(this, |host, draw| {
         draw.flush_pending_indirect(host);
@@ -1222,6 +1284,7 @@ fn clear_uav_common(
                 (copy.buffer.clone(), true)
             }
         };
+        host.coalesce.note_mixed_work();
         host.mark_non_pure_barrier();
         if is_buffer {
             // Ensure a shadow buffer implicitly promoted to `NON_PIXEL_SHADER_RESOURCE`
@@ -1355,4 +1418,166 @@ pub(super) extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u
             unsafe { std::ptr::copy(from, to, width) };
         }
     });
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    use crate::host::fake_resource::stand_in;
+    use crate::host::pix_test_support::{FakePixCall, mock_host_list};
+    use crate::pegasus_coalesce::early_replay_min_cmds;
+
+    fn heavy_draws(host: &HostList, prior: u8) {
+        host.coalesce.mark_opened(true);
+        host.coalesce.arm_after_reset(prior);
+        for _ in 0..early_replay_min_cmds() {
+            if !host.coalesce.push_draw_instanced(host, 3, 1, 0, 0) {
+                // SAFETY: the fake host is open.
+                unsafe { host.d3d_list_direct().DrawInstanced(3, 1, 0, 0) };
+            }
+        }
+    }
+
+    #[test]
+    fn d47_review105_in_place_copy_orders_global_and_scoped_waits() {
+        for aliased in [true, false] {
+            let (mut host, journal) = mock_host_list();
+            host.mark_for_title();
+            let c = &host.coalesce;
+            c.mark_opened(true);
+            c.arm_after_reset(2);
+            assert!(!c.push_stencil_ref(&host, 11));
+            host.direct_set_stencil_ref(11);
+            // SAFETY: the fake resources are live for the synchronous calls.
+            unsafe {
+                record_in_place_copy(
+                    &host,
+                    &stand_in(0x1000),
+                    &stand_in(0x2000),
+                    8,
+                    20,
+                    16,
+                    aliased,
+                );
+            }
+            host.close_immediate();
+            let ops = journal.ops.lock().unwrap();
+            assert!(
+                matches!(
+                    ops.as_slice(),
+                    [
+                        FakePixCall::OMSetStencilRef(11),
+                        FakePixCall::CopyBufferRegion {
+                            dst_offset: 0,
+                            src_offset: 8,
+                            bytes: 16
+                        },
+                        FakePixCall::ResourceBarrier { count: 1, .. },
+                        FakePixCall::Barrier(1),
+                        FakePixCall::CopyBufferRegion {
+                            dst_offset: 20,
+                            src_offset: 0,
+                            bytes: 16
+                        },
+                        FakePixCall::Close,
+                    ]
+                ),
+                "aliased={aliased} {ops:?}"
+            );
+            journal.assert_clean();
+        }
+    }
+
+    #[test]
+    fn d47_review105_depth_twin_copy_breaks_graphics_training() {
+        use crate::resource::{HostTexture, Twin};
+        use std::sync::Arc;
+
+        let depth = Arc::new(HostTexture::mock_for_test(stand_in(0x1000), None));
+        let colour = Arc::new(HostTexture::mock_for_test(stand_in(0x2000), None));
+        let twin = Arc::new(Twin::mock_for_test(colour));
+        for prior in [1, 2] {
+            let (mut host, journal) = mock_host_list();
+            host.mark_for_title();
+            heavy_draws(&host, prior);
+            host.twin_in(&depth, &twin, [0, 1, 0, 1, 0, 1]);
+            assert_eq!(
+                journal.ops.lock().unwrap().last(),
+                Some(&FakePixCall::CopyTextureRegion([0; 3]))
+            );
+            assert_eq!(host.coalesce.finish_title_recording(None), 0);
+            journal.assert_clean();
+        }
+    }
+
+    #[test]
+    fn d47_mixed_empty_or_rejected_calls_preserve_training() {
+        let (mut host, journal) = mock_host_list();
+        host.mark_for_title();
+        let title = crate::list::test_list(0, Some(host));
+        let this = std::ptr::from_ref(&*title).cast();
+        let host = title.host.as_ref().unwrap();
+        heavy_draws(host, 1);
+        let null = std::ptr::null();
+        barrier(this, 0, &ALL_SHADER_WRITES);
+        copy_texture_region(this, null, 0, 0, 0, null, std::ptr::null());
+        assert!(journal.ops.lock().unwrap().is_empty());
+        let _ = host.d3d_list();
+        assert_eq!(host.coalesce.finish_title_recording(None), 2);
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_mixed_legacy_barrier_rejects_hot_prefix() {
+        let (mut host, journal) = mock_host_list();
+        host.mark_for_title();
+        let title = crate::list::test_list(0, Some(host));
+        let this = std::ptr::from_ref(&*title).cast();
+        let host = title.host.as_ref().unwrap();
+        heavy_draws(host, 1);
+        assert!(host.coalesce.is_stream_capturing());
+        barrier(this, 1, &ALL_SHADER_WRITES);
+        let ops = journal.ops.lock().unwrap();
+        assert_eq!(ops.len(), early_replay_min_cmds() + 1);
+        assert!(matches!(
+            ops.last(),
+            Some(FakePixCall::ResourceBarrier {
+                uav_is_global: true,
+                ..
+            })
+        ));
+        drop(ops);
+        assert_eq!(
+            host.coalesce.early_materialized_cmds(),
+            early_replay_min_cmds()
+        );
+        assert_eq!(host.coalesce.finish_title_recording(None), 0);
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_mixed_texture_copy_rejects_captured_and_native_draw_lists() {
+        for prior in [1, 2] {
+            let (mut host, journal) = mock_host_list();
+            host.mark_for_title();
+            heavy_draws(&host, prior);
+            assert_eq!(host.coalesce.is_stream_capturing(), prior == 1);
+            let location = |at| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(stand_in(at))),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                ..Default::default()
+            };
+            let (dst, src) = (location(0x1000), location(0x2000));
+            // SAFETY: open fake list, live stand-ins and no source box.
+            unsafe { record_texture_copy(&host, &dst, [3, 5, 7], &src, None) };
+            drop(std::mem::ManuallyDrop::into_inner(dst.pResource));
+            drop(std::mem::ManuallyDrop::into_inner(src.pResource));
+            let ops = journal.ops.lock().unwrap();
+            assert_eq!(ops.len(), early_replay_min_cmds() + 1);
+            assert_eq!(ops.last(), Some(&FakePixCall::CopyTextureRegion([3, 5, 7])));
+            drop(ops);
+            assert_eq!(host.coalesce.finish_title_recording(None), 0);
+            journal.assert_clean();
+        }
+    }
 }

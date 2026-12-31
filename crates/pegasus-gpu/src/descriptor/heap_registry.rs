@@ -96,8 +96,16 @@ impl Heap {
         // A recording thread takes the path without the lock as soon as the
         // cell is set: it is set only after the waiting writes are made.
         let made = self.host.get_or_init(|| {
-            let step = u64::from(increment(self.desc.kind)?);
-            let mirror_heap = host::HostHeap::new(self.samplers(), self.desc.count)?;
+            let step_u32 = increment(self.desc.kind)?;
+            let step = u64::from(step_u32);
+            let heap_id = self as *const Heap as usize;
+            let mirror_heap = host::HostHeap::new(
+                self.samplers(),
+                self.desc.count,
+                heap_id,
+                self.start,
+                step_u32,
+            )?;
             for index in waiting.drain(..) {
                 mirror_heap.mirror(index, self.start + step * u64::from(index), false);
             }
@@ -336,6 +344,7 @@ impl Drop for Heap {
         // address, which a later heap may get: they let go of it before
         // this heap's fields go.
         if let Some(Some(mirror_heap)) = self.host.get() {
+            crate::native_desc::unregister_heap(this);
             crate::draw::forget_heap(mirror_heap);
             crate::memory::forget_heap(mirror_heap);
         }

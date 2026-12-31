@@ -159,6 +159,8 @@ enum Command {
     Prepare(prepare::Options),
     /// Optionally bake or verify native PC `.pgtx` texture packs for DirectStorage streaming.
     BakePacks(hyperion_cli::BakePacksArgs),
+    /// Manage optional Hyperion `.pgtx` texture packs and `.pgpc` geometry piece packs.
+    Hyperion(hyperion_cli::HyperionArgs),
     /// Map, bind, hook, and (with `--execute`) launch a title executable.
     Run(RunArgs),
     /// Print resolved `PEGASUS_*` directories and verify workspace-boundary policy.
@@ -234,6 +236,7 @@ fn dispatch_command(
         Command::Translate(args) => execute_translate(args),
         Command::Prepare(opts) => std::process::exit(prepare::run(opts)),
         Command::BakePacks(args) => std::process::exit(hyperion_cli::run(args)),
+        Command::Hyperion(args) => std::process::exit(hyperion_cli::run_hyperion(args)),
         Command::Run(args) => execute_run(args, native_pe, classic_loader, language),
         Command::Config => print_environment_config(),
         Command::ShaderAbi => {
@@ -555,8 +558,50 @@ mod cli_tests {
                 "zlib",
                 "--jobs",
                 "4",
+                "--include-pieces",
+                "--pieces-dir",
+                "pieces",
             ])
             .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "pegasus",
+                "hyperion",
+                "bake",
+                "--game-dir",
+                "game",
+                "--include-pieces",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "pegasus",
+                "hyperion",
+                "bake-pieces",
+                "--source-dir",
+                "captured",
+                "--pieces-dir",
+                "pieces",
+                "--codec",
+                "zstd",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "pegasus",
+                "hyperion",
+                "verify-pieces",
+                "--pieces-dir",
+                "pieces"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["pegasus", "hyperion", "status", "--pieces-dir", "pieces"])
+                .is_ok()
         );
     }
 

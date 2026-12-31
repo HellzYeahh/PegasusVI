@@ -282,13 +282,78 @@ impl PoolArena {
 // SAFETY: `ID3D12Heap` COM handles are thread-safe; mutations are mutex-serialized.
 unsafe impl Send for PoolArena {}
 
-static ARENA_TABLE: Mutex<[PoolArena; 5]> = Mutex::new([
-    PoolArena::new(),
-    PoolArena::new(),
-    PoolArena::new(),
-    PoolArena::new(),
-    PoolArena::new(),
-]);
+static ARENA_TABLE: [Mutex<PoolArena>; 5] = [
+    Mutex::new(PoolArena::new()),
+    Mutex::new(PoolArena::new()),
+    Mutex::new(PoolArena::new()),
+    Mutex::new(PoolArena::new()),
+    Mutex::new(PoolArena::new()),
+];
+
+/// Maximum buffer width eligible for cached `TIGHT_ALIGNMENT` Tier 1 sizing.
+///
+/// On NVIDIA Blackwell/Ada D3D12 drivers, `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`
+/// packs buffers `<= 64 KiB` on sub-tile (`256 B`–`4 KiB`) boundaries, whereas buffers
+/// `> 64 KiB` still round `SizeInBytes` up to `64 KiB` (`TILE_ALIGN`) — e.g. `181,504 B`
+/// requires `196,608 B` (`id=638` / GPU hang if placed with a `256 B`-rounded extent!).
+/// Keeping `>= TILE_ALIGN` buffers on standard `64 KiB` placement eliminates both
+/// runtime `GetResourceAllocationInfo` calls and any possibility of extent overlap.
+const TIGHT_CACHE_MAX_WIDTH: u64 = TILE_ALIGN - TIGHT_ALIGN_MIN;
+
+/// Cached D3D12 `TIGHT_ALIGNMENT` Tier 1 buffer alignment per `D3D12_RESOURCE_FLAGS` bitmask
+/// strictly for `width <= TIGHT_CACHE_MAX_WIDTH`, validated at both `width = 1` and
+/// `width = TIGHT_CACHE_MAX_WIDTH`. Value `u64::MAX` falls back to live queries.
+static TIGHT_ALIGN_CACHE: Mutex<Vec<(i32, u64)>> = Mutex::new(Vec::new());
+
+#[inline]
+fn tight_width_eligible(width: u64) -> bool {
+    width > 0 && width <= TIGHT_CACHE_MAX_WIDTH
+}
+
+fn cached_tight_buffer_align(device: &ID3D12Device, flags: D3D12_RESOURCE_FLAGS) -> Option<u64> {
+    let key = flags.0;
+    {
+        let cache = TIGHT_ALIGN_CACHE
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(&(_, cached)) = cache.iter().find(|&&(k, _)| k == key) {
+            return (cached != u64::MAX).then_some(cached);
+        }
+    }
+    let mut probe_lo = buffer_desc_for(1, flags);
+    probe_lo.Alignment = 0;
+    probe_lo.Flags = flags | crate::agility12::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
+    let mut probe_hi = buffer_desc_for(TIGHT_CACHE_MAX_WIDTH, flags);
+    probe_hi.Alignment = 0;
+    probe_hi.Flags = flags | crate::agility12::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
+    // SAFETY: Valid single-element buffer probe descriptors with `Alignment == 0`.
+    let info_lo = unsafe { device.GetResourceAllocationInfo(0, &[probe_lo]) };
+    let info_hi = unsafe { device.GetResourceAllocationInfo(0, &[probe_hi]) };
+    let align_lo = info_lo.Alignment.max(TIGHT_ALIGN_MIN);
+    let align_hi = info_hi.Alignment.max(TIGHT_ALIGN_MIN);
+    let cached = if info_lo.Alignment.is_power_of_two()
+        && info_hi.Alignment.is_power_of_two()
+        && align_lo == align_hi
+        && align_lo < TILE_ALIGN
+        && info_lo.SizeInBytes > 0
+        && info_lo.SizeInBytes != u64::MAX
+        && info_lo.SizeInBytes <= align_lo
+        && info_hi.SizeInBytes > 0
+        && info_hi.SizeInBytes != u64::MAX
+        && info_hi.SizeInBytes <= TIGHT_CACHE_MAX_WIDTH.next_multiple_of(align_lo)
+    {
+        align_lo
+    } else {
+        u64::MAX
+    };
+    let mut cache = TIGHT_ALIGN_CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if !cache.iter().any(|&(k, _)| k == key) {
+        cache.push((key, cached));
+    }
+    (cached != u64::MAX).then_some(cached)
+}
 
 struct ArenaMetrics {
     placed: AtomicU64,
@@ -312,8 +377,11 @@ impl ArenaMetrics {
 
 static METRICS: ArenaMetrics = ArenaMetrics::new();
 
-fn lock_table() -> std::sync::MutexGuard<'static, [PoolArena; 5]> {
-    ARENA_TABLE.lock().unwrap_or_else(|err| err.into_inner())
+#[inline]
+fn lock_arena(kind: HeapKind) -> std::sync::MutexGuard<'static, PoolArena> {
+    ARENA_TABLE[kind as usize]
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
 }
 
 #[track_caller]
@@ -324,8 +392,7 @@ fn acquire_extent(
     align: u64,
 ) -> Option<(ID3D12Heap, usize, u64)> {
     {
-        let mut table = lock_table();
-        let arena = &mut table[kind as usize];
+        let mut arena = lock_arena(kind);
         if let Some(hit) = arena.take_fullest(len, align) {
             return Some(hit);
         }
@@ -350,8 +417,7 @@ fn acquire_extent(
     let heap = match status.ok().and(heap_out) {
         Some(h) => h,
         None => {
-            let mut table = lock_table();
-            let arena = &mut table[kind as usize];
+            let mut arena = lock_arena(kind);
             if !arena.disabled_on_oom {
                 arena.disabled_on_oom = true;
                 tracing::warn!(
@@ -379,15 +445,19 @@ fn acquire_extent(
         book: ExtentBook::from_first_take(slab_size, len),
         emptied_at: None,
     };
-    let idx = lock_table()[kind as usize].insert_slab(slab);
+    let idx = lock_arena(kind).insert_slab(slab);
     Some((heap, idx, 0))
 }
 
 /// Pure spare-slab retention cap across GPU/RAM pressure states:
-/// - Keeps a warm 64 MiB `BarUpload` slab under `SoftCapped` host pressure (instead of 0)
-///   so BAR upload bursts never thrash `CreateHeap(64 MiB)` on every frame, while dropping to
-///   `0` under `PriorityDowngrade`/`EmergencyEvict` or `< 10 GiB` low-VRAM mode.
-/// - Scales `CardMemory` spare retention down smoothly (`3 -> 2 -> 1`) as host commit tightens.
+/// - Keeps a warm `BarUpload` slab (`64 MiB` normal, `32 MiB` low-VRAM) below
+///   `PriorityDowngrade` so BAR upload bursts never thrash `CreateHeap`/`Release` on every
+///   frame, dropping to `0` under `PriorityDowngrade` or `EmergencyEvict`.
+/// - Keeps 1 warm `UploadMemory`/`ReadBackMemory`/`Shared` slab below `PriorityDowngrade`
+///   (even on `< 10 GiB` GPUs) while letting age-tiered `trim_idle_slabs` evict genuinely
+///   idle slabs.
+/// - Scales `CardMemory` spare retention down smoothly (`3 -> 2 -> 1 -> 0`) as VRAM or host
+///   commit tightens.
 #[inline]
 pub(crate) const fn spare_cap_for_state(
     kind: HeapKind,
@@ -398,29 +468,32 @@ pub(crate) const fn spare_cap_for_state(
     host_pressure: crate::resident::Pressure,
 ) -> usize {
     use crate::resident::Pressure;
+    let tight = (vram_pressure as u8) >= (Pressure::PriorityDowngrade as u8)
+        || (host_pressure as u8) >= (Pressure::PriorityDowngrade as u8);
     match kind {
         HeapKind::CardMemory => {
             if low_vram {
-                low_vram_card_spares
+                if (host_pressure as u8) >= (Pressure::EmergencyEvict as u8) {
+                    0
+                } else {
+                    low_vram_card_spares
+                }
             } else {
                 crate::resident::card_spare_heaps_for(resident_active, vram_pressure, host_pressure)
             }
         }
         HeapKind::BarUpload => {
-            if low_vram
-                || (vram_pressure as u8) >= (Pressure::PriorityDowngrade as u8)
-                || (host_pressure as u8) >= (Pressure::PriorityDowngrade as u8)
-            {
+            if tight {
                 return 0;
             }
-            if matches!(host_pressure, Pressure::SoftCapped) {
+            if low_vram || matches!(host_pressure, Pressure::SoftCapped) {
                 return 1;
             }
             let bonus = resident_active && matches!(vram_pressure, Pressure::Normal);
             if bonus { 2 } else { 1 }
         }
         HeapKind::UploadMemory | HeapKind::ReadBackMemory | HeapKind::Shared => {
-            if low_vram || (host_pressure as u8) >= (Pressure::PriorityDowngrade as u8) {
+            if tight {
                 0
             } else {
                 1
@@ -461,7 +534,7 @@ fn drop_retired_slab(kind: HeapKind, slab: Slab) {
 
 fn recycle_extent(kind: HeapKind, idx: usize, offset: u64, len: u64, is_buffer: bool) {
     let spares = spare_cap_for(kind);
-    let dropped_slab = lock_table()[kind as usize].release_extent(idx, offset, len, spares);
+    let dropped_slab = lock_arena(kind).release_extent(idx, offset, len, spares);
     if is_buffer {
         METRICS.returned.fetch_add(1, Ordering::Relaxed);
     }
@@ -531,41 +604,39 @@ pub(crate) fn trim_idle_slabs(
     let low_vram = crate::low_vram::is_active();
     let host_tight =
         crate::resident::host_memory_pressure() >= crate::resident::Pressure::PriorityDowngrade;
+    let vram_tight =
+        crate::resident::vram_pressure() >= crate::resident::Pressure::PriorityDowngrade;
 
-    let to_drop: Vec<(HeapKind, Slab)> = {
-        let mut table = lock_table();
-        let mut evicted = Vec::new();
-        for kind in ALL_KINDS {
-            let reserve = match kind {
-                HeapKind::CardMemory => card_reserve_bytes,
-                HeapKind::BarUpload => bar_reserve_bytes,
-                HeapKind::UploadMemory | HeapKind::ReadBackMemory | HeapKind::Shared => {
-                    if low_vram || host_tight {
-                        0
-                    } else {
-                        kind.backing_bytes_for(low_vram)
-                    }
-                }
-            };
-            let arena = &mut table[kind as usize];
-            let entries: Vec<(usize, bool, u64, Option<Duration>)> = arena
-                .slabs
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, maybe)| {
-                    let s = maybe.as_ref()?;
-                    let idle = s.emptied_at.map(|t| now.saturating_duration_since(t));
-                    Some((idx, s.book.is_empty_slab(), s.book.total_bytes, idle))
-                })
-                .collect();
-            for idx in select_idle_eviction_indices(&entries, max_idle, reserve) {
-                if let Some(slab) = arena.slabs[idx].take() {
-                    evicted.push((kind, slab));
+    let mut to_drop: Vec<(HeapKind, Slab)> = Vec::new();
+    for kind in ALL_KINDS {
+        let reserve = match kind {
+            HeapKind::CardMemory => card_reserve_bytes,
+            HeapKind::BarUpload => bar_reserve_bytes,
+            HeapKind::UploadMemory | HeapKind::ReadBackMemory | HeapKind::Shared => {
+                if host_tight || vram_tight {
+                    0
+                } else {
+                    kind.backing_bytes_for(low_vram)
                 }
             }
+        };
+        let mut arena = lock_arena(kind);
+        let entries: Vec<(usize, bool, u64, Option<Duration>)> = arena
+            .slabs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, maybe)| {
+                let s = maybe.as_ref()?;
+                let idle = s.emptied_at.map(|t| now.saturating_duration_since(t));
+                Some((idx, s.book.is_empty_slab(), s.book.total_bytes, idle))
+            })
+            .collect();
+        for idx in select_idle_eviction_indices(&entries, max_idle, reserve) {
+            if let Some(slab) = arena.slabs[idx].take() {
+                to_drop.push((kind, slab));
+            }
         }
-        evicted
-    };
+    }
 
     let freed_slabs = to_drop.len();
     let mut freed_bytes = 0u64;
@@ -579,8 +650,7 @@ pub(crate) fn trim_idle_slabs(
 /// Evicts excess empty `CardMemory` slabs beyond `keep_empty` outside the arena lock.
 pub(crate) fn trim_card_spares(keep_empty: usize) {
     let to_drop: Vec<Slab> = {
-        let mut table = lock_table();
-        let arena = &mut table[HeapKind::CardMemory as usize];
+        let mut arena = lock_arena(HeapKind::CardMemory);
         let mut retained = 0usize;
         let mut evicted = Vec::new();
         for entry in &mut arena.slabs {
@@ -609,25 +679,21 @@ pub(crate) fn trim_host_spares() {
         HeapKind::Shared,
         HeapKind::BarUpload,
     ];
-    let to_drop: Vec<(HeapKind, Slab)> = {
-        let mut table = lock_table();
-        let mut evicted = Vec::new();
-        for kind in KINDS {
-            let keep_empty = spare_cap_for(kind);
-            let arena = &mut table[kind as usize];
-            let mut retained = 0usize;
-            for entry in &mut arena.slabs {
-                if entry.as_ref().is_some_and(|s| s.book.is_empty_slab()) {
-                    if retained < keep_empty {
-                        retained += 1;
-                    } else if let Some(slab) = entry.take() {
-                        evicted.push((kind, slab));
-                    }
+    let mut to_drop: Vec<(HeapKind, Slab)> = Vec::new();
+    for kind in KINDS {
+        let keep_empty = spare_cap_for(kind);
+        let mut arena = lock_arena(kind);
+        let mut retained = 0usize;
+        for entry in &mut arena.slabs {
+            if entry.as_ref().is_some_and(|s| s.book.is_empty_slab()) {
+                if retained < keep_empty {
+                    retained += 1;
+                } else if let Some(slab) = entry.take() {
+                    to_drop.push((kind, slab));
                 }
             }
         }
-        evicted
-    };
+    }
     for (kind, slab) in to_drop {
         drop_retired_slab(kind, slab);
     }
@@ -777,15 +843,23 @@ pub(crate) fn placed_buffer(
     let mut desc = buffer_desc_for(width, flags);
     let mut used_tight = false;
 
-    let layout = if crate::agility12::tight_alignment_enabled()
+    let layout = if tight_width_eligible(width)
+        && crate::agility12::tight_alignment_enabled()
         && crate::agility12::buffer_eligible_for_tight_alignment(flags, init_state)
     {
         let mut tight_desc = desc;
         tight_desc.Alignment = 0;
         tight_desc.Flags = flags | crate::agility12::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
-        // SAFETY: Valid single-element buffer descriptor with `Alignment == 0`.
-        let info = unsafe { device.GetResourceAllocationInfo(0, &[tight_desc]) };
-        if let Some(tight) = compute_tight_layout(width, info.SizeInBytes, info.Alignment) {
+        let tight_opt = if let Some(align) = cached_tight_buffer_align(device, flags) {
+            width
+                .checked_next_multiple_of(align)
+                .map(|size| SliceLayout { size, align })
+        } else {
+            // SAFETY: Valid single-element buffer descriptor with `Alignment == 0`.
+            let info = unsafe { device.GetResourceAllocationInfo(0, &[tight_desc]) };
+            compute_tight_layout(width, info.SizeInBytes, info.Alignment)
+        };
+        if let Some(tight) = tight_opt {
             desc = tight_desc;
             used_tight = true;
             tight
@@ -909,9 +983,16 @@ pub(crate) fn tight_placed_count() -> u64 {
 
 /// Returns `[placed, returned, leaked, active_slabs, freed_slabs]` for `crate::made`.
 pub(crate) fn heap_counts() -> [u64; 5] {
-    let active_slabs: u64 = lock_table()
+    let active_slabs: u64 = ARENA_TABLE
         .iter()
-        .map(|arena| arena.slabs.iter().flatten().count() as u64)
+        .map(|slot| {
+            slot.lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .slabs
+                .iter()
+                .flatten()
+                .count() as u64
+        })
         .sum();
     [
         METRICS.placed.load(Ordering::Relaxed),
@@ -1133,7 +1214,9 @@ mod unit_tests {
             ),
             0
         );
-        // Low-VRAM GPUs always enforce 0 BarUpload spares and their own CardMemory cap.
+        // Low-VRAM GPUs retain 1 warm BarUpload (32 MiB) & 1 warm Upload/Shared (16 MiB)
+        // slab during Normal/SoftCapped gameplay to eliminate 373x CreateHeap churn,
+        // dropping cleanly to 0 under PriorityDowngrade / EmergencyEvict.
         assert_eq!(
             super::spare_cap_for_state(
                 HeapKind::BarUpload,
@@ -1141,6 +1224,50 @@ mod unit_tests {
                 1,
                 false,
                 Pressure::Normal,
+                Pressure::Normal
+            ),
+            1
+        );
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::BarUpload,
+                true,
+                1,
+                false,
+                Pressure::SoftCapped,
+                Pressure::Normal
+            ),
+            1
+        );
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::BarUpload,
+                true,
+                0,
+                false,
+                Pressure::PriorityDowngrade,
+                Pressure::Normal
+            ),
+            0
+        );
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::UploadMemory,
+                true,
+                1,
+                false,
+                Pressure::Normal,
+                Pressure::Normal
+            ),
+            1
+        );
+        assert_eq!(
+            super::spare_cap_for_state(
+                HeapKind::UploadMemory,
+                true,
+                0,
+                false,
+                Pressure::PriorityDowngrade,
                 Pressure::Normal
             ),
             0
@@ -1175,5 +1302,18 @@ mod unit_tests {
         assert_eq!(evicted_zero, vec![4, 5]);
         let evicted_2s = super::select_idle_eviction_indices(&entries, Duration::from_secs(2), 0);
         assert_eq!(evicted_2s, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn tight_width_guard_excludes_64kib_and_above_buffers() {
+        // Buffers `>= 64 KiB` (`TILE_ALIGN`) must NEVER use cached sub-64 KiB tight sizing,
+        // preventing NVIDIA `id=638` / extent overlap (`181,504 B` needing `196,608 B`).
+        assert!(!super::tight_width_eligible(0));
+        assert!(super::tight_width_eligible(1));
+        assert!(super::tight_width_eligible(256));
+        assert!(super::tight_width_eligible(super::TIGHT_CACHE_MAX_WIDTH));
+        assert!(!super::tight_width_eligible(TILE_ALIGN));
+        assert!(!super::tight_width_eligible(181_504));
+        assert!(!super::tight_width_eligible(4 << 20));
     }
 }

@@ -96,8 +96,10 @@ extern "system" fn hook_phases_create() -> u64 {
     ret
 }
 
-/// Ensures host pipeline compilation drains before the world starts rendering.
+/// Ensures host pipeline compilation drains before the world starts rendering,
+/// and applies the byte-verified `water-queue` boot async-compute mask patch.
 pub fn render_phases_create(build_hash: &str, img: TitleImage) {
+    water_queue(build_hash, img);
     let Some(func) = pegasus_game::hooks::hooks(build_hash).and_then(|h| h.render_phases_create)
     else {
         tracing::warn!("title_hooks: no frame_render_phases_create hook for this build");
@@ -119,6 +121,119 @@ pub fn render_phases_create(build_hash: &str, img: TitleImage) {
     } else {
         tracing::debug!("title_hooks: detoured frame_render_phases_create at title+{at:#x}");
     }
+}
+
+// === Phase 4A: `water-queue` Boot Async-Compute Particle Pre-Render Patch ===
+
+/// Retail `game_scarlett_master.exe` boot initializer (`0x141CA31F0`, called from
+/// `0x1459AE036`) that seeds the two async-compute pass enable bitmasks at
+/// `0x1476B8FE0` and `0x1476B8FE4` with `0xDE4F`.
+const WATER_QUEUE_INIT_RVA: usize = 0x01CA_31F0;
+/// Bit 2 (`0x0004`, checked via `0x1406B6DA0 -> 0x14522DDA0`) governs particle
+/// pre-render (`ptx_prerender` at `0x143375C50`) async-compute submission.
+const ASYNC_MASK_PARTICLE_PRERENDER_BIT: u32 = 0x0004;
+/// Stock retail boot async-compute enable bitmask loaded at `0x141CA31F0`.
+const WATER_QUEUE_STOCK_MASK: u32 = 0x0000_DE4F;
+/// Exact 18-byte retail body of `0x141CA31F0`:
+///   `mov eax, 0xde4f`
+///   `mov dword ptr [rip + 0x5a15de5], eax`  ; `0x1476b8fe0`
+///   `mov dword ptr [rip + 0x5a15de3], eax`  ; `0x1476b8fe4`
+///   `ret`
+const WATER_QUEUE_EXPECTED_BYTES: [u8; 18] = [
+    0xB8, 0x4F, 0xDE, 0x00, 0x00, 0x89, 0x05, 0xE5, 0x5D, 0xA1, 0x05, 0x89, 0x05, 0xE3, 0x5D, 0xA1,
+    0x05, 0xC3,
+];
+
+fn parse_water_queue_env(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")),
+    }
+}
+
+fn water_queue_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_WATER_QUEUE").ok();
+        parse_water_queue_env(raw.as_deref())
+    })
+}
+
+/// Validates all 18 bytes of the retail boot async-compute mask initializer and
+/// returns the patched 18-byte replacement with the particle pre-render bit
+/// (`0x0004`) cleared (`0xDE4F -> 0xDE4B`). Fails closed (`None`) on any byte
+/// mismatch or unexpected length.
+fn build_water_queue_patch(observed: &[u8]) -> Option<[u8; 18]> {
+    if observed.len() < WATER_QUEUE_EXPECTED_BYTES.len() {
+        return None;
+    }
+    if observed[..WATER_QUEUE_EXPECTED_BYTES.len()] != WATER_QUEUE_EXPECTED_BYTES {
+        return None;
+    }
+    let stock = u32::from_le_bytes([observed[1], observed[2], observed[3], observed[4]]);
+    if stock != WATER_QUEUE_STOCK_MASK {
+        return None;
+    }
+    let patched_mask = stock & !ASYNC_MASK_PARTICLE_PRERENDER_BIT;
+    let mut replacement = WATER_QUEUE_EXPECTED_BYTES;
+    replacement[1..5].copy_from_slice(&patched_mask.to_le_bytes());
+    Some(replacement)
+}
+
+/// Clears the particle pre-render bit (`0x0004`) in RAGE's boot async-compute
+/// bitmask initializer (`title+0x01CA31F0`, fail-closed on any byte mismatch) so
+/// tiny particle pre-render runs inline on the direct queue without cross-queue
+/// fence bubbles. Opt-out via `PEGASUS_WATER_QUEUE=0`.
+pub fn water_queue(build_hash: &str, img: TitleImage) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !water_queue_enabled() {
+            tracing::info!("title_hooks: water-queue disabled via PEGASUS_WATER_QUEUE=0");
+            return;
+        }
+        // Only patch builds recognized by our retail hook table.
+        if pegasus_game::hooks::hooks(build_hash).is_none() {
+            tracing::warn!(
+                build_hash,
+                "title_hooks: water-queue skipped for unrecognized build hash (fail-closed)"
+            );
+            return;
+        }
+        // SAFETY: Mapped retail PE image before title threads start.
+        let observed = unsafe { img.code_slice(WATER_QUEUE_INIT_RVA, WATER_QUEUE_EXPECTED_BYTES.len()) };
+        let Some(replacement) = build_water_queue_patch(observed) else {
+            tracing::warn!(
+                rva = format_args!("{WATER_QUEUE_INIT_RVA:#x}"),
+                "title_hooks: water-queue byte verification failed; leaving boot async mask untouched (fail-closed)"
+            );
+            return;
+        };
+        // SAFETY: Exact 18-byte verification passed; image is idle prior to title boot.
+        match unsafe {
+            img.install_patch(
+                WATER_QUEUE_INIT_RVA,
+                &WATER_QUEUE_EXPECTED_BYTES,
+                &replacement,
+            )
+        } {
+            Ok(()) => {
+                let new_mask = WATER_QUEUE_STOCK_MASK & !ASYNC_MASK_PARTICLE_PRERENDER_BIT;
+                tracing::info!(
+                    rva = format_args!("{WATER_QUEUE_INIT_RVA:#x}"),
+                    old_mask = format_args!("{WATER_QUEUE_STOCK_MASK:#06x}"),
+                    new_mask = format_args!("{new_mask:#06x}"),
+                    "title_hooks: water-queue cleared particle pre-render async-compute bit (direct queue)"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    rva = format_args!("{WATER_QUEUE_INIT_RVA:#x}"),
+                    error = %err,
+                    "title_hooks: water-queue patch installation failed (fail-closed)"
+                );
+            }
+        }
+    });
 }
 
 // === Reflex Low-Latency Simulation & Render Frame Token Hooks ===
@@ -2045,5 +2160,53 @@ mod tree_lod_clamp_tests {
         // Empty / invalid SoA or NaN mult passes through cleanly.
         assert_eq!(clamp_tree_lod_multiplier(2.0, 2.0, &[], &[]), 2.0);
         assert!(clamp_tree_lod_multiplier(f32::NAN, 2.0, &near, &far).is_nan());
+    }
+}
+
+#[cfg(test)]
+mod water_queue_tests {
+    use super::{
+        ASYNC_MASK_PARTICLE_PRERENDER_BIT, WATER_QUEUE_EXPECTED_BYTES, WATER_QUEUE_STOCK_MASK,
+        build_water_queue_patch, parse_water_queue_env,
+    };
+
+    #[test]
+    fn water_queue_patch_clears_only_particle_prerender_bit_on_verified_bytes() {
+        let patched = build_water_queue_patch(&WATER_QUEUE_EXPECTED_BYTES)
+            .expect("exact 18-byte retail sequence must verify");
+        let patched_mask = u32::from_le_bytes([patched[1], patched[2], patched[3], patched[4]]);
+        assert_eq!(
+            patched_mask,
+            WATER_QUEUE_STOCK_MASK & !ASYNC_MASK_PARTICLE_PRERENDER_BIT
+        );
+        assert_eq!(patched_mask, 0x0000_DE4B);
+        // Every non-immediate instruction byte remains identical.
+        assert_eq!(patched[0], 0xB8);
+        assert_eq!(&patched[5..], &WATER_QUEUE_EXPECTED_BYTES[5..]);
+    }
+
+    #[test]
+    fn water_queue_patch_fails_closed_on_any_byte_mismatch_or_truncation() {
+        assert!(build_water_queue_patch(&[]).is_none());
+        assert!(build_water_queue_patch(&WATER_QUEUE_EXPECTED_BYTES[..17]).is_none());
+        for idx in 0..WATER_QUEUE_EXPECTED_BYTES.len() {
+            let mut mutated = WATER_QUEUE_EXPECTED_BYTES;
+            mutated[idx] ^= 0x01;
+            assert!(
+                build_water_queue_patch(&mutated).is_none(),
+                "byte mismatch at offset {idx} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn water_queue_env_defaults_on_and_honors_opt_out() {
+        assert!(parse_water_queue_env(None));
+        assert!(parse_water_queue_env(Some("")));
+        assert!(parse_water_queue_env(Some("1")));
+        assert!(parse_water_queue_env(Some("on")));
+        assert!(!parse_water_queue_env(Some("0")));
+        assert!(!parse_water_queue_env(Some("off")));
+        assert!(!parse_water_queue_env(Some("FALSE")));
     }
 }

@@ -7,7 +7,7 @@ use super::widgets::{DrawCtx, rect, rect_wh};
 use super::{ActionId, LauncherState, ToastTone};
 use crate::hardware::GpuVendor;
 use crate::health::{DlssFiles, FsrFiles, XessFiles};
-use crate::hyperion::{self, DiskSpaceEstimate, PackBadge};
+use crate::hyperion::{self, DiskSpaceEstimate};
 use crate::runtime::format_bytes;
 use crate::saves_mods::MigrationPreview;
 use crate::theme;
@@ -533,16 +533,14 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
             pegasus_hyperion::PgtxCodec::Zlib => "Zlib (No DLL)",
             pegasus_hyperion::PgtxCodec::Uncompressed => "Raw DMA",
         };
-        let bake_ready = hs.badge == PackBadge::Ready;
+        let bake_ready = !hs.needs_native_preparation();
         let bake_est = hyperion::estimate_required_bytes(hs.disk.remaining_source_bytes, rec_codec);
-        let bake_note = if bake_ready {
-            format!(
-                "{} of {} texture packs verified  ·  Original game files untouched.",
-                hs.ready_archives, hs.total_archives
-            )
+        let native_summary = hs.native_summary();
+        let bake_note = if hs.textures_ready() {
+            "Textures + Geometry learns during play. Manage learning in Prepare Game.".to_owned()
         } else if bake_est > 0 {
             format!(
-                "About {} ({rec_label})  ·  Pause or resume anytime.",
+                "About {} ({rec_label}) · Optional geometry learning uses extra cache space.",
                 DiskSpaceEstimate::format_bytes(bake_est),
             )
         } else {
@@ -557,7 +555,7 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
                 if located {
                     "Game found. Choose Prepare Game to finish setup and build shaders."
                 } else {
-                    "Select game_scarlett_master.exe to enable Play and Native Render Bake."
+                    "Select game_scarlett_master.exe to enable Play and Full Native Prepare."
                 },
                 "",
                 if located {
@@ -595,16 +593,20 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
             ),
             (
                 "04",
-                "Native Render Bake   ·   Optional",
-                if bake_ready {
-                    "Native PC texture packs ready  ·  Faster streaming active."
+                "Native preparation   ·   Optional",
+                if hs.textures_ready() {
+                    &native_summary
                 } else {
-                    "Build PC texture packs for faster streaming. You can play without them."
+                    "Build textures and optionally learn static geometry during play."
                 },
                 &bake_note,
-                "Native Render Bake",
+                if bake_ready {
+                    "Bake options"
+                } else {
+                    hs.native_label()
+                },
                 ActionId::PromptNativeRenderBake,
-                bake_ready,
+                bake_ready && !hs.pieces.failed(),
                 true,
             ),
         ];
@@ -690,7 +692,7 @@ pub(super) fn draw(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, hei
             }
             let enabled = setup.allows(&action);
             let btn_rect = rect_wh(right - 180.0, cy - 18.0, 162.0, 36.0);
-            if accent {
+            if accent && !bake_ready {
                 ctx.draw_accent_button(btn_rect, label, action, enabled);
             } else {
                 ctx.draw_button(btn_rect, label, action, enabled, false);

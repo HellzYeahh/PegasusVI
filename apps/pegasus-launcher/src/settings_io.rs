@@ -151,7 +151,8 @@ pub fn is_console_fidelity_setting(spec: &OptionSpec) -> bool {
         | SettingTarget::RtDistantFull
         | SettingTarget::GiProbeLatch
         | SettingTarget::RtaoEnabled
-        | SettingTarget::RtaoQuality => true,
+        | SettingTarget::RtaoQuality
+        | SettingTarget::SolariusGi => true,
         // Preserved PC UX, upscaler/FG provider, display/HDR, overlay, and profile preferences.
         SettingTarget::ConsoleProfile
         | SettingTarget::Upscaler
@@ -231,6 +232,7 @@ fn is_fidelity_value_untouched(spec: &OptionSpec, raw: &str, dlss_nr_active: boo
         | SettingTarget::RtDistantFull
         | SettingTarget::GiProbeLatch
         | SettingTarget::RtaoEnabled => is_bool_off(&lower),
+        SettingTarget::SolariusGi => matches!(lower.as_str(), "off" | "0" | "false" | "disabled"),
         SettingTarget::TextureBias => lower == "stock",
         SettingTarget::RtaoQuality => matches!(lower.as_str(), "balanced" | "1"),
         SettingTarget::RawReflections => is_bool_on(&lower),
@@ -473,10 +475,47 @@ impl InquisitorSensitivity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SolariusGiMode {
+    #[default]
+    Off,
+    High,
+    Overdrive,
+}
+
+impl SolariusGiMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::High, Self::Overdrive];
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "high" | "1" | "2bounce" | "2-bounce" => Self::High,
+            "overdrive" | "2" | "4bounce" | "4-bounce" => Self::Overdrive,
+            _ => Self::Off,
+        }
+    }
+
+    pub const fn as_ini(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::High => "high",
+            Self::Overdrive => "overdrive",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::High => "High (2-Bounce)",
+            Self::Overdrive => "Overdrive (4-Bounce)",
+        }
+    }
+}
+
 /// Launcher pre-launch settings synchronized bidirectionally with `data\7952987A\settings.ini`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickSettings {
     pub high_vram_resident: bool,
+    pub solarius_gi: SolariusGiMode,
     pub console_profile: ConsoleProfile,
     pub parity: ConsoleParityStatus,
     pub upscaler: Provider,
@@ -506,6 +545,7 @@ impl Default for QuickSettings {
     fn default() -> Self {
         Self {
             high_vram_resident: false,
+            solarius_gi: SolariusGiMode::Off,
             console_profile: ConsoleProfile::SeriesX,
             parity: ConsoleParityStatus::default(),
             // Legacy launcher presets only. They are never written by unrelated edits.
@@ -537,6 +577,7 @@ pub enum QuickEdit {
     Generator(Provider),
     FrameGen(FrameGenPreset),
     Resident(bool),
+    SolariusGi(SolariusGiMode),
     VisualSentinel(bool),
     InquisitorMode(bool),
     InquisitorPause(bool),
@@ -681,6 +722,10 @@ impl LosslessIni {
         let high_vram_resident = self.get("high_vram_resident").is_some_and(|v| {
             matches!(v.to_ascii_lowercase().as_str(), "on" | "1" | "true" | "yes")
         });
+        let solarius_gi = self
+            .get("solarius_gi")
+            .map(SolariusGiMode::parse)
+            .unwrap_or(SolariusGiMode::Off);
         let console_profile = self
             .get("console_profile")
             .map(ConsoleProfile::parse)
@@ -715,6 +760,7 @@ impl LosslessIni {
 
         QuickSettings {
             high_vram_resident,
+            solarius_gi,
             console_profile,
             parity,
             upscaler,
@@ -777,6 +823,10 @@ impl LosslessIni {
                     "high_vram_resident",
                     if on { "on" } else { "off" },
                 );
+                0
+            }
+            QuickEdit::SolariusGi(mode) => {
+                self.set("graphics", "solarius_gi", mode.as_ini());
                 0
             }
             QuickEdit::VisualSentinel(on) => {
@@ -1421,6 +1471,7 @@ tc_rt_bvh_distance = high
                 | SettingTarget::GiProbeLatch
                 | SettingTarget::RtaoEnabled
                 | SettingTarget::RtaoQuality
+                | SettingTarget::SolariusGi
                 | SettingTarget::Timecycle(_) => true,
                 _ => false,
             };
@@ -1728,5 +1779,62 @@ gi_probe_latch = on
                 "expected {key} to flag console fidelity override"
             );
         }
+    }
+
+    #[test]
+    fn solarius_gi_parity_matches_mode_parse_untouched_tokens() {
+        for raw in [
+            "off", "OFF", "0", "false", "disabled", "DISABLED", "default",
+        ] {
+            let ini = format!("[graphics]\nsolarius_gi = {raw}\n");
+            let qs = LosslessIni::parse(&ini).to_quick_settings();
+            assert!(
+                qs.is_console_parity(),
+                "expected solarius_gi = {raw} to preserve console parity: {:?}",
+                qs.parity.override_keys
+            );
+        }
+        // "no" is not accepted by SolariusMode::parse, so it must not silently pass as untouched.
+        for raw in ["no", "high", "overdrive", "1", "2"] {
+            let ini = format!("[graphics]\nsolarius_gi = {raw}\n");
+            let qs = LosslessIni::parse(&ini).to_quick_settings();
+            assert!(
+                qs.parity.override_keys.iter().any(|k| k == "solarius_gi"),
+                "expected solarius_gi = {raw} to flag override"
+            );
+        }
+
+        // QuickEdit roundtrip across off / high / overdrive + RestoreConsoleParity.
+        let mut doc = LosslessIni::parse("[graphics]\nconsole_profile = series-x\n");
+        for (mode, token) in [
+            (SolariusGiMode::High, "high"),
+            (SolariusGiMode::Overdrive, "overdrive"),
+            (SolariusGiMode::Off, "off"),
+        ] {
+            doc.apply_edit(QuickEdit::SolariusGi(mode));
+            let serialized = doc.serialize();
+            assert!(
+                serialized.contains(&format!("solarius_gi = {token}")),
+                "missing token {token} in {serialized:?}"
+            );
+            let parsed = LosslessIni::parse(&serialized).to_quick_settings();
+            assert_eq!(parsed.solarius_gi, mode);
+            if mode == SolariusGiMode::Off {
+                assert!(parsed.is_console_parity());
+            } else {
+                assert!(
+                    parsed
+                        .parity
+                        .override_keys
+                        .iter()
+                        .any(|k| k == "solarius_gi")
+                );
+            }
+        }
+        doc.apply_edit(QuickEdit::SolariusGi(SolariusGiMode::Overdrive));
+        assert_eq!(doc.apply_edit(QuickEdit::RestoreConsoleParity), 1);
+        let restored = doc.to_quick_settings();
+        assert_eq!(restored.solarius_gi, SolariusGiMode::Off);
+        assert!(restored.is_console_parity());
     }
 }

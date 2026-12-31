@@ -109,6 +109,60 @@ impl Lanes {
         })
     }
 
+    /// Raw `(lo, hi)` spans of live final ranges in both classes sharing a byte with
+    /// `[from, to)`, ascending, without cloning `Arc<FinalRange>`.
+    pub(super) fn meeting_spans(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        for lane in &self.by_class {
+            if !lane
+                .range(..to)
+                .next_back()
+                .is_some_and(|(_, f)| f.hi > from)
+            {
+                continue;
+            }
+            let start = found.len();
+            found.extend(
+                lane.range(..to)
+                    .rev()
+                    .take_while(|(_, f)| f.hi > from)
+                    .map(|(_, f)| (f.lo, f.hi)),
+            );
+            found[start..].reverse();
+        }
+        if found.len() > 1 {
+            found.sort_unstable_by_key(|&(lo, _)| lo);
+        }
+        found
+    }
+
+    /// Returns `true` iff live final ranges cover 100% of `[from, to)` without gaps.
+    pub(super) fn covers_whole(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        // Fast single-lane check first (avoids allocating for the 99% single-range case).
+        for lane in &self.by_class {
+            if let Some((_, first)) = lane.range(..=from).next_back()
+                && first.hi >= to
+            {
+                return true;
+            }
+        }
+        let spans = self.meeting_spans(from, to);
+        let mut cursor = from;
+        for (lo, hi) in spans {
+            if lo > cursor {
+                return false;
+            }
+            cursor = cursor.max(hi);
+            if cursor >= to {
+                return true;
+            }
+        }
+        cursor >= to
+    }
+
     /// Whether byte `at` is in a range of `class`.
     fn holds(&self, class: FinalKind, at: usize) -> bool {
         self.lane(class)

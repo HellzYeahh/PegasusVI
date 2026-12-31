@@ -166,9 +166,11 @@ pub(crate) struct State {
     #[cfg(feature = "diagnostics")]
     uav_log: views::UavLog,
     /// What is set on the host list itself, so a bind skips what stands:
-    /// the pipeline, the root signatures (graphics first, then compute),
+    /// the pipeline, the active dynamic depth bias (`f32::to_bits` triple),
+    /// the root signatures (graphics first, then compute),
     /// the arguments under them and the descriptor heaps.
     host_pipeline: usize,
+    host_depth_bias: Option<(u32, u32, u32)>,
     host_roots: [usize; 2],
     on_list: HeldArgs,
     host_heaps: [usize; 2],
@@ -210,6 +212,9 @@ pub(crate) struct State {
     /// Cached Tier-2 promoted `space2` compact descriptor tables built in this list,
     /// keyed by `(title_heap_ptr, plan_sig_hash, raw_words_fingerprint_128)`.
     promoted_tables: FastMap<(usize, u64, u128), bind::CachedPromotedTable>,
+    /// Stage `43B` O(1) block-epoch fast-check index into `promoted_tables`, keyed by
+    /// `(title_heap_ptr, plan_sig_hash, table_addr)` for single-table `PromotedTableRange`s.
+    promoted_table_epochs: FastMap<(usize, u64, u64), bind::PromotedEpochHit>,
     /// Per-list promoted `space2` CBV / `RawCbvSrv` resolution cache keyed by
     /// `(title_addr, size, min_bytes, is_raw_srv)` -> `(gpu_va, size_bytes)` (backing
     /// resources held once in `self.alive`), invalidated whenever `promoted_cbv_epoch` changes.
@@ -219,8 +224,8 @@ pub(crate) struct State {
     promoted_cbv_fast: [((u64, u32, u32, bool), (u64, u32)); 4],
     promoted_cbv_fast_len: u8,
     promoted_cbv_fast_cursor: u8,
-    /// `(list_id, refresh_epoch_0, refresh_epoch_1, cuts)` governing `promoted_cbvs`.
-    promoted_cbv_epoch: (u64, u64, u64, u64),
+    /// Common lifetime of promoted root views and both table indexes.
+    promoted_cbv_epoch: bind::PromotedCacheEpoch,
     /// Cumulative dynamic descriptor slots allocated for promoted compact tables in this list.
     promoted_slots_used: u32,
     /// The view tables the title bound and their lists ([`tables::Tables`]).
@@ -311,6 +316,7 @@ struct BindScratch {
     /// [`State::bind_promoted`]: staged dynamic runs & pending compact table inserts on miss.
     promoted_runs: Vec<(usize, u32, u32)>,
     promoted_inserts: Vec<((usize, u64, u128), bind::CachedPromotedTable)>,
+    promoted_epoch_inserts: Vec<((usize, u64, u64), bind::PromotedEpochHit)>,
     promoted_resolved: Vec<bind::ResolvedCompactEntry>,
 }
 
@@ -328,6 +334,7 @@ impl BindScratch {
             viewed,
             promoted_runs,
             promoted_inserts,
+            promoted_epoch_inserts,
             promoted_resolved,
         } = self;
         user_words.clear_keeping_room();
@@ -340,6 +347,7 @@ impl BindScratch {
         viewed.clear_keeping_room();
         promoted_runs.clear_keeping_room();
         promoted_inserts.clear_keeping_room();
+        promoted_epoch_inserts.clear_keeping_room();
         promoted_resolved.clear_keeping_room();
     }
 }
@@ -381,6 +389,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             uav_log,
             host_pipeline: pso_set,
+            host_depth_bias,
             host_roots: signatures_set,
             on_list: _,
             host_heaps: heaps_set,
@@ -391,6 +400,7 @@ impl State {
             staged_hold,
             root_uav_slots: root_uavs,
             promoted_tables,
+            promoted_table_epochs,
             promoted_cbvs,
             promoted_cbv_fast,
             promoted_cbv_fast_len,
@@ -446,6 +456,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         uav_log.clear_keeping_room();
         *pso_set = 0;
+        *host_depth_bias = None;
         *signatures_set = [0; 2];
         *heaps_set = [0; 2];
         *host_stencil = None;
@@ -455,11 +466,12 @@ impl State {
         staged_hold.finish();
         root_uavs.clear_keeping_room();
         promoted_tables.clear_keeping_room();
+        promoted_table_epochs.clear_keeping_room();
         promoted_cbvs.clear_keeping_room();
         *promoted_cbv_fast = Default::default();
         *promoted_cbv_fast_len = 0;
         *promoted_cbv_fast_cursor = 0;
-        *promoted_cbv_epoch = (0, 0, 0, 0);
+        *promoted_cbv_epoch = Default::default();
         *promoted_slots_used = 0;
         // (Lists keep bounded room: a reset forgets what they hold.)
         tables.forget();
@@ -531,6 +543,7 @@ impl State {
     /// set again at its next dispatch.
     pub(crate) fn compute_state_taken(&mut self) {
         self.host_pipeline = 0;
+        self.host_depth_bias = None;
         self.host_roots[1] = 0;
         self.bump_state_epoch();
     }
@@ -540,6 +553,7 @@ impl State {
     /// and pipeline so the next title draw or dispatch rebinds cleanly.
     pub(crate) fn compute_heaps_taken(&mut self) {
         self.host_pipeline = 0;
+        self.host_depth_bias = None;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.bump_state_epoch();
@@ -575,11 +589,13 @@ impl State {
     /// sets is set again at the next one, and the fixed-function state now.
     fn forget_host_state(&mut self, fresh: &HostList) {
         self.flush_pending_indirect(fresh);
+        fresh.invalidate_direct_state();
         self.last_indirect = None;
         self.last_fast_indirect = None;
         self.last_fg_compute_bind = (0, 0);
         self.bump_state_epoch();
         self.host_pipeline = 0;
+        self.host_depth_bias = None;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_stencil = None;

@@ -33,8 +33,8 @@ PegasusVI\
 
 ## 2. First-Time Setup
 
-1. Launch **`pegasus-launcher.exe`** and follow **Easy Setup** to point PegasusVI to your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files), optionally import existing saves, optionally run **Prepare game** to pre-compile shaders and GPU pipelines offline, and optionally run **Native Render Bake** to convert textures into native PC DirectStorage packs (zero-bake instant play works out of the box).
-2. **AMD / Intel Upscaling (Optional):** Extract `PegasusVI-v3.7.0-optional-amd-fsr.zip` (AMD FidelityFX SDK `v2.4.0`) or `PegasusVI-v3.7.0-optional-intel-xess.zip` (Intel XeSS SDK `v3.0.2`) into your PegasusVI root folder (or install with 1 click in **Easy Setup / PC check / Updates**). Official signed NVIDIA DLSS `v310.9.16` (SR/FG/RR) is already bundled in Core.
+1. Launch **`pegasus-launcher.exe`** and follow **Easy Setup** to point PegasusVI to your unpacked title folder (the directory containing `game_scarlett_master.exe` and `.rpf` data files), optionally import existing saves, optionally run **Prepare game** to pre-compile shaders and GPU pipelines offline, and optionally run **Native Render Bake** for pre-baked native PC DirectStorage texture/geometry packs (zero-bake instant play works out of the box with GPU-accelerated texture detiling).
+2. **AMD / Intel Upscaling (Optional):** Extract `PegasusVI-v4.1.0-optional-amd-fsr.zip` (AMD FidelityFX SDK `v2.4.0`) or `PegasusVI-v4.1.0-optional-intel-xess.zip` (Intel XeSS SDK `v3.0.2`) into your PegasusVI root folder (or install with 1 click in **Easy Setup / PC check / Updates**). Official signed NVIDIA DLSS `v310.9.16` (SR/FG/RR) is already bundled in Core.
 3. **NVIDIA GPUs:** Use **PC check → Auto-Fix** in the launcher (or run once from an **Administrator PowerShell** prompt) to raise the NVIDIA driver shader heap and prevent `0x887A0005` Device Removed crashes:
    ```powershell
    .\bin\pegasus.exe nv-profile --mb 2048

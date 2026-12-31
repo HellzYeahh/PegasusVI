@@ -59,14 +59,14 @@ pub(crate) use records::{
 };
 use records::{VIEW_TAG, write_words};
 pub(crate) use routes::{
-    mirror_now, release_dynamic, release_dynamic_batch, remake, structure_view_at, unmake_shown,
-    view_slot_returning,
+    invalidate_native_range, mirror_now, release_dynamic, release_dynamic_batch, remake,
+    structure_view_at, unmake_shown, view_slot_returning,
 };
 pub use routes::{view_slot_freed, view_slot_freeing};
 #[cfg(test)]
 use table::Views;
 use table::{GENERATIONS, KIND_SHIFT, MIP, PLACED, view_at};
-pub(crate) use table::{ended_in, forget, placed_address, views_ended};
+pub(crate) use table::{ended_in, entry_generation_matches, forget, placed_address, views_ended};
 #[cfg(feature = "diagnostics")]
 pub(crate) use table::{shapes_line, views_kept};
 pub(crate) use targets::{RtvRecord, create_dsv, create_rtv, dsv_record, rtv_record};

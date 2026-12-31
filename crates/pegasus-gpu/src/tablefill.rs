@@ -68,6 +68,8 @@ pub(crate) const INDEX: u32 = (1 << CLASS_SHIFT) - 1;
 /// slots, then one byte per run), and the first of its entry words.
 const HEADER_AT: u64 = 8;
 const WORDS_AT: u64 = 24;
+/// Layout words encode a ten-bit descriptor slot.
+const LAYOUT_SLOTS: u32 = 1 << 10;
 
 /// A fill no bind has picked up yet: the table's address and its layout.
 #[derive(Clone, Copy)]
@@ -105,6 +107,10 @@ pub fn filled(table_at: u64, layout_at: u64) {
     });
     if note.is_some() {
         let runs = layout_header(layout_at).to_le_bytes();
+        let size = u32::from(u16::from_le_bytes([runs[0], runs[1]]));
+        if size > 0 {
+            crate::descriptor::invalidate_native_range(table_at, size);
+        }
         if runs[2] != 0 || runs[4] != 0 {
             add(Tally::OddFillLayouts, 1);
             WARNED_ODD_LAYOUT.call_once(|| {
@@ -156,6 +162,8 @@ struct Parsed {
     as_persistent: bool,
     size: u32,
     words: Vec<u32>,
+    /// One bit per declared class, populated only on a promoted lookup.
+    classes: Vec<u8>,
 }
 
 impl Parsed {
@@ -165,6 +173,7 @@ impl Parsed {
         as_persistent: false,
         size: 0,
         words: Vec::new(),
+        classes: Vec::new(),
     };
 
     fn is(&self, address: u64, header: u64, as_persistent: bool) -> bool {
@@ -190,6 +199,49 @@ fn cache_slot(address: u64, as_persistent: bool) -> usize {
     (mixed as usize ^ usize::from(as_persistent)) & (CACHED_LAYOUTS - 1)
 }
 
+#[cfg(test)]
+thread_local! {
+    static MEMBERSHIP_SCANS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static LAYOUT_LOOKUPS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Promotion must prove exact membership even when descriptor epochs match.
+/// Index the immutable layout once, leaving ordinary table walks unchanged.
+#[inline]
+pub(crate) fn declares(of: TableSource, index: u32, class: u32) -> bool {
+    declares_all(of, [(index, class)])
+}
+
+/// Check just the requested slots, in any order, under one current layout header.
+#[inline]
+pub(crate) fn declares_all(of: TableSource, slots: impl IntoIterator<Item = (u32, u32)>) -> bool {
+    with_layout(of, |layout| {
+        slots
+            .into_iter()
+            .all(|(index, class)| layout.declares(index, class))
+    })
+    .unwrap_or(false)
+}
+
+impl Parsed {
+    #[inline]
+    fn declares(&mut self, index: u32, class: u32) -> bool {
+        if index >= self.size || index >= LAYOUT_SLOTS || class > CBV_RUN {
+            return false;
+        }
+        if self.classes.is_empty() {
+            #[cfg(test)]
+            MEMBERSHIP_SCANS.set(MEMBERSHIP_SCANS.get() + 1);
+            self.classes.resize(self.size.min(LAYOUT_SLOTS) as usize, 0);
+            for &word in &self.words {
+                self.classes[(word & INDEX) as usize] |= 1 << (word >> CLASS_SHIFT);
+            }
+        }
+        // Only one class may name this slot. Reject holes and conflicting runs.
+        self.classes[index as usize] == 1 << class
+    }
+}
+
 /// Appends to `into` the entries of the table `of` describes, each its
 /// index in the table with its class at [`CLASS_SHIFT`], read from its
 /// layout now or taken from the thread's cache when the layout's address
@@ -197,6 +249,14 @@ fn cache_slot(address: u64, as_persistent: bool) -> usize {
 /// undescribed table or one without a layout. An entry naming an index at
 /// or past the size is left out (reported once).
 pub(crate) fn entries(of: TableSource, into: &mut Vec<u32>) -> Option<u32> {
+    with_layout(of, |layout| {
+        into.extend_from_slice(&layout.words);
+        layout.size
+    })
+}
+
+#[inline]
+fn with_layout<T>(of: TableSource, use_layout: impl FnOnce(&mut Parsed) -> T) -> Option<T> {
     let (address, as_persistent) = match of {
         TableSource::Filled(at) => (at, false),
         TableSource::Global(index) => (read_tables()?.layout(index)?, true),
@@ -205,30 +265,22 @@ pub(crate) fn entries(of: TableSource, into: &mut Vec<u32>) -> Option<u32> {
     if address == 0 {
         return None;
     }
+    #[cfg(test)]
+    LAYOUT_LOOKUPS.set(LAYOUT_LOOKUPS.get() + 1);
     let header = layout_header(address);
     let slot = cache_slot(address, as_persistent);
-    let cached = PARSED.with_borrow(|cache| {
-        let hit = &cache[slot];
-        hit.is(address, header, as_persistent).then(|| {
-            into.extend_from_slice(&hit.words);
-            hit.size
-        })
-    });
-    if let Some(table_size) = cached {
-        return Some(table_size);
-    }
-    let first = into.len();
-    let table_size = parse(address, header, as_persistent, into);
     PARSED.with_borrow_mut(|cache| {
         let kept = &mut cache[slot];
-        kept.address = address;
-        kept.header = header;
-        kept.as_persistent = as_persistent;
-        kept.size = table_size;
-        kept.words.clear();
-        kept.words.extend_from_slice(&into[first..]);
-    });
-    Some(table_size)
+        if !kept.is(address, header, as_persistent) {
+            kept.words.clear();
+            kept.classes.clear();
+            kept.size = parse(address, header, as_persistent, &mut kept.words);
+            kept.address = address;
+            kept.header = header;
+            kept.as_persistent = as_persistent;
+        }
+        Some(use_layout(kept))
+    })
 }
 
 /// Reads the entry words of the layout at `address` (whose header is
@@ -251,7 +303,7 @@ fn parse(address: u64, header: u64, as_persistent: bool, into: &mut Vec<u32>) ->
         let word = unsafe {
             ((address + WORDS_AT + 4 * u64::from(position)) as *const u32).read_unaligned()
         };
-        let index = (word >> 16) & 0x3FF;
+        let index = (word >> 16) & (LAYOUT_SLOTS - 1);
         if index >= size {
             WARNED_PAST_SIZE.call_once(|| {
                 tracing::warn!(
@@ -727,6 +779,84 @@ mod pinned {
     }
 
     #[test]
+    fn d47_space2_repeated_membership_checks_share_one_layout_scan() {
+        let layout = fake_layout(
+            1024,
+            [0, 3, 0, 2, 1],
+            &[word(1), word(1), word(2), word(2), word(9), word(1023)],
+        );
+        let source = TableSource::Filled(layout);
+        MEMBERSHIP_SCANS.set(0);
+        for _ in 0..4 {
+            assert!(declares(source, 1, SRV_RUN));
+            assert!(!declares(source, 2, SRV_RUN));
+            assert!(!declares(source, 2, UAV_RUN));
+            assert!(!declares(source, 3, CBV_RUN));
+            assert!(declares(source, 9, UAV_RUN));
+            assert!(declares(source, 1023, CBV_RUN));
+            assert!(!declares(source, 1024, CBV_RUN));
+        }
+        assert_eq!(MEMBERSHIP_SCANS.get(), 1);
+    }
+
+    #[test]
+    fn d47_space2_batched_membership_matches_individual_checks_with_one_lookup() {
+        let source = TableSource::Filled(fake_layout(
+            1024,
+            [0, 3, 0, 2, 1],
+            &[word(1), word(1), word(2), word(2), word(9), word(1023)],
+        ));
+        for last in [
+            (9, UAV_RUN),
+            (2, SRV_RUN),
+            (2, UAV_RUN),
+            (3, CBV_RUN),
+            (9, SRV_RUN),
+            (1024, CBV_RUN),
+            (1, CBV_RUN + 1),
+        ] {
+            let slots = [(1023, CBV_RUN), (1, SRV_RUN), last];
+            let expected = slots.iter().all(|&(i, class)| declares(source, i, class));
+            LAYOUT_LOOKUPS.set(0);
+            assert_eq!(declares_all(source, slots), expected, "{last:?}");
+            assert_eq!(LAYOUT_LOOKUPS.get(), 1);
+        }
+        assert!(!declares_all(TableSource::Unknown, [(0, SRV_RUN)]));
+    }
+
+    #[test]
+    fn d47_space2_batched_membership_refreshes_a_reused_layout_address() {
+        let mut layout = [0u32, 0, 3 | (1 << 24), 1 << 24, 0, 0, word(0), word(2)];
+        let source = TableSource::Filled(layout.as_ptr() as u64);
+        let slots = [(2, CBV_RUN), (0, SRV_RUN)];
+        assert!(declares_all(source, slots));
+        layout[3] = 1 << 8; // Move slot 2 from the CBV run to the UAV run.
+        let same = TableSource::Filled(layout.as_ptr() as u64);
+        assert_eq!(source, same);
+        assert!(!declares_all(same, slots));
+        assert!(declares_all(same, [(2, UAV_RUN), (0, SRV_RUN)]));
+        assert!(!declares(same, 2, CBV_RUN));
+    }
+
+    #[test]
+    fn d47_space2_rechecks_layout_header_at_the_same_address() {
+        let mut layout = [0u32, 0, 1 | (1 << 24), 0, 0, 0, word(0)];
+        let at = layout.as_ptr() as u64;
+        assert!(declares(TableSource::Filled(at), 0, SRV_RUN));
+        // Same slot, same extent, new run class. Even a baseline walk between
+        // promoted binds must invalidate the old membership index.
+        layout[2] = 1;
+        layout[3] = 1 << 8;
+        let source = TableSource::Filled(layout.as_ptr() as u64);
+        assert_eq!(source, TableSource::Filled(at));
+        let mut words = Vec::new();
+        assert_eq!(entries(source, &mut words), Some(1));
+        assert_eq!(words, [UAV_RUN << CLASS_SHIFT]);
+        assert!(!declares(source, 0, SRV_RUN));
+        assert!(declares(source, 0, UAV_RUN));
+    }
+
+    #[test]
     fn a_transient_layout_reads_runs_11_13_15() {
         // +10 and +12 are set but a transient fill reads only +11, +13, +15:
         // 2 shader views, 2 unordered views (one past the size), 1 constant.
@@ -808,6 +938,11 @@ mod pinned {
         let mut out = Vec::new();
         assert_eq!(entries(TableSource::Global(0), &mut out), Some(4));
         assert_eq!(out, vec![0, 1, 2 | 1 << 16, 3 | 2 << 16]);
+        // The same layout has different runs when read as a transient fill.
+        assert!(declares(TableSource::Global(0), 1, SRV_RUN));
+        assert!(declares(TableSource::Filled(a), 1, CBV_RUN));
+        assert!(!declares(TableSource::Filled(a), 1, SRV_RUN));
+        assert!(declares(TableSource::Global(0), 1, SRV_RUN));
         out.clear();
         assert_eq!(entries(TableSource::Global(2), &mut out), Some(2));
         assert_eq!(out, vec![1]);

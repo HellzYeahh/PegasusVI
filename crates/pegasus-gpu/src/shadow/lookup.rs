@@ -383,6 +383,7 @@ fn decide(table: &Ledger, address: u64, end: u64) -> Step {
         let in_class_object = slot.object().is_some_and(|object| object.still_in_class());
         let stable_non_object = slot.object().is_none() || copy.buffer_object.is_none();
         if in_class_object || stable_non_object {
+            let copy = slot.for_use(copy);
             // Remember the resolved answer in the thread's 32-entry table-validated
             // TLS cache stamped with the table epoch read under this lock.
             #[cfg(feature = "diagnostics")]
@@ -534,6 +535,7 @@ fn store(
             crate::descriptor::stage::changed(key.0, slot.end);
         }
         slot.copy = Some(Arc::clone(&ours));
+        slot.bind_copy(true);
         drop(table);
         if let Some((held, piece)) = cut {
             enqueue(held, piece, &ours, Upload::FirstFill);

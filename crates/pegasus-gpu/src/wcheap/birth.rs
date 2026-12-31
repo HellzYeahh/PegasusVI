@@ -226,6 +226,20 @@ pub fn object_rings_making(starting: bool) {
     nest(Around::ObjectRings, starting);
 }
 
+/// Returns `(is_ring, is_taken_ring, is_object_ring)` for the calling thread's
+/// active ring creation nesting depth (`gbuf_ring_fill` / `taken_rings_making` /
+/// `object_rings_making`).
+#[inline]
+#[must_use]
+pub fn current_ring_context() -> (bool, bool, bool) {
+    DEPTH.with(|depths| {
+        let is_ring = depths[Around::RingFill as usize].get() > 0;
+        let is_taken_ring = is_ring && depths[Around::GpuRings as usize].get() > 0;
+        let is_object_ring = is_ring && depths[Around::ObjectRings as usize].get() > 0;
+        (is_ring, is_taken_ring, is_object_ring)
+    })
+}
+
 /// Bind flags, mem_flags, ring member.
 #[cfg(feature = "diagnostics")]
 type UnderWay = (u16, u16, bool);

@@ -385,6 +385,7 @@ pub(crate) fn created(base: usize, size: usize, coherent: bool) {
     filed.insert(base, object);
     EVER_MADE.store(true, Release);
     drop(filed);
+    crate::native_book::register_readback(base as u64, size as u64, "copyback::readbacks::created");
     let heap = usize::from(coherent);
     TALLY.bump(OBJECTS_MADE + heap);
     TALLY.bump_by(OBJECT_BYTES + heap, size as u64);
@@ -425,6 +426,8 @@ pub(crate) fn released(base: usize) -> bool {
     match filed.remove(&base) {
         Some(object) => {
             *object.live() = false;
+            drop(filed);
+            crate::native_book::retire_by_va_current(base as u64);
             TALLY.bump(OBJECTS_RELEASED);
             true
         }

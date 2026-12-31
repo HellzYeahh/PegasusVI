@@ -28,20 +28,32 @@ pub const LOW_VRAM_SURVIVAL_ENV: &str = "PEGASUS_LOW_VRAM_SURVIVAL";
 pub const LOW_VRAM_THRESHOLD_BYTES: u64 = 10 * GIB;
 /// Headroom preserved below DXGI local budget (`Budget - 1.0 GiB`).
 pub const SURVIVAL_HEADROOM_BYTES: u64 = GIB;
-/// Tighter headroom triggering level-2 mip-drop back-off (`Budget - 512 MiB`).
-pub const SURVIVAL_SEVERE_HEADROOM_BYTES: u64 = 512 * MIB;
-/// Maximum kept-mip cache size while below ceiling on `< 10 GiB` GPUs (`64 MiB`).
-pub const SURVIVAL_KEPT_MIP_MAX_BYTES: u64 = 64 * MIB;
-/// Minimum kept-mip cache size while comfortably below ceiling (`32 MiB`).
-const SURVIVAL_KEPT_MIP_MIN_BYTES: u64 = 32 * MIB;
+/// Near-OOM headroom below DXGI local budget triggering emergency level-1 mip drop
+/// and zeroing the kept-mip floor (`Budget - 384 MiB`, ~94.4% of a 6.85 GiB budget).
+/// Leaves normal and soft-capped 8 GB gameplay at `auto_mip_drop = 0` so explicit
+/// console `texture_detail = full` parity is preserved.
+pub const SURVIVAL_EMERGENCY_HEADROOM_BYTES: u64 = 384 * MIB;
+/// Tighter legacy alias kept for callers inspecting severe pressure headroom (`384 MiB`).
+pub const SURVIVAL_SEVERE_HEADROOM_BYTES: u64 = SURVIVAL_EMERGENCY_HEADROOM_BYTES;
+/// Asymmetric recovery hysteresis for automatic emergency mip-drop transitions (`384 MiB`),
+/// preventing boundary ping-pong and texture re-stream storms.
+pub const SURVIVAL_MIP_DROP_HYSTERESIS_BYTES: u64 = 384 * MIB;
+/// Maximum kept-mip cache size while below ceiling on `< 10 GiB` GPUs (`128 MiB`).
+pub const SURVIVAL_KEPT_MIP_MAX_BYTES: u64 = 128 * MIB;
+/// Minimum kept-mip cache size while comfortably below ceiling (`64 MiB`).
+const SURVIVAL_KEPT_MIP_MIN_BYTES: u64 = 64 * MIB;
+/// Non-zero hot kept-mip working floor (`32 MiB`) maintained under soft pressure or
+/// shared-spill back-off so hot textures do not enter a `0 MB` re-stream eviction storm.
+/// Drops to `0` only under genuine near-OOM emergency (`in_use >= Budget - 384 MiB`).
+pub const SURVIVAL_KEPT_MIP_FLOOR_BYTES: u64 = 32 * MIB;
 /// Accelerated idle staging arena release window (`1.5 s` vs `5.0 s` default).
 pub const SURVIVAL_STAGING_IDLE_MS: u64 = 1_500;
 /// WDDM PCIe shared-memory spill entry watermark (`1,152 MiB`) for `< 10 GiB` GPUs.
 pub const SHARED_SPILL_WATERMARK_MIB: u64 = 1_152;
 /// Hysteresis debounce band (`288 MiB`): shared-spill latch clears only below `864 MiB`.
 pub const BUDGET_DEBOUNCE_MIB: u64 = 288;
-/// Maximum automatic mip-drop level when combined with WDDM shared-spill protection.
-pub const MAX_AUTO_MIP_DROP: u32 = 3;
+/// Maximum automatic mip-drop level under genuine near-OOM VRAM exhaustion (`2`).
+pub const MAX_AUTO_MIP_DROP: u32 = 2;
 /// NGX `NVSDK_NGX_Result_FAIL_OutOfGPUMemory`.
 pub const NGX_OUT_OF_GPU_MEMORY: u32 = 0xBAD0_000D;
 /// NVIDIA Streamline `sl::Result::eWarnOutOfVRAM` (`4`).
@@ -72,7 +84,7 @@ pub fn parse_policy(raw: Option<&str>) -> Policy {
     }
 }
 
-fn env_policy() -> Policy {
+pub(crate) fn env_policy() -> Policy {
     static POLICY: OnceLock<Policy> = OnceLock::new();
     *POLICY.get_or_init(|| {
         let raw = pegasus_core::env::var(LOW_VRAM_SURVIVAL_ENV).ok();
@@ -101,10 +113,11 @@ pub const fn working_ceiling(budget_bytes: u64) -> u64 {
     if sub > half { sub } else { half }
 }
 
-/// Tighter placeable GPU allocation limit (`70%` of DXGI budget vs `80%` default).
+/// Tighter placeable GPU allocation limit (`75%` of DXGI budget vs `80%` default),
+/// preserving `25%` headroom while keeping hot shadow card buffers out of L0 `SHARED`.
 #[inline]
 pub const fn placeable_limit(budget_bytes: u64) -> u64 {
-    (budget_bytes / 10) * 7
+    (budget_bytes / 4) * 3
 }
 
 /// Pure hysteresis state machine for 8 GB WDDM shared-memory PCIe spill protection.
@@ -130,8 +143,13 @@ pub const fn evaluate_shared_spill_latch(
     }
 }
 
-/// Pure kept-mip cache ceiling under `< 10 GiB` survival mode, dropping immediately to `0`
-/// when WDDM PCIe shared-memory spilling is latched (unless an explicit env cap is set).
+/// Pure kept-mip cache ceiling under `< 10 GiB` survival mode:
+/// - Comfortably below `working_ceiling`: `64..=128 MiB` (`budget / 64`).
+/// - Above `working_ceiling` or while WDDM shared-spill protection is latched: holds a
+///   `32 MiB` hot working floor (`SURVIVAL_KEPT_MIP_FLOOR_BYTES`) so repeated textures do
+///   not thrash in a `0 MB` re-stream eviction storm.
+/// - Genuine near-OOM emergency (`in_use >= Budget - 384 MiB`): drops to `0` immediately
+///   (unless an explicit `PEGASUS_KEPT_MIPS_MB` override is set).
 #[inline]
 pub const fn kept_mip_ceiling_with_spill(
     budget_bytes: u64,
@@ -142,10 +160,17 @@ pub const fn kept_mip_ceiling_with_spill(
     if let Some(cap) = explicit_cap {
         return cap;
     }
-    if shared_spill_latched || in_use_bytes >= working_ceiling(budget_bytes) {
+    if budget_bytes == 0 {
         return 0;
     }
-    let slice = budget_bytes / 128;
+    let emergency = budget_bytes.saturating_sub(SURVIVAL_EMERGENCY_HEADROOM_BYTES);
+    if in_use_bytes >= emergency {
+        return 0;
+    }
+    if shared_spill_latched || in_use_bytes >= working_ceiling(budget_bytes) {
+        return SURVIVAL_KEPT_MIP_FLOOR_BYTES;
+    }
+    let slice = budget_bytes / 64;
     if slice < SURVIVAL_KEPT_MIP_MIN_BYTES {
         SURVIVAL_KEPT_MIP_MIN_BYTES
     } else if slice > SURVIVAL_KEPT_MIP_MAX_BYTES {
@@ -155,9 +180,9 @@ pub const fn kept_mip_ceiling_with_spill(
     }
 }
 
-/// Tight kept-mip cache ceiling on `< 10 GiB` GPUs: `0` when at/over working ceiling
-/// or while WDDM shared-spill protection is latched, otherwise `32..=64 MiB`
-/// (still honoring an explicit `PEGASUS_KEPT_MIPS_MB` override).
+/// Tight kept-mip cache ceiling on `< 10 GiB` GPUs: `64..=128 MiB` comfortably below ceiling,
+/// `32 MiB` hot working floor over ceiling or during shared-spill back-off, and `0` only at
+/// near-OOM emergency (`Budget - 384 MiB`), still honoring `PEGASUS_KEPT_MIPS_MB`.
 #[inline]
 pub fn kept_mip_ceiling(budget_bytes: u64, in_use_bytes: u64, explicit_cap: Option<u64>) -> u64 {
     kept_mip_ceiling_with_spill(
@@ -168,40 +193,50 @@ pub fn kept_mip_ceiling(budget_bytes: u64, in_use_bytes: u64, explicit_cap: Opti
     )
 }
 
-/// Automatic first-filled mip-drop floor (`0`, `1`, or `2`) under low-VRAM pressure.
+/// Stateless automatic first-filled mip-drop floor (`0`, `1`, or `2`) under genuine near-OOM
+/// VRAM pressure only (`0` across normal and soft-capped gameplay to preserve console
+/// `texture_detail = full` parity; `1` at `>= Budget - 384 MiB`; `2` at `>= Budget`).
 #[inline]
 pub const fn auto_mip_drop_floor(budget_bytes: u64, in_use_bytes: u64) -> u32 {
     if budget_bytes == 0 {
         return 0;
     }
-    let severe = budget_bytes.saturating_sub(SURVIVAL_SEVERE_HEADROOM_BYTES);
-    if in_use_bytes > severe {
+    let drop1_enter = budget_bytes.saturating_sub(SURVIVAL_EMERGENCY_HEADROOM_BYTES);
+    if in_use_bytes >= budget_bytes {
         2
-    } else if in_use_bytes > working_ceiling(budget_bytes) {
+    } else if in_use_bytes >= drop1_enter {
         1
     } else {
         0
     }
 }
 
-/// Automatic mip-drop floor boosted by `+1` (capped at [`MAX_AUTO_MIP_DROP`] = `3`)
-/// while WDDM shared-spill protection is latched.
+/// Hysteresis-damped automatic mip-drop floor (`0`, `1`, or `2`) for `< 10 GiB` GPUs.
+///
+/// Enters `1` only at genuine near-OOM (`>= Budget - 384 MiB`, clearing below `Budget - 768 MiB`)
+/// and enters `2` only at/over hard DXGI budget (`>= Budget`, clearing below `Budget - 384 MiB`).
+/// Never degrades explicit `texture_detail = full` during normal `5.5–6.3 GiB` gameplay and
+/// never ping-pongs across single-frame DXGI jitter.
 #[inline]
-pub const fn auto_mip_drop_floor_with_spill(
+pub const fn auto_mip_drop_floor_with_hysteresis(
     budget_bytes: u64,
     in_use_bytes: u64,
-    shared_spill_latched: bool,
+    prev_drop: u32,
 ) -> u32 {
-    let base = auto_mip_drop_floor(budget_bytes, in_use_bytes);
-    if shared_spill_latched {
-        let boosted = base + 1;
-        if boosted > MAX_AUTO_MIP_DROP {
-            MAX_AUTO_MIP_DROP
-        } else {
-            boosted
-        }
+    if budget_bytes == 0 {
+        return 0;
+    }
+    let drop2_enter = budget_bytes;
+    let drop1_enter = budget_bytes.saturating_sub(SURVIVAL_EMERGENCY_HEADROOM_BYTES);
+    let drop2_clear = drop2_enter.saturating_sub(SURVIVAL_MIP_DROP_HYSTERESIS_BYTES);
+    let drop1_clear = drop1_enter.saturating_sub(SURVIVAL_MIP_DROP_HYSTERESIS_BYTES);
+
+    if in_use_bytes >= drop2_enter || (prev_drop >= 2 && in_use_bytes >= drop2_clear) {
+        2
+    } else if in_use_bytes >= drop1_enter || (prev_drop >= 1 && in_use_bytes >= drop1_clear) {
+        1
     } else {
-        base
+        0
     }
 }
 
@@ -211,10 +246,24 @@ pub const fn staging_spare_idle_ms() -> u64 {
     SURVIVAL_STAGING_IDLE_MS
 }
 
-/// Empty `CardMemory` spare backing heaps retained under low-VRAM survival (`0`).
+/// Empty `CardMemory` spare backing heaps retained under low-VRAM survival for a given
+/// local VRAM pressure tier: retains `1` warm `64 MiB` slab during `Normal`/`SoftCapped`
+/// gameplay to eliminate per-frame `CreateHeap`/`Release` churn, dropping to `0` under
+/// `PriorityDowngrade` or `EmergencyEvict`.
 #[inline]
-pub const fn card_spare_heaps() -> usize {
-    0
+pub const fn card_spare_heaps_for(vram_pressure: crate::resident::Pressure) -> usize {
+    if (vram_pressure as u8) >= (crate::resident::Pressure::PriorityDowngrade as u8) {
+        0
+    } else {
+        1
+    }
+}
+
+/// Empty `CardMemory` spare backing heaps retained under low-VRAM survival (`1` warm slab
+/// below `PriorityDowngrade`, `0` under tight/emergency VRAM pressure).
+#[inline]
+pub fn card_spare_heaps() -> usize {
+    card_spare_heaps_for(crate::resident::vram_pressure())
 }
 
 /// Returns `true` for NGX `OutOfGPUMemory` (`0xBAD0_000D`).
@@ -283,12 +332,13 @@ pub(crate) fn update_from_sample(
     let now_spill = evaluate_shared_spill_latch(now_active, prev_spill, shared_in_use_bytes);
     SHARED_SPILL_LATCHED.store(now_spill, Ordering::Relaxed);
 
+    let prev_floor = AUTO_MIP_DROP.load(Ordering::Relaxed);
     let floor = if now_active {
-        auto_mip_drop_floor_with_spill(budget_bytes, in_use_bytes, now_spill)
+        auto_mip_drop_floor_with_hysteresis(budget_bytes, in_use_bytes, prev_floor)
     } else {
         0
     };
-    let prev_floor = AUTO_MIP_DROP.swap(floor, Ordering::Relaxed);
+    AUTO_MIP_DROP.store(floor, Ordering::Relaxed);
 
     if now_active != prev_active {
         if now_active {
@@ -364,35 +414,48 @@ mod tests {
 
     #[test]
     fn ceiling_kept_mip_and_auto_mip_drop_tighten_gracefully_on_8gb_gpu() {
+        use crate::resident::Pressure;
         let budget = 7_400 * MIB; // typical Windows DXGI local budget on an 8 GB card
         let ceil = working_ceiling(budget);
         assert_eq!(ceil, budget - GIB);
 
-        // Comfortably below ceiling: small 32..=64 MiB kept-mip cache, 0 auto mip drop.
+        // Comfortably below ceiling: healthy 64..=128 MiB kept-mip cache, 0 auto mip drop.
         assert_eq!(
             kept_mip_ceiling(budget, 5_000 * MIB, None),
-            57 * MIB + 832 * 1024
+            (budget / 64).clamp(SURVIVAL_KEPT_MIP_MIN_BYTES, SURVIVAL_KEPT_MIP_MAX_BYTES)
         );
         assert!(kept_mip_ceiling(budget, 5_000 * MIB, None) <= SURVIVAL_KEPT_MIP_MAX_BYTES);
+        assert!(kept_mip_ceiling(budget, 5_000 * MIB, None) >= SURVIVAL_KEPT_MIP_MIN_BYTES);
         assert_eq!(auto_mip_drop_floor(budget, 5_000 * MIB), 0);
 
-        // Over Budget - 1.0 GiB ceiling: evict idle kept mips (0 ceiling) & clamp mip drop to 1.
-        assert_eq!(kept_mip_ceiling(budget, ceil + 64 * MIB, None), 0);
-        assert_eq!(auto_mip_drop_floor(budget, ceil + 64 * MIB), 1);
+        // Over Budget - 1.0 GiB working ceiling (e.g. 6.4 GiB on 7.4 GiB budget):
+        // keeps 32 MiB hot working floor (no 0 MB eviction storm) and preserves
+        // console texture_detail = full parity (auto_mip_drop = 0).
+        assert_eq!(
+            kept_mip_ceiling(budget, ceil + 64 * MIB, None),
+            SURVIVAL_KEPT_MIP_FLOOR_BYTES
+        );
+        assert_eq!(auto_mip_drop_floor(budget, ceil + 64 * MIB), 0);
 
-        // Over Budget - 512 MiB severe pressure: escalate auto mip drop floor to 2.
-        assert_eq!(auto_mip_drop_floor(budget, budget - 256 * MIB), 2);
+        // Near-OOM emergency (>= Budget - 384 MiB): drop kept mips to 0 and engage drop 1.
+        let near_oom = budget - 256 * MIB;
+        assert_eq!(kept_mip_ceiling(budget, near_oom, None), 0);
+        assert_eq!(auto_mip_drop_floor(budget, near_oom), 1);
+
+        // At/over hard DXGI budget: engage drop 2.
+        assert_eq!(auto_mip_drop_floor(budget, budget), 2);
+        assert_eq!(auto_mip_drop_floor(budget, budget + 128 * MIB), 2);
 
         // Explicit user kept-mip cap is still honored if explicitly set.
-        assert_eq!(
-            kept_mip_ceiling(budget, ceil + 64 * MIB, Some(16 * MIB)),
-            16 * MIB
-        );
+        assert_eq!(kept_mip_ceiling(budget, near_oom, Some(16 * MIB)), 16 * MIB);
 
-        // Placeable cap = 70%, staging idle = 1500 ms, spare heaps = 0.
-        assert_eq!(placeable_limit(budget), (budget / 10) * 7);
+        // Placeable cap = 75%, staging idle = 1500 ms, warm spare heap = 1 below PriorityDowngrade.
+        assert_eq!(placeable_limit(budget), (budget / 4) * 3);
         assert_eq!(staging_spare_idle_ms(), 1_500);
-        assert_eq!(card_spare_heaps(), 0);
+        assert_eq!(card_spare_heaps_for(Pressure::Normal), 1);
+        assert_eq!(card_spare_heaps_for(Pressure::SoftCapped), 1);
+        assert_eq!(card_spare_heaps_for(Pressure::PriorityDowngrade), 0);
+        assert_eq!(card_spare_heaps_for(Pressure::EmergencyEvict), 0);
     }
 
     #[test]
@@ -462,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_spill_protection_enforces_hysteresis_mip_boost_and_zero_kept_mips() {
+    fn shared_spill_protection_enforces_hysteresis_floor_and_no_mip_ping_pong() {
         assert_eq!(SHARED_SPILL_WATERMARK_MIB, 1_152);
         assert_eq!(BUDGET_DEBOUNCE_MIB, 288);
         let clear_mib = SHARED_SPILL_WATERMARK_MIB - BUDGET_DEBOUNCE_MIB;
@@ -486,30 +549,51 @@ mod tests {
         assert!(!evaluate_shared_spill_latch(true, true, 863 * MIB));
         assert!(!evaluate_shared_spill_latch(true, false, 1_000 * MIB));
 
-        // Effect on auto_mip_drop (+1 capped at 3) and kept_mip_ceiling (drops to 0).
-        let budget = 7_372 * MIB;
-        let comfortable = 5_000 * MIB;
-        let over_ceil = working_ceiling(budget) + 64 * MIB;
-        let severe = budget - 256 * MIB;
-
+        // Real 8 GB RTX 5060 Series S dump scenario (budget = 6,852 MiB, in_use oscillating
+        // 5,780..6,110 MiB): auto_mip_drop stays 0 (preserves console texture_detail = full
+        // parity) and kept_mip_ceiling holds the 32 MiB hot working floor instead of collapsing
+        // to 0 MB and causing a 431,088-eviction storm!
+        let budget = 6_852 * MIB;
+        for sample_mb in [5_780u64, 5_845, 5_914, 6_043, 6_110, 5_800] {
+            assert_eq!(
+                auto_mip_drop_floor_with_hysteresis(budget, sample_mb * MIB, 0),
+                0,
+                "normal 8 GB gameplay at {sample_mb} MiB / 6852 MiB must not degrade mip parity"
+            );
+        }
         assert_eq!(
-            auto_mip_drop_floor_with_spill(budget, comfortable, false),
+            kept_mip_ceiling_with_spill(budget, 5_000 * MIB, None, false),
+            (budget / 64).clamp(SURVIVAL_KEPT_MIP_MIN_BYTES, SURVIVAL_KEPT_MIP_MAX_BYTES)
+        );
+        assert_eq!(
+            kept_mip_ceiling_with_spill(budget, 5_850 * MIB, None, true),
+            SURVIVAL_KEPT_MIP_FLOOR_BYTES
+        );
+        // True near-OOM emergency (>= budget - 384 MiB) still sheds kept mips to 0 and engages
+        // hysteresis-damped mip drop without ping-ponging across 384 MiB jitter.
+        let near_oom = budget - 384 * MIB;
+        assert_eq!(kept_mip_ceiling_with_spill(budget, near_oom, None, true), 0);
+        assert_eq!(auto_mip_drop_floor_with_hysteresis(budget, near_oom, 0), 1);
+        // Dropping 200 MiB below near_oom holds drop 1 (no ping-pong!).
+        assert_eq!(
+            auto_mip_drop_floor_with_hysteresis(budget, near_oom - 200 * MIB, 1),
+            1
+        );
+        // Clearing requires falling strictly below budget - 768 MiB.
+        assert_eq!(
+            auto_mip_drop_floor_with_hysteresis(budget, budget - 769 * MIB, 1),
             0
         );
-        assert_eq!(auto_mip_drop_floor_with_spill(budget, comfortable, true), 1);
-        assert_eq!(auto_mip_drop_floor_with_spill(budget, over_ceil, false), 1);
-        assert_eq!(auto_mip_drop_floor_with_spill(budget, over_ceil, true), 2);
-        assert_eq!(auto_mip_drop_floor_with_spill(budget, severe, false), 2);
+        // Level 2 enters at >= budget and holds down to budget - 384 MiB.
+        assert_eq!(auto_mip_drop_floor_with_hysteresis(budget, budget, 1), 2);
         assert_eq!(
-            auto_mip_drop_floor_with_spill(budget, severe, true),
-            MAX_AUTO_MIP_DROP
+            auto_mip_drop_floor_with_hysteresis(budget, budget - 200 * MIB, 2),
+            2
         );
-        assert_eq!(MAX_AUTO_MIP_DROP, 3);
-
-        assert!(kept_mip_ceiling_with_spill(budget, comfortable, None, false) > 0);
         assert_eq!(
-            kept_mip_ceiling_with_spill(budget, comfortable, None, true),
-            0
+            auto_mip_drop_floor_with_hysteresis(budget, budget - 385 * MIB, 2),
+            1
         );
+        assert_eq!(MAX_AUTO_MIP_DROP, 2);
     }
 }

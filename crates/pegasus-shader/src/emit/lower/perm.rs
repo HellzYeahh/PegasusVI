@@ -559,6 +559,7 @@ mod perm_unit_tests {
                 slot_views: lowered.slot_views,
                 promoted: lowered.promoted,
                 writes_resource_heap: lowered.writes_resource_heap,
+                uses_heap_rtas: lowered.uses_heap_rtas,
                 #[cfg(test)]
                 lds_allocated_bytes: lowered.lds_allocated_bytes,
             }

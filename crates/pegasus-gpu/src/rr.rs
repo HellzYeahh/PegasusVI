@@ -1215,7 +1215,10 @@ fn acquire_extractor(device: &d3d12::ID3D12Device) -> Option<&'static ExtractorC
         .as_ref()
 }
 
-fn supports_typed_uav_store(device: &d3d12::ID3D12Device, fmt: dxgi::DXGI_FORMAT) -> bool {
+pub(crate) fn supports_typed_uav_store(
+    device: &d3d12::ID3D12Device,
+    fmt: dxgi::DXGI_FORMAT,
+) -> bool {
     let mut query = d3d12::D3D12_FEATURE_DATA_FORMAT_SUPPORT {
         Format: fmt,
         ..Default::default()
@@ -2296,7 +2299,7 @@ fn tex2d_srv(fmt: dxgi::DXGI_FORMAT) -> d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-fn tex2d_uav(fmt: dxgi::DXGI_FORMAT) -> d3d12::D3D12_UNORDERED_ACCESS_VIEW_DESC {
+pub(crate) fn tex2d_uav(fmt: dxgi::DXGI_FORMAT) -> d3d12::D3D12_UNORDERED_ACCESS_VIEW_DESC {
     d3d12::D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: fmt,
         ViewDimension: d3d12::D3D12_UAV_DIMENSION_TEXTURE2D,

@@ -18,7 +18,8 @@ use std::sync::mpsc::{self, Receiver};
 use anyhow::{Context, Result, bail};
 use pegasus_hyperion::{
     ArchiveBakeStatus, BakeScope, CompressionLevel, DsCodecModule, HyperionManifest,
-    MANIFEST_FILENAME, PgtxCodec, PgtxPack, discover_game_archives_filtered,
+    MANIFEST_FILENAME, PgpcCodec, PgtxCodec, PgtxPack, PieceBakeEstimate, PiecePackStore,
+    discover_game_archives_filtered, discover_rpf9_archives,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_core::PCWSTR;
@@ -165,6 +166,219 @@ pub struct DirectStorageStatus {
     pub gpu_zstd: bool,
 }
 
+/// Opt-in Native Render Bake mode controlling whether DirectStorage `.pgpc`
+/// geometry piece packs are included alongside `.pgtx` texture packs.
+///
+/// Zero-Bake instant play stays the default when unbaked (`0 B`); when baking,
+/// `TexturesOnly` is the default mode and `TexturesAndPieces` is strictly opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HyperionBakeMode {
+    /// Default bake mode: converts `.pgtx` textures only (`0 B` geometry tax).
+    #[default]
+    TexturesOnly,
+    /// Opt-in bake mode: converts `.pgtx` textures + `.pgpc` DirectStorage geometry pieces.
+    TexturesAndPieces,
+}
+
+impl HyperionBakeMode {
+    /// Returns `true` when optional `.pgpc` geometry packs are enabled for this bake mode.
+    #[must_use]
+    pub const fn include_pieces(self) -> bool {
+        matches!(self, Self::TexturesAndPieces)
+    }
+
+    /// Localized user-facing mode label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TexturesOnly => pegasus_core::i18n::text("hyperion.bake_mode.textures_only"),
+            Self::TexturesAndPieces => {
+                pegasus_core::i18n::text("hyperion.bake_mode.textures_and_pieces")
+            }
+        }
+    }
+}
+
+/// Fast read-only readiness status for 100% offline RPF9 geometry/CPU-LZ4/BVH-facts baking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rpf9OfflineReadiness {
+    pub retail_exe_present: bool,
+    pub rpf_archive_count: usize,
+    pub rpf_total_bytes: u64,
+    pub cpu_lz4_pack_count: usize,
+    pub bvh_facts_pack_count: usize,
+    /// `true` when retail `game_scarlett_master.exe` + `.rpf` archives are present for opt-in offline baking.
+    pub offline_bake_available: bool,
+}
+
+/// Scans `game_dir` and `pieces_dir` strictly read-only (metadata only) to report
+/// opt-in offline RPF9 geometry/CPU-LZ4/BVH-facts readiness for the Launcher UI.
+#[must_use]
+pub fn scan_rpf9_offline_readiness(
+    game_dir: Option<&Path>,
+    pieces_dir: &Path,
+) -> Rpf9OfflineReadiness {
+    let mut out = Rpf9OfflineReadiness::default();
+    if let Some(gd) = game_dir.filter(|d| d.is_dir()) {
+        let corpus = discover_rpf9_archives(gd);
+        out.retail_exe_present = corpus.retail_exe_path.is_some();
+        out.rpf_archive_count = corpus.archive_paths.len();
+        out.rpf_total_bytes = corpus.total_bytes;
+        out.offline_bake_available = out.retail_exe_present && out.rpf_archive_count > 0;
+    }
+    if let Ok(rd) = fs::read_dir(pieces_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("pglz") {
+                    out.cpu_lz4_pack_count += 1;
+                } else if ext.eq_ignore_ascii_case("pgbf") {
+                    out.bvh_facts_pack_count += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Scanned on-disk status and disk estimate for optional `.pgpc` geometry piece packs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HyperionPiecesStatus {
+    pub version: u64,
+    pub pieces_dir: PathBuf,
+    pub learning_enabled: bool,
+    pub pack_count: usize,
+    pub entry_count: u64,
+    pub existing_bytes: u64,
+    pub corrupt_packs: usize,
+    pub verification_failed: bool,
+    pub staged_capture_files: usize,
+    pub covered_capture_files: usize,
+    pub staged_capture_bytes: u64,
+    pub estimate: PieceBakeEstimate,
+    pub offline_rpf9: Rpf9OfflineReadiness,
+}
+
+impl HyperionPiecesStatus {
+    #[must_use]
+    pub fn installed(&self) -> bool {
+        self.pack_count > 0 && self.entry_count > 0
+    }
+
+    #[must_use]
+    pub fn offline_companions_installed(&self) -> bool {
+        self.offline_rpf9.cpu_lz4_pack_count > 0 || self.offline_rpf9.bvh_facts_pack_count > 0
+    }
+
+    #[must_use]
+    pub fn can_bake_rpf9_offline(&self) -> bool {
+        self.offline_rpf9.offline_bake_available
+    }
+
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.corrupt_packs > 0 || self.verification_failed
+    }
+
+    #[must_use]
+    pub fn needs_bake(&self) -> bool {
+        self.staged_capture_files > 0
+            && (!self.installed()
+                || self.failed()
+                || self.covered_capture_files < self.staged_capture_files)
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> &'static str {
+        if self.failed() {
+            "Geometry check failed"
+        } else if self.needs_bake() {
+            if self.installed() {
+                "Geometry partial"
+            } else {
+                "Geometry pending"
+            }
+        } else if self.staged_capture_files > 0 {
+            "Captures baked"
+        } else if self.installed() {
+            "Geometry installed"
+        } else if self.learning_enabled {
+            "Awaiting geometry"
+        } else if self.pack_count > 0 {
+            "Geometry not baked"
+        } else {
+            "No geometry captured"
+        }
+    }
+}
+
+/// Default location of optional Hyperion `.pgpc` geometry piece packs under `runtime_root`.
+#[must_use]
+pub fn default_pieces_dir(runtime_root: &Path) -> PathBuf {
+    runtime_root.join("cache").join("hyperion").join("pieces")
+}
+
+/// Order scans by start and verification by receipt, independently of UI delivery.
+pub(crate) fn next_scan_version() -> u64 {
+    static VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    VERSION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Scans `cache/hyperion/pieces/` cleanly via `PiecePackStore::open_optional` (`0 ms` when absent)
+/// and inspects `<pieces_dir>/captures` to compute a real staged-corpus `PieceBakeEstimate`.
+#[must_use]
+pub fn scan_pieces_status(runtime_root: &Path, codec: PgtxCodec) -> HyperionPiecesStatus {
+    scan_pieces_at(runtime_root, None, codec, next_scan_version())
+}
+
+/// Scans `cache/hyperion/pieces/` AND preserves `offline_rpf9` readiness against `game_dir`
+/// (used on `GameExited` so closing the title does not clobber offline-bake readiness).
+#[must_use]
+pub fn scan_pieces_status_for_game(
+    runtime_root: &Path,
+    game_dir: Option<&Path>,
+    codec: PgtxCodec,
+) -> HyperionPiecesStatus {
+    scan_pieces_at(runtime_root, game_dir, codec, next_scan_version())
+}
+
+fn scan_pieces_at(
+    runtime_root: &Path,
+    game_dir: Option<&Path>,
+    codec: PgtxCodec,
+    version: u64,
+) -> HyperionPiecesStatus {
+    let pieces_dir = default_pieces_dir(runtime_root);
+    let captures_dir = pieces_dir.join("captures");
+    let pcodec = PgpcCodec::from_pgtx_preference(codec);
+    let store =
+        PiecePackStore::open_optional(&pieces_dir).unwrap_or_else(|_| PiecePackStore::empty());
+    let (staged, covered_capture_files) = store.capture_coverage(&captures_dir);
+    let estimate = store.staged_estimate(pcodec, staged, covered_capture_files);
+    let offline_rpf9 = scan_rpf9_offline_readiness(game_dir, &pieces_dir);
+    HyperionPiecesStatus {
+        version,
+        learning_enabled: pieces_dir.join("learn.enabled").is_file(),
+        verification_failed: pieces_dir
+            .join(pegasus_hyperion::pieces::PIECES_VERIFICATION_FAILED)
+            .try_exists()
+            .unwrap_or(true),
+        pieces_dir,
+        pack_count: store.pack_count(),
+        entry_count: store.total_entries(),
+        existing_bytes: store.total_bytes(),
+        corrupt_packs: store.corrupt_files().len(),
+        staged_capture_files: staged.file_count,
+        covered_capture_files,
+        staged_capture_bytes: staged.total_bytes,
+        estimate,
+        offline_rpf9,
+    }
+}
+
 /// Complete scanned status of optional PC texture packs and DirectStorage DLL availability.
 #[derive(Debug, Clone)]
 pub struct HyperionPackStatus {
@@ -184,6 +398,7 @@ pub struct HyperionPackStatus {
     pub corrupt_archives: usize,
     pub total_entries: u64,
     pub disk: DiskSpaceEstimate,
+    pub pieces: HyperionPiecesStatus,
     pub manifest_updated_unix_secs: Option<u64>,
 }
 
@@ -191,6 +406,37 @@ impl HyperionPackStatus {
     /// Updates disk space estimates cleanly when the user toggles codecs in the UI.
     pub fn reestimate_disk(&mut self, codec: PgtxCodec) {
         self.disk.update_for_codec(codec);
+        let pcodec = PgpcCodec::from_pgtx_preference(codec);
+        let captures_dir = self.pieces.pieces_dir.join("captures");
+        self.pieces.estimate = PieceBakeEstimate::for_launcher_staged(
+            pcodec,
+            Some(&self.pieces.pieces_dir),
+            Some(&captures_dir),
+        );
+    }
+
+    /// Total estimated additional disk bytes needed for the chosen `mode`.
+    #[must_use]
+    pub fn effective_required_bytes(&self, mode: HyperionBakeMode) -> u64 {
+        match mode {
+            HyperionBakeMode::TexturesOnly => self.disk.estimated_required_bytes,
+            HyperionBakeMode::TexturesAndPieces => self
+                .disk
+                .estimated_required_bytes
+                .saturating_add(self.pieces.estimate.additional_bytes_needed),
+        }
+    }
+
+    /// Returns `true` when available disk space covers `mode` (with 1 GiB safety margin).
+    #[must_use]
+    pub fn sufficient_space_for(&self, mode: HyperionBakeMode) -> bool {
+        let needed = self.effective_required_bytes(mode);
+        if needed == 0 {
+            return true;
+        }
+        self.disk
+            .available_disk_bytes
+            .is_none_or(|avail| avail >= needed.saturating_add(DISK_HEADROOM_BYTES))
     }
 
     /// Returns `true` when DirectStorage `1.4.0` (both DLLs + Zstd/GDeflate support when probed) is ready.
@@ -198,6 +444,81 @@ impl HyperionPackStatus {
     pub fn is_ds_1_4_ready(&self) -> bool {
         self.dstorage_ready
             && (!self.dstorage_probed || (self.ds_gdeflate_ready && self.ds_zstd_ready))
+    }
+
+    /// All discovered textures are prepared. Optional geometry has its own state.
+    #[must_use]
+    pub fn textures_ready(&self) -> bool {
+        self.scope == BakeScope::All && self.badge == PackBadge::Ready
+    }
+
+    #[must_use]
+    pub fn needs_native_preparation(&self) -> bool {
+        !self.textures_ready() || self.pieces.needs_bake()
+    }
+
+    /// With no captures the user can still opt into recording without a texture rebake.
+    #[must_use]
+    pub fn can_offer_learning(&self) -> bool {
+        self.textures_ready()
+            && !self.pieces.learning_enabled
+            && !self.pieces.failed()
+            && !self.pieces.installed()
+            && self.pieces.staged_capture_files == 0
+    }
+
+    #[must_use]
+    pub fn is_full_native_ready(&self) -> bool {
+        !self.needs_native_preparation() && self.pieces.staged_capture_files > 0
+    }
+
+    #[must_use]
+    pub fn native_label(&self) -> &'static str {
+        if !self.textures_ready() {
+            "Full Native Prepare"
+        } else if self.pieces.needs_bake() {
+            if self.pieces.failed() {
+                "Repair geometry"
+            } else {
+                "Bake geometry"
+            }
+        } else if self.is_full_native_ready() {
+            "Textures + captures"
+        } else {
+            "Textures ready"
+        }
+    }
+
+    /// Use disk coverage for a successful job. The CLI's generic completion
+    /// event only describes textures and cannot establish geometry readiness.
+    #[must_use]
+    pub fn native_summary(&self) -> String {
+        let label = match self.badge {
+            PackBadge::Ready if self.textures_ready() => "Textures ready",
+            PackBadge::Ready => "Selected textures ready",
+            _ if !self.pieces.learning_enabled
+                && !self.pieces.failed()
+                && !self.pieces.installed()
+                && !self.pieces.needs_bake() =>
+            {
+                return self.badge.summary().to_owned();
+            }
+            PackBadge::Absent => "Optional textures",
+            PackBadge::Partial => "Textures incomplete",
+            PackBadge::Stale => "Refresh textures",
+            PackBadge::Corrupt => "Repair textures",
+        };
+        let learning = if self.pieces.learning_enabled {
+            " · Learning on"
+        } else {
+            ""
+        };
+        format!(
+            "{label} {}/{} · {}{learning}",
+            self.ready_archives,
+            self.total_archives,
+            self.pieces.summary()
+        )
     }
 }
 
@@ -311,6 +632,7 @@ pub fn scan_pack_status(
     codec: PgtxCodec,
     scope: BakeScope,
 ) -> HyperionPackStatus {
+    let version = next_scan_version();
     let packs_dir = packs_dir_override
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
@@ -448,6 +770,8 @@ pub fn scan_pack_status(
     };
     disk.update_for_codec(codec);
 
+    let pieces = scan_pieces_at(runtime_root, game_dir, codec, version);
+
     HyperionPackStatus {
         badge,
         packs_dir,
@@ -465,6 +789,7 @@ pub fn scan_pack_status(
         corrupt_archives,
         total_entries,
         disk,
+        pieces,
         manifest_updated_unix_secs: manifest.map(|m| m.updated_unix_secs),
     }
 }
@@ -476,6 +801,9 @@ pub enum BakeEventKind {
     Paused,
     Complete,
     Checked,
+    PiecesVerified,
+    PiecesBaked,
+    PiecesSkipped,
     Cancelled,
     Cleaned,
     Error,
@@ -485,6 +813,7 @@ pub enum BakeEventKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BakeProgressFrame {
     pub event: BakeEventKind,
+    pub verification_version: u64,
     pub phase: String,
     pub archives_done: u64,
     pub archives_total: u64,
@@ -505,6 +834,14 @@ pub struct BakeProgressFrame {
     pub missing_or_stale: Option<u64>,
     /// Present only on `Checked` frames.
     pub corrupt: Option<u64>,
+    /// Present on `PiecesVerified` frames (or merged into `Checked` after `--check --include-pieces`).
+    pub pieces_healthy: Option<bool>,
+    /// Total `.pgpc` packs inspected during pieces verification.
+    pub pieces_packs: Option<u64>,
+    /// Corrupt `.pgpc` packs found during pieces verification.
+    pub pieces_corrupt: Option<u64>,
+    /// Verified `.pgpc` entries found during pieces verification.
+    pub pieces_entries: Option<u64>,
 }
 
 fn format_thousands(n: u64) -> String {
@@ -541,10 +878,26 @@ impl BakeProgressFrame {
             self.event,
             BakeEventKind::Complete
                 | BakeEventKind::Checked
+                | BakeEventKind::PiecesVerified
                 | BakeEventKind::Cancelled
                 | BakeEventKind::Cleaned
                 | BakeEventKind::Error
         )
+    }
+
+    /// Merges a `PiecesVerified` verification outcome into a texture `Checked` frame so that
+    /// corrupt `.pgpc` geometry packs ALWAYS fail overall verification cleanly.
+    pub fn merge_pieces_verify(&mut self, pieces: &BakeProgressFrame) {
+        self.verification_version = pieces.verification_version;
+        self.pieces_healthy = pieces.pieces_healthy;
+        self.pieces_packs = pieces.pieces_packs;
+        self.pieces_corrupt = pieces.pieces_corrupt;
+        self.pieces_entries = pieces.pieces_entries;
+        let pieces_bad =
+            pieces.pieces_healthy == Some(false) || pieces.pieces_corrupt.unwrap_or(0) > 0;
+        if pieces_bad {
+            self.check_ready = Some(false);
+        }
     }
 
     /// Concise user-facing progress status line for the Launcher UI.
@@ -552,19 +905,45 @@ impl BakeProgressFrame {
     pub fn status_line(&self) -> String {
         match self.event {
             BakeEventKind::Complete => format!(
-                "Ready · {} packs · {} mips · {} ({} skipped)",
+                "Texture bake complete · {} packs · {} mips · {} ({} skipped)",
                 self.archives_done,
                 format_thousands(self.textures_done),
                 DiskSpaceEstimate::format_bytes(self.bytes_written),
                 self.skipped,
             ),
             BakeEventKind::Checked => {
-                if self.check_ready == Some(true) {
+                let pieces_corrupt = self.pieces_corrupt.unwrap_or(0);
+                let pieces_bad = self.pieces_healthy == Some(false) || pieces_corrupt > 0;
+                if self.check_ready == Some(true) && !pieces_bad {
+                    if let Some(pp) = self
+                        .pieces_packs
+                        .filter(|&n| n > 0 && self.pieces_entries.unwrap_or(0) > 0)
+                    {
+                        format!(
+                            "Verified · {}/{} texture packs + {pp} geometry pack(s) ready ({} mips)",
+                            self.archives_done,
+                            self.archives_total,
+                            format_thousands(self.textures_done),
+                        )
+                    } else {
+                        format!(
+                            "Verified · {}/{} packs ready ({} mips)",
+                            self.archives_done,
+                            self.archives_total,
+                            format_thousands(self.textures_done),
+                        )
+                    }
+                } else if pieces_bad && pieces_corrupt == 0 {
                     format!(
-                        "Verified · {}/{} packs ready ({} mips)",
+                        "{} / {} texture packs · Geometry verification incomplete",
+                        self.archives_done, self.archives_total
+                    )
+                } else if pieces_bad {
+                    format!(
+                        "Rebuild needed · {}/{} texture packs · {} corrupt geometry (.pgpc) pack(s)",
                         self.archives_done,
                         self.archives_total,
-                        format_thousands(self.textures_done),
+                        pieces_corrupt.max(1),
                     )
                 } else if self.corrupt.unwrap_or(0) > 0 {
                     format!(
@@ -580,6 +959,35 @@ impl BakeProgressFrame {
                     )
                 }
             }
+            BakeEventKind::PiecesVerified => {
+                let corrupt = self.pieces_corrupt.unwrap_or(0);
+                if self.pieces_healthy == Some(false) && corrupt == 0 {
+                    "Geometry verification incomplete · Check codec availability".to_owned()
+                } else if self.pieces_healthy == Some(true) && self.pieces_entries.unwrap_or(0) == 0
+                {
+                    "Geometry not baked".to_owned()
+                } else if self.pieces_healthy == Some(true) && corrupt == 0 {
+                    format!(
+                        "Verified · {} geometry (.pgpc) pack(s) ready ({} pieces)",
+                        self.pieces_packs.unwrap_or(0),
+                        format_thousands(self.pieces_entries.unwrap_or(0)),
+                    )
+                } else {
+                    format!(
+                        "Rebuild needed · {} corrupt geometry (.pgpc) pack(s)",
+                        corrupt.max(1),
+                    )
+                }
+            }
+            BakeEventKind::PiecesBaked if self.pieces_entries.unwrap_or(0) == 0 => {
+                "Geometry not baked".to_owned()
+            }
+            BakeEventKind::PiecesBaked => format!(
+                "Baked geometry pack · {} pieces · {}",
+                format_thousands(self.pieces_entries.unwrap_or(0)),
+                DiskSpaceEstimate::format_bytes(self.bytes_written),
+            ),
+            BakeEventKind::PiecesSkipped => "Geometry not baked · No captures staged".to_owned(),
             BakeEventKind::Cancelled => {
                 "Cancelled · Finished packs saved, resume anytime".to_owned()
             }
@@ -588,6 +996,9 @@ impl BakeProgressFrame {
                 self.archives_done,
                 DiskSpaceEstimate::format_bytes(self.bytes_written),
             ),
+            BakeEventKind::Error if self.phase == "bake_pieces" => {
+                format!("Geometry bake error · {}", self.message)
+            }
             BakeEventKind::Error => format!("Texture pack error · {}", self.message),
             BakeEventKind::Paused => format!(
                 "Paused · {}/{} packs · {}",
@@ -629,18 +1040,233 @@ pub fn parse_progress_line(line: &str) -> Option<BakeProgressFrame> {
         return None;
     }
     let val = json::parse(trimmed).ok()?;
-    let event = match val.get("event")?.as_str()? {
+    let ev_name = val.get("event")?.as_str()?;
+    match ev_name {
+        "pieces_verified" => {
+            let healthy = val.get("healthy").and_then(json::JsonValue::as_bool)?;
+            let packs_total = val
+                .get("packs_total")
+                .and_then(json::JsonValue::as_u64)
+                .unwrap_or(0);
+            let corrupt_packs = val
+                .get("corrupt_packs")
+                .and_then(json::JsonValue::as_u64)
+                .unwrap_or(0);
+            let verified_entries = val
+                .get("verified_entries")
+                .and_then(json::JsonValue::as_u64)
+                .unwrap_or(0);
+            let total_entries = val
+                .get("total_entries")
+                .and_then(json::JsonValue::as_u64)
+                .unwrap_or(verified_entries);
+            let healthy = healthy && total_entries == verified_entries && corrupt_packs == 0;
+            let total_bytes = val
+                .get("total_bytes")
+                .and_then(json::JsonValue::as_u64)
+                .unwrap_or(0);
+            let message = val
+                .get("message")
+                .and_then(json::JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            return Some(BakeProgressFrame {
+                event: BakeEventKind::PiecesVerified,
+                verification_version: next_scan_version(),
+                phase: val
+                    .get("phase")
+                    .and_then(json::JsonValue::as_str)
+                    .unwrap_or("verify")
+                    .to_owned(),
+                archives_done: val
+                    .get("valid_packs")
+                    .and_then(json::JsonValue::as_u64)
+                    .unwrap_or_else(|| packs_total.saturating_sub(corrupt_packs)),
+                archives_total: packs_total,
+                textures_done: verified_entries,
+                textures_total: total_entries,
+                bytes_written: total_bytes,
+                skipped: 0,
+                skipped_unsupported: 0,
+                paused: false,
+                dstorage_gpu: false,
+                codec: None,
+                scope: None,
+                current_archive: String::new(),
+                message,
+                check_ready: Some(healthy && corrupt_packs == 0),
+                missing_or_stale: None,
+                corrupt: Some(corrupt_packs),
+                pieces_healthy: Some(healthy),
+                pieces_packs: Some(packs_total),
+                pieces_corrupt: Some(corrupt_packs),
+                pieces_entries: Some(verified_entries),
+            });
+        }
+        "pieces_baked" | "pieces_complete" => {
+            let entries = val
+                .get("entries")
+                .and_then(json::JsonValue::as_u64)
+                .unwrap_or(0);
+            let file_bytes = val
+                .get("file_bytes")
+                .and_then(json::JsonValue::as_u64)
+                .unwrap_or(0);
+            return Some(BakeProgressFrame {
+                event: BakeEventKind::PiecesBaked,
+                verification_version: 0,
+                phase: val
+                    .get("phase")
+                    .and_then(json::JsonValue::as_str)
+                    .unwrap_or("bake")
+                    .to_owned(),
+                archives_done: 0,
+                archives_total: 0,
+                textures_done: 0,
+                textures_total: 0,
+                bytes_written: file_bytes,
+                skipped: 0,
+                skipped_unsupported: 0,
+                paused: false,
+                dstorage_gpu: false,
+                codec: None,
+                scope: None,
+                current_archive: String::new(),
+                message: val
+                    .get("message")
+                    .and_then(json::JsonValue::as_str)
+                    .unwrap_or("ok")
+                    .to_owned(),
+                check_ready: None,
+                missing_or_stale: None,
+                corrupt: None,
+                pieces_healthy: Some(true),
+                pieces_packs: Some(1),
+                pieces_corrupt: Some(0),
+                pieces_entries: Some(entries),
+            });
+        }
+        "pieces_skipped" => {
+            return Some(BakeProgressFrame {
+                event: BakeEventKind::PiecesSkipped,
+                verification_version: 0,
+                phase: val
+                    .get("phase")
+                    .and_then(json::JsonValue::as_str)
+                    .unwrap_or("bake")
+                    .to_owned(),
+                archives_done: 0,
+                archives_total: 0,
+                textures_done: 0,
+                textures_total: 0,
+                bytes_written: 0,
+                skipped: 0,
+                skipped_unsupported: 0,
+                paused: false,
+                dstorage_gpu: false,
+                codec: None,
+                scope: None,
+                current_archive: String::new(),
+                message: val
+                    .get("message")
+                    .and_then(json::JsonValue::as_str)
+                    .unwrap_or("no_staged_captures")
+                    .to_owned(),
+                check_ready: None,
+                missing_or_stale: None,
+                corrupt: None,
+                pieces_healthy: Some(true),
+                pieces_packs: Some(0),
+                pieces_corrupt: Some(0),
+                pieces_entries: Some(0),
+            });
+        }
+        "error" => {
+            let message = val
+                .get("message")
+                .and_then(json::JsonValue::as_str)?
+                .to_owned();
+            return Some(BakeProgressFrame {
+                event: BakeEventKind::Error,
+                verification_version: 0,
+                phase: val
+                    .get("phase")
+                    .and_then(json::JsonValue::as_str)
+                    .unwrap_or("error")
+                    .to_owned(),
+                archives_done: val
+                    .get("archives_done")
+                    .and_then(json::JsonValue::as_u64)
+                    .unwrap_or(0),
+                archives_total: val
+                    .get("archives_total")
+                    .and_then(json::JsonValue::as_u64)
+                    .unwrap_or(0),
+                textures_done: val
+                    .get("textures_done")
+                    .and_then(json::JsonValue::as_u64)
+                    .unwrap_or(0),
+                textures_total: val
+                    .get("textures_total")
+                    .and_then(json::JsonValue::as_u64)
+                    .unwrap_or(0),
+                bytes_written: val
+                    .get("bytes_written")
+                    .and_then(json::JsonValue::as_u64)
+                    .unwrap_or(0),
+                skipped: val
+                    .get("skipped")
+                    .and_then(json::JsonValue::as_u64)
+                    .unwrap_or(0),
+                skipped_unsupported: val
+                    .get("skipped_unsupported")
+                    .and_then(json::JsonValue::as_u64)
+                    .unwrap_or(0),
+                paused: val
+                    .get("paused")
+                    .and_then(json::JsonValue::as_bool)
+                    .unwrap_or(false),
+                dstorage_gpu: val
+                    .get("dstorage_gpu")
+                    .and_then(json::JsonValue::as_bool)
+                    .unwrap_or(false),
+                codec: val
+                    .get("codec")
+                    .and_then(json::JsonValue::as_str)
+                    .and_then(PgtxCodec::parse_name),
+                scope: val
+                    .get("scope")
+                    .and_then(json::JsonValue::as_str)
+                    .and_then(BakeScope::parse_name),
+                current_archive: val
+                    .get("current_archive")
+                    .and_then(json::JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                message,
+                check_ready: None,
+                missing_or_stale: None,
+                corrupt: None,
+                pieces_healthy: None,
+                pieces_packs: None,
+                pieces_corrupt: None,
+                pieces_entries: None,
+            });
+        }
+        _ => {}
+    }
+    let event = match ev_name {
         "progress" => BakeEventKind::Progress,
         "paused" => BakeEventKind::Paused,
         "complete" => BakeEventKind::Complete,
         "checked" => BakeEventKind::Checked,
         "cancelled" => BakeEventKind::Cancelled,
         "cleaned" => BakeEventKind::Cleaned,
-        "error" => BakeEventKind::Error,
         _ => return None,
     };
     Some(BakeProgressFrame {
         event,
+        verification_version: 0,
         phase: val.get("phase")?.as_str()?.to_owned(),
         archives_done: val.get("archives_done")?.as_u64()?,
         archives_total: val.get("archives_total")?.as_u64()?,
@@ -672,6 +1298,10 @@ pub fn parse_progress_line(line: &str) -> Option<BakeProgressFrame> {
             .get("missing_or_stale")
             .and_then(json::JsonValue::as_u64),
         corrupt: val.get("corrupt").and_then(json::JsonValue::as_u64),
+        pieces_healthy: None,
+        pieces_packs: None,
+        pieces_corrupt: None,
+        pieces_entries: None,
     })
 }
 
@@ -711,6 +1341,27 @@ fn configure_bake_command(runtime_root: &Path, exe: &Path) -> Command {
     cmd
 }
 
+/// Use the same marker writer and safety checks as the standalone CLI.
+pub fn set_learning(runtime_root: &Path, enabled: bool) -> Result<()> {
+    let dir = default_pieces_dir(runtime_root);
+    let output = configure_bake_command(runtime_root, &pegasus_exe_path(runtime_root))
+        .args([
+            "hyperion",
+            "learning",
+            if enabled { "on" } else { "off" },
+            "--pieces-dir",
+        ])
+        .arg(&dir)
+        .output()
+        .context("Could not start the geometry learning command")?;
+    if !output.status.success() || dir.join("learn.enabled").try_exists()? != enabled {
+        bail!(
+            "Could not change geometry learning. Check the runtime version and cache permissions."
+        );
+    }
+    Ok(())
+}
+
 impl BakeSessionHandle {
     /// Spawns `pegasus.exe bake-packs` in a hidden window with piped stdin control and NDJSON stdout stream.
     #[allow(clippy::too_many_arguments)]
@@ -722,6 +1373,32 @@ impl BakeSessionHandle {
         scope: BakeScope,
         level: CompressionLevel,
         resume: bool,
+    ) -> Result<Self> {
+        Self::spawn_with_pieces(
+            runtime_root,
+            game_dir,
+            out_dir,
+            codec,
+            scope,
+            level,
+            resume,
+            false,
+            None,
+        )
+    }
+
+    /// Spawns `pegasus.exe bake-packs` with optional `--include-pieces` DirectStorage geometry support.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_pieces(
+        runtime_root: &Path,
+        game_dir: &Path,
+        out_dir: &Path,
+        codec: PgtxCodec,
+        scope: BakeScope,
+        level: CompressionLevel,
+        resume: bool,
+        include_pieces: bool,
+        pieces_dir: Option<&Path>,
     ) -> Result<Self> {
         let exe = pegasus_exe_path(runtime_root);
         if !exe.is_file() {
@@ -743,10 +1420,46 @@ impl BakeSessionHandle {
         if resume {
             cmd.arg("--resume");
         }
+        if include_pieces {
+            cmd.arg("--include-pieces");
+            if let Some(pdir) = pieces_dir {
+                cmd.arg("--pieces-dir").arg(pdir);
+            }
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
+        Self::from_command(cmd, &exe)
+    }
+
+    /// Spawns opt-in 100% offline RPF9 geometry/CPU-LZ4/BVH-facts baking via
+    /// `pegasus.exe hyperion bake-pieces --game-dir <dir> --rpf-offline`.
+    pub fn spawn_rpf9_offline_bake(
+        runtime_root: &Path,
+        game_dir: &Path,
+        pieces_dir: Option<&Path>,
+        codec: PgpcCodec,
+        level: CompressionLevel,
+    ) -> Result<Self> {
+        let exe = pegasus_exe_path(runtime_root);
+        if !exe.is_file() {
+            bail!("pegasus.exe not found at {}", exe.display());
+        }
+        let mut cmd = configure_bake_command(runtime_root, &exe);
+        cmd.env("PEGASUS_GAME_DIR", game_dir)
+            .args(["hyperion", "bake-pieces", "--rpf-offline", "--game-dir"])
+            .arg(game_dir)
+            .arg("--codec")
+            .arg(codec.as_str())
+            .arg("--level")
+            .arg(level.as_str());
+        if let Some(pdir) = pieces_dir {
+            cmd.arg("--pieces-dir").arg(pdir);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         Self::from_command(cmd, &exe)
     }
 
@@ -756,6 +1469,18 @@ impl BakeSessionHandle {
         game_dir: &Path,
         out_dir: &Path,
         scope: BakeScope,
+    ) -> Result<Self> {
+        Self::spawn_verify_with_pieces(runtime_root, game_dir, out_dir, scope, false, None)
+    }
+
+    /// Spawns `pegasus.exe bake-packs --check` optionally verifying `.pgpc` geometry packs too.
+    pub fn spawn_verify_with_pieces(
+        runtime_root: &Path,
+        game_dir: &Path,
+        out_dir: &Path,
+        scope: BakeScope,
+        include_pieces: bool,
+        pieces_dir: Option<&Path>,
     ) -> Result<Self> {
         let exe = pegasus_exe_path(runtime_root);
         if !exe.is_file() {
@@ -770,8 +1495,14 @@ impl BakeSessionHandle {
             .arg(out_dir)
             .arg("--scope")
             .arg(scope.as_str())
-            .arg("--check")
-            .stdin(Stdio::null())
+            .arg("--check");
+        if include_pieces {
+            cmd.arg("--include-pieces");
+            if let Some(pdir) = pieces_dir {
+                cmd.arg("--pieces-dir").arg(pdir);
+            }
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
@@ -940,11 +1671,122 @@ fn clean_packs_dir_safe(out_dir: &Path) -> Result<(usize, u64)> {
     Ok((removed_files, freed_bytes))
 }
 
-/// Clears baked `.pgtx` texture packs and `hyperion-packs.json` inside `out_dir` cleanly.
-///
-/// Invokes `pegasus.exe bake-packs --out-dir <dir> --clean` whenever a runnable `pegasus.exe`
-/// binary is present, falling back to [`clean_packs_dir_safe`] only when `pegasus.exe` is absent.
+/// Safely removes only `.pgpc` pack files and `.pgpc.tmp.*` temp files inside `pieces_dir`,
+/// refusing symlinks/junctions, foreign files, or unexpected subdirectories (preserving regular `captures/`).
+fn clean_pieces_dir_safe(pieces_dir: &Path) -> Result<(usize, u64)> {
+    if !pieces_dir.try_exists()? {
+        return Ok((0, 0));
+    }
+    for dir in std::path::absolute(pieces_dir)?.ancestors() {
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || path_is_unsafe_reparse(dir, &meta) {
+            bail!("Refusing to clear unsafe geometry path {}", dir.display());
+        }
+    }
+    let mut targets: Vec<(PathBuf, u64)> = Vec::new();
+    let mut saw_pgpc = false;
+    let mut failure_marker = None;
+    for entry_res in fs::read_dir(pieces_dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)?;
+        if path_is_unsafe_reparse(&path, &entry_meta) {
+            bail!(
+                "Refusing to clear {}: contains unexpected link '{}'",
+                pieces_dir.display(),
+                path.display()
+            );
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if entry_meta.is_dir() {
+            if name_str.eq_ignore_ascii_case("captures") {
+                continue;
+            }
+            bail!(
+                "Refusing to clear {}: contains unexpected directory '{}'",
+                pieces_dir.display(),
+                path.display()
+            );
+        }
+        let is_piece_artifact = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("pgpc")
+                || e.eq_ignore_ascii_case("pglz")
+                || e.eq_ignore_ascii_case("pgbf")
+        });
+        let is_tmp = name_str.starts_with('.')
+            && (name_str.contains(".pgpc.tmp.")
+                || name_str.contains(".pglz.tmp.")
+                || name_str.contains(".pgbf.tmp."));
+        if matches!(
+            name_str.as_ref(),
+            "learn.enabled" | pegasus_hyperion::pieces::PIECES_VERIFICATION_FAILED
+        ) && entry_meta.is_file()
+            && entry_meta.len() == 0
+        {
+            if name_str == pegasus_hyperion::pieces::PIECES_VERIFICATION_FAILED {
+                failure_marker = Some(path);
+            }
+            continue;
+        }
+        if is_piece_artifact || is_tmp {
+            if is_piece_artifact {
+                saw_pgpc = true;
+            }
+            targets.push((path, entry_meta.len()));
+        } else {
+            bail!(
+                "Refusing to clear {}: contains non-Hyperion file '{}'",
+                pieces_dir.display(),
+                name_str
+            );
+        }
+    }
+    if targets.is_empty() && failure_marker.is_none() {
+        return Ok((0, 0));
+    }
+    let dir_name_ok = pieces_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            let l = n.to_ascii_lowercase();
+            l.contains("piece") || l.contains("hyperion")
+        });
+    if !saw_pgpc && !dir_name_ok {
+        bail!(
+            "Refusing to clear {}: directory does not appear to be a Hyperion pieces directory",
+            pieces_dir.display()
+        );
+    }
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for (path, len) in targets {
+        fs::remove_file(&path)?;
+        removed += 1;
+        freed = freed.saturating_add(len);
+    }
+    // Only discard the old verdict after every pack was removed successfully.
+    if let Some(marker) = failure_marker {
+        fs::remove_file(marker)?;
+    }
+    Ok((removed, freed))
+}
+
+/// Clears baked `.pgtx` texture packs, `hyperion-packs.json`, and optional `.pgpc` geometry packs.
 pub fn clear_packs(runtime_root: &Path, out_dir: &Path) -> Result<(usize, u64)> {
+    let pieces_dir = default_pieces_dir(runtime_root);
+    clear_packs_with_pieces(runtime_root, out_dir, &pieces_dir)
+}
+
+/// Clears baked `.pgtx` texture packs inside `out_dir` AND optional `.pgpc` geometry packs inside `pieces_dir`.
+///
+/// Invokes `pegasus.exe bake-packs --out-dir <dir> --clean --include-pieces --pieces-dir <pieces_dir>`
+/// whenever a runnable `pegasus.exe` binary is present, falling back to safe local cleaners otherwise.
+pub fn clear_packs_with_pieces(
+    runtime_root: &Path,
+    out_dir: &Path,
+    pieces_dir: &Path,
+) -> Result<(usize, u64)> {
     let exe = pegasus_exe_path(runtime_root);
     if exe.is_file() && has_pe_mz_magic(&exe) {
         let output = configure_bake_command(runtime_root, &exe)
@@ -952,6 +1794,9 @@ pub fn clear_packs(runtime_root: &Path, out_dir: &Path) -> Result<(usize, u64)> 
             .arg("--out-dir")
             .arg(out_dir)
             .arg("--clean")
+            .arg("--include-pieces")
+            .arg("--pieces-dir")
+            .arg(pieces_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -983,7 +1828,12 @@ pub fn clear_packs(runtime_root: &Path, out_dir: &Path) -> Result<(usize, u64)> 
         );
     }
 
-    clean_packs_dir_safe(out_dir)
+    let (tex_files, tex_bytes) = clean_packs_dir_safe(out_dir)?;
+    let (piece_files, piece_bytes) = clean_pieces_dir_safe(pieces_dir)?;
+    Ok((
+        tex_files.saturating_add(piece_files),
+        tex_bytes.saturating_add(piece_bytes),
+    ))
 }
 
 #[cfg(test)]
@@ -1090,6 +1940,9 @@ mod hyperion_launcher_tests {
         );
         assert_eq!(s_ready.badge, PackBadge::Ready);
         assert_eq!(s_ready.ready_archives, 2);
+        assert!(s_ready.textures_ready());
+        assert!(!s_ready.needs_native_preparation());
+        assert!(!s_ready.is_full_native_ready());
         assert_eq!(s_ready.total_entries, 2);
         assert_eq!(s_ready.disk.estimated_required_bytes, 0);
         assert!(s_ready.disk.sufficient_space);
@@ -1242,6 +2095,28 @@ mod hyperion_launcher_tests {
         assert_eq!(BakeControl::Pause.wire_command(), b"pause\n");
         assert_eq!(BakeControl::Resume.wire_command(), b"resume\n");
         assert_eq!(BakeControl::Cancel.wire_command(), b"cancel\n");
+
+        // `pieces_verified` NDJSON parsing & failure propagation into `checked`!
+        let pieces_bad = r#"{"event":"pieces_verified","phase":"verify","packs_total":2,"valid_packs":1,"corrupt_packs":1,"total_entries":10,"verified_entries":4,"total_bytes":65536,"healthy":false,"message":"corrupt_pieces"}"#;
+        let pv = parse_progress_line(pieces_bad).expect("parse pieces_verified");
+        assert_eq!(pv.event, BakeEventKind::PiecesVerified);
+        assert_eq!(pv.pieces_healthy, Some(false));
+        assert_eq!(pv.pieces_corrupt, Some(1));
+        assert_eq!(pv.check_ready, Some(false));
+        assert!(pv.status_line().contains("corrupt geometry"));
+
+        let mut merged = c.clone();
+        merged.merge_pieces_verify(&pv);
+        assert_eq!(
+            merged.check_ready,
+            Some(false),
+            "corrupt .pgpc packs MUST fail overall verification even when textures passed"
+        );
+        assert!(
+            !merged.status_line().starts_with("Verified"),
+            "status_line must NEVER report Verified when .pgpc verification failed"
+        );
+        assert!(merged.status_line().contains("corrupt geometry"));
     }
 
     #[test]
@@ -1263,6 +2138,21 @@ mod hyperion_launcher_tests {
             corrupt_archives: 0,
             total_entries: 0,
             disk: DiskSpaceEstimate::default(),
+            pieces: HyperionPiecesStatus {
+                pieces_dir: PathBuf::from("pieces"),
+                learning_enabled: false,
+                pack_count: 0,
+                entry_count: 0,
+                existing_bytes: 0,
+                corrupt_packs: 0,
+                version: 0,
+                verification_failed: false,
+                staged_capture_files: 0,
+                covered_capture_files: 0,
+                staged_capture_bytes: 0,
+                estimate: PieceBakeEstimate::for_launcher_staged(PgpcCodec::Zstd, None, None),
+                offline_rpf9: Rpf9OfflineReadiness::default(),
+            },
             manifest_updated_unix_secs: None,
         };
 
@@ -1316,5 +2206,299 @@ mod hyperion_launcher_tests {
             ..base
         };
         assert_eq!(default_native_bake_codec(&ds_broken), PgtxCodec::Zlib);
+    }
+
+    #[test]
+    fn incomplete_legacy_verification_is_not_ready_or_corrupt() {
+        let event = parse_progress_line(r#"{"event":"pieces_verified","packs_total":1,"healthy":true,"total_entries":2,"verified_entries":1,"corrupt_packs":0}"#).unwrap();
+        assert_eq!(event.pieces_healthy, Some(false));
+        assert!(!event.status_line().contains("corrupt"));
+    }
+
+    #[test]
+    fn full_native_requires_matching_geometry_even_when_disk_estimate_is_zero() {
+        use pegasus_hyperion::{PieceBakeInput, bake_piece_pack};
+        let root = std::env::temp_dir().join(format!("pegasus-coverage-{}", std::process::id()));
+        let pdir = default_pieces_dir(&root);
+        let captures = pdir.join("captures");
+        fs::create_dir_all(&captures).unwrap();
+        let scan = || {
+            let mut status = scan_pack_status(&root, None, None, PgtxCodec::Zstd, BakeScope::All);
+            status.badge = PackBadge::Ready;
+            status
+        };
+        let raw = vec![0x42; 8192];
+        let bin = captures.join("mesh_bind01.bin");
+        let pack = pdir.join("mesh.pgpc");
+        bake_piece_pack(
+            &[PieceBakeInput::new(1, raw.clone())],
+            &pack,
+            PgpcCodec::Raw,
+            CompressionLevel::Default,
+            [0; 32],
+            None,
+        )
+        .unwrap();
+        let orphan = scan();
+        let mut changed = raw.clone();
+        changed[2048] ^= 1;
+        fs::write(&bin, changed).unwrap();
+        let mut mismatch = scan();
+        mismatch.pieces.estimate.additional_bytes_needed = 0;
+        fs::write(&bin, raw).unwrap();
+        let mut matched = scan();
+        matched.pieces.estimate.additional_bytes_needed = 1024;
+        let marker = pdir.join(".pgpc-verification-failed");
+        fs::write(&marker, []).unwrap();
+        let failed = scan();
+        fs::remove_file(&marker).unwrap();
+        let repaired = scan();
+        fs::write(captures.join("new.bin"), [1; 512]).unwrap();
+        let new_capture = scan();
+        fs::remove_file(captures.join("new.bin")).unwrap();
+        fs::rename(&bin, captures.join("mesh_bind02.bin")).unwrap();
+        let wrong_bind = scan();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(orphan.textures_ready());
+        assert!(!orphan.is_full_native_ready());
+        assert!(!orphan.needs_native_preparation());
+        assert!(mismatch.textures_ready());
+        assert!(mismatch.needs_native_preparation());
+        assert!(!mismatch.is_full_native_ready());
+        assert!(matched.is_full_native_ready());
+        assert!(failed.textures_ready());
+        assert!(!failed.is_full_native_ready());
+        assert!(failed.needs_native_preparation());
+        assert_ne!(failed.pieces.summary(), matched.pieces.summary());
+        assert!(repaired.is_full_native_ready());
+        assert!(new_capture.needs_native_preparation());
+        assert_eq!(new_capture.pieces.covered_capture_files, 1);
+        assert_eq!(new_capture.pieces.staged_capture_files, 2);
+        assert!(!wrong_bind.is_full_native_ready());
+    }
+
+    #[test]
+    fn textures_57_of_57_without_captures_never_claims_geometry() {
+        let root = std::env::temp_dir().join(format!("launcher-absent-{}", std::process::id()));
+        let mut s = scan_pack_status(&root, None, None, PgtxCodec::Zstd, BakeScope::All);
+        s.badge = PackBadge::Ready;
+        s.ready_archives = 57;
+        s.total_archives = 57;
+        assert_eq!(s.pieces.summary(), "No geometry captured");
+        assert_eq!(s.native_label(), "Textures ready");
+        assert_eq!(
+            s.native_summary(),
+            "Textures ready 57/57 · No geometry captured"
+        );
+        assert!(!s.needs_native_preparation());
+        assert!(!s.is_full_native_ready());
+        assert!(s.can_offer_learning());
+        s.pieces.learning_enabled = true;
+        assert_eq!(
+            s.native_summary(),
+            "Textures ready 57/57 · Awaiting geometry · Learning on"
+        );
+        assert!(!s.can_offer_learning());
+        assert!(!s.needs_native_preparation());
+        s.pieces.learning_enabled = false;
+        s.pieces.pack_count = 1;
+        assert_eq!(s.pieces.summary(), "Geometry not baked");
+        s.pieces.entry_count = 3;
+        assert_eq!(s.pieces.summary(), "Geometry installed");
+        assert!(!s.is_full_native_ready());
+        assert!(!s.needs_native_preparation());
+        s.pieces.staged_capture_files = 1;
+        assert_eq!(s.pieces.summary(), "Geometry partial");
+        assert!(s.needs_native_preparation());
+        s.pieces.covered_capture_files = 1;
+        assert!(s.is_full_native_ready());
+        assert_eq!(s.pieces.summary(), "Captures baked");
+        s.pieces.verification_failed = true;
+        assert_eq!(s.pieces.summary(), "Geometry check failed");
+        assert!(s.needs_native_preparation());
+        s.pieces.verification_failed = false;
+        s.pieces.entry_count = 0;
+        assert!(s.needs_native_preparation());
+        assert!(!s.is_full_native_ready());
+    }
+
+    #[test]
+    fn pieces_status_scanner_and_bake_mode_estimates_preserve_zero_bake_default() {
+        use pegasus_hyperion::{PieceBakeInput, bake_piece_pack};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pegasus-launcher-pieces-status-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let rt = root.join("runtime");
+        fs::create_dir_all(&rt).unwrap();
+
+        // 1. Default bake mode is TexturesOnly; absent pieces dir & no staged captures => 0 packs, 0 B.
+        assert_eq!(HyperionBakeMode::default(), HyperionBakeMode::TexturesOnly);
+        assert!(!HyperionBakeMode::TexturesOnly.include_pieces());
+        assert!(HyperionBakeMode::TexturesAndPieces.include_pieces());
+
+        let status = scan_pack_status(&rt, None, None, PgtxCodec::Zstd, BakeScope::All);
+        assert_eq!(status.pieces.pack_count, 0);
+        assert_eq!(status.pieces.existing_bytes, 0);
+        assert_eq!(status.pieces.staged_capture_files, 0);
+        assert_eq!(
+            status.effective_required_bytes(HyperionBakeMode::TexturesOnly),
+            0
+        );
+        assert_eq!(
+            status.effective_required_bytes(HyperionBakeMode::TexturesAndPieces),
+            0,
+            "uncaptured geometry corpus must report 0 B additional rather than blocking on a fake estimate"
+        );
+
+        let dir = default_pieces_dir(&rt);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("learn.enabled"), []).unwrap();
+        let custom_textures = root.join("custom-textures");
+        let armed = scan_pack_status(
+            &rt,
+            None,
+            Some(&custom_textures),
+            PgtxCodec::Zstd,
+            BakeScope::All,
+        );
+        assert_eq!(armed.packs_dir, custom_textures);
+        assert_eq!(armed.pieces.pieces_dir, rt.join("cache/hyperion/pieces"));
+        let armed = armed.pieces;
+        assert_eq!(armed.summary(), "Awaiting geometry");
+        assert!(!armed.installed() && !armed.needs_bake());
+        assert!(armed.learning_enabled);
+
+        // 2. Staging captured geometry inputs in `<pieces_dir>/captures` yields exact positive estimate.
+        let pdir = default_pieces_dir(&rt);
+        let cap_dir = pdir.join("captures");
+        fs::create_dir_all(&cap_dir).unwrap();
+        fs::write(cap_dir.join("mesh_0001_bind01.bin"), vec![0x44u8; 65_536]).unwrap();
+        let status_staged = scan_pack_status(&rt, None, None, PgtxCodec::Zstd, BakeScope::All);
+        assert_eq!(status_staged.pieces.staged_capture_files, 1);
+        assert_eq!(status_staged.pieces.staged_capture_bytes, 65_536);
+        assert!(
+            status_staged.effective_required_bytes(HyperionBakeMode::TexturesAndPieces) > 0,
+            "opt-in mode with staged captures must reflect real geometry footprint estimate"
+        );
+
+        // 3. Baking a valid `.pgpc` pack inside cache/hyperion/pieces updates scan_pieces_status
+        //    cleanly, and `clear_packs` removes `.pgpc` packs while preserving `captures/`.
+        bake_piece_pack(
+            &[PieceBakeInput::new(0x01, vec![0xAB; 4096])],
+            &pdir.join("geom.pgpc"),
+            PgpcCodec::Raw,
+            CompressionLevel::Default,
+            [0x11; 32],
+            None,
+        )
+        .unwrap();
+        let pstatus = scan_pieces_status(&rt, PgtxCodec::Zstd);
+        assert_eq!(pstatus.pack_count, 1);
+        assert_eq!(pstatus.entry_count, 1);
+        assert!(pstatus.existing_bytes > 0);
+        assert_eq!(pstatus.corrupt_packs, 0);
+
+        let failure = pdir.join(pegasus_hyperion::pieces::PIECES_VERIFICATION_FAILED);
+        fs::write(&failure, []).unwrap();
+        assert!(scan_pieces_status(&rt, PgtxCodec::Zstd).failed());
+        fs::write(&failure, b"foreign").unwrap();
+        assert!(clean_pieces_dir_safe(&pdir).is_err());
+        assert!(pdir.join("geom.pgpc").is_file());
+        assert_eq!(fs::read(&failure).unwrap(), b"foreign");
+        fs::write(&failure, []).unwrap();
+        let (removed, freed) = clear_packs(&rt, &default_packs_dir(&rt)).unwrap();
+        assert_eq!(removed, 1);
+        assert!(freed > 0);
+        assert!(!pdir.join("geom.pgpc").exists());
+        assert!(dir.join("learn.enabled").is_file());
+        assert!(!scan_pieces_status(&rt, PgtxCodec::Zstd).failed());
+        assert!(!failure.exists());
+        assert!(cap_dir.join("mesh_0001_bind01.bin").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launcher_offline_rpf9_readiness_and_companion_cleanup_preserve_zero_bake() {
+        use pegasus_hyperion::{
+            Rpf9OfflineBakeConfig, SyntheticRpf9Resource, bake_rpf9_offline, write_synthetic_rpf9,
+        };
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pegasus-launcher-rpf9-ready-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let rt = root.join("runtime");
+        let game = root.join("game");
+        let pdir = default_pieces_dir(&rt);
+        fs::create_dir_all(&rt).unwrap();
+        fs::create_dir_all(&game).unwrap();
+
+        // 1. Without retail EXE or .rpf archives, offline RPF9 bake is unavailable & Zero-Bake stays 0 B.
+        let s0 = scan_pack_status(&rt, Some(&game), None, PgtxCodec::GDeflate, BakeScope::All);
+        assert!(!s0.pieces.can_bake_rpf9_offline());
+        assert!(!s0.pieces.offline_companions_installed());
+
+        // 2. With synthetic `.rpf` + retail EXE marker present, Launcher detects offline readiness.
+        write_synthetic_rpf9(
+            &game.join("city.rpf"),
+            &[SyntheticRpf9Resource {
+                entry_hash: 0x5555,
+                resource_version: 0x02,
+                cpu_chunks: vec![vec![0x22u8; 4096]],
+                gpu_chunks: vec![vec![0x77u8; 8192]],
+            }],
+        )
+        .unwrap();
+        fs::write(
+            game.join(pegasus_hyperion::RETAIL_EXE_FILENAME),
+            b"MZplaceholder",
+        )
+        .unwrap();
+
+        let s1 = scan_pack_status(&rt, Some(&game), None, PgtxCodec::GDeflate, BakeScope::All);
+        assert!(s1.pieces.can_bake_rpf9_offline());
+        assert_eq!(s1.pieces.offline_rpf9.rpf_archive_count, 1);
+        assert!(s1.pieces.offline_rpf9.rpf_total_bytes > 0);
+        assert!(!s1.pieces.offline_companions_installed());
+
+        // 3. Baking offline produces `.pgpc` + `.pglz` detected cleanly by Launcher, and
+        //    `clear_packs` removes all companion files safely!
+        let mut rcfg = Rpf9OfflineBakeConfig::new(game.clone(), pdir.clone());
+        rcfg.gpu_codec = PgpcCodec::Raw;
+        bake_rpf9_offline(&rcfg, None).unwrap();
+
+        let s2 = scan_pack_status(&rt, Some(&game), None, PgtxCodec::GDeflate, BakeScope::All);
+        assert!(s2.pieces.installed());
+        assert!(s2.pieces.offline_companions_installed());
+        assert_eq!(s2.pieces.offline_rpf9.cpu_lz4_pack_count, 1);
+
+        // `pieces_complete` NDJSON line emitted by offline `bake-pieces` parses cleanly.
+        let line = r#"{"event":"pieces_complete","phase":"done","mode":"rpf9_offline","entries":1,"cpu_chunks":1,"bvh_facts":0,"file_bytes":12288,"codec":"raw","message":"ok"}"#;
+        let frame = parse_progress_line(line).expect("parse pieces_complete");
+        assert_eq!(frame.event, BakeEventKind::PiecesBaked);
+        assert_eq!(frame.pieces_entries, Some(1));
+        assert_eq!(frame.bytes_written, 12288);
+
+        // `bake_pieces` error JSON lines (e.g. fail-closed InvalidRetailPe) MUST parse instead of being dropped!
+        let err_line = r#"{"event":"error","phase":"bake_pieces","message":"retail PE verification failed: BLAKE3 mismatch"}"#;
+        let err_frame = parse_progress_line(err_line).expect("parse bake_pieces error");
+        assert_eq!(err_frame.event, BakeEventKind::Error);
+        assert_eq!(err_frame.phase, "bake_pieces");
+        assert!(err_frame.is_terminal());
+        assert!(err_frame.message.contains("BLAKE3 mismatch"));
+        assert!(err_frame.status_line().contains("Geometry bake error"));
+
+        let (removed, freed) = clear_packs(&rt, &default_packs_dir(&rt)).unwrap();
+        assert_eq!(removed, 2);
+        assert!(freed > 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

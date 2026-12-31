@@ -141,6 +141,7 @@ impl State {
         raw: Option<[u32; 8]>,
         record: Option<crate::descriptor::SlotRecord>,
         ask: &Ask<'_>,
+        has_snapshot: &mut bool,
     ) -> Option<Walk> {
         let Some(raw) = raw else {
             filled(Filled::Null);
@@ -196,7 +197,9 @@ impl State {
             }
         };
         match resolved {
-            Some(View::Constant(address, size)) => self.constant_word(list, address, size, ask),
+            Some(View::Constant(address, size)) => {
+                self.constant_word(list, address, size, ask, has_snapshot)
+            }
             Some(view) => {
                 let word = match ask.kept(WordKind::OwnView) {
                     Some(word) => word,
@@ -318,6 +321,7 @@ impl State {
         address: u64,
         size: u32,
         ask: &Ask<'_>,
+        has_snapshot: &mut bool,
     ) -> Option<Walk> {
         if let Some(word) = ask.kept(WordKind::BytePlace) {
             filled(Filled::Constant);
@@ -344,6 +348,7 @@ impl State {
             address,
             size,
         );
+        *has_snapshot |= source.as_ref().is_some_and(ConstSource::is_snapshot);
         match source {
             Some(ConstSource::HeapView(units)) => {
                 filled(Filled::Constant);
@@ -359,7 +364,7 @@ impl State {
                 }
                 Some(Walk::place(pegasus_shader::emit::CONSTANTS_IN_HEAP | units))
             }
-            Some(ConstSource::Buffer(buffer, offset)) => {
+            Some(ConstSource::Buffer(buffer, offset) | ConstSource::Snapshot(buffer, offset)) => {
                 let word = self.single(ask.heap_id, ask.host)?;
                 // Every source keeps the bytes 256-aligned, with the room a
                 // constant buffer view of them had.

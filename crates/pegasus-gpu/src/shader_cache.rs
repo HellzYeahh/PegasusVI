@@ -5,7 +5,7 @@
 //! bounds, host wave width, float precision mode, shader optimization flags,
 //! active `pegasus_shader::SWITCHES`, per-shader override rules, diagnostics
 //! sensitivity, and raw console container bytes. Serialized blobs use the
-//! length-checked `PSH4` binary wire format stored via `pegasus_pipeline::Cache`.
+//! length-checked `PSH6` binary wire format stored via `pegasus_pipeline::Cache`.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,8 +18,8 @@ use pegasus_shader::{HwStage, RootType};
 
 use crate::pipeline::pgsp::{self, AbiProfile, PgspPack, ShaderVariant};
 
-const WIRE_MAGIC: [u8; 4] = *b"PSH4";
-const WIRE_VERSION: u32 = 4;
+const WIRE_MAGIC: [u8; 4] = *b"PSH6";
+const WIRE_VERSION: u32 = pegasus_shader::SHADER_CACHE_SCHEMA_VERSION;
 const KEY_PREFIX_LEN: usize = 32 + 1 + 1 + 32;
 const VEC_RESERVE_CAP: usize = 256;
 
@@ -206,6 +206,9 @@ fn static_translator_hash() -> &'static [u8; 32] {
         hasher.update(&loop_cap.to_le_bytes());
         hasher.update(&pegasus_shader::emit::view_heap_limit().to_le_bytes());
         hasher.update(&pegasus_shader::emit::view_title_limit().to_le_bytes());
+        // Empty and absent environment values share the raw switch encoding.
+        // Their resolved C6 modes differ, including for PGSP section selection.
+        hasher.update(&[u8::from(pegasus_shader::emit::c6_tables_enabled())]);
         hasher.update(&[
             u8::from(pegasus_shader::emit::host_uses_wave32()),
             u8::from(pegasus_shader::emit::host_is_nvidia()),
@@ -248,6 +251,15 @@ fn assemble_cache_key(container: &[u8]) -> Vec<u8> {
     key
 }
 
+/// A baseline or masked namespace must contain actual baseline DXIL.
+/// Clearing reflection cannot repair bytecode that still references space2.
+fn decode_variant(blob: &[u8], variant: ShaderVariant) -> Option<HostShader> {
+    let shader = decode_wire(blob)?;
+    (shader.promoted.is_empty()
+        || matches!(variant, ShaderVariant::Promoted | ShaderVariant::MeshPixel))
+    .then_some(shader)
+}
+
 fn lookup_pgsp_pack(
     pack: &PgspPack,
     container: &[u8],
@@ -265,7 +277,7 @@ fn lookup_pgsp_pack(
         variant,
         &rule_hash,
         diag_sensitive,
-        decode_wire,
+        |bytes| decode_variant(bytes, variant),
     )
 }
 
@@ -333,7 +345,7 @@ where
             let _zone = pegasus_tracy::zone!("shader_cache::read");
             std::fs::read(&artifact_path)
                 .ok()
-                .and_then(|raw| decode_wire(&raw))
+                .and_then(|raw| decode_variant(&raw, ShaderVariant::from_namespace(namespace)?))
         };
         if let Some(shader) = parsed {
             if bridge.ran_emit.load(Ordering::Relaxed) {
@@ -640,6 +652,7 @@ fn encode_wire(shader: &HostShader) -> Vec<u8> {
         enc.u32(p.cbv_bytes);
     }
     enc.u32(u32::from(shader.writes_resource_heap));
+    enc.u32(u32::from(shader.uses_heap_rtas));
 
     enc.into_bytes()
 }
@@ -728,12 +741,17 @@ fn decode_wire(blob: &[u8]) -> Option<HostShader> {
         1 => true,
         _ => return None,
     };
+    let heap_rtas = match dec.u32()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
 
     if !dec.at_eof() {
         return None;
     }
 
-    Some(HostShader {
+    let shader = HostShader {
         stage: hw_stage,
         dxil: dxil_bytes,
         user_data: ud_entries,
@@ -750,7 +768,9 @@ fn decode_wire(blob: &[u8]) -> Option<HostShader> {
         slot_views: slot_list,
         promoted: promo_list,
         writes_resource_heap: heap_writes,
-    })
+        uses_heap_rtas: heap_rtas,
+    };
+    shader.valid_promotions().then_some(shader)
 }
 
 // Codec roundtrip and corruption rejection checks.
@@ -837,14 +857,63 @@ mod unit_tests {
                 },
             ],
             writes_resource_heap: true,
+            uses_heap_rtas: true,
+        }
+    }
+
+    #[test]
+    fn d47_space2_cache_rejects_invalid_extents_shapes_and_dynamic_aliases() {
+        let mut src = build_fixture();
+        let original = src.promoted.clone();
+        for bad in [
+            PromotedBinding {
+                cbv_bytes: 0,
+                comp_ty: 0,
+                ..original[0]
+            },
+            PromotedBinding {
+                cbv_bytes: 65552,
+                comp_ty: 65552,
+                ..original[0]
+            },
+            PromotedBinding {
+                comp_ty: 16,
+                ..original[0]
+            },
+            PromotedBinding {
+                dxil_shape: 3,
+                ..original[1]
+            },
+            PromotedBinding {
+                register: u32::MAX,
+                ..original[1]
+            },
+            PromotedBinding {
+                table_slot: 3,
+                ..original[1]
+            },
+        ] {
+            src.promoted = vec![bad];
+            assert!(decode_wire(&encode_wire(&src)).is_none(), "{bad:?}");
         }
     }
 
     #[test]
     fn wire_codec_roundtrips_and_rejects_malformed_blobs() {
+        assert_eq!(super::WIRE_MAGIC, *b"PSH6");
+        assert_eq!(super::WIRE_VERSION, 6);
         let src = build_fixture();
         let raw = encode_wire(&src);
-        let parsed = decode_wire(&raw).expect("valid PSH4 payload decodes");
+        assert_eq!(&raw[..4], b"PSH6");
+        let parsed = decode_wire(&raw).expect("valid PSH6 payload decodes");
+
+        // Stale v3.7.0 `PSH5` wire bytes must be rejected cleanly.
+        let mut stale_psh5 = raw.clone();
+        stale_psh5[..4].copy_from_slice(b"PSH5");
+        assert!(
+            decode_wire(&stale_psh5).is_none(),
+            "stale v3.7.0 PSH5 bytes must fail PSH6 decode_wire cleanly"
+        );
 
         assert_eq!(parsed.stage, src.stage);
         assert_eq!(parsed.dxil, src.dxil);
@@ -865,6 +934,7 @@ mod unit_tests {
         assert_eq!(parsed.slot_views, src.slot_views);
         assert_eq!(parsed.promoted, src.promoted);
         assert_eq!(parsed.writes_resource_heap, src.writes_resource_heap);
+        assert_eq!(parsed.uses_heap_rtas, src.uses_heap_rtas);
 
         let mut unaligned = src.clone();
         unaligned.promoted[0].table_dword = 4;
@@ -900,19 +970,22 @@ mod unit_tests {
             translator_hash: hash_active,
         };
         let sec = builder.add_section(key).unwrap();
-        builder.push_entry(
-            sec,
-            PackEntryInput {
-                source_blake3: *blake3::hash(container).as_bytes(),
-                variant: ShaderVariant::Promoted,
-                hw_stage: hw_stage_wire_byte(shader.stage),
-                rule_hash: pegasus_shader::emit::rules_for(container),
-                diag_sensitive: pegasus_shader::emit::differs_by_diagnostics(container),
-                has_bvh_auto: false,
-                has_lds_fix: true,
-                psh4_wire: encode_wire(&shader),
-            },
-        );
+        // The section and hash can match while the payload has the wrong root ABI.
+        for variant in [ShaderVariant::Promoted, ShaderVariant::Baseline] {
+            builder.push_entry(
+                sec,
+                PackEntryInput {
+                    source_blake3: *blake3::hash(container).as_bytes(),
+                    variant,
+                    hw_stage: hw_stage_wire_byte(shader.stage),
+                    rule_hash: pegasus_shader::emit::rules_for(container),
+                    diag_sensitive: pegasus_shader::emit::differs_by_diagnostics(container),
+                    has_bvh_auto: false,
+                    has_lds_fix: true,
+                    psh4_wire: encode_wire(&shader),
+                },
+            );
+        }
         let (bytes, _) = builder.finish_to_vec().unwrap();
         let pack = crate::pipeline::pgsp::PgspPack::from_bytes(bytes).unwrap();
 
@@ -926,6 +999,17 @@ mod unit_tests {
         .expect("matching translator_hash + profile hits PGSP01 L1");
         assert_eq!(hit.dxil, shader.dxil);
         assert_eq!(hit.promoted, shader.promoted);
+        assert!(
+            lookup_pgsp_pack(
+                &pack,
+                container,
+                ShaderVariant::Baseline,
+                &hash_active,
+                AbiProfile::NvW32_1M,
+            )
+            .is_none(),
+            "promoted DXIL must never populate the paired baseline"
+        );
 
         // Changed translator hash or mismatched dual-heap profile must miss (triggering L2/L3 fallback).
         assert!(

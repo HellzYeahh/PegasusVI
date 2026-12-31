@@ -9,6 +9,8 @@
 //! While open (and until buttons/keys release after closing), all title input is
 //! swallowed and the Windows mouse cursor is unlocked and visible.
 
+use std::cell::OnceCell;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -110,6 +112,7 @@ const SIMPLE_SETTING_KEYS: &[&str] = &[
     "rt_shadows",
     "rt_distant_full",
     "rtao_enabled",
+    "solarius_gi",
     "lod_scale",
     "aniso_16",
     "ray_tracing",
@@ -126,6 +129,218 @@ const SIMPLE_SETTING_KEYS: &[&str] = &[
 
 fn is_simple_setting_key(key: &str) -> bool {
     SIMPLE_SETTING_KEYS.contains(&key)
+}
+
+// F1 presentation only. The registry owns tab membership and slot identity.
+fn setting_order(page: Page) -> &'static [&'static str] {
+    match page {
+        Page::Display => &[
+            "resolution",
+            "upscaler",
+            "upscaler_mode",
+            "render_resolution",
+            "frame_rate",
+            "frame_generation_enabled",
+            "frame_generator",
+            "frame_generation",
+            "reflex",
+            "sync_interval",
+            "gameplay_view_width",
+            "hud_safeframe",
+            "ray_reconstruction",
+            "raw_reflections",
+            "upscaler_model",
+            "upscaler_sharpening",
+            "frame_warp",
+            "warp_backend",
+            "warp_draw_ahead",
+            "warp_input_delay",
+            "warp_sensitivity",
+            "hdr_enabled",
+            "hdr_tonemapper",
+            "hdr_peak_nits",
+            "hdr_paper_white",
+            "gamma",
+            "exposure",
+            "scaling_mode",
+            "taa",
+            "internal_sharpen",
+            "sharpen_intensity",
+            "motion_blur",
+            "motion_blur_scale",
+            "motion_blur_limit",
+            "tc_film_grain",
+            "tc_chromatic_aberration",
+            "tc_vignette",
+            "postfx_vignette",
+            "postfx_dark_edges",
+            "postfx_lens_flare",
+            "postfx_heat_haze",
+            "cutscene_black_bars",
+            "dlss_nr",
+            "dlss_nr_preset",
+            "dlss_nr_scale",
+            "dlss_nr_style",
+            "dlss_nr_intensity",
+        ],
+        Page::Overlay => &[
+            "perf_overlay",
+            "overlay_style",
+            "hud_transparency",
+            "menu_transparency",
+            "language",
+            "visual_sentinel",
+            "inquisitor_mode",
+            "inquisitor_sensitivity",
+            "inquisitor_pause",
+        ],
+        Page::Graphics => &[
+            "console_profile",
+            "high_end_pc",
+            "ray_tracing",
+            "solarius_gi",
+            "global_illumination_quality",
+            "lod_scale",
+            "texture_detail",
+            "aniso_16",
+            "fg_rt_lights",
+            "rt_distant_full",
+            "rtao_enabled",
+            "rtao_quality",
+            "tc_rt_reflection_roughness",
+            "tc_gi_probe_bounce",
+            "high_vram_resident",
+            "volumetrics_raymarch_quality",
+            "volumetrics_lighting_quality",
+            "lighting_quality",
+            "ambient_lighting_quality",
+            "directional_shadow_quality",
+            "local_shadow_quality",
+            "shadow_soft_shadows",
+            "csm_resolution",
+            "csm_cascade_lambda",
+            "reflection_quality",
+            "mirror_quality",
+            "tree_quality",
+            "terrain_virtual_texture_quality",
+            "tessellation",
+            "fg_rt_water",
+            "tc_crystal_water",
+            "water_lighting_quality",
+            "water_simulation_quality",
+            "hair_display_quality",
+            "subsurface_scatter_quality",
+            "particle_quality",
+            "particle_lighting_quality",
+            "decal_quality",
+        ],
+        Page::Advanced => &[
+            "texture_streaming_quality",
+            "fast_drive_mip_popin",
+            "max_tex_upgrades_per_frame",
+            "upscaler_mip_scale",
+            "texture_bias",
+            "bvh_quality",
+            "tc_rt_bvh_distance",
+            "rt_directional_shadows",
+            "rt_local_shadows",
+            "rt_dynamic_shadows",
+            "gi_probe_latch",
+            "vrs_enabled",
+            "tex_lod_scale_global",
+            "manual_mip_bias",
+            "tc_smooth_slod_fade",
+            "imposter_quality",
+            "small_cull_threshold",
+            "vehicle_hd_count",
+            "vehicle_lod_bias",
+            "vehicle_max_texture_quality",
+            "ped_prop_max_texture_quality",
+            "weapon_max_texture_quality",
+            "timecycle_quality",
+            "volumetrics_raymarch_resolution_unclamped",
+            "directional_screen_space_shadow_quality",
+            "shadow_alpha_shadow_quality",
+            "shadow_grass_shadows",
+            "world_height_shadow_quality",
+            "shadow_alpha_tinted_shadows",
+            "shadow_particle_shadows",
+            "alpha_transmission",
+            "water_reflection_res_x",
+            "water_reflection_res_y",
+            "water_surface_wave_sim_quality",
+            "water_tessellation_quality",
+            "damage_models_enabled",
+            "deepsurface_quality",
+            "hair_gpu_memory_budget",
+            "hair_simulation_quality",
+            "fur_display_quality",
+            "tex_lod_scale_mat_high",
+            "tex_lod_scale_mat_med",
+            "tex_lod_scale_mat_low",
+            "tex_lod_scale_buildings",
+            "tex_lod_scale_objects",
+            "tex_lod_scale_hd",
+            "tex_lod_scale_orphan_hd",
+            "tex_lod_scale_lod",
+            "tex_lod_scale_slod1",
+            "tex_lod_scale_slod2",
+            "tex_lod_scale_slod3",
+            "tex_lod_scale_slod4",
+            "decoration_resolution_shift",
+            "lens_flares_screen_res_div_exponent",
+        ],
+    }
+}
+
+const BINDING_ORDER: &[&str] = &[
+    "move_up",
+    "move_down",
+    "move_left",
+    "move_right",
+    "sprint",
+    "jump",
+    "walk",
+    "crouch",
+    "interact",
+    "enter_vehicle",
+    "aim_key",
+    "shoot_key",
+    "reload",
+    "weapon_wheel",
+    "cover",
+    "focus",
+    "map",
+    "menu",
+    "view",
+    "dpad_up",
+    "dpad_down",
+    "dpad_left",
+    "dpad_right",
+    "handbrake",
+    "look_behind",
+    "horn",
+    "radio_wheel",
+    "headlights",
+    "duck",
+    "flight_throttle_up",
+    "flight_throttle_down",
+    "flight_pitch_down",
+    "flight_pitch_up",
+    "flight_roll_left",
+    "flight_roll_right",
+    "flight_yaw_left",
+    "flight_yaw_right",
+    "flight_fire",
+    "flight_gear",
+    "right_stick_mouse",
+    "left_stick_drag",
+    "right_stick_drag",
+];
+
+// Stable sorting leaves new, unlisted entries at the end in catalog order.
+fn display_rank(order: &[&str], key: &str) -> usize {
+    order.iter().position(|&k| k == key).unwrap_or(order.len())
 }
 
 /// Lock-free open flag checked on Win32 window messages.
@@ -169,40 +384,43 @@ enum ControlsEntry {
 
 const CONTROL_SETTING_ROWS: [ControlsEntry; 12] = [
     ControlsEntry::InputMode,
-    ControlsEntry::MouseCamera,
     ControlsEntry::Profile,
+    ControlsEntry::ButtonPrompts,
+    ControlsEntry::MouseCamera,
     ControlsEntry::LookSensitivity,
     ControlsEntry::AdsSensitivity,
-    ControlsEntry::ButtonPrompts,
     ControlsEntry::KeyboardDrive,
     ControlsEntry::VehAutoCenter,
-    ControlsEntry::LmbMelee,
     ControlsEntry::InvertY,
-    ControlsEntry::WheelInvert,
     ControlsEntry::MapMouse,
+    ControlsEntry::WheelInvert,
+    ControlsEntry::LmbMelee,
 ];
 
 const SIMPLE_CONTROL_ROWS_COUNT: usize = 8;
 
-fn controls_row_count_for(mode: MenuViewMode) -> usize {
+fn control_rows(mode: MenuViewMode) -> &'static [ControlsEntry] {
+    // Bind always carries the catalog index, even when its display position changes.
+    static FULL: LazyLock<Vec<ControlsEntry>> = LazyLock::new(|| {
+        let mut bindings: Vec<_> = (0..mouse::CONTROLS.len()).collect();
+        bindings.sort_by_cached_key(|&i| display_rank(BINDING_ORDER, mouse::CONTROLS[i].key));
+        let mut rows = Vec::with_capacity(CONTROL_SETTING_ROWS.len() + bindings.len());
+        rows.extend(CONTROL_SETTING_ROWS);
+        rows.extend(bindings.into_iter().map(ControlsEntry::Bind));
+        rows
+    });
     match mode {
-        MenuViewMode::Simple => SIMPLE_CONTROL_ROWS_COUNT.min(CONTROL_SETTING_ROWS.len()),
-        MenuViewMode::Advanced => CONTROL_SETTING_ROWS.len() + mouse::CONTROLS.len(),
+        MenuViewMode::Simple => &CONTROL_SETTING_ROWS[..SIMPLE_CONTROL_ROWS_COUNT],
+        MenuViewMode::Advanced => &FULL,
     }
 }
 
-#[cfg(test)]
-fn controls_row_count() -> usize {
-    CONTROL_SETTING_ROWS.len() + mouse::CONTROLS.len()
-}
-
-fn control_row_at(idx: usize) -> Option<ControlsEntry> {
-    if idx < CONTROL_SETTING_ROWS.len() {
-        Some(CONTROL_SETTING_ROWS[idx])
-    } else {
-        let bind_idx = idx - CONTROL_SETTING_ROWS.len();
-        (bind_idx < mouse::CONTROLS.len()).then_some(ControlsEntry::Bind(bind_idx))
-    }
+fn binding_row(mode: MenuViewMode, key: &str) -> Option<(usize, usize)> {
+    let action = mouse::CONTROLS.iter().position(|meta| meta.key == key)?;
+    let row = control_rows(mode)
+        .iter()
+        .position(|&entry| entry == ControlsEntry::Bind(action))?;
+    Some((row, action))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,9 +575,16 @@ impl XessFiles {
     }
 }
 
+struct TabRows {
+    advanced: Vec<usize>,
+    simple: Vec<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct MenuState {
     xess: XessFiles,
+    // Slot identities are fixed for the lifetime of a SettingsRuntime.
+    tab_rows: [OnceCell<TabRows>; SETTINGS_TABS.len()],
     // interactive F1 settings menu state
     pub(super) visible: bool,
     view_mode: MenuViewMode,
@@ -390,33 +615,35 @@ pub(super) struct MenuState {
     status_note: Option<String>,
 }
 
-fn on_tab(rt: &SettingsRuntime, tab: usize) -> Vec<usize> {
-    if tab >= SETTINGS_TABS.len() {
-        return Vec::new();
-    }
-    let page = SETTINGS_TABS[tab];
-    let all: Vec<usize> = rt
-        .slots
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, slot)| (slot.spec.page == page).then_some(idx))
-        .collect();
-    if rt.menu.view_mode == MenuViewMode::Simple {
-        let filtered: Vec<usize> = all
+fn on_tab(rt: &SettingsRuntime, tab: usize) -> &[usize] {
+    let Some(&page) = SETTINGS_TABS.get(tab) else {
+        return &[];
+    };
+    let rows = rt.menu.tab_rows[tab].get_or_init(|| {
+        let mut advanced: Vec<_> = rt
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| (slot.spec.page == page).then_some(idx))
+            .collect();
+        let order = setting_order(page);
+        advanced.sort_by_cached_key(|&idx| display_rank(order, rt.slots[idx].spec.key));
+        let simple = advanced
             .iter()
             .copied()
             .filter(|&idx| is_simple_setting_key(rt.slots[idx].spec.key))
             .collect();
-        if !filtered.is_empty() {
-            return filtered;
-        }
+        TabRows { advanced, simple }
+    });
+    match rt.menu.view_mode {
+        MenuViewMode::Simple if !rows.simple.is_empty() => &rows.simple,
+        _ => &rows.advanced,
     }
-    all
 }
 
 fn tab_row_count(rt: &SettingsRuntime, tab: usize) -> usize {
     if tab == TAB_CONTROLS {
-        controls_row_count_for(rt.menu.view_mode)
+        control_rows(rt.menu.view_mode).len()
     } else {
         on_tab(rt, tab).len()
     }
@@ -1149,7 +1376,12 @@ pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
     rt.menu.visible = true;
     rt.menu.tab = 0;
     MENU_VISIBLE_FLAG.store(true, Ordering::Release);
-    match mode.as_str() {
+    select_start_view(rt, &mode);
+    present_menu(rt);
+}
+
+fn select_start_view(rt: &mut SettingsRuntime, mode: &str) {
+    match mode {
         "frame_warp" | "warp" => {
             scroll_display_to_frame_warp(rt);
         }
@@ -1159,9 +1391,9 @@ pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
                 .iter()
                 .position(|&i| rt.slots[i].spec.key == "upscaler_mode")
             {
+                let opt_idx = list[pos];
                 rt.menu.cursor[0] = pos;
                 rt.menu.top[0] = 0;
-                let opt_idx = list[pos];
                 rt.menu.dropdown = Some(OpenDropdown {
                     target: DropdownTarget::Setting(opt_idx),
                     row_slot: pos,
@@ -1177,22 +1409,30 @@ pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
         }
         "controls_dropdown" => {
             rt.menu.tab = TAB_CONTROLS;
-            rt.menu.cursor[TAB_CONTROLS] = 2; // Profile
+            let Some(pos) = control_rows(rt.menu.view_mode)
+                .iter()
+                .position(|&row| row == ControlsEntry::Profile)
+            else {
+                return;
+            };
+            rt.menu.cursor[TAB_CONTROLS] = pos;
             rt.menu.top[TAB_CONTROLS] = 0;
             rt.menu.dropdown = Some(OpenDropdown {
                 target: DropdownTarget::Control(ControlsEntry::Profile),
-                row_slot: 2,
+                row_slot: pos,
                 highlighted: 1,
                 scroll_offset: 0,
             });
         }
         "controls_rebind" => {
             rt.menu.tab = TAB_CONTROLS;
-            let bind_row = CONTROL_SETTING_ROWS.len();
+            let Some((bind_row, action_idx)) = binding_row(rt.menu.view_mode, "walk") else {
+                return;
+            };
             rt.menu.top[TAB_CONTROLS] = bind_row.saturating_sub(2);
             rt.menu.cursor[TAB_CONTROLS] = bind_row;
             rt.menu.rebind_capture = Some(RebindState {
-                action_idx: 0,
+                action_idx,
                 await_release: false,
                 started_by_mouse: false,
             });
@@ -1201,7 +1441,6 @@ pub(super) fn maybe_auto_open(rt: &mut SettingsRuntime) {
         }
         _ => {}
     }
-    present_menu(rt);
 }
 
 /// Rebuilds and pushes the overlay view if the `F1` menu is already open
@@ -1744,7 +1983,7 @@ fn apply_mouse_down_action(s: &mut SettingsRuntime, lx: i32, ly: i32) -> MouseDo
             let idx = view.scroll_offset + slot;
             s.menu.hovered_slot = Some(slot);
             if tab == TAB_CONTROLS {
-                let Some(row) = control_row_at(idx) else {
+                let Some(&row) = control_rows(s.menu.view_mode).get(idx) else {
                     return MouseDownAction::Unchanged;
                 };
                 s.menu.cursor[tab] = idx;
@@ -1879,7 +2118,9 @@ fn reset_active_tab(s: &mut SettingsRuntime) {
         }
         return;
     }
-    let list = on_tab(s, tab);
+    // Preserve the original registry order for coupled settings and INI writes.
+    let mut list = on_tab(s, tab).to_vec();
+    list.sort_unstable();
     let mut reset_count = 0usize;
     for opt_idx in list {
         if s.slots[opt_idx].env_override.is_some()
@@ -1958,7 +2199,7 @@ fn handle_menu_actions(rt: &mut SettingsRuntime, action_bits: u32) -> bool {
             .saturating_sub(rt.menu.top[cur_tab])
             .min(VISIBLE_ROWS - 1);
         if cur_tab == TAB_CONTROLS {
-            if let Some(row) = control_row_at(row_idx) {
+            if let Some(&row) = control_rows(rt.menu.view_mode).get(row_idx) {
                 activate_control(rt, row, slot, false);
             }
         } else {
@@ -2217,7 +2458,8 @@ fn present_menu(rt: &SettingsRuntime) {
 
 fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
     let tab = TAB_CONTROLS;
-    let total_rows = controls_row_count_for(s.menu.view_mode);
+    let controls = control_rows(s.menu.view_mode);
+    let total_rows = controls.len();
     let top = s.menu.top[tab].min(total_rows.saturating_sub(VISIBLE_ROWS));
     let cursor = s.menu.cursor[tab].min(total_rows.saturating_sub(1));
     let live_badge = pegasus_core::i18n::text("menu.badge.live").to_owned();
@@ -2230,10 +2472,7 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
 
     let prompts_live = button_prompts_are_live(s);
     let mut rows = Vec::with_capacity(VISIBLE_ROWS);
-    for slot in 0..VISIBLE_ROWS {
-        let Some(row) = control_row_at(top + slot) else {
-            break;
-        };
+    for (slot, &row) in controls.iter().skip(top).take(VISIBLE_ROWS).enumerate() {
         let focused = top + slot == cursor;
         let hovered = s.menu.hovered_slot == Some(slot);
         let (badge, badge_text, control) = match row {
@@ -2321,8 +2560,9 @@ fn build_controls_view(s: &SettingsRuntime, tabs: Vec<String>) -> MenuView {
     let inspected = s
         .menu
         .hovered_slot
-        .and_then(|slot| control_row_at(top + slot))
-        .or_else(|| control_row_at(cursor));
+        .and_then(|slot| controls.get(top + slot))
+        .or_else(|| controls.get(cursor))
+        .copied();
     let footer_description = inspected.map_or_else(String::new, control_about);
     let is_restart_row = inspected == Some(ControlsEntry::ButtonPrompts) && !prompts_live;
     let footer_effect = if is_restart_row {
@@ -2655,7 +2895,7 @@ mod unit_tests {
         let hud = index("hud_safeframe");
         let display = on_tab(&s, 0);
         s.menu.cursor[0] = display.iter().position(|&idx| idx == hud).unwrap();
-        s.menu.top[0] = display.len().saturating_sub(VISIBLE_ROWS);
+        s.menu.top[0] = s.menu.cursor[0].saturating_sub(VISIBLE_ROWS - 1);
         s.slots[output].active = Some(1); // 2560x1440
         s.slots[hud].active = Some(2); // Dormant full-width preference.
         commit_setting_change(&mut s, hud, Some(1));
@@ -2817,7 +3057,8 @@ mod unit_tests {
         assert!(!s.path.exists());
         assert_eq!(s.slots[rate].effective_value(), Some(4.0));
         handle_menu_actions(&mut s, BACK);
-        activate_option(&mut s, master, row - 1);
+        let master_row = on_tab(&s, 0).iter().position(|&i| i == master).unwrap();
+        activate_option(&mut s, master, master_row);
         assert!(!toggle_is_on(&s.slots[master]));
         let ini = std::fs::read_to_string(&s.path).unwrap();
         assert!(ini.contains("frame_generation = 6x"));
@@ -3033,7 +3274,7 @@ mod unit_tests {
         // Restore HUD visibility after test.
         pegasus_gpu::overlay::perf::set_shown(before);
 
-        // 3. Switch back to Display tab (index 0) and open Upscaler mode dropdown (slot 3).
+        // 3. Switch back to Display and open the Upscaler mode dropdown.
         let tab0 = layout.tabs[0];
         assert!(apply_mouse_down(
             &mut s,
@@ -3042,11 +3283,15 @@ mod unit_tests {
         ));
         assert_eq!(s.menu.tab, 0);
         let layout = compute_layout(&build_view(&s));
-        let ctrl3 = layout.control_rects[3];
+        let mode_row = on_tab(&s, 0)
+            .iter()
+            .position(|&i| s.slots[i].spec.key == "upscaler_mode")
+            .unwrap();
+        let mode_ctrl = layout.control_rects[mode_row];
         assert!(apply_mouse_down(
             &mut s,
-            ctrl3.x + ctrl3.w / 2,
-            ctrl3.y + ctrl3.h / 2
+            mode_ctrl.x + mode_ctrl.w / 2,
+            mode_ctrl.y + mode_ctrl.h / 2
         ));
         let dd = s.menu.dropdown.expect("dropdown opened for upscaler_mode");
         let DropdownTarget::Setting(opt_idx) = dd.target else {
@@ -3144,7 +3389,7 @@ mod unit_tests {
         for tab in 0..SETTINGS_TABS.len() {
             s.menu.tab = tab;
             s.menu.top[tab] = 0;
-            let list = on_tab(&s, tab);
+            let list = on_tab(&s, tab).to_vec();
             let view = build_view(&s);
             for r in &view.rows {
                 assert_ne!(r.badge_text.to_ascii_uppercase(), "LOCKED");
@@ -3219,6 +3464,219 @@ mod unit_tests {
         let _ = std::fs::remove_file(&s.path);
     }
 
+    // One-based positions in each original tab, independent of the F1 priority lists.
+    #[test]
+    fn full_view_defaults_to_the_approved_order_without_changing_slot_ids() {
+        let positions: [&[usize]; 4] = [
+            // Display
+            &[
+                8, 2, 4, 1, 9, 6, 10, 7, 12, 36, 40, 41, 5, 11, 3, 18, 13, 14, 15, 16, 17, 22, 47,
+                24, 23, 35, 21, 30, 31, 19, 20, 32, 34, 33, 37, 38, 39, 42, 43, 44, 45, 46, 25, 26,
+                27, 28, 29,
+            ],
+            // Overlay
+            &[1, 6, 8, 7, 9, 2, 3, 5, 4],
+            // Graphics
+            &[
+                1, 33, 2, 38, 7, 29, 3, 34, 6, 35, 36, 37, 30, 31, 4, 17, 18, 9, 8, 10, 13, 14, 11,
+                12, 15, 16, 28, 24, 26, 5, 32, 19, 20, 23, 25, 21, 22, 27,
+            ],
+            // Advanced
+            &[
+                28, 52, 29, 51, 53, 2, 50, 3, 4, 5, 54, 1, 36, 27, 49, 14, 30, 33, 34, 32, 31, 35,
+                13, 15, 9, 20, 22, 24, 21, 23, 6, 16, 17, 18, 19, 7, 8, 11, 12, 10, 37, 38, 39, 40,
+                41, 42, 43, 44, 45, 46, 47, 48, 25, 26,
+            ],
+        ];
+        let s = test_state();
+        assert_eq!(s.menu.view_mode, MenuViewMode::Advanced);
+        for (tab, page) in SETTINGS_TABS.into_iter().enumerate() {
+            let registry: Vec<_> = s
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| (slot.spec.page == page).then_some(i))
+                .collect();
+            let expected: Vec<_> = positions[tab]
+                .iter()
+                .map(|&pos| registry[pos - 1])
+                .collect();
+            let actual = on_tab(&s, tab);
+            assert_eq!(actual, expected, "{page:?}");
+            let keys: Vec<_> = actual.iter().map(|&i| s.slots[i].spec.key).collect();
+            assert_eq!(keys, setting_order(page));
+            let mut members = actual.to_vec();
+            members.sort_unstable();
+            assert_eq!(members, registry, "{page:?} lost or duplicated a slot");
+        }
+        assert_eq!(
+            (0..TABS_COUNT)
+                .map(|tab| tab_row_count(&s, tab))
+                .sum::<usize>(),
+            202
+        );
+    }
+
+    #[test]
+    fn unlisted_settings_stay_on_their_page_in_registry_order() {
+        const FIRST: Setting = Setting {
+            key: "future_z",
+            ..pegasus_game::settings::SETTINGS[0]
+        };
+        const SECOND: Setting = Setting {
+            key: "future_a",
+            ..FIRST
+        };
+        let mut s = test_state();
+        s.slots.insert(0, SettingSlot::new_empty(&FIRST, None));
+        s.slots.insert(1, SettingSlot::new_empty(&SECOND, None));
+        let display = on_tab(&s, 0);
+        assert_eq!(s.slots[display[0]].spec.key, "resolution");
+        assert!(display.ends_with(&[0, 1]));
+    }
+
+    #[test]
+    fn simple_is_opt_in_and_keeps_the_same_35_rows_in_full_view_order() {
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        let expected: [&[&str]; 4] = [
+            &[
+                "resolution",
+                "upscaler",
+                "upscaler_mode",
+                "frame_rate",
+                "frame_generation",
+                "reflex",
+                "ray_reconstruction",
+                "frame_warp",
+                "hdr_tonemapper",
+            ],
+            &[
+                "perf_overlay",
+                "overlay_style",
+                "hud_transparency",
+                "menu_transparency",
+                "visual_sentinel",
+                "inquisitor_mode",
+            ],
+            &[
+                "console_profile",
+                "high_end_pc",
+                "ray_tracing",
+                "solarius_gi",
+                "lod_scale",
+                "aniso_16",
+                "rt_distant_full",
+                "rtao_enabled",
+                "high_vram_resident",
+            ],
+            &["upscaler_mip_scale", "texture_bias", "gi_probe_latch"],
+        ];
+        s.menu.tab = TAB_CONTROLS;
+        handle_menu_actions(&mut s, UP);
+        let ninth = compute_layout(&build_view(&s)).control_rects[8];
+        toggle_view_mode(&mut s);
+        assert_eq!(s.menu.view_mode, MenuViewMode::Simple);
+        for (tab, expected_keys) in expected.iter().enumerate() {
+            let keys: Vec<_> = on_tab(&s, tab)
+                .iter()
+                .map(|&i| s.slots[i].spec.key)
+                .collect();
+            assert_eq!(&keys, expected_keys);
+        }
+        assert_eq!(
+            control_rows(s.menu.view_mode),
+            &control_rows(MenuViewMode::Advanced)[..8]
+        );
+        assert_eq!(
+            (0..TABS_COUNT)
+                .map(|tab| tab_row_count(&s, tab))
+                .sum::<usize>(),
+            35
+        );
+        let view = build_view(&s);
+        assert_eq!((view.rows.len(), view.total_rows), (8, 8));
+        assert!(view.rows[7].focused);
+        assert_eq!(view.scroll_offset, 0);
+        assert!(!apply_mouse_down(&mut s, ninth.x + 10, ninth.y + 10));
+        assert_eq!(s.menu.cursor[TAB_CONTROLS], 7);
+        handle_menu_actions(&mut s, DOWN);
+        assert_eq!(s.menu.cursor[TAB_CONTROLS], 0);
+        assert!(s.menu.dropdown.is_none() && s.menu.rebind_capture.is_none());
+        assert!(!s.path.exists());
+    }
+
+    #[test]
+    fn f1_order_and_preferences_survive_series_x_ps5_pro_and_high_ultra() {
+        use super::super::{populate_slots_from_ini, update_profile_defaults};
+        use crate::console::Console;
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let high_ultra = "[graphics]\nconsole_profile = ps5-pro\nhigh_end_pc = on\n\
+            global_illumination_quality = high\nvolumetrics_raymarch_quality = ultra\n\
+            [advanced]\nbvh_quality = ultra\nrt_directional_shadows = on\nrt_local_shadows = on\n";
+        for (console, ini, overrides) in [
+            (Console::SeriesX, "", 0),
+            (
+                Console::Ps5Pro,
+                "[graphics]\nconsole_profile = ps5-pro\n",
+                1,
+            ),
+            (Console::Ps5Pro, high_ultra, 7),
+        ] {
+            let mut s = test_state();
+            s.doc = file::IniDoc::from_str(ini);
+            populate_slots_from_ini(&s.path, &s.doc, &mut s.slots);
+            for slot in &mut s.slots {
+                slot.active = slot.saved;
+            }
+            update_profile_defaults(&mut s.slots, console);
+            assert_eq!(
+                s.slots.iter().filter(|slot| slot.saved.is_some()).count(),
+                overrides
+            );
+            let snapshot = |s: &SettingsRuntime| {
+                s.slots
+                    .iter()
+                    .map(|slot| (slot.spec.key, slot.saved, slot.active, slot.profile_base))
+                    .collect::<Vec<_>>()
+            };
+            let before = snapshot(&s);
+            let doc = s.doc.to_ini_string();
+            for mode in [MenuViewMode::Advanced, MenuViewMode::Simple] {
+                assert_eq!(s.menu.view_mode, mode);
+                for (tab, page) in SETTINGS_TABS.into_iter().enumerate() {
+                    s.menu.tab = tab;
+                    let expected: Vec<_> = setting_order(page)
+                        .iter()
+                        .copied()
+                        .filter(|key| mode == MenuViewMode::Advanced || is_simple_setting_key(key))
+                        .collect();
+                    for top in (0..expected.len()).step_by(VISIBLE_ROWS) {
+                        s.menu.top[tab] = top;
+                        let view = build_view(&s);
+                        assert_eq!(view.total_rows, expected.len());
+                        assert_eq!(view.rows.len(), expected.len().min(VISIBLE_ROWS));
+                        for (offset, row) in view.rows.iter().enumerate() {
+                            let pos = view.scroll_offset + offset;
+                            let spec = s.slots[on_tab(&s, tab)[pos]].spec;
+                            assert_eq!(spec.key, expected[pos]);
+                            assert_eq!(row.label, setting_label(spec));
+                        }
+                    }
+                }
+                toggle_view_mode(&mut s);
+            }
+            assert_eq!(s.menu.view_mode, MenuViewMode::Advanced);
+            assert_eq!(snapshot(&s), before);
+            assert_eq!(s.doc.to_ini_string(), doc);
+            assert!(!s.path.exists());
+        }
+    }
+
     #[test]
     fn display_and_graphics_tab_exact_order_and_choices() {
         let s = test_state();
@@ -3226,16 +3684,16 @@ mod unit_tests {
         assert_eq!(
             &display[..10],
             &[
-                "render_resolution",
-                "upscaler",
-                "upscaler_model",
-                "upscaler_mode",
-                "ray_reconstruction",
-                "frame_generation_enabled",
-                "frame_generation",
                 "resolution",
+                "upscaler",
+                "upscaler_mode",
+                "render_resolution",
                 "frame_rate",
+                "frame_generation_enabled",
                 "frame_generator",
+                "frame_generation",
+                "reflex",
+                "sync_interval",
             ]
         );
         let graphics: Vec<&str> = on_tab(&s, 2).iter().map(|&i| s.slots[i].spec.key).collect();
@@ -3322,6 +3780,88 @@ mod unit_tests {
         let _ = std::fs::remove_file(&s.path);
     }
 
+    fn control_position(entry: ControlsEntry) -> usize {
+        control_rows(MenuViewMode::Advanced)
+            .iter()
+            .position(|&row| row == entry)
+            .unwrap()
+    }
+
+    #[test]
+    fn controls_preserve_every_action_through_navigation_and_mouse_capture() {
+        use ControlsEntry::*;
+        let _serial = super::super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        handle_menu_actions(&mut s, PREV_PAGE);
+        let rows = control_rows(s.menu.view_mode);
+        let settings = [
+            InputMode,
+            Profile,
+            ButtonPrompts,
+            MouseCamera,
+            LookSensitivity,
+            AdsSensitivity,
+            KeyboardDrive,
+            VehAutoCenter,
+            InvertY,
+            MapMouse,
+            WheelInvert,
+            LmbMelee,
+        ];
+        assert_eq!(&rows[..settings.len()], &settings);
+
+        // Original one-based Controls positions include the 12 non-binding rows.
+        let positions = [
+            14, 15, 16, 17, 18, 19, 13, 25, 22, 21, 35, 34, 20, 23, 24, 27, 37, 36, 38, 39, 40, 41,
+            42, 28, 26, 29, 30, 31, 32, 45, 46, 49, 50, 51, 52, 47, 48, 53, 54, 33, 43, 44,
+        ];
+        assert_eq!(positions.len(), mouse::CONTROLS.len());
+        assert_eq!(rows.len(), settings.len() + positions.len());
+        let mut seen = vec![false; mouse::CONTROLS.len()];
+        for _ in settings {
+            handle_menu_actions(&mut s, DOWN);
+        }
+        for (offset, pos) in positions.into_iter().enumerate() {
+            let action = pos - settings.len() - 1;
+            assert!(!seen[action], "duplicate binding {action}");
+            seen[action] = true;
+            assert_eq!(mouse::CONTROLS[action].key, BINDING_ORDER[offset]);
+            let row = settings.len() + offset;
+            assert_eq!(rows[row], Bind(action));
+            assert_eq!(s.menu.cursor[TAB_CONTROLS], row);
+            let view = build_view(&s);
+            let slot = row - view.scroll_offset;
+            assert!(view.rows[slot].focused);
+            assert_eq!(view.rows[slot].label, control_label(Bind(action)));
+            assert_eq!(view.footer_description, control_about(Bind(action)));
+
+            handle_menu_actions(&mut s, CONFIRM);
+            let capture = s.menu.rebind_capture.unwrap();
+            assert_eq!(capture.action_idx, action);
+            assert!(!capture.started_by_mouse);
+            cancel_rebind(&mut s, false);
+
+            let rect = compute_layout(&view).control_rects[slot];
+            assert!(apply_mouse_down(&mut s, rect.x + 12, rect.y + 10));
+            let capture = s.menu.rebind_capture.unwrap();
+            assert_eq!(capture.action_idx, action);
+            assert!(capture.started_by_mouse);
+            assert!(matches!(
+                build_view(&s).rows[slot].control,
+                ControlKind::Keybind {
+                    capturing: true,
+                    ..
+                }
+            ));
+            cancel_rebind(&mut s, false);
+            handle_menu_actions(&mut s, DOWN);
+        }
+        assert!(seen.iter().all(|&present| present));
+        assert_eq!(s.menu.cursor[TAB_CONTROLS], 0);
+    }
+
     #[test]
     fn controls_tab_exposes_all_settings_dropdowns_toggles_and_live_rebinding() {
         use super::super::TEST_STATE_SERIAL;
@@ -3345,8 +3885,9 @@ mod unit_tests {
             CONTROL_SETTING_ROWS.len() + mouse::CONTROLS.len()
         );
         assert_eq!(view.rows.len(), VISIBLE_ROWS);
-        // Button prompts (slot 5) applies LIVE when live Scaleform hooks are active (no restart needed).
-        assert_eq!(view.rows[5].badge, BadgeKind::Live);
+        // Button prompts applies live when Scaleform hooks are active.
+        let prompts = control_position(ControlsEntry::ButtonPrompts);
+        assert_eq!(view.rows[prompts].badge, BadgeKind::Live);
         assert!(!s.menu.restart_needed);
         apply_control_choice(&mut s, ControlsEntry::ButtonPrompts, 1); // PC
         assert_eq!(mouse::prompt_preference(), PromptPreference::Pc);
@@ -3359,7 +3900,7 @@ mod unit_tests {
         // Graceful fallback: when live hooks are unavailable, Button Prompts preserves [RESTART].
         s.live_hooks = false;
         let fallback_view = build_view(&s);
-        assert_eq!(fallback_view.rows[5].badge, BadgeKind::Restart);
+        assert_eq!(fallback_view.rows[prompts].badge, BadgeKind::Restart);
         apply_control_choice(&mut s, ControlsEntry::ButtonPrompts, 1); // PC
         assert!(s.menu.restart_needed);
         let restart_view = build_view(&s);
@@ -3375,20 +3916,31 @@ mod unit_tests {
         let _ = mouse::set_prompt_preference(PromptPreference::Auto);
 
         // Open Map (`map`, default `M`) is visible and live-rebindable in F1 -> Controls.
-        let map_ctrl_idx = mouse::CONTROLS
-            .iter()
-            .position(|m| m.key == "map")
-            .expect("map row");
+        let (map_row, map_action) = binding_row(s.menu.view_mode, "map").unwrap();
+        s.menu.cursor[TAB_CONTROLS] = map_row;
+        s.menu.top[TAB_CONTROLS] = map_row - 4;
+        handle_menu_actions(&mut s, CONFIRM);
+        let captured = s.menu.rebind_capture.unwrap().action_idx;
+        assert_eq!(captured, map_action);
+        assert!(matches!(
+            build_view(&s).rows[4].control,
+            ControlKind::Keybind {
+                capturing: true,
+                ..
+            }
+        ));
         assert_eq!(mouse::format_binding("map"), "M");
-        assert!(mouse::rebind_control("map", b'N').is_ok());
+        commit_rebind_vk(&mut s, captured, b'N');
         assert_eq!(mouse::format_binding("map"), "N");
         let _ = mouse::reset_defaults();
         assert_eq!(mouse::format_binding("map"), "M");
-        assert!(map_ctrl_idx > 0);
+        s.menu.top[TAB_CONTROLS] = 0;
+        s.menu.cursor[TAB_CONTROLS] = 0;
+        s.menu.swallow_rebind_release = false;
 
-        // 2. Open Profile dropdown (slot 2) and pick Classic PC (index 1).
-        let layout = compute_layout(&view);
-        let prof_ctrl = layout.control_rects[2];
+        // 2. Open Profile dropdown and pick Classic PC (index 1).
+        let layout = compute_layout(&build_view(&s));
+        let prof_ctrl = layout.control_rects[control_position(ControlsEntry::Profile)];
         assert!(apply_mouse_down(&mut s, prof_ctrl.x + 12, prof_ctrl.y + 10));
         assert_eq!(
             s.menu.dropdown.expect("profile dropdown").target,
@@ -3409,9 +3961,9 @@ mod unit_tests {
         assert_eq!(mouse::profile(), Profile::Classic);
         assert_eq!(mouse::format_binding("walk"), "G");
 
-        // 3. Toggle Mouse Camera to Stick (slot 1 -> item 1) and back to Direct 1:1.
+        // 3. Toggle Mouse Camera to Stick and back to Direct 1:1.
         let layout = compute_layout(&build_view(&s));
-        let cam_ctrl = layout.control_rects[1];
+        let cam_ctrl = layout.control_rects[control_position(ControlsEntry::MouseCamera)];
         assert!(apply_mouse_down(&mut s, cam_ctrl.x + 12, cam_ctrl.y + 10));
         let layout = compute_layout(&build_view(&s));
         let (_, stick_rect) = layout.dropdown_items[1];
@@ -3423,20 +3975,21 @@ mod unit_tests {
         assert!(!mouse::mouse_camera_direct());
         assert!(mouse::set_mouse_camera_direct(true).is_ok());
 
-        // 4. Single-click Keyboard Driving toggle (slot 6).
+        // 4. Single-click Keyboard Driving toggle.
         let layout = compute_layout(&build_view(&s));
-        let kd_ctrl = layout.control_rects[6];
+        let kd_ctrl = layout.control_rects[control_position(ControlsEntry::KeyboardDrive)];
         let before_kd = mouse::keyboard_driving_wanted();
         assert!(apply_mouse_down(&mut s, kd_ctrl.x + 12, kd_ctrl.y + 10));
         assert_ne!(mouse::keyboard_driving_wanted(), before_kd);
 
         // 5. Scroll to Walk (hold) bind row, click to enter live rebind capture, release, bind 'B', then clear with Del.
-        let walk_row = CONTROL_SETTING_ROWS.len();
+        let (walk_row, walk_action) = binding_row(s.menu.view_mode, "walk").unwrap();
         s.menu.top[TAB_CONTROLS] = walk_row;
         let layout = compute_layout(&build_view(&s));
         let walk_ctrl = layout.control_rects[0];
         assert!(apply_mouse_down(&mut s, walk_ctrl.x + 12, walk_ctrl.y + 10));
-        assert!(s.menu.rebind_capture.is_some());
+        assert_eq!(s.menu.rebind_capture.unwrap().action_idx, walk_action);
+        assert_eq!(s.menu.cursor[TAB_CONTROLS], walk_row);
         let cap_view = build_view(&s);
         let is_capturing = matches!(
             cap_view.rows[0].control,
@@ -3605,9 +4158,9 @@ mod unit_tests {
         let menu_pos = overlay_rows.iter().position(|&i| i == menu_idx).unwrap();
         let hud_pos = overlay_rows.iter().position(|&i| i == hud_idx).unwrap();
         assert_eq!(
-            hud_pos,
-            menu_pos + 1,
-            "Stats Overlay Transparency must sit directly below Menu Transparency"
+            menu_pos,
+            hud_pos + 1,
+            "Stats Overlay Transparency must sit directly above Menu Transparency"
         );
 
         let spec = s.slots[hud_idx].spec;
@@ -3698,7 +4251,7 @@ mod unit_tests {
         handle_menu_actions(&mut s, PREV_PAGE);
         assert_eq!(s.menu.tab, TAB_CONTROLS);
         let tab = s.menu.tab;
-        let last = controls_row_count() - 1;
+        let last = tab_row_count(&s, tab) - 1;
         handle_menu_actions(&mut s, UP);
         assert_eq!(s.menu.cursor[tab], last);
         assert_eq!(s.menu.top[tab], last + 1 - VISIBLE_ROWS);
@@ -3891,11 +4444,7 @@ mod unit_tests {
             pegasus_core::i18n::set_language(Some(tag));
             for tab in 0..TABS_COUNT {
                 s.menu.tab = tab;
-                let rows = if tab == TAB_CONTROLS {
-                    controls_row_count()
-                } else {
-                    on_tab(&s, tab).len()
-                };
+                let rows = tab_row_count(&s, tab);
                 for pos in 0..rows {
                     s.menu.cursor[tab] = pos;
                     let view = build_view(&s);
@@ -4089,12 +4638,16 @@ mod unit_tests {
         render(&s, "transparency", 1920, 1080);
         handle_menu_actions(&mut s, BACK);
         s.menu.tab = TAB_CONTROLS;
-        s.menu.cursor[TAB_CONTROLS] = CONTROL_SETTING_ROWS.len();
-        s.menu.top[TAB_CONTROLS] = CONTROL_SETTING_ROWS.len() - 2;
+        let (walk_row, _) = binding_row(s.menu.view_mode, "walk").unwrap();
+        s.menu.cursor[TAB_CONTROLS] = walk_row;
+        s.menu.top[TAB_CONTROLS] = walk_row.saturating_sub(2);
         render(&s, "bindings", 3440, 1440);
         pegasus_core::i18n::set_language(Some("de"));
         s.menu.tab = 0;
-        s.menu.cursor[0] = 1;
+        s.menu.cursor[0] = on_tab(&s, 0)
+            .iter()
+            .position(|&i| s.slots[i].spec.key == "upscaler")
+            .unwrap();
         render(&s, "de", 1280, 720);
         pegasus_core::i18n::set_language(Some("zh-TW"));
         s.menu.tab = 2;
@@ -4126,19 +4679,12 @@ mod unit_tests {
         assert!(png_restart.starts_with(b"\x89PNG\r\n\x1a\n"));
         s.menu.status_note = None;
 
-        // Open Upscaler quality dropdown proof.
-        let list = on_tab(&s, 0);
-        let pos = list
-            .iter()
-            .position(|&i| s.slots[i].spec.key == "upscaler_mode")
-            .expect("upscaler_mode on Display tab");
-        s.menu.cursor[0] = pos;
-        s.menu.dropdown = Some(OpenDropdown {
-            target: DropdownTarget::Setting(list[pos]),
-            row_slot: pos,
-            highlighted: 1,
-            scroll_offset: 0,
-        });
+        // Exercise the startup shortcut against the same rows used by the renderer.
+        select_start_view(&mut s, "dropdown");
+        let dropdown = s.menu.dropdown.unwrap();
+        let mode_idx = on_tab(&s, 0)[dropdown.row_slot];
+        assert_eq!(s.slots[mode_idx].spec.key, "upscaler_mode");
+        assert_eq!(dropdown.target, DropdownTarget::Setting(mode_idx));
         let png_dd = overlay::encode_menu_png(&build_view(&s), 1.25);
         assert!(png_dd.starts_with(b"\x89PNG\r\n\x1a\n"));
 
@@ -4172,43 +4718,57 @@ mod unit_tests {
         // New Tab 4: Controls tab (default top 9, open Profile dropdown, active keybind capture).
         s.menu.tab = TAB_CONTROLS;
         s.menu.top[TAB_CONTROLS] = 0;
-        s.menu.cursor[TAB_CONTROLS] = 5; // Button prompts [RESTART] highlighted
-        let png_controls_top = overlay::encode_menu_png(&build_view(&s), 1.25);
+        s.menu.cursor[TAB_CONTROLS] = control_position(ControlsEntry::ButtonPrompts);
+        let top = build_view(&s);
+        let focused = top.rows.iter().find(|row| row.focused).unwrap();
+        assert_eq!(focused.label, control_label(ControlsEntry::ButtonPrompts));
+        let png_controls_top = overlay::encode_menu_png(&top, 1.25);
         assert!(png_controls_top.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         // Open Map (`M`) row scrolled into view on Controls tab.
-        let map_bind_idx = mouse::CONTROLS
-            .iter()
-            .position(|m| m.key == "map")
-            .expect("map row");
-        let map_row = CONTROL_SETTING_ROWS.len() + map_bind_idx;
+        let (map_row, map_action) = binding_row(s.menu.view_mode, "map").unwrap();
         s.menu.top[TAB_CONTROLS] = map_row.saturating_sub(4);
         s.menu.cursor[TAB_CONTROLS] = map_row;
-        let png_controls_map = overlay::encode_menu_png(&build_view(&s), 1.25);
+        let map = build_view(&s);
+        let focused = map.rows.iter().find(|row| row.focused).unwrap();
+        assert_eq!(
+            focused.label,
+            control_label(ControlsEntry::Bind(map_action))
+        );
+        assert_eq!(mouse::CONTROLS[map_action].key, "map");
+        let png_controls_map = overlay::encode_menu_png(&map, 1.25);
         assert!(png_controls_map.starts_with(b"\x89PNG\r\n\x1a\n"));
-        s.menu.top[TAB_CONTROLS] = 0;
 
-        s.menu.cursor[TAB_CONTROLS] = 2; // Controls Profile
-        s.menu.dropdown = Some(OpenDropdown {
-            target: DropdownTarget::Control(ControlsEntry::Profile),
-            row_slot: 2,
-            highlighted: 1,
-            scroll_offset: 0,
-        });
-        let png_controls_dd = overlay::encode_menu_png(&build_view(&s), 1.25);
+        select_start_view(&mut s, "controls_dropdown");
+        let profile = build_view(&s);
+        let anchor = profile.dropdown.as_ref().unwrap().row_slot;
+        assert!(profile.rows[anchor].focused);
+        assert_eq!(
+            profile.rows[anchor].label,
+            control_label(ControlsEntry::Profile)
+        );
+        assert_eq!(
+            s.menu.dropdown.unwrap().target,
+            DropdownTarget::Control(ControlsEntry::Profile)
+        );
+        let png_controls_dd = overlay::encode_menu_png(&profile, 1.25);
         assert!(png_controls_dd.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         s.menu.dropdown = None;
-        let walk_row = CONTROL_SETTING_ROWS.len();
-        s.menu.top[TAB_CONTROLS] = walk_row.saturating_sub(2);
-        s.menu.cursor[TAB_CONTROLS] = walk_row;
-        s.menu.rebind_capture = Some(RebindState {
-            action_idx: 0,
-            await_release: false,
-            started_by_mouse: false,
-        });
-        s.menu.status_note = Some(pegasus_core::i18n::text("controls.rebind.prompt").to_owned());
-        let png_controls_rebind = overlay::encode_menu_png(&build_view(&s), 1.25);
+        select_start_view(&mut s, "controls_rebind");
+        let walk = build_view(&s);
+        let action = s.menu.rebind_capture.unwrap().action_idx;
+        assert_eq!(mouse::CONTROLS[action].key, "walk");
+        let focused = walk.rows.iter().find(|row| row.focused).unwrap();
+        assert_eq!(focused.label, control_label(ControlsEntry::Bind(action)));
+        assert!(matches!(
+            focused.control,
+            ControlKind::Keybind {
+                capturing: true,
+                ..
+            }
+        ));
+        let png_controls_rebind = overlay::encode_menu_png(&walk, 1.25);
         assert!(png_controls_rebind.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         if let Some(dir) = std::env::var_os("PEGASUS_VISUAL_PROOF_DIR") {
@@ -4476,7 +5036,7 @@ mod unit_tests {
 
         // 2. Simple / Advanced header pill toggles view density & clamps scroll safely.
         let adv_count = on_tab(&s, 0).len();
-        let adv_ctrl_count = controls_row_count_for(s.menu.view_mode);
+        let adv_ctrl_count = tab_row_count(&s, TAB_CONTROLS);
         let view_adv = build_view(&s);
         assert!(!view_adv.view_mode_simple);
         let layout_adv = compute_layout(&view_adv);
@@ -4492,7 +5052,7 @@ mod unit_tests {
         let view_simple = build_view(&s);
         assert!(view_simple.view_mode_simple);
         assert!(on_tab(&s, 0).len() < adv_count);
-        assert!(controls_row_count_for(s.menu.view_mode) < adv_ctrl_count);
+        assert!(tab_row_count(&s, TAB_CONTROLS) < adv_ctrl_count);
         // Toggle back to Advanced cleanly.
         toggle_view_mode(&mut s);
         assert_eq!(s.menu.view_mode, MenuViewMode::Advanced);
@@ -4571,5 +5131,105 @@ mod unit_tests {
         let _ = std::fs::remove_dir_all(&isolated_dir);
         let _ = std::fs::remove_file(&orig_path);
         pegasus_core::i18n::set_language(None);
+    }
+
+    #[test]
+    fn solarius_gi_in_graphics_tab_cycles_modes_live_and_fits_all_locales() {
+        use super::super::TEST_STATE_SERIAL;
+        use pegasus_gpu::rt_solarius::{self, SolariusMode};
+
+        let _serial = TEST_STATE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = test_state();
+        s.menu.tab = 2;
+
+        // Both views keep Solarius GI immediately after Ray Tracing.
+        let solarius_position = |s: &SettingsRuntime| {
+            let list = on_tab(s, 2);
+            let pos = list
+                .iter()
+                .position(|&i| s.slots[i].spec.key == "solarius_gi")
+                .unwrap();
+            assert_eq!(s.slots[list[pos - 1]].spec.key, "ray_tracing");
+            pos
+        };
+        let sol_adv_pos = solarius_position(&s);
+        s.menu.view_mode = MenuViewMode::Simple;
+        solarius_position(&s);
+
+        // Locate slot and focus it in Advanced mode.
+        s.menu.view_mode = MenuViewMode::Advanced;
+        let list = on_tab(&s, 2);
+        let opt_idx = list[sol_adv_pos];
+        s.menu.cursor[2] = sol_adv_pos;
+        s.menu.top[2] = sol_adv_pos.saturating_sub(VISIBLE_ROWS - 1);
+        assert!(!is_toggle_setting(s.slots[opt_idx].spec));
+        assert_eq!(
+            dropdown_items(&s.slots[opt_idx], &s.menu, false, None)[1..],
+            ["Off", "High (2-Bounce)", "Overdrive (4-Bounce)"]
+        );
+
+        // Cycle Off -> High -> Overdrive -> Off live (When::Now).
+        for (dd_idx, expected_mode, expected_label) in [
+            (1usize, SolariusMode::Off, "Off"),
+            (2usize, SolariusMode::High, "High (2-Bounce)"),
+            (3usize, SolariusMode::Overdrive, "Overdrive (4-Bounce)"),
+            (1usize, SolariusMode::Off, "Off"),
+        ] {
+            select_dropdown_item(&mut s, opt_idx, dd_idx);
+            assert_eq!(rt_solarius::mode(), expected_mode);
+            let view = build_view(&s);
+            assert!(view.footer_effect_is_live);
+            assert_eq!(
+                live_display_text(&s.slots[opt_idx], &s.menu),
+                expected_label
+            );
+            let expected_status = rt_solarius::status_text();
+            assert_eq!(
+                view.footer_status.as_deref(),
+                (!expected_status.is_empty()).then_some(expected_status.as_str())
+            );
+            if expected_mode == SolariusMode::Off {
+                assert!(view.footer_status.is_none());
+            } else {
+                assert!(view.footer_status.is_some());
+            }
+        }
+
+        // Verify localized label/about and all live status strings fit footer across all 7 locales & 8 scales.
+        let mut en_about = String::new();
+        let all_statuses = [
+            "Active (High, 2-Bounce)",
+            "Active (Overdrive, 4-Bounce)",
+            "Armed (High, 2-Bounce)",
+            "Armed (Overdrive, 4-Bounce)",
+            "Requires Ray Tracing ON",
+            "Requires DXR 1.1+",
+        ];
+        for tag in LOCALES {
+            pegasus_core::i18n::set_language(Some(tag));
+            let label = setting_label(s.slots[opt_idx].spec);
+            let about = setting_about(s.slots[opt_idx].spec);
+            if tag == "en" {
+                assert_eq!(label, "Solarius RT Overdrive");
+                en_about = about.to_owned();
+            } else {
+                assert_ne!(about, en_about, "{tag}: about fell back to English");
+            }
+            let mut view = build_view(&s);
+            for status in all_statuses {
+                view.footer_status = Some(status.to_owned());
+                for scale in menu_scales() {
+                    let fit = overlay::footer_fit(&view, scale);
+                    assert!(
+                        fit.whole(),
+                        "{tag} scale {scale} clipped for status {status:?}: {fit:?}"
+                    );
+                }
+            }
+        }
+
+        rt_solarius::set_mode(SolariusMode::Off);
+        pegasus_core::i18n::set_language(None);
+        let _ = std::fs::remove_file(&s.path);
     }
 }

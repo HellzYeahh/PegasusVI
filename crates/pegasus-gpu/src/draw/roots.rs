@@ -291,6 +291,57 @@ impl State {
         None
     }
 
+    /// Returns `(heap_id, host_heap)` for the currently bound view heap (`heaps[0]`).
+    pub(crate) fn bound_view_heap(
+        &self,
+    ) -> Option<(usize, &'static crate::descriptor::host::HostHeap)> {
+        let bound = self.heaps[0];
+        if bound == 0 {
+            return None;
+        }
+        let heap = crate::descriptor::heap(bound as This);
+        let host = heap.host()?;
+        Some((std::ptr::from_ref(heap) as usize, host))
+    }
+
+    /// Returns the translated compute table-list words built for `root_slot` on `list`
+    /// and the currently bound view heap, supporting both transient and persistent tables.
+    pub(crate) fn compute_table_words(
+        &self,
+        list: &crate::host::HostList,
+        root_slot: usize,
+    ) -> Option<&[u32]> {
+        let (heap_id, _) = self.bound_view_heap()?;
+        let table_handle = self.compute_table(root_slot)?;
+        let root_table = self.tables.roots[1].get(root_slot)?;
+        if root_table.table != table_handle {
+            return None;
+        }
+        let tl = match root_table.described {
+            crate::tablefill::TableSource::Global(idx) => {
+                self.tables.persistent.get(&idx)?.as_ref()
+            }
+            crate::tablefill::TableSource::Filled(_) | crate::tablefill::TableSource::Unknown => {
+                root_table.list.as_ref()
+            }
+        };
+        if !tl.made || tl.home.list != list.id() || tl.home.heap != heap_id {
+            return None;
+        }
+        Some(tl.words.as_slice())
+    }
+
+    /// Returns the title RTAS address bound for compute structure view `k` (`0 = Near`, `1 = Far`).
+    pub(crate) fn compute_structure_title_addr(
+        &self,
+        pipeline: &crate::pipeline::host::HostPipeline,
+        k: usize,
+    ) -> Option<u64> {
+        let stage = pipeline.stages.first()?;
+        let (slot, dword) = stage.bind_plan.structure_user.get(k).copied().flatten()?;
+        self.structure_view_address(true, slot, dword)
+    }
+
     /// Returns the compute root constant at parameter `slot` word `dword`,
     /// or `None` if `slot` does not hold root constants.
     pub(crate) fn compute_constant(&self, slot: usize, dword: usize) -> Option<u32> {

@@ -428,6 +428,56 @@ struct ScriptState {
     was_in_air: bool,
     jump_protect_frames: u32,
     doors_opened: bool,
+    // Automated benchmark highway driving harness (`PEGASUS_BENCH_DRIVE=highway|highway_day`)
+    bench_drive: BenchDriveState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchDrivePhase {
+    Off,
+    WaitWorld,
+    WaitTeleport,
+    SpawnVehicle,
+    WaitSeated,
+    Driving,
+}
+
+struct BenchDriveState {
+    phase: BenchDrivePhase,
+    night: bool,
+    ticks_in_phase: u32,
+    leg: usize,
+    spawn_retries: u32,
+    last_pos: Option<Vec3>,
+    dist_total_m: f32,
+    stuck_ticks: u32,
+    last_log_tick: u32,
+}
+
+impl Default for BenchDriveState {
+    fn default() -> Self {
+        let mode = std::env::var("PEGASUS_BENCH_DRIVE")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let (phase, night) = match mode.as_deref() {
+            Some("1" | "on" | "true" | "highway" | "highway_night" | "night") => {
+                (BenchDrivePhase::WaitWorld, true)
+            }
+            Some("highway_day" | "day") => (BenchDrivePhase::WaitWorld, false),
+            _ => (BenchDrivePhase::Off, true),
+        };
+        Self {
+            phase,
+            night,
+            ticks_in_phase: 0,
+            leg: 0,
+            spawn_retries: 0,
+            last_pos: None,
+            dist_total_m: 0.0,
+            stuck_ticks: 0,
+            last_log_tick: 0,
+        }
+    }
 }
 
 impl Default for ScriptState {
@@ -467,6 +517,7 @@ impl Default for ScriptState {
             was_in_air: false,
             jump_protect_frames: 0,
             doors_opened: false,
+            bench_drive: BenchDriveState::default(),
         }
     }
 }
@@ -536,6 +587,7 @@ pub fn on_script_tick(ctx: &ScriptContext<'_>) {
     tick_teleport_landing(ctx, st);
     tick_async_jobs(ctx, st, ped);
     tick_fow_reveal(ctx, st);
+    tick_bench_drive(ctx, st, ped);
 
     // 3. Periodic (~4 Hz) telemetry + bodyguard maintenance + nearest NPC refresh.
     if st.slow_counter.is_multiple_of(15) {
@@ -2614,4 +2666,238 @@ fn refresh_telemetry_and_npcs(ctx: &ScriptContext<'_>, st: &mut ScriptState, ped
     tel.nearest_npc_dist = npc_dist;
     tel.nearest_npc_hp = npc_hp;
     tel.nearest_npc_model = npc_model;
+}
+
+/// Deterministic high-speed Highway & Downtown Vice City driving harness gated
+/// strictly on `PEGASUS_BENCH_DRIVE=highway|highway_day` (default OFF).
+///
+/// Teleports to US-1 Key Lento Highway, spawns an Emerus supercar, drives north
+/// at highway speed across streaming zones, then runs Star Island Bridge ->
+/// Downtown Vice City so automated benchmarks reproduce live driving stutters,
+/// PSO demand waits, texture/geometry streaming, and fade-mesh (`quad`) loads.
+fn tick_bench_drive(ctx: &ScriptContext<'_>, st: &mut ScriptState, ped: EntityRef) {
+    if st.bench_drive.phase == BenchDrivePhase::Off {
+        return;
+    }
+
+    // Verified live dry US-1 Key Lento Highway asphalt coordinate (from live Emerus drive
+    // where `stuck=0` heading northeast across Keys Causeway -> Hamlet -> Vice City).
+    const LEGS: [([f32; 3], [f32; 3], &str); 1] = [(
+        [-2385.8, -5817.8, 3.8],
+        [-173.1, 3108.8, 5.0],
+        "US-1 Key Lento Highway -> Hamlet -> Vice City",
+    )];
+    // Rush/highway AI driving style: stay on roads, overtake traffic, ignore red lights.
+    const HIGHWAY_DRIVE_STYLE: u64 = 787_004;
+    const CRUISE_SPEED_MPS: f32 = 45.0;
+
+    let n = &ctx.natives;
+    st.bench_drive.ticks_in_phase = st.bench_drive.ticks_in_phase.saturating_add(1);
+
+    let log_drive = |msg: String| {
+        host_bridge::log_line(&msg);
+        eprintln!("{msg}");
+    };
+
+    match st.bench_drive.phase {
+        BenchDrivePhase::Off => {}
+        BenchDrivePhase::WaitWorld => {
+            // Wait ~10 s after script init so RAGE's save-load placement finishes before
+            // moving the player onto US-1 (otherwise load-fade snaps back to Jason's patio).
+            if st.bench_drive.ticks_in_phase < 540 {
+                return;
+            }
+            with_toggles(|tg| {
+                tg.god_mode = true;
+                tg.never_wanted = true;
+                tg.vehicle_god = true;
+                tg.vehicle_auto_repair = true;
+                tg.spawn_inside_vehicle = true;
+                tg.despawn_prev_vehicle = true;
+            });
+            let hour = if st.bench_drive.night { 22u64 } else { 14u64 };
+            let _ = n.call(natives::SET_CLOCK_TIME, &[hour, 0, 0, 0]);
+            let (start, _, label) = LEGS[st.bench_drive.leg % LEGS.len()];
+            // Exact verified asphalt placement avoids sky-probe reverts back to Jason's patio.
+            start_teleport(
+                ctx,
+                st,
+                Vec3::new(start[0], start[1], start[2]),
+                true,
+                label.to_owned(),
+            );
+            log_drive(format!(
+                "[bench_drive] starting leg={} night={} target='{label}'",
+                st.bench_drive.leg, st.bench_drive.night
+            ));
+            st.bench_drive.phase = BenchDrivePhase::WaitTeleport;
+            st.bench_drive.ticks_in_phase = 0;
+        }
+        BenchDrivePhase::WaitTeleport => {
+            if st.active_tp.is_some() {
+                return;
+            }
+            if st.bench_drive.ticks_in_phase < 45 {
+                return;
+            }
+            let (start, _, label) = LEGS[st.bench_drive.leg % LEGS.len()];
+            let target = Vec3::new(start[0], start[1], start[2]);
+            let cur = n.coords(ped);
+            if cur.dist(target) > 40.0 && st.bench_drive.spawn_retries < 4 {
+                st.bench_drive.spawn_retries = st.bench_drive.spawn_retries.saturating_add(1);
+                start_teleport(ctx, st, target, true, label.to_owned());
+                st.bench_drive.ticks_in_phase = 0;
+                log_drive(format!(
+                    "[bench_drive] re-issuing US-1 teleport (was at {:.1},{:.1},{:.1})",
+                    cur.x, cur.y, cur.z
+                ));
+                return;
+            }
+            let veh = n.current_vehicle(ped);
+            if n.exists(veh) {
+                st.bench_drive.phase = BenchDrivePhase::WaitSeated;
+                st.bench_drive.ticks_in_phase = 0;
+            } else {
+                st.bench_drive.phase = BenchDrivePhase::SpawnVehicle;
+                st.bench_drive.ticks_in_phase = 0;
+            }
+        }
+        BenchDrivePhase::SpawnVehicle => {
+            if !st.pending_jobs.is_empty() {
+                return;
+            }
+            let veh = n.current_vehicle(ped);
+            if n.exists(veh) {
+                st.bench_drive.phase = BenchDrivePhase::WaitSeated;
+                st.bench_drive.ticks_in_phase = 0;
+                return;
+            }
+            if let Some(entry) = crate::catalog::VEHICLES.first() {
+                let model_key = crate::catalog::vehicle_key(entry);
+                st.pending_jobs.push_back(PendingAsyncJob {
+                    kind: AsyncJobKind::SpawnVehicle {
+                        model_key,
+                        label: format!("{} (Bench)", entry.label),
+                        enter: true,
+                        despawn_prev: true,
+                    },
+                    stage: AsyncStage::LoadingModel {
+                        model_key,
+                        frames: 0,
+                    },
+                });
+                st.bench_drive.spawn_retries = st.bench_drive.spawn_retries.saturating_add(1);
+                log_drive(format!(
+                    "[bench_drive] spawning vehicle={} attempt={}",
+                    entry.model, st.bench_drive.spawn_retries
+                ));
+            }
+            st.bench_drive.phase = BenchDrivePhase::WaitSeated;
+            st.bench_drive.ticks_in_phase = 0;
+        }
+        BenchDrivePhase::WaitSeated => {
+            let veh = n.current_vehicle(ped);
+            if n.exists(veh) {
+                let (start, _, label) = LEGS[st.bench_drive.leg % LEGS.len()];
+                let target = Vec3::new(start[0], start[1], start[2]);
+                if n.coords(veh).dist(target) > 35.0 {
+                    n.set_coords(veh, target);
+                    let _ = n.call(
+                        natives::SET_ENTITY_HEADING,
+                        &[veh.lo, veh.hi, f32_cell(15.0)],
+                    );
+                }
+                let _ = n.call(
+                    natives::TASK_VEHICLE_DRIVE_WANDER,
+                    &[
+                        ped.lo,
+                        ped.hi,
+                        veh.lo,
+                        veh.hi,
+                        f32_cell(CRUISE_SPEED_MPS),
+                        HIGHWAY_DRIVE_STYLE,
+                        0,
+                    ],
+                );
+                let pos = n.coords(veh);
+                st.bench_drive.last_pos = Some(pos);
+                st.bench_drive.stuck_ticks = 0;
+                st.bench_drive.last_log_tick = 0;
+                st.bench_drive.phase = BenchDrivePhase::Driving;
+                st.bench_drive.ticks_in_phase = 0;
+                log_drive(format!(
+                    "[bench_drive] driving engaged leg={} ({label}) pos=({:.1},{:.1},{:.1})",
+                    st.bench_drive.leg, pos.x, pos.y, pos.z
+                ));
+            } else if st.pending_jobs.is_empty()
+                && st.bench_drive.ticks_in_phase >= 45
+                && st.bench_drive.spawn_retries < 8
+            {
+                st.bench_drive.phase = BenchDrivePhase::SpawnVehicle;
+                st.bench_drive.ticks_in_phase = 0;
+            }
+        }
+        BenchDrivePhase::Driving => {
+            let veh = n.current_vehicle(ped);
+            if !n.exists(veh) {
+                st.bench_drive.phase = BenchDrivePhase::SpawnVehicle;
+                st.bench_drive.ticks_in_phase = 0;
+                return;
+            }
+            let pos = n.coords(veh);
+            if let Some(prev) = st.bench_drive.last_pos {
+                let step = pos.dist(prev);
+                if step < 250.0 {
+                    st.bench_drive.dist_total_m += step;
+                }
+                if step < 0.08 {
+                    st.bench_drive.stuck_ticks = st.bench_drive.stuck_ticks.saturating_add(1);
+                } else {
+                    st.bench_drive.stuck_ticks = 0;
+                }
+            }
+            st.bench_drive.last_pos = Some(pos);
+
+            // Periodic 3-second telemetry heartbeat (~150 ticks @ 50 FPS)
+            if st
+                .bench_drive
+                .ticks_in_phase
+                .saturating_sub(st.bench_drive.last_log_tick)
+                >= 120
+            {
+                st.bench_drive.last_log_tick = st.bench_drive.ticks_in_phase;
+                log_drive(format!(
+                    "[bench_drive] leg={} tick={} pos=({:.1},{:.1},{:.1}) dist_total={:.0}m stuck={}",
+                    st.bench_drive.leg,
+                    st.bench_drive.ticks_in_phase,
+                    pos.x,
+                    pos.y,
+                    pos.z,
+                    st.bench_drive.dist_total_m,
+                    st.bench_drive.stuck_ticks,
+                ));
+            }
+
+            // Continuous uninterrupted highway cruise (re-kick wander every 200 stuck ticks
+            // if traffic boxes the Emerus in, never doing artificial mid-run teleports).
+            if st.bench_drive.stuck_ticks > 0 && st.bench_drive.stuck_ticks.is_multiple_of(150) {
+                let _ = n.call(
+                    natives::TASK_VEHICLE_DRIVE_WANDER,
+                    &[
+                        ped.lo,
+                        ped.hi,
+                        veh.lo,
+                        veh.hi,
+                        f32_cell(CRUISE_SPEED_MPS),
+                        HIGHWAY_DRIVE_STYLE,
+                        0,
+                    ],
+                );
+                log_drive(format!(
+                    "[bench_drive] unstuck -> TASK_VEHICLE_DRIVE_WANDER at pos=({:.1},{:.1},{:.1})",
+                    pos.x, pos.y, pos.z
+                ));
+            }
+        }
+    }
 }

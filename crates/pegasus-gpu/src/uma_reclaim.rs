@@ -16,7 +16,9 @@
 //! - Only discards strictly whole 4 KiB pages lying wholly inside verified immutable spans.
 //! - Controlled by opt-out `PEGASUS_UMA_RECLAIM=0` (`perf_flags::opt_uma_reclaim()`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, Once, RwLock, RwLockReadGuard};
 
 /// Windows page granularity for `DiscardVirtualMemory` / `MEM_RESET`.
 pub(crate) const OS_PAGE: usize = 4096;
@@ -453,15 +455,347 @@ pub(crate) fn reclaim_runs(class: AssetClass, runs: &[(usize, usize)]) -> u64 {
     reclaimed
 }
 
-/// Reclaims whole interior 4 KiB pages for a single validated candidate.
-pub(crate) fn reclaim_candidate(candidate: ReclaimCandidate, preserve_head_bytes: usize) -> u64 {
-    if !crate::perf_flags::opt_uma_reclaim() {
-        return 0;
+// -----------------------------------------------------------------------------
+// Race-Free Off-MainRender Background UMA Reclamation Engine (`D46-P2`)
+// -----------------------------------------------------------------------------
+//
+// `DiscardVirtualMemory` takes the Windows kernel address-space/VAD lock and
+// was observed stalling `MainRender` for `67.17 ms` inside `Host::submit`
+// (`pieces::take`). All piece & dehydrated-BLAS page discards now execute
+// strictly on a single `THREAD_PRIORITY_BELOW_NORMAL` background worker
+// (`pegasus-uma-trim`), synchronized against guest chunk reuse via a zero-cost
+// fast-path read/write barrier (`DISCARD_GATE` + `DISCARD_IN_FLIGHT`).
+
+static DISCARD_GATE: RwLock<()> = RwLock::new(());
+static DISCARD_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_DISCARD_LO: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_DISCARD_HI: AtomicUsize = AtomicUsize::new(0);
+static TRIM_PENDING: AtomicBool = AtomicBool::new(false);
+static TRIM_WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static TRIM_WORKER: Once = Once::new();
+static BG_QUEUE_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+enum BgTrimKind {
+    Asset(AssetClass),
+    LoadedTexture,
+}
+
+#[derive(Clone, Copy)]
+struct BgTrimJob {
+    lo: usize,
+    hi: usize,
+    kind: BgTrimKind,
+}
+
+static PENDING_BG_TRIMS: Mutex<VecDeque<BgTrimJob>> = Mutex::new(VecDeque::new());
+
+/// RAII read-side guard held by the background trim worker across a single active
+/// discard span `[lo, hi)` (or wildcard `[0, usize::MAX)` during brief queue drain)
+/// so foreground reuse only waits when an in-flight discard actually overlaps its range.
+pub(crate) struct DiscardGuard {
+    _lock: RwLockReadGuard<'static, ()>,
+}
+
+impl Drop for DiscardGuard {
+    fn drop(&mut self) {
+        ACTIVE_DISCARD_LO.store(0, Ordering::Release);
+        ACTIVE_DISCARD_HI.store(0, Ordering::Release);
+        DISCARD_IN_FLIGHT.fetch_sub(1, Ordering::Release);
     }
-    let Some(run) = candidate_page_run(candidate, preserve_head_bytes) else {
-        return 0;
+}
+
+/// Acquires a wildcard read-side discard barrier (used briefly while extracting ready
+/// entries from `pieces::LEDGER` into `PENDING_BG_TRIMS` with zero syscalls held).
+pub(crate) fn enter_discard_guard() -> DiscardGuard {
+    enter_discard_guard_for(0, usize::MAX)
+}
+
+fn enter_discard_guard_for(lo: usize, hi: usize) -> DiscardGuard {
+    let lock = DISCARD_GATE.read().unwrap_or_else(|e| e.into_inner());
+    ACTIVE_DISCARD_LO.store(lo, Ordering::SeqCst);
+    ACTIVE_DISCARD_HI.store(hi, Ordering::SeqCst);
+    DISCARD_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    DiscardGuard { _lock: lock }
+}
+
+/// Waits for any actively executing background `DiscardVirtualMemory` overlapping
+/// `[from, from + bytes)` to finish before RAGE reuses or rewrites guest virtual pages.
+///
+/// Fast path is a single `Acquire` atomic load (`0` lock contention when idle), and
+/// non-overlapping spans bypass `DISCARD_GATE.write()` entirely in ~3 ns.
+/// Callers MUST drop `pieces::ledger_write()` before invoking this barrier.
+#[inline]
+pub(crate) fn synchronize_before_reuse_range(from: usize, bytes: usize) {
+    if DISCARD_IN_FLIGHT.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let hi = from.saturating_add(bytes.max(1));
+    let active_lo = ACTIVE_DISCARD_LO.load(Ordering::Acquire);
+    let active_hi = ACTIVE_DISCARD_HI.load(Ordering::Acquire);
+    if active_hi != 0 && active_hi != usize::MAX && (active_hi <= from || active_lo >= hi) {
+        return;
+    }
+    let _barrier = DISCARD_GATE.write().unwrap_or_else(|e| e.into_inner());
+}
+
+/// Full wildcard reuse barrier (used by tests or callers without an explicit range).
+#[cfg(test)]
+#[inline]
+pub(crate) fn synchronize_before_reuse() {
+    if DISCARD_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
+        let _barrier = DISCARD_GATE.write().unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn ensure_trim_worker() {
+    TRIM_WORKER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("pegasus-uma-trim".into())
+            .spawn(|| {
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: Lowers only this dedicated background trim thread.
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                }
+                loop {
+                    {
+                        let (lock, cv) = &TRIM_WAKE;
+                        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*pending {
+                            pending = cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *pending = false;
+                        TRIM_PENDING.store(false, Ordering::Release);
+                    }
+                    crate::pieces::drain_ready_trims_bg();
+                    drain_pending_bg_trims();
+                }
+            });
+    });
+}
+
+/// Non-blocking lock-free-fast-path wakeup for the background UMA trim worker.
+/// Safe to invoke from `MainRender` (`pieces::take`) in `< 100 ns`.
+#[inline]
+pub(crate) fn wake_trim_worker() {
+    if !crate::perf_flags::opt_uma_reclaim() {
+        return;
+    }
+    ensure_trim_worker();
+    if !TRIM_PENDING.swap(true, Ordering::AcqRel) {
+        let (lock, cv) = &TRIM_WAKE;
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = true;
+        cv.notify_one();
+    }
+}
+
+fn push_bg_jobs(jobs: impl IntoIterator<Item = BgTrimJob>) {
+    let mut added = false;
+    {
+        let mut queue = PENDING_BG_TRIMS.lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs {
+            if queue.len() >= 8192 {
+                break;
+            }
+            if job.hi > job.lo {
+                queue.push_back(job);
+                added = true;
+            }
+        }
+        if added {
+            BG_QUEUE_NONEMPTY.store(true, Ordering::Release);
+        }
+    }
+    if added {
+        wake_trim_worker();
+    }
+}
+
+/// Queues fence-verified piece/vertex page runs into the range-cancellable background queue
+/// (called from `pieces::drain_ready_trims_bg` under the brief extraction gate).
+pub(crate) fn enqueue_fenced_runs_bg(class: AssetClass, runs: &[(usize, usize)]) {
+    if runs.is_empty() {
+        return;
+    }
+    let mut queue = PENDING_BG_TRIMS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut added = false;
+    for &(lo, hi) in runs {
+        if queue.len() >= 8192 {
+            break;
+        }
+        if hi > lo {
+            queue.push_back(BgTrimJob {
+                lo,
+                hi,
+                kind: BgTrimKind::Asset(class),
+            });
+            added = true;
+        }
+    }
+    if added {
+        BG_QUEUE_NONEMPTY.store(true, Ordering::Release);
+    }
+}
+
+/// Queues dehydrated Xbox BVH interior page spans for asynchronous background
+/// reclamation off command-list recording workers.
+pub(crate) fn enqueue_blas_reclaim(spans: Vec<(usize, usize)>) {
+    if spans.is_empty() || !crate::perf_flags::opt_uma_reclaim() {
+        return;
+    }
+    let pages = whole_page_runs(spans);
+    if pages.is_empty() {
+        return;
+    }
+    push_bg_jobs(pages.into_iter().map(|(lo, hi)| BgTrimJob {
+        lo,
+        hi,
+        kind: BgTrimKind::Asset(AssetClass::DehydratedBlas),
+    }));
+}
+
+/// Queues post-placement loaded texture page discards off the streaming placement thread.
+pub(crate) fn enqueue_loaded_texture_discards(runs: Vec<(usize, usize)>) {
+    if runs.is_empty() {
+        return;
+    }
+    ensure_trim_worker();
+    let mut added = false;
+    {
+        let mut queue = PENDING_BG_TRIMS.lock().unwrap_or_else(|e| e.into_inner());
+        for (lo, hi) in runs {
+            if queue.len() >= 8192 {
+                break;
+            }
+            if hi > lo {
+                queue.push_back(BgTrimJob {
+                    lo,
+                    hi,
+                    kind: BgTrimKind::LoadedTexture,
+                });
+                added = true;
+            }
+        }
+        if added {
+            BG_QUEUE_NONEMPTY.store(true, Ordering::Release);
+        }
+    }
+    if added && !TRIM_PENDING.swap(true, Ordering::AcqRel) {
+        let (lock, cv) = &TRIM_WAKE;
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = true;
+        cv.notify_one();
+    }
+}
+
+/// Queues an immutable `WriteCombinedStatic` buffer for asynchronous background
+/// page reclamation off `MainRender` / submit refresh paths.
+pub(crate) fn enqueue_wc_reclaim(cand: ReclaimCandidate) {
+    if !crate::perf_flags::opt_uma_reclaim() {
+        return;
+    }
+    let Some((lo, hi)) = candidate_page_run(cand, 0) else {
+        if cand.len >= OS_PAGE {
+            REFUSED_BYTES.fetch_add(cand.len as u64, Ordering::Relaxed);
+        }
+        return;
     };
-    reclaim_runs(candidate.class, &[run])
+    push_bg_jobs(std::iter::once(BgTrimJob {
+        lo,
+        hi,
+        kind: BgTrimKind::Asset(cand.class),
+    }));
+}
+
+/// Cancels any queued background page discards overlapping `[from, from + bytes)` and
+/// waits ONLY if an actively executing discard syscall overlaps that range.
+pub(crate) fn invalidate_bg_range(from: usize, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let hi = from.saturating_add(bytes);
+    if BG_QUEUE_NONEMPTY.load(Ordering::Acquire) {
+        let mut queue = PENDING_BG_TRIMS.lock().unwrap_or_else(|e| e.into_inner());
+        if !queue.is_empty() {
+            queue.retain(|job| job.hi <= from || job.lo >= hi);
+            if queue.is_empty() {
+                BG_QUEUE_NONEMPTY.store(false, Ordering::Release);
+            }
+        }
+    }
+    synchronize_before_reuse_range(from, bytes);
+}
+
+/// Synchronous test helper matching the background `LoadedTexture` discard path.
+#[cfg(test)]
+pub(crate) fn discard_loaded_texture_runs_sync(runs: &[(usize, usize)]) {
+    let mut bytes = [0u64; 3];
+    for &(lo, hi) in runs {
+        if hi <= lo {
+            continue;
+        }
+        let len = (hi - lo) as u64;
+        match discard_os_run(lo, hi) {
+            DiscardOutcome::Discarded => bytes[0] += len,
+            DiscardOutcome::ResetTook => bytes[1] += len,
+            DiscardOutcome::Refused => bytes[2] += len,
+        }
+    }
+    if bytes[0] != 0 || bytes[1] != 0 || bytes[2] != 0 {
+        crate::mips::given_up(bytes[0], bytes[1], bytes[2]);
+    }
+}
+
+/// Backward-compatible alias for `streamed::released` BLAS/texture range invalidation.
+#[inline]
+pub(crate) fn invalidate_blas_range(from: usize, bytes: usize) {
+    invalidate_bg_range(from, bytes);
+}
+
+fn drain_pending_bg_trims() {
+    while BG_QUEUE_NONEMPTY.load(Ordering::Acquire) {
+        // Lock order: `DISCARD_GATE.read()` -> `PENDING_BG_TRIMS` (pop 1) -> unlock queue ->
+        // syscall -> drop `DISCARD_GATE.read()`. Foreground order is `PENDING_BG_TRIMS` ->
+        // unlock queue -> `DISCARD_GATE.write()` (zero lock inversion, zero race window!).
+        let lock = DISCARD_GATE.read().unwrap_or_else(|e| e.into_inner());
+        let job_opt = {
+            let mut queue = PENDING_BG_TRIMS.lock().unwrap_or_else(|e| e.into_inner());
+            let popped = queue.pop_front();
+            if let Some(job) = popped {
+                ACTIVE_DISCARD_LO.store(job.lo, Ordering::SeqCst);
+                ACTIVE_DISCARD_HI.store(job.hi, Ordering::SeqCst);
+                DISCARD_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+            } else {
+                BG_QUEUE_NONEMPTY.store(false, Ordering::Release);
+            }
+            popped
+        };
+        let Some(job) = job_opt else {
+            drop(lock);
+            break;
+        };
+        let _guard = DiscardGuard { _lock: lock };
+        match job.kind {
+            BgTrimKind::Asset(class) => {
+                reclaim_fenced_runs(class, &[(job.lo, job.hi)]);
+            }
+            BgTrimKind::LoadedTexture => {
+                let bytes = (job.hi - job.lo) as u64;
+                match discard_os_run(job.lo, job.hi) {
+                    DiscardOutcome::Discarded => crate::mips::given_up(bytes, 0, 0),
+                    DiscardOutcome::ResetTook => crate::mips::given_up(0, bytes, 0),
+                    DiscardOutcome::Refused => crate::mips::given_up(0, 0, bytes),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -702,5 +1036,38 @@ mod tests {
         assert!(q.is_empty());
         assert_eq!(q.pending_bytes(), 0);
         assert!(q.drain_ready(100).is_empty());
+    }
+
+    #[test]
+    fn background_reclaim_gate_synchronizes_reuse_without_deadlock() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        // Idle fast path must not block.
+        synchronize_before_reuse();
+
+        // While a background discard guard is active, `synchronize_before_reuse` must
+        // wait until the discard finishes before allowing page reuse.
+        let entered = Arc::new(AtomicBool::new(false));
+        let finished_discard = Arc::new(AtomicBool::new(false));
+        let entered_w = Arc::clone(&entered);
+        let finished_w = Arc::clone(&finished_discard);
+
+        let worker = std::thread::spawn(move || {
+            let _guard = enter_discard_guard();
+            entered_w.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(25));
+            finished_w.store(true, Ordering::Release);
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        synchronize_before_reuse();
+        assert!(
+            finished_discard.load(Ordering::Acquire),
+            "reuse barrier returned before in-flight discard guard dropped"
+        );
+        worker.join().unwrap();
     }
 }

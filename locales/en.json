@@ -328,6 +328,8 @@
     "setting.fg_rt_lights.about": "Upgrades adaptive RT local lights and 1/2-RPP sun shadow quality live (needs RT Local Shadows).",
     "setting.fg_rt_water.label": "Pure RT Water",
     "setting.fg_rt_water.about": "Forces full DXR 1.2 water reflections without SSR fallback or budget culling. Live toggle.",
+    "setting.solarius_gi.label": "Solarius RT Overdrive",
+    "setting.solarius_gi.about": "Opt-in multi-bounce ray-traced diffuse lighting (2-4 bounces) with temporal resolve & DLSS-RR. Off by default; needs RT.",
     "setting.reflection_quality.label": "Reflection Cubemaps",
     "setting.reflection_quality.about": "Environment reflection cubemap resolution (Low: 128px / 7 mips, High: 256px / 8 mips).",
     "setting.mirror_quality.label": "Mirror Reflections",
@@ -556,6 +558,18 @@
     "status.fg_rt_lights_armed": "Armed: waiting for RT shadow passes.",
     "status.fg_rt_lights_active": "Active: upgraded {0} RT shadow passes.",
     "status.fg_rt_water_armed": "Armed: waiting for RT water passes.",
-    "status.fg_rt_water_active": "Active: upgraded {0} RT water passes."
+    "status.fg_rt_water_active": "Active: upgraded {0} RT water passes.",
+
+    "hyperion.bake_mode.label": "Bake Mode",
+    "hyperion.bake_mode.textures_only": "Textures Only",
+    "hyperion.bake_mode.textures_and_pieces": "Textures + Geometry Pieces (Opt-In)",
+    "hyperion.bake_mode.textures_only_hint": "Default: converts textures only. Zero-bake instant play stays active when unbaked (0 B).",
+    "hyperion.bake_mode.textures_and_pieces_hint": "Opt-in: adds verified DirectStorage geometry packs alongside textures ({0} estimated).",
+    "hyperion.pieces.label": "Geometry Pieces (Opt-In)",
+    "hyperion.pieces.status_zero_bake": "Zero-bake default active (0 packs, 0 B on disk).",
+    "hyperion.pieces.status_ready": "{0} geometry pack(s) ready ({1} entries, {2} on disk).",
+    "hyperion.pieces.status_corrupt": "{0} geometry pack(s) failed verification and need rebuild.",
+    "hyperion.pieces.estimate": "Estimated geometry footprint: {0}",
+    "hyperion.pieces.confirm_note": "Geometry acceleration is strictly optional. Original game files are never modified."
   }
 }

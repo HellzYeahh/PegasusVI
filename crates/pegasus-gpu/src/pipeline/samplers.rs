@@ -6,8 +6,9 @@
 //! order across runs, a cached PSO loaded on a later run can sample through the wrong slot
 //! unless static samplers are pre-registered in a canonical order right after device creation.
 //!
-//! [`prime`] creates and retains single-sampler root signatures for the title's 25 canonical
-//! samplers on native Windows NVIDIA adapters. [`places`] encodes the resolved slot indices
+//! [`prime`] creates and retains single-sampler root signatures for the title's 27 canonical
+//! samplers (25 retail/replacement + 2 Compiler 6.1 `C61_LEAST_TEXEL` min-reduction samplers)
+//! on native Windows NVIDIA adapters. [`places`] encodes the resolved slot indices
 //! into each pipeline's blob cache key; any previously unseen sampler appends a process-local
 //! nonce and marks [`claim_own_run`] so the warm manifest never records an ephemeral key.
 
@@ -70,7 +71,7 @@ impl SamplerKey {
 
 /// Append-only table of static sampler descriptors used across the title and `shaders/replace`.
 /// Slot indices are hashed into cached PSO names, so existing entries must never be reordered.
-const CANONICAL_SAMPLERS: [SamplerKey; 25] = [
+const CANONICAL_SAMPLERS: [SamplerKey; 27] = [
     SamplerKey([0x15, 3, 3, 3, 0x0000_0000, 1, 1, 0, 0, 0x4140_0000]),
     SamplerKey([0x15, 1, 1, 1, 0x0000_0000, 1, 1, 0, 0, 0x4140_0000]),
     SamplerKey([0x00, 3, 3, 3, 0x0000_0000, 1, 1, 0, 0, 0x4140_0000]),
@@ -96,6 +97,10 @@ const CANONICAL_SAMPLERS: [SamplerKey; 25] = [
     SamplerKey([0x15, 4, 4, 1, 0x0000_0000, 1, 1, 0, 0, 0x4140_0000]),
     SamplerKey([0x00, 4, 4, 1, 0x0000_0000, 1, 1, 0, 0, 0x4140_0000]),
     SamplerKey([0x15, 3, 3, 1, 0x0000_0000, 1, 1, 0, 0, 0x4140_0000]),
+    // Compiler 6.1 `C61_LEAST_TEXEL` minimum-reduction (`D3D12_FILTER_MINIMUM_MIN_MAG_MIP_LINEAR = 0x114`)
+    // depth-gather replacement samplers (appended at slots 25..26 to preserve existing blob keys).
+    SamplerKey([0x114, 3, 3, 3, 0x0000_0000, 1, 1, 0, 0, 0x0000_0000]),
+    SamplerKey([0x114, 4, 4, 1, 0x0000_0000, 1, 1, 0, 0, 0x0000_0000]),
 ];
 
 const PLACE_PREFIX: &[u8] = b"sampler places";

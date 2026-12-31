@@ -328,6 +328,8 @@
     "setting.fg_rt_lights.about": "Volle RT-Lokal- & 1/2-RPP-Sonnenschatten live (mit RT-Lokalschatten).",
     "setting.fg_rt_water.label": "Reines RT-Wasser",
     "setting.fg_rt_water.about": "Erzwingt DXR-1.2-Wasserspiegelungen ohne SSR-Rückfall oder Budget-Culling. Live.",
+    "setting.solarius_gi.label": "Solarius RT-Overdrive",
+    "setting.solarius_gi.about": "Optionale Multi-Bounce-RT-Beleuchtung (2-4 Bounces) mit temporalem Resolve & DLSS-RR. Standard aus; braucht RT.",
     "setting.reflection_quality.label": "Umgebungs-Cubemaps",
     "setting.reflection_quality.about": "Auflösung der Welt-Cubemaps (Niedrig: 128 px / 7 Mips, Hoch: 256 px / 8 Mips).",
     "setting.mirror_quality.label": "Spiegelreflexionen",
@@ -556,6 +558,18 @@
     "status.fg_rt_lights_armed": "Bereit: wartet auf RT-Schattenpässe.",
     "status.fg_rt_lights_active": "Aktiv: {0} RT-Schattenpässe aufgewertet.",
     "status.fg_rt_water_armed": "Bereit: wartet auf RT-Wasserpässe.",
-    "status.fg_rt_water_active": "Aktiv: {0} RT-Wasserpässe aufgewertet."
+    "status.fg_rt_water_active": "Aktiv: {0} RT-Wasserpässe aufgewertet.",
+
+    "hyperion.bake_mode.label": "Bake-Modus",
+    "hyperion.bake_mode.textures_only": "Nur Texturen",
+    "hyperion.bake_mode.textures_and_pieces": "Texturen + Geometrie-Pakete (Optional)",
+    "hyperion.bake_mode.textures_only_hint": "Standard: konvertiert nur Texturen. Sofortstart ohne Bake bleibt aktiv (0 B).",
+    "hyperion.bake_mode.textures_and_pieces_hint": "Optional: ergänzt geprüfte DirectStorage-Geometriepakete neben Texturen (ca. {0}).",
+    "hyperion.pieces.label": "Geometrie-Pakete (Optional)",
+    "hyperion.pieces.status_zero_bake": "Sofortstart-Standard aktiv (0 Pakete, 0 B belegt).",
+    "hyperion.pieces.status_ready": "{0} Geometriepaket(e) bereit ({1} Einträge, {2} belegt).",
+    "hyperion.pieces.status_corrupt": "{0} Geometriepaket(e) sind beschädigt und müssen neu erstellt werden.",
+    "hyperion.pieces.estimate": "Geschätzter Geometrie-Speicherbedarf: {0}",
+    "hyperion.pieces.confirm_note": "Geometrie-Beschleunigung ist rein optional. Originale Spieldateien bleiben unverändert."
   }
 }

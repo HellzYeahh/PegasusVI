@@ -526,6 +526,13 @@ impl CpuTopology {
     }
 }
 
+/// Minimum logical processors in a hybrid CPU's P-core cluster before hard-pinning
+/// frame roles (`TitleMain`, `PegasusSubmit`, `FramePacer`, `RageSubrender`, `ReplayWorker`)
+/// via `SetThreadAffinityMask`. Non-HT hybrid CPUs (`225F` 6P+4E, `265K` 8P+12E, `285K` 8P+16E)
+/// expose `< 12` P-core logical CPUs and stay unlocked (`affinity_mask = 0`) with P-core-first
+/// `ideal_cpu` hints so overflow threads execute freely on E-cores instead of starving.
+pub const MIN_HYBRID_PIN_LOGICAL_CPUS: u32 = 12;
+
 impl PlacementPlan {
     /// Builds a deterministic, SMT-contention-free placement plan from `topo`.
     pub fn build(topo: &CpuTopology) -> Self {
@@ -550,6 +557,14 @@ impl PlacementPlan {
 
         let pref_n = topo.preferred_cores.len();
         let has_secondary = topo.secondary_mask != 0;
+        let pin_preferred = has_secondary
+            && !(topo.kind == TopologyKind::HybridPerformanceEfficiency
+                && topo.preferred_mask.count_ones() < MIN_HYBRID_PIN_LOGICAL_CPUS);
+        let frame_affinity = if pin_preferred {
+            topo.preferred_mask
+        } else {
+            0
+        };
 
         let core_of = |pref_idx: usize| -> PhysicalCore {
             let cid = topo.preferred_cores[pref_idx % pref_n];
@@ -560,54 +575,35 @@ impl PlacementPlan {
         let c1 = core_of(if pref_n >= 2 { 1 } else { 0 });
         let c2 = core_of(if pref_n >= 3 { 2 } else { pref_n - 1 });
 
-        // TitleMain: stays inside the V-Cache / P-core cluster, anchored on physical core 0.
-        // On multi-CCD/hybrid CPUs, hard-affinity keeps it strictly inside `preferred_mask`;
-        // on uniform single-cluster CPUs, ideal CPU avoids hard-locking against OS DPC storms
-        // while keeping core 0 exclusively preferred for simulation.
+        // TitleMain: anchored on preferred physical core 0 via ideal CPU.
+        // Hard-confined strictly on multi-CCD X3D / high-concurrency HT hybrid (`>= 12` P-core
+        // logical CPUs); unlocked (`0`) on uniform single-cluster and narrow non-HT hybrid CPUs.
         let title_main = RoleAssignment {
-            affinity_mask: if has_secondary {
-                topo.preferred_mask
-            } else {
-                0
-            },
+            affinity_mask: frame_affinity,
             ideal_cpu: Some(c0.primary_cpu),
             physical_core: Some(c0.id),
         };
 
-        // PegasusSubmit: soft-preferred onto physical core 1 (distinct from TitleMain core 0)
-        // so Ring-3 MWAITX/UMWAIT + D3D12 ExecuteCommandLists avoids SMT contention with
-        // TitleMain. NEVER hard-pin to a single 1-bit logical CPU (`1 << c1.primary_cpu`):
-        // graphics, compute, and present FifoWorkers all share `ThreadRole::PegasusSubmit`
-        // and would serialize on one CPU (+1.8 ms present, +12 ms p99, 13x draw-dip splits)!
-        // On multi-CCD/hybrid CPUs, confine to the full `preferred_mask` (V-Cache CCD / P-cores);
-        // on uniform single-cluster CPUs, leave affinity open (`0`) with `ideal_cpu` hint only.
+        // PegasusSubmit: soft-preferred onto preferred physical core 1 (distinct from TitleMain).
+        // NEVER hard-pin to a single 1-bit logical CPU (`1 << c1.primary_cpu`).
         let pegasus_submit = RoleAssignment {
-            affinity_mask: if has_secondary {
-                topo.preferred_mask
-            } else {
-                0
-            },
+            affinity_mask: frame_affinity,
             ideal_cpu: Some(c1.primary_cpu),
             physical_core: Some(c1.id),
         };
 
-        // FramePacer: distinct physical core 2 ideal hint inside the preferred cluster
-        // (hard-confined only on multi-CCD/hybrid CPUs, open on uniform single-cluster).
+        // FramePacer: distinct preferred physical core 2 ideal hint.
         let frame_pacer = RoleAssignment {
-            affinity_mask: if has_secondary {
-                topo.preferred_mask
-            } else {
-                0
-            },
+            affinity_mask: frame_affinity,
             ideal_cpu: Some(c2.primary_cpu),
             physical_core: Some(c2.id),
         };
 
-        // RageSubrender workers: prefer physical cores 3..pref_n first (primary CPUs), then
-        // core 2 primary, then SMT siblings of cores 2..pref_n, then core 1 SMT, then core 0 SMT.
-        // Keeps all command-list recording workers inside the V-Cache / P-core cluster while
-        // protecting TitleMain (core 0) and PegasusSubmit (core 1) from SMT contention first.
-        let mut subrender_cpus = Vec::with_capacity(pref_n * 2);
+        // RageSubrender workers: prefer preferred-cluster physical cores 3..pref_n first
+        // (primary CPUs), then core 2 primary, then preferred SMT siblings, then on unlocked
+        // non-HT hybrid CPUs (`!pin_preferred && has_secondary`) overflow onto secondary E-core
+        // primaries before wrapping back onto reserved P-core 0/1.
+        let mut subrender_cpus = Vec::with_capacity(pref_n * 2 + topo.secondary_cores.len());
         let start_sub = if pref_n >= 4 {
             3
         } else if pref_n >= 3 {
@@ -622,14 +618,13 @@ impl PlacementPlan {
         if start_sub > 2 {
             subrender_cpus.push((c2.primary_cpu, c2.id));
         }
-        // Second wave: SMT siblings of non-TitleMain/non-Submit cores first.
+        // Second wave: SMT siblings of non-TitleMain/non-Submit preferred cores first.
         for idx in 2..pref_n {
             let c = core_of(idx);
             if let Some(smt) = c.smt_cpu {
                 subrender_cpus.push((smt, c.id));
             }
         }
-        // Final fill if worker count exceeds non-reserved slots: core 1/0 primaries or SMTs.
         if pref_n >= 2
             && let Some(smt) = c1.smt_cpu
         {
@@ -638,17 +633,20 @@ impl PlacementPlan {
         if let Some(smt) = c0.smt_cpu {
             subrender_cpus.push((smt, c0.id));
         }
+        // On unlocked narrow hybrid CPUs (e.g. Core Ultra 5 225F 6P+4E, 265K 8P+12E, 285K 8P+16E),
+        // overflow remaining worker hints onto E-cores after P-cores are filled.
+        if !pin_preferred && has_secondary {
+            for &cid in &topo.secondary_cores {
+                let c = topo.cores[usize::from(cid)];
+                subrender_cpus.push((c.primary_cpu, c.id));
+            }
+        }
         if subrender_cpus.is_empty() {
             subrender_cpus.push((c0.primary_cpu, c0.id));
         }
-        let subrender_mask = if has_secondary {
-            topo.preferred_mask
-        } else {
-            0
-        };
+        let subrender_mask = frame_affinity;
 
-        // ReplayWorkers (`pegasus-replay-0..2`): upper preferred-cluster physical cores
-        // (stays L3-warm with command streams produced by RageSubrender, never colliding with core 0).
+        // ReplayWorkers (`pegasus-replay-0..2`): upper preferred-cluster physical cores.
         let mut replay_cpus = Vec::with_capacity(4);
         for idx in (1..pref_n).rev() {
             let c = core_of(idx);
@@ -659,11 +657,7 @@ impl PlacementPlan {
         if replay_cpus.is_empty() {
             replay_cpus.push((c1.primary_cpu, c1.id));
         }
-        let replay_mask = if has_secondary {
-            topo.preferred_mask
-        } else {
-            0
-        };
+        let replay_mask = frame_affinity;
 
         // Background workers (PSO compile, DirectStorage decompression, Sentinel I/O, trim):
         // - Dual-CCD / Hybrid Intel: strictly confined to secondary CCD / E-cores!
@@ -1286,6 +1280,150 @@ mod tests {
             plan.assignment_for(ThreadRole::PegasusSubmit).physical_core,
             Some(1)
         );
+    }
+
+    #[test]
+    fn topology_non_ht_hybrid_225f_265k_285k_unlocks_frame_affinity_with_p_core_first_hints() {
+        // 1. Core Ultra 5 225F (6P at 0-1, 6-9 + 4E at 2-5 = 10C/10T, zero HT).
+        let mut cores_225f: Vec<RawCoreSpec> = [0usize, 1, 6, 7, 8, 9]
+            .into_iter()
+            .map(|cpu| RawCoreSpec {
+                efficiency_class: 1,
+                logical_mask: 1u64 << cpu,
+                group: 0,
+            })
+            .collect();
+        cores_225f.extend(non_smt_cores(4, 2, 0));
+        let topo_225f = CpuTopology::from_synthetic(
+            &cores_225f,
+            &[RawL3Spec {
+                size_bytes: 20 << 20,
+                logical_mask: mask_range(0, 10),
+                group: 0,
+            }],
+        );
+        assert_eq!(topo_225f.kind, TopologyKind::HybridPerformanceEfficiency);
+        assert_eq!(topo_225f.preferred_mask, 0x03C3);
+        assert_eq!(topo_225f.secondary_mask, 0x003C);
+        let plan_225f = PlacementPlan::build(&topo_225f);
+        // Frame roles MUST stay unlocked (`affinity_mask = 0`) so overflow runs on E-cores!
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::TitleMain)
+                .affinity_mask,
+            0
+        );
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::PegasusSubmit)
+                .affinity_mask,
+            0
+        );
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::FramePacer)
+                .affinity_mask,
+            0
+        );
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::RageSubrender(0))
+                .affinity_mask,
+            0
+        );
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::ReplayWorker(0))
+                .affinity_mask,
+            0
+        );
+        // Ideal hints still anchor TitleMain/Submit/Pacer/Subrender on P-cores first!
+        assert_eq!(
+            plan_225f.assignment_for(ThreadRole::TitleMain).ideal_cpu,
+            Some(0)
+        );
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::PegasusSubmit)
+                .ideal_cpu,
+            Some(1)
+        );
+        assert_eq!(
+            plan_225f.assignment_for(ThreadRole::FramePacer).ideal_cpu,
+            Some(6)
+        );
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::RageSubrender(0))
+                .ideal_cpu,
+            Some(7)
+        );
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::RageSubrender(1))
+                .ideal_cpu,
+            Some(8)
+        );
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::RageSubrender(2))
+                .ideal_cpu,
+            Some(9)
+        );
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::RageSubrender(3))
+                .ideal_cpu,
+            Some(6)
+        );
+        // Overflow subrender hints land on E-cores 2..5 instead of colliding on P-core 0/1.
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::RageSubrender(4))
+                .ideal_cpu,
+            Some(2)
+        );
+        // Background stays on E-cores.
+        assert_eq!(
+            plan_225f
+                .assignment_for(ThreadRole::Background)
+                .affinity_mask,
+            0x003C
+        );
+
+        // 2. Core Ultra 7 265K (8P+12E = 20C/20T) & Core Ultra 9 285K (8P+16E = 24C/24T).
+        for (e_cnt, l3_mib) in [(12usize, 30u32), (16usize, 36u32)] {
+            let mut cores = non_smt_cores(8, 0, 1);
+            cores.extend(non_smt_cores(e_cnt, 8, 0));
+            let total = 8 + e_cnt;
+            let topo = CpuTopology::from_synthetic(
+                &cores,
+                &[RawL3Spec {
+                    size_bytes: l3_mib << 20,
+                    logical_mask: mask_range(0, total),
+                    group: 0,
+                }],
+            );
+            let plan = PlacementPlan::build(&topo);
+            assert_eq!(plan.assignment_for(ThreadRole::TitleMain).affinity_mask, 0);
+            assert_eq!(
+                plan.assignment_for(ThreadRole::RageSubrender(0))
+                    .affinity_mask,
+                0
+            );
+            assert_eq!(
+                plan.assignment_for(ThreadRole::TitleMain).ideal_cpu,
+                Some(0)
+            );
+            assert_eq!(
+                plan.assignment_for(ThreadRole::PegasusSubmit).ideal_cpu,
+                Some(1)
+            );
+            assert_eq!(
+                plan.assignment_for(ThreadRole::Background).affinity_mask,
+                mask_range(8, e_cnt)
+            );
+        }
     }
 
     #[test]

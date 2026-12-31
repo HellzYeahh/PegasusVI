@@ -81,7 +81,7 @@ impl State {
             heap: bind.heap_id,
             writes,
         };
-        let valid = !matches!(described, TableSource::Unknown) && tl.made && tl.home == home;
+        let valid = !matches!(described, TableSource::Unknown) && tl.reusable() && tl.home == home;
         let records = Records {
             table,
             in_heap: entries_in(bind.heap, table),
@@ -94,7 +94,7 @@ impl State {
             }
         }
         if tl.epochs.moved != bind.now.moved {
-            return self.retake(list, bind, &records, reads, tl);
+            return self.retake(list, bind, &records, first, reads, tl);
         }
         if tl.epochs != bind.now {
             lapse(tl, &bind.now);
@@ -107,7 +107,7 @@ impl State {
             }
             return Some(());
         }
-        let done_n = self.pay_owed(list, &records, reads, tl);
+        let done_n = self.pay_owed(list, &records, reads, tl, bind.host.native_map());
         tl.found.clear();
         if valid {
             if done_n == 0 {
@@ -140,8 +140,6 @@ impl State {
         reads: StageReads<'_>,
         tl: &mut TableList,
     ) -> Option<bool> {
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = first;
         let layout = if let TableSource::Filled(at) = described {
             at
         } else {
@@ -152,13 +150,35 @@ impl State {
         } else {
             tablefill::layout_header(layout)
         };
-        let had_prior = std::mem::take(&mut tl.prior);
-        let carry_over = had_prior
+        let (was_made, had_prior) = tl.take_carry();
+        let prev_epoch = tl.native_epoch.take();
+        let prev_table_addr = tl.native_table_addr;
+        let prev_source = tl.native_source;
+
+        let transient_carry = had_prior
             && layout > 0
             && (tl.layout, tl.layout_hdr) == (layout, layout_hdr)
             && tl.home.same_place(&home)
             && tl.epochs.moved == bind.now.moved;
-        tl.made = false;
+        // Stage 43B: persistent global tables share an immutable layout for the run; when
+        // `CopyDescriptorsSimple` mutates a subset of slots, carry over entries in all
+        // unchanged 64-slot blocks in O(1) without re-reading 32-byte records.
+        let global_carry = crate::native_desc::enabled()
+            && was_made
+            && matches!(described, TableSource::Global(_))
+            && prev_source == described
+            && prev_table_addr == records.table
+            && prev_epoch.is_some()
+            && !tl.entries.is_empty()
+            && tl.home.same_place(&home)
+            && tl.epochs.moved == bind.now.moved;
+        let carry_over = transient_carry || global_carry;
+
+        let native_map = if crate::native_desc::enabled() {
+            bind.host.native_map()
+        } else {
+            None
+        };
         std::mem::swap(&mut tl.bytes, &mut tl.before_bytes);
         tl.bytes.clear();
         let count = if carry_over {
@@ -178,11 +198,23 @@ impl State {
             tl.records.resize(tl.entries.len(), [0; 8]);
             count
         };
+        // Snapshot 64-slot block epochs strictly BEFORE reading any 32-byte records.
+        let fresh_epoch = native_map
+            .and_then(|map| crate::native_desc::NativeTableEpochStamp::capture(map, first, count));
+        let epoch_check = if carry_over && prev_table_addr == records.table {
+            prev_epoch
+                .as_ref()
+                .zip(fresh_epoch.as_ref())
+                .map(|(prior, fresh)| prior.compare_snapshot(fresh))
+        } else {
+            None
+        };
         // Work that lasted only until a counter that moved is owed again by
         // a kept_n entry, as by a standing list's.
         let (emptied, opened) = tl.epochs.lapsed(&bind.now);
         let mut rewritten = !carry_over;
         let mut kept_n = 0u64;
+        let mut elided_rechecks = 0u64;
         let mut byte_at = 0;
         let mut owed_count = 0u32;
         let words_bitmap_len = tl.words.len().div_ceil(64);
@@ -190,15 +222,43 @@ impl State {
         for ix in 0..tl.entries.len() {
             let m = tl.entries[ix];
             let pos = mark::slot(m);
-            let raw = records.read(pos);
-            // The entry before, if its word came from this very record; and
-            // whether its word was a byte place (those slots are in entry
-            // order in `before_bytes`).
-            let same = carry_over
+            let block_unchanged = carry_over
                 && mark::recorded(m)
-                && raw
+                && pos < records.in_heap
+                && epoch_check
                     .as_ref()
-                    .is_some_and(|now| crate::pegasus_record::eq_record32(now, &tl.records[ix]));
+                    .is_some_and(|chk| chk.is_slot_unchanged(first.saturating_add(pos)));
+            let (raw, same) = if block_unchanged {
+                if crate::native_desc::strict_mode() {
+                    let live_raw = records.read(pos);
+                    let matches = live_raw.as_ref().is_some_and(|now| {
+                        crate::pegasus_record::eq_record32(now, &tl.records[ix])
+                    });
+                    if !matches {
+                        crate::native_desc::report_strict_violation(
+                            true,
+                            "native_desc::tables::rebuild",
+                            format!(
+                                "block epoch unchanged for abs_slot={} (table={:#x}, pos={pos}) but live record differed from cached record",
+                                first.saturating_add(pos),
+                                records.table,
+                            ),
+                        );
+                    }
+                    (live_raw, matches)
+                } else {
+                    elided_rechecks += 1;
+                    (Some(tl.records[ix]), true)
+                }
+            } else {
+                let raw = records.read(pos);
+                let same = carry_over
+                    && mark::recorded(m)
+                    && raw.as_ref().is_some_and(|now| {
+                        crate::pegasus_record::eq_record32(now, &tl.records[ix])
+                    });
+                (raw, same)
+            };
             let byte_place = carry_over && tl.before_bytes.get(byte_at) == Some(&pos);
             if byte_place {
                 byte_at += 1;
@@ -279,7 +339,7 @@ impl State {
                         read: reads.has(pos),
                         kept: present,
                     };
-                    self.entry_word(list, raw, record, &ask)?
+                    self.entry_word(list, raw, record, &ask, &mut tl.has_snapshot)?
                 }
             };
             rewritten |= walk.slot_word != tl.words[pos as usize];
@@ -308,11 +368,21 @@ impl State {
         if rewritten {
             (tl.chunk, tl.offset) = self.put(list, bind.heap_id, bind.host, &tl.words)?;
         }
+        if epoch_check.is_some() {
+            if elided_rechecks != 0 {
+                crate::native_desc::note_table_epoch_hit(elided_rechecks);
+            } else {
+                crate::native_desc::note_table_epoch_miss();
+            }
+        }
         tl.home = home;
         tl.epochs = bind.now;
         tl.count = count;
         tl.layout = layout;
         tl.layout_hdr = layout_hdr;
+        tl.native_table_addr = records.table;
+        tl.native_source = described;
+        tl.native_epoch = fresh_epoch;
         tl.made = true;
         let persistent = matches!(described, TableSource::Global(_));
         tally(
@@ -342,10 +412,23 @@ impl State {
         list: &HostList,
         bind: &Bind<'_>,
         records: &Records,
+        first: u32,
         reads: StageReads<'_>,
         tl: &mut TableList,
     ) -> Option<()> {
         tally(Tally::TakenAgain, 1);
+        let retake_epoch_check = if crate::native_desc::enabled()
+            && tl.layout == 0
+            && tl.native_table_addr == records.table
+        {
+            tl.native_epoch
+                .as_ref()
+                .zip(bind.host.native_map())
+                .map(|(stamp, map)| stamp.evaluate_blocks(map))
+        } else {
+            None
+        };
+        let mut elided_rechecks = 0u64;
         let mut rewritten = false;
         for ix in 0..tl.entries.len() {
             let m = tl.entries[ix];
@@ -358,7 +441,37 @@ impl State {
                 WordKind::Shared => None,
                 kind => Some((kind, word)),
             };
-            let raw = records.known(tl, ix, pos);
+            let raw = if tl.layout == 0
+                && mark::recorded(m)
+                && pos < records.in_heap
+                && retake_epoch_check
+                    .as_ref()
+                    .is_some_and(|chk| chk.is_slot_unchanged(first.saturating_add(pos)))
+            {
+                if crate::native_desc::strict_mode() {
+                    let live_raw = records.read(pos);
+                    if live_raw
+                        .as_ref()
+                        .is_none_or(|now| !crate::pegasus_record::eq_record32(now, &tl.records[ix]))
+                    {
+                        crate::native_desc::report_strict_violation(
+                            true,
+                            "native_desc::tables::retake",
+                            format!(
+                                "block epoch unchanged for abs_slot={} (table={:#x}, pos={pos}) during retake but live record differed",
+                                first.saturating_add(pos),
+                                records.table,
+                            ),
+                        );
+                    }
+                    live_raw
+                } else {
+                    elided_rechecks += 1;
+                    Some(tl.records[ix])
+                }
+            } else {
+                records.known(tl, ix, pos)
+            };
             let record = raw.and_then(crate::descriptor::record_from_words);
             let ask = Ask {
                 host: bind.host,
@@ -368,7 +481,7 @@ impl State {
                 read: reads.has(pos),
                 kept,
             };
-            let Some(walk) = self.entry_word(list, raw, record, &ask) else {
+            let Some(walk) = self.entry_word(list, raw, record, &ask, &mut tl.has_snapshot) else {
                 tl.made = false;
                 return None;
             };
@@ -386,6 +499,13 @@ impl State {
                 }
             }
         }
+        if retake_epoch_check.is_some() {
+            if elided_rechecks != 0 {
+                crate::native_desc::note_table_epoch_hit(elided_rechecks);
+            } else {
+                crate::native_desc::note_table_epoch_miss();
+            }
+        }
         tl.epochs = bind.now;
         Some(())
     }
@@ -399,13 +519,35 @@ impl State {
         records: &Records,
         reads: StageReads<'_>,
         tl: &mut TableList,
+        map: Option<&crate::native_desc::NativeHeapMapping>,
     ) -> u64 {
         let mut done_n = 0;
+        let mut elided = 0;
+        let mut checked = false;
+        let map = map.filter(|_| {
+            tl.layout == 0
+                && tl.native_table_addr == records.table
+                && matches!(tl.native_source, TableSource::Global(_))
+                && !crate::native_desc::strict_mode()
+        });
         let mut settle = |state: &mut State, tl: &mut TableList, pos: u32| {
             let ix = usize::from(tl.at[pos as usize]) - 1;
             let m = tl.entries[ix];
             done_n += 1;
-            let raw = records.known(tl, ix, pos);
+            // The common standing global table owes only a few entries.
+            // Validate their blocks individually, retaining all readable work.
+            let raw = if let Some((stamp, map)) = tl.native_epoch.as_ref().zip(map)
+                && mark::recorded(m)
+                && pos < records.in_heap
+                && {
+                    checked = true;
+                    stamp.slot_unchanged(map, stamp.first_slot.saturating_add(pos))
+                } {
+                elided += 1;
+                Some(tl.records[ix])
+            } else {
+                records.known(tl, ix, pos)
+            };
             if let Some(keeps) = state.owed_work(list, raw, tl.words[pos as usize], mark::class(m))
             {
                 tl.entries[ix] = mark::settled(m, keeps);
@@ -425,6 +567,13 @@ impl State {
         for &pos in reads.extra {
             if !reads.names(pos) && tl.owes(pos) && !bit(&tl.found, pos) {
                 settle(self, tl, pos);
+            }
+        }
+        if checked {
+            if elided > 0 {
+                crate::native_desc::note_table_epoch_hit(elided);
+            } else {
+                crate::native_desc::note_table_epoch_miss();
             }
         }
         done_n
@@ -460,7 +609,7 @@ impl State {
                 read: false,
                 kept: None,
             };
-            self.entry_word(list, raw, record, &ask)
+            self.entry_word(list, raw, record, &ask, &mut false)
                 .filter(|w| w.kind == mark::kind(carried_entry))
                 .map(|w| w.slot_word)
         };
@@ -509,10 +658,7 @@ fn lapse(tl: &mut TableList, now: &Epochs) {
     if lock_opened {
         tally(Tally::OwedForOpened, 1);
     }
-    for m in &mut tl.entries {
-        *m = mark::after_move(*m, bits_emptied, lock_opened);
-    }
-    tl.owe();
+    tl.update_owed(|m| *m = mark::after_move(*m, bits_emptied, lock_opened));
     tl.epochs = *now;
 }
 
@@ -573,6 +719,61 @@ fn entries_from_reads(
 mod tests {
     use super::*;
     use pegasus_shader::ResourceType;
+
+    #[test]
+    fn d47_lapse_matches_separate_mark_and_recount_across_sparse_words() {
+        use super::super::Keeps;
+        let entry = |slot, keeps, owed| mark::stamp(slot, WordKind::OwnView, owed, keeps, true);
+        let entries = vec![
+            entry(129, Keeps::UntilOpen, false),
+            entry(64, Keeps::WithList, true),
+            entry(63, Keeps::Epochs, false),
+            entry(0, Keeps::WithList, false),
+            entry(127, Keeps::Epochs, true),
+        ];
+        for buffers in 0..=1 {
+            for objects in 0..=1 {
+                let now = Epochs {
+                    buffers,
+                    objects,
+                    ..Default::default()
+                };
+                let mut tl = TableList {
+                    entries: entries.clone(),
+                    words: vec![0; 130],
+                    owing: vec![u64::MAX; 4],
+                    ..Default::default()
+                };
+                lapse(&mut tl, &now);
+                let expected: Vec<_> = entries
+                    .iter()
+                    .map(|&m| mark::after_move(m, buffers != 0, objects != 0))
+                    .collect();
+                assert_eq!(tl.entries, expected);
+                assert_eq!(tl.epochs, now);
+                assert_eq!(tl.owed, 2 + (buffers + objects) as u32);
+                assert_eq!(tl.owing, [buffers << 63, 1 | (1 << 63), objects << 1]);
+                lapse(&mut tl, &now);
+                assert_eq!(tl.owed, 2 + (buffers + objects) as u32);
+            }
+        }
+        let mut tl = TableList {
+            words: vec![0; 65],
+            entries: vec![entry(64, Keeps::WithList, false)],
+            owed: 1,
+            owing: vec![0, 1],
+            ..Default::default()
+        };
+        lapse(
+            &mut tl,
+            &Epochs {
+                textures: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(tl.owed, 0);
+        assert!(tl.owing.is_empty());
+    }
 
     #[test]
     fn undescribed_table_synthesizes_entries_from_stage_reads() {

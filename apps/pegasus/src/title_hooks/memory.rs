@@ -1001,6 +1001,7 @@ extern "system" fn hook_release_parts(parts: *const u8) -> u64 {
             TitleImage::read::<u8>(parts as usize + 0x10),
         )
     };
+    crate::title_hooks::native_seams::on_buffer_released(mem_addr as u64);
     hle_wcheap::released(mem_addr, cpu_kind);
     orig(parts)
 }

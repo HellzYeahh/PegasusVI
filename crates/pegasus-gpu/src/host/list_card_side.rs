@@ -30,7 +30,7 @@ use crate::askwhy::{self, Ask};
 use crate::vmcalls::{self, SubmitPhase};
 use crate::{hostmem::HostPool, shadow::Shadow};
 
-/// The device-local buffer of a list's constants copied on the card.
+/// Size of each device-local chunk of list constants copied on the card.
 const CARD_CONSTANTS_BYTES: u64 = 1 << 20;
 
 /// A barrier that orders every unordered-access write before what follows
@@ -172,8 +172,9 @@ impl HostList {
 
     /// The card's address of `bytes` bytes of host copy `copy` at title
     /// address `address`, copied on the card at this point of the list
-    /// into its own constants buffer (on 256 bytes, as a constant buffer
-    /// view needs); `None` without the buffer or room in it.
+    /// into its own 256-byte-aligned constants storage. A full chunk stays
+    /// live for replay while a new one receives subsequent copies. Returns
+    /// `None` for an invalid span or if a new chunk cannot be allocated.
     ///
     /// Filled through upload memory, those bytes would be read from title
     /// memory on the CPU at submission, and a submission whose fill reads
@@ -199,30 +200,45 @@ impl HostList {
         address: u64,
         bytes: u64,
     ) -> Option<(ID3D12Resource, u64)> {
+        self.card_constant_slot_with(copy, address, bytes, || {
+            let made = host()?.uav_buffer(HostPool::Bind, CARD_CONSTANTS_BYTES)?;
+            name(&made, || "list constants on the card".into());
+            Some(made)
+        })
+    }
+
+    fn card_constant_slot_with(
+        &self,
+        copy: &Shadow,
+        address: u64,
+        bytes: u64,
+        allocate: impl FnOnce() -> Option<ID3D12Resource>,
+    ) -> Option<(ID3D12Resource, u64)> {
         let source_at = copy.offset_in(address)?;
-        if bytes == 0 || copy.left(address) < bytes {
+        if bytes == 0 || bytes > CARD_CONSTANTS_BYTES || copy.left(address) < bytes {
             return None;
         }
+        let end = address.checked_add(bytes)?;
         let taken = bytes.next_multiple_of(256);
         // Materialize any buffered Coalesce 2.0 micro-stream BEFORE locking `card_constants`
         // and recording direct barriers/copies so stream-merged lists never drop or reorder
         // CBV copies ahead of earlier dispatches in the same list.
         self.materialize_stream();
         self.mark_non_pure_barrier();
-        // Held to the end: the buffer's state and use go with the commands.
+        // Allocate before replacing so a failed rollover leaves the old cursor intact.
+        // A new chunk promotes from COMMON to COPY_DEST on first use.
         let mut slot = locked(&self.card_constants);
-        if slot.is_none() {
-            let host = host()?;
-            let made = host.uav_buffer(HostPool::Bind, CARD_CONSTANTS_BYTES)?;
-            name(&made, || "list constants on the card".into());
-            *slot = Some((made, 0, false));
-        }
+        let retired = if slot
+            .as_ref()
+            .is_none_or(|(_, used, _)| *used > CARD_CONSTANTS_BYTES - taken)
+        {
+            slot.replace((allocate()?, 0, false))
+        } else {
+            None
+        };
         let (made, used, in_read_state) = slot.as_mut()?;
         let buffer: &ID3D12Resource = made;
         let offset = *used;
-        if offset + taken > CARD_CONSTANTS_BYTES {
-            return None;
-        }
         *used = offset + taken;
         // Read both as a root constant buffer view and through a table's
         // raw view: every read state of a shader's buffer.
@@ -249,15 +265,22 @@ impl HostList {
             list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, read_as)]);
         }
         *in_read_state = true;
+        let result = (buffer.clone(), offset);
+        drop(slot);
+        // A recorded VA may be replayed after the caller drops its resource.
+        // Hold prior chunks until forget_recording, outside the slot lock.
+        if let Some((full, _, _)) = retired {
+            self.hold(Box::new(full));
+        }
         self.mark_dirty(DIRTY_CARD_CONSTANTS);
         let copy_key = std::ptr::from_ref(copy) as usize;
-        let span = (address as usize, (address + bytes) as usize);
+        let span = (address as usize, end as usize);
         {
             let mut reads = locked(&self.card_reads);
             reads.push((copy_key, span.0, span.1));
             self.mark_dirty(DIRTY_CARD_READS);
         }
-        Some((buffer.clone(), offset))
+        Some(result)
     }
 
     /// [`copies_on_card`]: a title buffer copy the submission's plan takes to
@@ -315,5 +338,96 @@ impl HostList {
                 chunk.card && chunk.data <= at && at + bytes <= chunk.data + *size as usize;
             inside.then(|| (chunk.buffer.clone(), (at - chunk.data) as u64))
         })
+    }
+}
+
+#[cfg(test)]
+mod constant_tests {
+    use super::*;
+    use crate::host::fake_resource::{key_copy, stand_in};
+    use crate::host::pix_test_support::{FakePixCall, mock_host_list};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+
+    #[test]
+    fn d47_card_constants_keep_full_chunks_for_replay_and_order_the_seventeenth_copy() {
+        let (list, journal) = mock_host_list();
+        let copy = key_copy(0x10_0000, 0x2_0000);
+        list.coalesce.mark_opened(true);
+        assert!(list.coalesce.push_dispatch(&list, 1, 1, 1));
+        let mut chunks = 0;
+        for bind in 0..33 {
+            let (resource, offset) = list
+                .card_constant_slot_with(&copy, 0x10_0010, 65536, || {
+                    let base = 0x5000_0000 + chunks * 0x10_0000;
+                    chunks += 1;
+                    Some(stand_in(base))
+                })
+                .expect("a full chunk must roll over to a new GPU destination");
+            // SAFETY: the returned reference owns this stand-in.
+            let va = unsafe { resource.GetGPUVirtualAddress() } + offset;
+            assert_eq!(va, 0x5000_0000 + 65536 * bind);
+            let ops = journal.ops.lock().unwrap();
+            let end = ops.len();
+            assert!(matches!(ops[0], FakePixCall::Dispatch(1, 1, 1)));
+            assert!(matches!(
+                ops[end - 3],
+                FakePixCall::ResourceBarrier {
+                    uav_is_global: true,
+                    ..
+                }
+            ));
+            assert!(matches!(ops[end - 2], FakePixCall::CopyBufferRegion {
+                dst_offset, src_offset: 16, bytes: 65536
+            } if dst_offset == offset));
+            assert!(matches!(ops[end - 1], FakePixCall::ResourceBarrier {
+                first_type, ..
+            } if first_type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0));
+            // Only the first use of a fresh chunk skips read -> COPY_DEST.
+            assert_eq!(end as u64, 1 + 4 * (bind + 1) - chunks);
+        }
+        assert_eq!(chunks, 3);
+        assert_eq!(locked(&list.card_reads).len(), 33);
+        list.finish_close();
+        // The caller dropped every result. The recorded list still owns
+        // both older chunks until all submissions of this recording retire.
+        {
+            let work = list.deferred();
+            let bases: Vec<u64> = work
+                .held
+                .iter()
+                .filter_map(|v| v.downcast_ref::<ID3D12Resource>())
+                // SAFETY: each resource is held by the recorded list.
+                .map(|resource| unsafe { resource.GetGPUVirtualAddress() })
+                .collect();
+            assert_eq!(bases, [0x5000_0000, 0x5010_0000]);
+        }
+        list.forget_recording();
+        assert!(list.deferred().held.is_empty());
+        list.coalesce.mark_opened(false);
+        let (last, offset) = list
+            .card_constant_slot_with(&copy, 0x10_0010, 65536, || {
+                panic!("the final chunk must be reusable after reset")
+            })
+            .unwrap();
+        // SAFETY: the returned reference owns this stand-in.
+        assert_eq!(unsafe { last.GetGPUVirtualAddress() }, 0x5020_0000);
+        assert_eq!(offset, 0);
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_failed_card_rollover_does_not_rewind_recorded_destinations() {
+        let (list, journal) = mock_host_list();
+        let copy = key_copy(0x10_0000, 0x2_0000);
+        *locked(&list.card_constants) =
+            Some((stand_in(0x5000_0000), CARD_CONSTANTS_BYTES - 256, true));
+        assert!(
+            list.card_constant_slot_with(&copy, 0x10_0010, 65536, || None)
+                .is_none()
+        );
+        assert!(journal.ops.lock().unwrap().is_empty());
+        let (_, offset) = list.card_constant_slot(&copy, 0x10_0010, 256).unwrap();
+        assert_eq!(offset, CARD_CONSTANTS_BYTES - 256);
+        journal.assert_clean();
     }
 }

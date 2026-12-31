@@ -92,6 +92,7 @@ pub(super) fn create() -> windows::core::Result<Host> {
     };
     crate::agility12::init(&device);
     crate::hyperion_dstorage::init_global(&device);
+    crate::hyperion_pieces::init_global(&device);
 
     let graphics_queue = make_queue(&device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
     let (present_queue, present_prio) = make_present_queue(&device)?;

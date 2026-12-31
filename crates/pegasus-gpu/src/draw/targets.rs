@@ -355,7 +355,7 @@ fn put_targets(
     let first = (!out_views.is_empty()).then_some(out_views.as_ptr());
     // SAFETY: as above; `out_views` and `dsv` are read during the call.
     unsafe {
-        list.d3d_list().OMSetRenderTargets(
+        list.d3d_list_direct().OMSetRenderTargets(
             out_views.len() as u32,
             first,
             false,

@@ -56,6 +56,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 use crate::barriers::{self, BufferBarrier, GlobalBarrier, TextureBarrier};
+use crate::direct_native::RecordingEvent as Event;
 
 /// Maximum combined replayed commands folded onto a single merged host command list.
 /// Keeps `pegasus-submit` replay latency bounded while collapsing consecutive tiny lists.
@@ -346,6 +347,11 @@ pub(crate) enum StreamCmd {
         first: u32,
         count: u32,
     },
+    RSSetDepthBias {
+        bias: f32,
+        clamp: f32,
+        slope: f32,
+    },
     OMSetBlendFactor(Option<[f32; 4]>),
     OMSetStencilRef(u32),
     OMSetDepthBounds {
@@ -442,6 +448,7 @@ pub(crate) struct CmdStream {
     heaps: Vec<ID3D12DescriptorHeap>,
     roots: Vec<ID3D12RootSignature>,
     psos: Vec<ID3D12PipelineState>,
+    pso_shared: Vec<Option<std::sync::Arc<crate::pipeline::host::SharedPso>>>,
     sigs: Vec<ID3D12CommandSignature>,
     resources: Vec<ID3D12Resource>,
     dwords: Vec<u32>,
@@ -477,10 +484,17 @@ pub(crate) struct CmdStream {
     has_hard_opaque_write: bool,
     /// True if this stream recorded at least one direct compute `Dispatch`.
     has_dispatch: bool,
+    /// True if this stream recorded at least one compute `ExecuteIndirect`.
+    has_compute_indirect: bool,
+    /// Number of graphics draw commands (`DrawInstanced`, `DrawIndexedInstanced`,
+    /// `DispatchMesh`, graphics `ExecuteIndirect`) captured in this stream.
+    gfx_draws: u32,
     /// True if this stream recorded any `ExecuteIndirect`.
     has_indirect: bool,
     /// True if this stream recorded any `CopyResource`.
     has_copy_resource: bool,
+    has_buffer_copy: bool,
+    has_clear: bool,
     /// Fail-closed flag set whenever ANY command that can participate in DAG pruning,
     /// wave-packing, clear deduplication, or barrier analysis is recorded (`Dispatch`,
     /// compute `ExecuteIndirect`, clears, copies, or enhanced barriers). Pure-graphics /
@@ -501,6 +515,7 @@ impl CmdStream {
         self.heaps.clear();
         self.roots.clear();
         self.psos.clear();
+        self.pso_shared.clear();
         self.sigs.clear();
         self.resources.clear();
         self.dwords.clear();
@@ -528,8 +543,12 @@ impl CmdStream {
         self.fg_bound_access_len = 0;
         self.has_hard_opaque_write = false;
         self.has_dispatch = false;
+        self.has_compute_indirect = false;
+        self.gfx_draws = 0;
         self.has_indirect = false;
         self.has_copy_resource = false;
+        self.has_buffer_copy = false;
+        self.has_clear = false;
         self.has_dag_ops = false;
         self.dispatch_meta.clear();
     }
@@ -540,6 +559,29 @@ impl CmdStream {
             self.has_dag_ops = true;
         }
         self.cmds.push(op);
+    }
+
+    /// Two independent partitions of the actual replay input. A stream with
+    /// several kinds of work is charged once, in the priority order below.
+    fn note_replay_volume(&self, cause: Event) {
+        if !crate::direct_native::enabled() || self.cmds.is_empty() {
+            return;
+        }
+        let shape = if self.has_dispatch || self.has_compute_indirect {
+            Event::ComputeCmds
+        } else if self.has_copy_resource || self.has_buffer_copy {
+            Event::CopyCmds
+        } else if self.has_clear {
+            Event::ClearCmds
+        } else if self.has_dag_ops {
+            Event::BarrierCmds
+        } else if self.gfx_draws != 0 {
+            Event::GraphicsCmds
+        } else {
+            Event::OtherCmds
+        };
+        cause.add(self.len());
+        shape.add(self.len());
     }
 
     #[inline]
@@ -595,7 +637,29 @@ impl CmdStream {
 
     #[inline]
     fn intern_pso(&mut self, pso: &ID3D12PipelineState) -> u32 {
-        Self::intern_tail(&mut self.psos, pso)
+        let before = self.psos.len();
+        let idx = Self::intern_tail(&mut self.psos, pso);
+        if self.psos.len() > before {
+            self.pso_shared.push(None);
+        }
+        idx
+    }
+
+    #[inline]
+    fn intern_pso_shared(
+        &mut self,
+        shared: &std::sync::Arc<crate::pipeline::host::SharedPso>,
+    ) -> u32 {
+        let before = self.psos.len();
+        let idx = Self::intern_tail(&mut self.psos, &shared.pso);
+        if self.psos.len() > before {
+            self.pso_shared.push(Some(std::sync::Arc::clone(shared)));
+        } else if let Some(slot) = self.pso_shared.get_mut(idx as usize)
+            && slot.is_none()
+        {
+            *slot = Some(std::sync::Arc::clone(shared));
+        }
+        idx
     }
 
     #[inline]
@@ -890,13 +954,15 @@ impl CmdStream {
         // Preserve fresh-command-list OM defaults when appending a graphics stream
         // onto a previously recorded command list.
         if is_merged_segment && self.has_graphics && !compute_type {
-            tracker.reset_om_boundary(cmd, cmd_v7, !self.sets_targets_before_draw);
+            tracker.reset_om_boundary(target, cmd, cmd_v7, !self.sets_targets_before_draw);
         }
 
         let sanitize_barriers = has_prior_work || has_following_work;
         let dag_enabled = pegasus_framegraph::dag_enabled();
 
-        if dag_enabled && self.needs_dag_compile() {
+        let graph = dag_enabled && self.needs_dag_compile();
+        crate::direct_native::note_replay(self.len(), graph, is_merged_segment);
+        if graph {
             self.replay_onto_dag(
                 target,
                 cmd,
@@ -987,6 +1053,7 @@ impl CmdStream {
                 | StreamCmd::IASetIndexBuffer(_)
                 | StreamCmd::RSSetViewports { .. }
                 | StreamCmd::RSSetScissorRects { .. }
+                | StreamCmd::RSSetDepthBias { .. }
                 | StreamCmd::OMSetBlendFactor(_)
                 | StreamCmd::OMSetStencilRef(_)
                 | StreamCmd::OMSetDepthBounds { .. }
@@ -1706,8 +1773,15 @@ impl CmdStream {
                     STATS[STATE_CALLS_ELIDED].fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                // SAFETY: `cmd` is open and `pso` is alive in `self.psos`.
-                unsafe { cmd.SetPipelineState(pso) };
+                let bound_once = self
+                    .pso_shared
+                    .get(idx as usize)
+                    .and_then(Option::as_deref)
+                    .map(|s| &s.bound_once);
+                crate::pipeline::host::guard_first_bind(pso, bound_once, || {
+                    // SAFETY: `cmd` is open and `pso` is alive in `self.psos`.
+                    unsafe { cmd.SetPipelineState(pso) };
+                });
             }
             StreamCmd::SetRootAddress {
                 compute,
@@ -1795,29 +1869,44 @@ impl CmdStream {
                 unsafe { cmd.IASetVertexBuffers(start_slot, Some(views)) };
             }
             StreamCmd::IASetIndexBuffer(view) => {
+                tracker.direct_state.record_index_buffer(view.as_ref());
                 // SAFETY: `cmd` is open and GPU VA covers a live host buffer.
                 unsafe { cmd.IASetIndexBuffer(view.as_ref().map(std::ptr::from_ref)) };
             }
             StreamCmd::RSSetViewports { first, count } => {
                 let slice = &self.viewports[first as usize..first as usize + count as usize];
+                tracker.direct_state.record_viewports(slice);
                 // SAFETY: `cmd` is open.
                 unsafe { cmd.RSSetViewports(slice) };
             }
             StreamCmd::RSSetScissorRects { first, count } => {
                 let slice = &self.rects[first as usize..first as usize + count as usize];
+                tracker.direct_state.record_scissors(slice);
                 // SAFETY: `cmd` is open.
                 unsafe { cmd.RSSetScissorRects(slice) };
+            }
+            StreamCmd::RSSetDepthBias { bias, clamp, slope } => {
+                if tracker.try_elide_depth_bias(bias, clamp, slope) {
+                    STATS[STATE_CALLS_ELIDED].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if let Some(cmd_v9) = target.raw_d3d_list_v9() {
+                    // SAFETY: `cmd_v9` is an open graphics list supporting `RSSetDepthBias`.
+                    unsafe { cmd_v9.RSSetDepthBias(bias, clamp, slope) };
+                }
             }
             StreamCmd::OMSetBlendFactor(factor) => {
                 const DEFAULT_BLEND: [f32; 4] = [1.0; 4];
                 let effective = factor.unwrap_or(DEFAULT_BLEND);
                 tracker.dirty_blend = effective != DEFAULT_BLEND;
+                tracker.direct_state.record_blend_factor(Some(effective));
                 // SAFETY: `cmd` is open; always pass a non-null 4-float slice because
                 // NVIDIA's D3D12 driver dereferences `pBlendFactor` without a null check.
                 unsafe { cmd.OMSetBlendFactor(Some(&effective)) };
             }
             StreamCmd::OMSetStencilRef(reference) => {
                 tracker.dirty_stencil = reference != 0;
+                tracker.direct_state.record_stencil_ref(reference);
                 // SAFETY: `cmd` is open.
                 unsafe { cmd.OMSetStencilRef(reference) };
             }
@@ -2204,8 +2293,15 @@ impl CmdStream {
                     if tracker.try_elide_pso(pso.as_raw() as usize) {
                         continue;
                     }
-                    // SAFETY: open compute command list and live compute PSO.
-                    unsafe { cmd.SetPipelineState(pso) };
+                    let bound_once = self
+                        .pso_shared
+                        .get(idx as usize)
+                        .and_then(Option::as_deref)
+                        .map(|s| &s.bound_once);
+                    crate::pipeline::host::guard_first_bind(pso, bound_once, || {
+                        // SAFETY: open compute command list and live compute PSO.
+                        unsafe { cmd.SetPipelineState(pso) };
+                    });
                 }
                 StreamCmd::SetRootAddress {
                     compute: true,
@@ -2411,6 +2507,7 @@ const fn is_dag_work_or_barrier(op: StreamCmd) -> bool {
             | StreamCmd::IASetIndexBuffer(_)
             | StreamCmd::RSSetViewports { .. }
             | StreamCmd::RSSetScissorRects { .. }
+            | StreamCmd::RSSetDepthBias { .. }
             | StreamCmd::OMSetBlendFactor(_)
             | StreamCmd::OMSetStencilRef(_)
             | StreamCmd::OMSetDepthBounds { .. }
@@ -2567,13 +2664,10 @@ struct BoundTargets {
 /// Cross-segment D3D12 state tracker used while replaying merged [`CmdStream`] segments
 /// onto a single host command list.
 pub(crate) struct ReplayTracker {
-    heap_count: u8,
-    heaps: [usize; 2],
-    gfx_root: usize,
-    cmp_root: usize,
-    pso: usize,
-    topology: Option<i32>,
+    direct_state: crate::direct_native::DirectStateTracker,
     bound_targets: Option<BoundTargets>,
+    last_depth_bias: Option<(u32, u32, u32)>,
+    dirty_depth_bias: bool,
     dirty_blend: bool,
     dirty_stencil: bool,
     dirty_depth_bounds: bool,
@@ -2584,13 +2678,10 @@ impl ReplayTracker {
     /// Fresh tracker for an empty D3D12 command list (no commands recorded yet).
     pub(crate) fn fresh_empty() -> Self {
         Self {
-            heap_count: u8::MAX,
-            heaps: [0; 2],
-            gfx_root: 0,
-            cmp_root: 0,
-            pso: 0,
-            topology: None,
+            direct_state: crate::direct_native::DirectStateTracker::new_unknown(),
             bound_targets: None,
+            last_depth_bias: None,
+            dirty_depth_bias: false,
             dirty_blend: false,
             dirty_stencil: false,
             dirty_depth_bounds: false,
@@ -2602,18 +2693,22 @@ impl ReplayTracker {
     /// assumes bound objects are unknown and OM state may be non-default.
     pub(crate) fn after_native() -> Self {
         Self {
-            heap_count: u8::MAX,
-            heaps: [0; 2],
-            gfx_root: 0,
-            cmp_root: 0,
-            pso: 0,
-            topology: None,
+            direct_state: crate::direct_native::DirectStateTracker::new_unknown(),
             bound_targets: None,
+            last_depth_bias: None,
+            dirty_depth_bias: true,
             dirty_blend: true,
             dirty_stencil: true,
             dirty_depth_bounds: true,
             barrier_coalescer: barriers::ZeroWorkBarrierBatcher::new(),
         }
+    }
+
+    /// Consumes this replay tracker and yields the exact hardware-bound state snapshot
+    /// for seamless handoff into [`crate::host::HostList::sync_direct_state_from_replay`].
+    #[inline]
+    pub(crate) fn into_direct_state(self) -> crate::direct_native::DirectStateTracker {
+        self.direct_state
     }
 
     /// Emits any pending deferred zero-work barriers strictly before a GPU work
@@ -2637,47 +2732,40 @@ impl ReplayTracker {
 
     #[inline]
     fn try_elide_heaps(&mut self, count: u8, raw_pair: [usize; 2]) -> bool {
-        if self.heap_count == count && self.heaps == raw_pair {
-            return true;
-        }
-        self.heap_count = count;
-        self.heaps = raw_pair;
-        // D3D12 invalidates root signatures whenever descriptor heaps change.
-        self.gfx_root = 0;
-        self.cmp_root = 0;
-        false
+        self.direct_state
+            .try_elide_descriptor_heaps(count, raw_pair)
     }
 
     #[inline]
     fn try_elide_root(&mut self, compute: bool, raw: usize) -> bool {
-        let slot = if compute {
-            &mut self.cmp_root
-        } else {
-            &mut self.gfx_root
-        };
-        if *slot == raw && raw != 0 {
-            return true;
-        }
-        *slot = raw;
-        false
+        self.direct_state.try_elide_root_signature(compute, raw)
     }
 
     #[inline]
     fn try_elide_pso(&mut self, raw: usize) -> bool {
-        if self.pso == raw && raw != 0 {
+        if self.direct_state.try_elide_pipeline_state(raw) {
             return true;
         }
-        self.pso = raw;
+        // D3D12 resets dynamic depth bias to (0, 0, 0) on every SetPipelineState.
+        self.last_depth_bias = None;
+        self.dirty_depth_bias = false;
+        false
+    }
+
+    #[inline]
+    fn try_elide_depth_bias(&mut self, bias: f32, clamp: f32, slope: f32) -> bool {
+        let bits = (bias.to_bits(), clamp.to_bits(), slope.to_bits());
+        if self.last_depth_bias == Some(bits) {
+            return true;
+        }
+        self.last_depth_bias = Some(bits);
+        self.dirty_depth_bias = bias != 0.0 || clamp != 0.0 || slope != 0.0;
         false
     }
 
     #[inline]
     fn try_elide_topology(&mut self, topo: i32) -> bool {
-        if self.topology == Some(topo) {
-            return true;
-        }
-        self.topology = Some(topo);
-        false
+        self.direct_state.try_elide_topology(topo)
     }
 
     #[inline]
@@ -2696,20 +2784,33 @@ impl ReplayTracker {
 
     fn reset_om_boundary(
         &mut self,
+        target: &crate::host::HostList,
         cmd: &ID3D12GraphicsCommandList,
         cmd_v7: &ID3D12GraphicsCommandList7,
         clear_targets: bool,
     ) {
+        if self.dirty_depth_bias {
+            if crate::host::host_if_made().is_some_and(crate::host::Host::dynamic_depth_bias)
+                && let Some(cmd_v9) = target.raw_d3d_list_v9()
+            {
+                // SAFETY: `cmd_v9` is an open graphics list on a dynamic-depth-bias device.
+                unsafe { cmd_v9.RSSetDepthBias(0.0, 0.0, 0.0) };
+            }
+            self.last_depth_bias = None;
+            self.dirty_depth_bias = false;
+        }
         if self.dirty_blend {
             const DEFAULT_BLEND: [f32; 4] = [1.0; 4];
             // SAFETY: `cmd` is an open graphics list; pass explicit `[1.0; 4]` (D3D12
             // default) because NVIDIA `nvwgf2umx.dll` dereferences NULL `pBlendFactor`.
             unsafe { cmd.OMSetBlendFactor(Some(&DEFAULT_BLEND)) };
+            self.direct_state.record_blend_factor(Some(DEFAULT_BLEND));
             self.dirty_blend = false;
         }
         if self.dirty_stencil {
             // SAFETY: `cmd` is an open graphics list.
             unsafe { cmd.OMSetStencilRef(0) };
+            self.direct_state.record_stencil_ref(0);
             self.dirty_stencil = false;
         }
         if self.dirty_depth_bounds {
@@ -2758,6 +2859,47 @@ unsafe impl Send for PendingBarriers {}
 // SAFETY: protected by `Mutex<PendingBarriers>` inside `ListCoalesce`.
 unsafe impl Sync for PendingBarriers {}
 
+/// Only shared/graphics state, draws and ordered enhanced barriers can
+/// start a native recording. Other typed work requires graph capture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PushKind {
+    State,
+    ComputeState,
+    GraphicsState,
+    Draw,
+    Clear,
+    Compute,
+    Copy,
+    OrderedBarrier,
+}
+
+const MIX_COMPUTE: u8 = 1;
+const MIX_COPY: u8 = 2;
+const MIX_CLEAR: u8 = 4;
+const MIX_RAW: u8 = 8;
+const ORDERED: u8 = 16;
+
+impl PushKind {
+    fn root(compute: bool) -> Self {
+        if compute {
+            Self::ComputeState
+        } else {
+            Self::State
+        }
+    }
+
+    fn graphics(self) -> bool {
+        matches!(self, Self::GraphicsState | Self::Draw | Self::Clear)
+    }
+
+    fn gpu_work(self) -> bool {
+        matches!(
+            self,
+            Self::Draw | Self::Clear | Self::Compute | Self::Copy | Self::OrderedBarrier
+        )
+    }
+}
+
 /// Per-`HostList` coalescing, deferred micro-stream, and lazy-close lifecycle state.
 pub(crate) struct ListCoalesce {
     /// True while the underlying `ID3D12GraphicsCommandList` is closed.
@@ -2778,6 +2920,19 @@ pub(crate) struct ListCoalesce {
     /// background early replay or spill materialization) so `Host::gather` initializes
     /// `pending_open.merged_cmds` accurately instead of `0`.
     early_materialized_cmds: AtomicUsize,
+    /// Stream pushes diverted by the graphics cutoff, including the trigger.
+    /// Zero for background replay, budget spills and raw handle access.
+    cutoff_commands: AtomicUsize,
+    /// The phase score predicts cost only. Unkeyed recordings use title history.
+    phase_slot: AtomicUsize,
+    phase_pending: AtomicBool,
+    prior_hot: AtomicU8,
+    raw_exposed: AtomicBool,
+    pub(crate) had_direct_access: AtomicBool,
+    native_start: AtomicBool,
+    saw_draw: AtomicBool,
+    work_kinds: AtomicU8,
+    native_pushes: AtomicUsize,
     /// Pass 23C background early-replay lifecycle (`EARLY_IDLE..=EARLY_DONE`).
     early_state: AtomicU8,
     /// Lock-free dirty flag set whenever `stream` is mutated so clean resets
@@ -2800,6 +2955,16 @@ impl ListCoalesce {
             stream_has_gpu_work: AtomicBool::new(false),
             stream_len: AtomicUsize::new(0),
             early_materialized_cmds: AtomicUsize::new(0),
+            cutoff_commands: AtomicUsize::new(0),
+            phase_slot: AtomicUsize::new(0),
+            phase_pending: AtomicBool::new(false),
+            prior_hot: AtomicU8::new(0),
+            raw_exposed: AtomicBool::new(false),
+            had_direct_access: AtomicBool::new(false),
+            native_start: AtomicBool::new(false),
+            saw_draw: AtomicBool::new(false),
+            work_kinds: AtomicU8::new(0),
+            native_pushes: AtomicUsize::new(0),
             early_state: AtomicU8::new(EARLY_IDLE),
             stream_dirty: AtomicBool::new(false),
             pending: Mutex::default(),
@@ -2827,6 +2992,8 @@ impl ListCoalesce {
         self.stream_has_gpu_work.store(false, Ordering::Relaxed);
         self.stream_len.store(0, Ordering::Relaxed);
         self.early_materialized_cmds.store(0, Ordering::Relaxed);
+        self.cutoff_commands.store(0, Ordering::Relaxed);
+        self.reset_profile();
         self.early_state.store(EARLY_IDLE, Ordering::Relaxed);
         self.stream_capturing
             .store(capture_stream, Ordering::Release);
@@ -2852,6 +3019,188 @@ impl ListCoalesce {
         self.early_materialized_cmds.load(Ordering::Acquire)
     }
 
+    fn reset_profile(&self) {
+        self.prior_hot.store(0, Ordering::Relaxed);
+        self.raw_exposed.store(false, Ordering::Relaxed);
+        self.had_direct_access.store(false, Ordering::Relaxed);
+        self.native_start.store(false, Ordering::Relaxed);
+        self.saw_draw.store(false, Ordering::Relaxed);
+        self.work_kinds.store(0, Ordering::Relaxed);
+        self.phase_slot.store(0, Ordering::Relaxed);
+        self.phase_pending.store(false, Ordering::Relaxed);
+        self.native_pushes.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn arm_after_reset(&self, prior_hot: u8) {
+        if !crate::direct_native::enabled() {
+            return;
+        }
+        Event::Reset.note();
+        if !self.is_stream_capturing() {
+            Event::CaptureOff.note();
+            return;
+        }
+        self.prior_hot.store(prior_hot, Ordering::Relaxed);
+        self.arm_title_phase();
+        if self.prior_hot.load(Ordering::Relaxed) >= 2 {
+            Event::Armed.note();
+        }
+    }
+
+    /// Called only for the initial part of a newly created or reset title
+    /// list. A split continuation must not reserve another phase ordinal.
+    pub(crate) fn arm_title_phase(&self) {
+        if self.is_stream_capturing() && crate::direct_native::zero_replay_enabled() {
+            self.bind_phase();
+            self.phase_pending.store(
+                self.phase_slot.load(Ordering::Relaxed) == 0,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn bind_phase(&self) {
+        let slot = crate::direct_native::next_phase_slot();
+        if slot != 0 {
+            self.phase_slot.store(slot, Ordering::Relaxed);
+            let heat = crate::direct_native::phase_heat(slot);
+            self.prior_hot.store(heat, Ordering::Relaxed);
+            Event::PhaseBound.note();
+            if heat >= 2 {
+                Event::PhaseArmed.note();
+            }
+        }
+    }
+
+    /// Count direct stream pushes separately from raw D3D handle accesses.
+    /// Some setters never request a handle, others request more than one.
+    #[inline]
+    pub(crate) fn native_push_count(&self) -> usize {
+        self.native_pushes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn note_native_push(&self, kind: PushKind) {
+        if kind == PushKind::Draw {
+            // Never let a draw-bearing native list become a barrier donor
+            // or an empty list even if no new pipeline was bound.
+            self.mark_non_pure_barrier();
+        }
+        let n = self.native_push_count();
+        self.native_pushes
+            .store(n.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// Non-draw GPU work disqualifies this recording even when its caller
+    /// bypasses CmdStream or has already materialized a large draw prefix.
+    /// Merely acquiring a native handle is not an operation.
+    #[inline]
+    pub(crate) fn note_mixed_work(&self) {
+        self.note_work(MIX_RAW);
+        self.expose_native_handle();
+    }
+
+    /// An untracked handle can outlive the next typed push. Once exposed,
+    /// neither stream capture nor deferred native waits can safely resume.
+    #[inline]
+    pub(crate) fn expose_native_handle(&self) {
+        if self.native_start.load(Ordering::Relaxed) {
+            self.raw_exposed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn native_handle_exposed(&self) -> bool {
+        self.raw_exposed.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn note_work(&self, bit: u8) {
+        // Single recording writer. Avoid a locked RMW on each barrier.
+        let bits = self.work_kinds.load(Ordering::Relaxed);
+        self.work_kinds.store(bits | bit, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_draws(&self) -> bool {
+        self.saw_draw.load(Ordering::Relaxed)
+    }
+
+    /// Called after the last indirect flush and before early replay can
+    /// clear the stream. A split never trains the next whole recording.
+    pub(crate) fn finish_title_recording(&self, split_draws: Option<bool>) -> u8 {
+        if !crate::direct_native::enabled() {
+            return 0;
+        }
+        let native = self.native_start.load(Ordering::Relaxed);
+        let draws = split_draws.unwrap_or_else(|| self.has_draws());
+        let commands = if native {
+            self.native_push_count()
+        } else {
+            self.stream_cmd_count().max(self.early_materialized_cmds())
+        };
+        let prior = self.prior_hot.load(Ordering::Relaxed);
+        let slot = self.phase_slot.load(Ordering::Relaxed);
+        let kinds = self.work_kinds.load(Ordering::Relaxed);
+        if native {
+            Event::NativePushes.add(commands);
+        }
+        if draws && kinds & ORDERED != 0 {
+            Event::Ordered.note();
+        }
+        let reason = if split_draws.is_some() {
+            Some(Event::Split)
+        } else if kinds & !ORDERED != 0 {
+            if draws {
+                for (bit, event) in [
+                    (MIX_COMPUTE, Event::MixedCompute),
+                    (MIX_COPY, Event::MixedCopy),
+                    (MIX_CLEAR, Event::MixedClear),
+                    (MIX_RAW, Event::MixedRaw),
+                ] {
+                    if kinds & bit != 0 {
+                        event.note();
+                    }
+                }
+            }
+            Some(Event::Mixed)
+        } else if !draws || commands < early_replay_min_cmds() {
+            Some(Event::Small)
+        } else {
+            None
+        };
+        crate::direct_native::train_phase(slot, reason.is_none());
+        if let Some(reason) = reason {
+            if draws {
+                reason.note();
+            }
+            if native {
+                Event::Changed.note();
+            }
+            return 0;
+        }
+        Event::Eligible.note();
+        if native {
+            Event::Used.note();
+            if slot != 0 {
+                Event::PhaseUsed.note();
+            }
+            if kinds & ORDERED != 0 {
+                Event::OrderedUsed.note();
+            }
+            Event::Pushes.add(commands);
+        } else if prior < 2 {
+            Event::Warming.note();
+        } else {
+            Event::Blocked.note();
+        }
+        // Never transfer a phase score into an unrelated, unkeyed reset.
+        if slot == 0 {
+            prior.saturating_add(1).min(2)
+        } else {
+            0
+        }
+    }
+
     /// Stops stream capture and drops any buffered commands without replaying
     /// them (used when discarding a GPU-empty list before closing it).
     pub(crate) fn discard_stream(&self) {
@@ -2859,6 +3208,8 @@ impl ListCoalesce {
         self.stream_has_gpu_work.store(false, Ordering::Relaxed);
         self.stream_len.store(0, Ordering::Relaxed);
         self.early_materialized_cmds.store(0, Ordering::Relaxed);
+        self.cutoff_commands.store(0, Ordering::Relaxed);
+        self.reset_profile();
         if self.stream_dirty.swap(false, Ordering::AcqRel) {
             let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
             s.clear();
@@ -2866,10 +3217,18 @@ impl ListCoalesce {
         }
     }
 
-    /// Stops stream capture and drains any captured commands onto `target` directly.
-    /// Safe to call multiple times (only the first transition replays).
+    /// Drain onto the owning list before handing out a potentially retained handle.
     pub(crate) fn materialize_into(&self, target: &crate::host::HostList) {
-        self.materialize_into_inner(target, false);
+        self.expose_native_handle();
+        self.materialize_into_inner(target, Event::ForcedCmds);
+    }
+
+    /// A suffix must never be donated or submitted independently of the
+    /// commands already on this list, including a part closed before a wait.
+    pub(crate) fn finish_native_tail(&self, target: &crate::host::HostList) {
+        if self.native_start.load(Ordering::Relaxed) && self.is_stream_capturing() {
+            self.materialize_into_inner(target, Event::TailCmds);
+        }
     }
 
     /// Background early-replay materialization: replays `CmdStream` onto `target` while
@@ -2878,17 +3237,13 @@ impl ListCoalesce {
     /// trailing `SYNC_NONE` texture barriers (`has_following_work = true`) for D3D12 `#1417`
     /// Debug Layer legality.
     fn early_materialize_into(&self, target: &crate::host::HostList) {
-        if self.materialize_into_inner(target, true) {
+        if self.materialize_into_inner(target, Event::EarlyCmds) {
             self.mark_non_pure_barrier();
             STATS[EARLY_REPLAYED].fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    fn materialize_into_inner(
-        &self,
-        target: &crate::host::HostList,
-        has_following_work: bool,
-    ) -> bool {
+    fn materialize_into_inner(&self, target: &crate::host::HostList, cause: Event) -> bool {
         if self.is_host_closed() {
             self.discard_stream();
             return false;
@@ -2896,15 +3251,27 @@ impl ListCoalesce {
         if !self.stream_capturing.swap(false, Ordering::AcqRel) {
             return false;
         }
+        let native = self.native_start.load(Ordering::Relaxed);
+        let resume = native && matches!(cause, Event::SpillCmds) && !self.native_handle_exposed();
         if !self.stream_dirty.load(Ordering::Acquire) {
+            self.stream_capturing.store(resume, Ordering::Release);
             return false;
         }
         let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.cmds.is_empty() {
+        let replay = !s.cmds.is_empty();
+        if replay {
             target.invalidate_native_global_barrier();
             target.card_zones.reset_last_key();
-            let mut tracker = ReplayTracker::fresh_empty();
-            s.replay_onto(target, &mut tracker, false, false, has_following_work);
+            let mut tracker = if native {
+                ReplayTracker::after_native()
+            } else {
+                ReplayTracker::fresh_empty()
+            };
+            s.note_replay_volume(cause);
+            // Same recording, no donor OM reset. Its prior state is unknown
+            // and its last barrier may be followed by work or another donor.
+            let following = native || matches!(cause, Event::EarlyCmds);
+            s.replay_onto(target, &mut tracker, false, native, following);
             tracker.flush_pending_barriers(target.raw_d3d_list_v7());
             // Preserve every COM interface recorded onto `target` by `replay_onto` before
             // clearing `s`: unlike `replay_captured_onto` (whose stream stays alive until
@@ -2917,19 +3284,27 @@ impl ListCoalesce {
                 keep.keep_slice(&s.roots);
                 keep.keep_slice(&s.heaps);
             }
-            let mat_cmds = s.cmds.len();
-            s.clear();
-            self.stream_dirty.store(false, Ordering::Release);
+            target.sync_direct_state_from_replay(tracker.into_direct_state());
+            let mat_cmds = self.early_materialized_cmds().saturating_add(s.len());
             self.early_materialized_cmds
                 .store(mat_cmds, Ordering::Release);
             self.stream_len.store(0, Ordering::Relaxed);
             self.stream_has_gpu_work.store(false, Ordering::Relaxed);
             STATS[STREAMS_MATERIALIZED].fetch_add(1, Ordering::Relaxed);
-            return true;
         }
+        let tag = s.fg_tag;
         s.clear();
-        self.stream_dirty.store(false, Ordering::Release);
-        false
+        if resume {
+            // Bind metadata may arrive before the next typed push. Keep the
+            // tag for a repeated bind but invalidate its old access proofs.
+            s.fg_tag = tag;
+            s.fg_dag_opaque_write = true;
+            s.fg_has_writes = true;
+            s.fg_reads_opaque = true;
+        }
+        self.stream_dirty.store(resume, Ordering::Release);
+        self.stream_capturing.store(resume, Ordering::Release);
+        replay
     }
 
     /// Schedules asynchronous background pre-replay of `target`'s `CmdStream` onto
@@ -3058,6 +3433,11 @@ impl ListCoalesce {
         has_following_work: bool,
     ) {
         let s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        s.note_replay_volume(if is_merged_segment {
+            Event::DonorCmds
+        } else {
+            Event::SubmitCmds
+        });
         s.replay_onto_with_scratch(
             target,
             tracker,
@@ -3068,6 +3448,25 @@ impl ListCoalesce {
         );
     }
 
+    pub(crate) fn take_cutoff_commands(&self) -> usize {
+        self.cutoff_commands.swap(0, Ordering::Relaxed)
+    }
+
+    fn native_start_allowed() -> bool {
+        if !crate::direct_native::zero_replay_enabled()
+            || !crate::direct_native::active_for_recording()
+            || crate::direct_native::strict_mode()
+        {
+            Event::Gated.note();
+            return false;
+        }
+        if !crate::direct_native::graphics_hooks_allow_native() {
+            Event::Hooks.note();
+            return false;
+        }
+        true
+    }
+
     /// Appends a command to `stream` if capturing is still active and within the per-list
     /// command budget; if the budget is exceeded, materializes into `target` and returns
     /// `false` so the caller executes the command directly on `target.d3d_list()`.
@@ -3075,34 +3474,128 @@ impl ListCoalesce {
     fn with_stream_or_materialize(
         &self,
         target: &crate::host::HostList,
-        gpu_work: bool,
-        graphics: bool,
+        kind: PushKind,
         f: impl FnOnce(&mut CmdStream),
     ) -> bool {
-        if !self.stream_capturing.load(Ordering::Acquire) {
+        match kind {
+            PushKind::Draw => self.saw_draw.store(true, Ordering::Relaxed),
+            PushKind::Compute | PushKind::ComputeState => self.note_work(MIX_COMPUTE),
+            PushKind::Copy => self.note_work(MIX_COPY),
+            PushKind::Clear => self.note_work(MIX_CLEAR),
+            PushKind::OrderedBarrier => self.note_work(ORDERED),
+            _ => {}
+        }
+        let native = self.native_start.load(Ordering::Relaxed);
+        if !self.is_stream_capturing() && native && !self.is_host_closed() {
+            if self.work_kinds.load(Ordering::Relaxed) & !ORDERED == 0 {
+                self.note_native_push(kind);
+                return false;
+            }
+            if self.native_handle_exposed() {
+                return false;
+            }
+            // The prediction changed. Capture from the first incompatible op,
+            // including compute state before bind metadata is collected.
+            self.mark_non_pure_barrier();
+            self.stream_capturing.store(true, Ordering::Release);
+        }
+        if !self.is_stream_capturing() {
+            // Single recording writer. Count only pushes that would still
+            // have fit before the ordinary coalescing budget spilled.
+            let diverted = self.cutoff_commands.load(Ordering::Relaxed);
+            if diverted != 0
+                && self.early_materialized_cmds().saturating_add(diverted)
+                    < crate::perf_flags::coalesce_v2_max_cmds()
+            {
+                self.cutoff_commands.store(diverted + 1, Ordering::Relaxed);
+            }
             return false;
         }
         let max_cmds = crate::perf_flags::coalesce_v2_max_cmds();
-        if self.stream_len.load(Ordering::Relaxed) >= max_cmds {
-            self.materialize_into(target);
+        let len = self.stream_len.load(Ordering::Relaxed);
+        if len == 0 && !native && self.phase_pending.load(Ordering::Relaxed) {
+            // Some workers receive a list opened before entering the slot.
+            self.phase_pending.store(false, Ordering::Relaxed);
+            self.bind_phase();
+        }
+        if len == 0
+            && !native
+            && matches!(
+                kind,
+                PushKind::State
+                    | PushKind::GraphicsState
+                    | PushKind::Draw
+                    | PushKind::OrderedBarrier
+            )
+            && self.work_kinds.load(Ordering::Relaxed) & !ORDERED == 0
+            && self.prior_hot.load(Ordering::Relaxed) >= 2
+            && target.records_for_title()
+            && !target.is_compute()
+            && !self.stream_dirty.load(Ordering::Relaxed)
+            && !self.is_host_closed()
+            && (!self.has_pending_barriers() || kind == PushKind::OrderedBarrier)
+            && Self::native_start_allowed()
+        {
+            if kind == PushKind::State {
+                Event::StateFirst.note();
+            }
+            // No prefix exists. The caller records this very command through
+            // its existing native path, retaining the same host and allocator.
+            Event::NativeStarts.note();
+            self.native_start.store(true, Ordering::Relaxed);
+            self.stream_capturing.store(false, Ordering::Release);
+            self.note_native_push(kind);
             return false;
+        }
+        if len >= max_cmds {
+            self.materialize_into_inner(target, Event::SpillCmds);
+            if !native {
+                return false;
+            }
+            // Capture the trigger in the resumed suffix, including a
+            // dispatch whose hook decision has not yet been evaluated.
         }
         let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         if !self.stream_capturing.load(Ordering::Acquire) {
             return false;
         }
-        if s.len() >= max_cmds {
+        // Check the runtime gates only when the stream shape reaches
+        // the legacy cutoff, not for every captured setter.
+        let direct_cutoff_hit = !native
+            && crate::direct_native::should_materialize_for_direct_graphics(
+                true,
+                target.is_compute(),
+                s.has_graphics || kind.graphics(),
+                s.has_dispatch,
+                s.has_compute_indirect,
+                s.len(),
+                s.gfx_draws,
+            )
+            && crate::direct_native::active_for_recording();
+        if s.len() >= max_cmds || direct_cutoff_hit {
             drop(s);
-            self.materialize_into(target);
+            if direct_cutoff_hit {
+                self.drop_pending();
+                self.mark_non_pure_barrier();
+            }
+            let cause = if direct_cutoff_hit {
+                Event::CutoffCmds
+            } else {
+                Event::SpillCmds
+            };
+            if self.materialize_into_inner(target, cause) && direct_cutoff_hit {
+                self.cutoff_commands.store(1, Ordering::Relaxed);
+                crate::direct_native::note_direct_list();
+            }
             return false;
         }
         f(&mut s);
         self.stream_dirty.store(true, Ordering::Release);
-        if gpu_work {
+        if kind.gpu_work() {
             s.has_gpu_work = true;
             self.stream_has_gpu_work.store(true, Ordering::Release);
         }
-        if graphics {
+        if kind.graphics() {
             s.has_graphics = true;
         }
         self.stream_len.store(s.len(), Ordering::Release);
@@ -3114,7 +3607,7 @@ impl ListCoalesce {
         target: &crate::host::HostList,
         heaps: &[Option<ID3D12DescriptorHeap>],
     ) -> bool {
-        self.with_stream_or_materialize(target, false, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::State, |s| {
             let first = s.heaps.len() as u32;
             let mut count = 0u8;
             for h in heaps.iter().flatten() {
@@ -3131,7 +3624,7 @@ impl ListCoalesce {
         compute: bool,
         root: &ID3D12RootSignature,
     ) -> bool {
-        self.with_stream_or_materialize(target, false, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::root(compute), |s| {
             let idx = s.intern_root(root);
             s.push_cmd(StreamCmd::SetRootSignature { compute, idx });
         })
@@ -3142,9 +3635,32 @@ impl ListCoalesce {
         target: &crate::host::HostList,
         pso: &ID3D12PipelineState,
     ) -> bool {
-        self.with_stream_or_materialize(target, false, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::State, |s| {
             let idx = s.intern_pso(pso);
             s.push_cmd(StreamCmd::SetPipelineState(idx));
+        })
+    }
+
+    pub(crate) fn push_pipeline_state_shared(
+        &self,
+        target: &crate::host::HostList,
+        shared: &std::sync::Arc<crate::pipeline::host::SharedPso>,
+    ) -> bool {
+        self.with_stream_or_materialize(target, PushKind::State, |s| {
+            let idx = s.intern_pso_shared(shared);
+            s.push_cmd(StreamCmd::SetPipelineState(idx));
+        })
+    }
+
+    pub(crate) fn push_depth_bias(
+        &self,
+        target: &crate::host::HostList,
+        bias: f32,
+        clamp: f32,
+        slope: f32,
+    ) -> bool {
+        self.with_stream_or_materialize(target, PushKind::GraphicsState, |s| {
+            s.push_cmd(StreamCmd::RSSetDepthBias { bias, clamp, slope });
         })
     }
 
@@ -3156,7 +3672,7 @@ impl ListCoalesce {
         param: u32,
         value: u64,
     ) -> bool {
-        self.with_stream_or_materialize(target, false, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::root(compute), |s| {
             s.push_cmd(StreamCmd::SetRootAddress {
                 compute,
                 kind,
@@ -3174,7 +3690,7 @@ impl ListCoalesce {
         first_word: u32,
         words: &[u32],
     ) -> bool {
-        self.with_stream_or_materialize(target, false, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::root(compute), |s| {
             let start = s.dwords.len() as u32;
             s.dwords.extend_from_slice(words);
             s.push_cmd(StreamCmd::SetRootConstants {
@@ -3195,7 +3711,7 @@ impl ListCoalesce {
         value: u32,
         offset: u32,
     ) -> bool {
-        self.with_stream_or_materialize(target, false, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::root(compute), |s| {
             s.push_cmd(StreamCmd::SetRootConstant {
                 compute,
                 param,
@@ -3206,7 +3722,7 @@ impl ListCoalesce {
     }
 
     pub(crate) fn push_topology(&self, target: &crate::host::HostList, topo: i32) -> bool {
-        self.with_stream_or_materialize(target, false, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::GraphicsState, |s| {
             s.push_cmd(StreamCmd::IASetPrimitiveTopology(topo));
         })
     }
@@ -3217,7 +3733,7 @@ impl ListCoalesce {
         start_slot: u32,
         views: &[D3D12_VERTEX_BUFFER_VIEW],
     ) -> bool {
-        self.with_stream_or_materialize(target, false, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::GraphicsState, |s| {
             let first = s.vbvs.len() as u32;
             s.vbvs.extend_from_slice(views);
             s.push_cmd(StreamCmd::IASetVertexBuffers {
@@ -3233,7 +3749,7 @@ impl ListCoalesce {
         target: &crate::host::HostList,
         view: Option<D3D12_INDEX_BUFFER_VIEW>,
     ) -> bool {
-        self.with_stream_or_materialize(target, false, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::GraphicsState, |s| {
             s.push_cmd(StreamCmd::IASetIndexBuffer(view));
         })
     }
@@ -3243,7 +3759,7 @@ impl ListCoalesce {
         target: &crate::host::HostList,
         vps: &[D3D12_VIEWPORT],
     ) -> bool {
-        self.with_stream_or_materialize(target, false, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::GraphicsState, |s| {
             let first = s.viewports.len() as u32;
             s.viewports.extend_from_slice(vps);
             s.push_cmd(StreamCmd::RSSetViewports {
@@ -3254,7 +3770,7 @@ impl ListCoalesce {
     }
 
     pub(crate) fn push_scissors(&self, target: &crate::host::HostList, rects: &[RECT]) -> bool {
-        self.with_stream_or_materialize(target, false, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::GraphicsState, |s| {
             let first = s.rects.len() as u32;
             s.rects.extend_from_slice(rects);
             s.push_cmd(StreamCmd::RSSetScissorRects {
@@ -3269,13 +3785,13 @@ impl ListCoalesce {
         target: &crate::host::HostList,
         factor: Option<[f32; 4]>,
     ) -> bool {
-        self.with_stream_or_materialize(target, false, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::GraphicsState, |s| {
             s.push_cmd(StreamCmd::OMSetBlendFactor(factor));
         })
     }
 
     pub(crate) fn push_stencil_ref(&self, target: &crate::host::HostList, reference: u32) -> bool {
-        self.with_stream_or_materialize(target, false, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::GraphicsState, |s| {
             s.push_cmd(StreamCmd::OMSetStencilRef(reference));
         })
     }
@@ -3286,7 +3802,7 @@ impl ListCoalesce {
         low: f32,
         high: f32,
     ) -> bool {
-        self.with_stream_or_materialize(target, false, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::GraphicsState, |s| {
             s.push_cmd(StreamCmd::OMSetDepthBounds { low, high });
         })
     }
@@ -3300,7 +3816,7 @@ impl ListCoalesce {
         )],
         dsv: Option<(&ID3D12Resource, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
     ) -> bool {
-        self.with_stream_or_materialize(target, false, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::GraphicsState, |s| {
             if !s.seen_draw {
                 s.sets_targets_before_draw = true;
             }
@@ -3340,7 +3856,8 @@ impl ListCoalesce {
         color: [f32; 4],
         rects: Option<&[RECT]>,
     ) -> bool {
-        self.with_stream_or_materialize(target, true, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::Clear, |s| {
+            s.has_clear = true;
             let res_idx = s.intern_resource(res);
             let rtv_idx = s.rtvs.len() as u32;
             s.rtvs.push(RtvSpec { res_idx, desc });
@@ -3373,7 +3890,8 @@ impl ListCoalesce {
         stencil: u8,
         rects: Option<&[RECT]>,
     ) -> bool {
-        self.with_stream_or_materialize(target, true, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::Clear, |s| {
+            s.has_clear = true;
             let res_idx = s.intern_resource(res);
             let dsv_idx = s.dsvs.len() as u32;
             s.dsvs.push(DsvSpec { res_idx, desc });
@@ -3405,8 +3923,9 @@ impl ListCoalesce {
         start_vtx: u32,
         start_inst: u32,
     ) -> bool {
-        self.with_stream_or_materialize(target, true, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::Draw, |s| {
             s.seen_draw = true;
+            s.gfx_draws = s.gfx_draws.saturating_add(1);
             s.push_cmd(StreamCmd::DrawInstanced {
                 vtx,
                 inst,
@@ -3425,8 +3944,9 @@ impl ListCoalesce {
         base_vtx: i32,
         start_inst: u32,
     ) -> bool {
-        self.with_stream_or_materialize(target, true, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::Draw, |s| {
             s.seen_draw = true;
+            s.gfx_draws = s.gfx_draws.saturating_add(1);
             s.push_cmd(StreamCmd::DrawIndexedInstanced {
                 idx,
                 inst,
@@ -3477,7 +3997,7 @@ impl ListCoalesce {
     /// Returns `true` iff this list's captured stream is a pure-compute, non-opaque,
     /// compute-queue-legal command sequence eligible for Phase 3B auto-async offload.
     pub(crate) fn is_auto_async_compute_eligible(&self) -> bool {
-        if !self.stream_capturing.load(Ordering::Acquire) {
+        if self.native_start.load(Ordering::Relaxed) || !self.is_stream_capturing() {
             return false;
         }
         let s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
@@ -3492,6 +4012,8 @@ impl ListCoalesce {
         zones: &crate::cardzones::ListZones,
     ) -> (u32, Vec<usize>) {
         let s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        s.note_replay_volume(Event::AsyncCmds);
+        crate::direct_native::note_replay(s.len(), true, false);
         s.replay_onto_compute_slot(cmd, cmd_v7, zones)
     }
 
@@ -3502,7 +4024,7 @@ impl ListCoalesce {
         y: u32,
         z: u32,
     ) -> bool {
-        self.with_stream_or_materialize(target, true, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::Compute, |s| {
             let cmd_idx = s.cmds.len() as u32;
             s.has_dispatch = true;
             if pegasus_framegraph::dag_enabled() {
@@ -3528,8 +4050,9 @@ impl ListCoalesce {
         y: u32,
         z: u32,
     ) -> bool {
-        self.with_stream_or_materialize(target, true, true, |s| {
+        self.with_stream_or_materialize(target, PushKind::Draw, |s| {
             s.seen_draw = true;
+            s.gfx_draws = s.gfx_draws.saturating_add(1);
             s.push_cmd(StreamCmd::DispatchMesh { x, y, z });
         })
     }
@@ -3546,22 +4069,31 @@ impl ListCoalesce {
         count_buf: Option<&ID3D12Resource>,
         count_off: u64,
     ) -> bool {
-        self.with_stream_or_materialize(target, true, is_graphics, |s| {
+        let kind = if is_graphics {
+            PushKind::Draw
+        } else {
+            PushKind::Compute
+        };
+        self.with_stream_or_materialize(target, kind, |s| {
             let cmd_idx = s.cmds.len() as u32;
             s.has_indirect = true;
             if is_graphics {
                 s.seen_draw = true;
-            } else if pegasus_framegraph::dag_enabled() {
-                s.dispatch_meta.push(DispatchMeta {
-                    cmd_idx,
-                    tag: s.fg_tag,
-                    opaque_write: s.fg_dag_opaque_write,
-                    has_writes: s.fg_has_writes,
-                    reads_opaque: s.fg_reads_opaque,
-                    accesses_complete: s.fg_accesses_complete,
-                    access_start: s.fg_bound_access_start,
-                    access_len: s.fg_bound_access_len,
-                });
+                s.gfx_draws = s.gfx_draws.saturating_add(1);
+            } else {
+                s.has_compute_indirect = true;
+                if pegasus_framegraph::dag_enabled() {
+                    s.dispatch_meta.push(DispatchMeta {
+                        cmd_idx,
+                        tag: s.fg_tag,
+                        opaque_write: s.fg_dag_opaque_write,
+                        has_writes: s.fg_has_writes,
+                        reads_opaque: s.fg_reads_opaque,
+                        accesses_complete: s.fg_accesses_complete,
+                        access_start: s.fg_bound_access_start,
+                        access_len: s.fg_bound_access_len,
+                    });
+                }
             }
             let sig_idx = s.intern_sig(sig);
             let arg_res_idx = s.intern_resource(arg_buf);
@@ -3603,7 +4135,7 @@ impl ListCoalesce {
             return self.is_stream_capturing();
         }
         let compute = target.is_compute_type();
-        self.with_stream_or_materialize(target, true, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::OrderedBarrier, |s| {
             s.push_barrier_all_tagged(
                 globals,
                 buffer_hosts,
@@ -3624,7 +4156,7 @@ impl ListCoalesce {
         if entries.is_empty() {
             return self.is_stream_capturing();
         }
-        self.with_stream_or_materialize(target, true, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::OrderedBarrier, |s| {
             let b_first = s.buffer_barriers.len() as u32;
             for &(res, stages, accesses) in entries {
                 let res_idx = s.intern_resource(res);
@@ -3652,7 +4184,8 @@ impl ListCoalesce {
         src_off: u64,
         bytes: u64,
     ) -> bool {
-        self.with_stream_or_materialize(target, true, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::Copy, |s| {
+            s.has_buffer_copy = true;
             let dst_idx = s.intern_resource(dst);
             let src_idx = s.intern_resource(src);
             s.push_cmd(StreamCmd::CopyBufferRegion {
@@ -3671,7 +4204,7 @@ impl ListCoalesce {
         dst: &ID3D12Resource,
         src: &ID3D12Resource,
     ) -> bool {
-        self.with_stream_or_materialize(target, true, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::Copy, |s| {
             s.has_copy_resource = true;
             let dst_idx = s.intern_resource(dst);
             let src_idx = s.intern_resource(src);
@@ -3687,7 +4220,7 @@ impl ListCoalesce {
         label: Cow<'static, str>,
         is_list_open: bool,
     ) -> bool {
-        self.with_stream_or_materialize(target, false, false, |s| {
+        self.with_stream_or_materialize(target, PushKind::State, |s| {
             let idx = s.zones.len() as u32;
             s.zones.push(ZoneMarkCmd {
                 combined_key,
@@ -3784,6 +4317,8 @@ impl ListCoalesce {
         self.stream_has_gpu_work.store(false, Ordering::Relaxed);
         self.stream_len.store(0, Ordering::Relaxed);
         self.early_materialized_cmds.store(0, Ordering::Relaxed);
+        self.cutoff_commands.store(0, Ordering::Relaxed);
+        self.reset_profile();
         self.early_state.store(EARLY_IDLE, Ordering::Relaxed);
         self.drop_pending();
         if self.stream_dirty.swap(false, Ordering::AcqRel) {
@@ -3909,6 +4444,12 @@ impl DeferredClose {
         // SAFETY: `list` and all `ReplaySegment::Stream` sources outlive `self`.
         let hl = unsafe { &*self.list };
         let compute = hl.is_compute_type();
+        // A native recording with no donors has no replay work at all.
+        // finish_close flushes its pending barriers and closes zones once.
+        if self.native_prefix && self.segments.is_empty() && self.tail_barriers.is_empty() {
+            hl.finish_close();
+            return;
+        }
         let mut tracker = if self.native_prefix {
             // Flush any deferred native barriers on `hl` strictly before replaying
             // folded segments or merged streams onto it.
@@ -4580,6 +5121,433 @@ mod tests {
     const SYNC_COPY: u32 = d3d::D3D12_BARRIER_SYNC_COPY.0 as u32;
     const SYNC_COMPUTE: u32 = d3d::D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
     const ACCESS_COMMON: u32 = d3d::D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+
+    #[test]
+    fn d47_phase_tracks_rotating_hosts_and_isolates_ordinals_and_mispredictions() {
+        use crate::direct_native::with_recording_phase;
+        use crate::host::pix_test_support::mock_host_list;
+
+        let record = |hot: bool, expect_native: bool| {
+            let (mut list, journal) = mock_host_list();
+            list.mark_for_title();
+            let c = &list.coalesce;
+            c.mark_opened(true);
+            c.arm_after_reset(0);
+            assert_eq!(c.push_stencil_ref(&list, 13), !expect_native);
+            if expect_native {
+                list.direct_set_stencil_ref(13);
+            }
+            if hot {
+                for _ in 0..early_replay_min_cmds() {
+                    if !c.push_draw_instanced(&list, 3, 1, 0, 0) {
+                        // SAFETY: open fake command list.
+                        unsafe { list.d3d_list_direct().DrawInstanced(3, 1, 0, 0) };
+                    }
+                }
+            }
+            c.finish_title_recording(None);
+            c.discard_stream();
+            journal.assert_clean();
+        };
+        for pass in 0..3 {
+            with_recording_phase(Some(241), || {
+                record(true, pass == 2);
+                with_recording_phase(Some(242), || record(false, false));
+                record(false, false);
+            });
+        }
+        record(false, false);
+        with_recording_phase(Some(241), || record(false, true));
+        with_recording_phase(Some(241), || record(true, false));
+    }
+
+    #[test]
+    fn d47_replay_cause_and_submission_distinguish_forced_from_captured() {
+        use crate::host::pix_test_support::mock_host_list;
+
+        let (mut list, journal) = mock_host_list();
+        list.mark_for_title();
+        let c = &list.coalesce;
+        c.mark_opened(true);
+        assert!(c.push_stencil_ref(&list, 15));
+        assert!(c.push_draw_instanced(&list, 3, 1, 0, 0));
+        assert!(!list.direct_submission(true));
+        let before = Event::ForcedCmds.count();
+        list.materialize_stream();
+        assert!(list.direct_submission(true));
+        assert!(list.direct_submission(false));
+        assert!(Event::ForcedCmds.count() >= before + 2);
+        assert_eq!(c.native_push_count(), 0);
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_review105_direct_access_survives_close_only_for_this_recording() {
+        use crate::host::pix_test_support::mock_host_list;
+
+        let (mut list, journal) = mock_host_list();
+        list.mark_for_title();
+        list.coalesce.mark_opened(true);
+        let _ = list.d3d_list_direct();
+        assert!(list.direct_submission(false));
+        list.close_immediate();
+        assert_eq!(list.direct_cmds_avoided_count(), 0);
+        assert!(list.direct_submission(false));
+        list.coalesce.clear_recording();
+        list.coalesce.mark_opened(false);
+        assert!(!list.direct_submission(false));
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_review105_mixed_raw_access_prevents_recapture_without_a_queued_tail() {
+        use crate::host::pix_test_support::mock_host_list;
+
+        let (mut list, journal) = mock_host_list();
+        list.mark_for_title();
+        let c = &list.coalesce;
+        c.mark_opened(true);
+        c.arm_after_reset(2);
+        assert!(!c.push_stencil_ref(&list, 12));
+        list.direct_set_stencil_ref(12);
+        c.note_mixed_work();
+        let _ = list.d3d_list_v7();
+        assert!(!c.push_enhanced_barrier(&list, &[barriers::FULL], &[]));
+        assert!(!c.push_dispatch(&list, 1, 1, 1));
+        assert!(!c.is_stream_capturing());
+        c.discard_stream();
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_review105_forced_tail_drain_is_terminal_until_reset() {
+        use crate::host::pix_test_support::{FakePixCall, mock_host_list};
+        use pegasus_framegraph::tags::FgPassTag;
+
+        let (mut list, journal) = mock_host_list();
+        list.mark_for_title();
+        let c = &list.coalesce;
+        c.mark_opened(true);
+        c.arm_after_reset(2);
+        assert!(!c.push_stencil_ref(&list, 17));
+        list.direct_set_stencil_ref(17);
+        assert!(c.push_dispatch(&list, 4, 1, 1));
+        c.note_fg_bind_with_accesses(
+            FgPassTag::ShadowTileRt,
+            false,
+            false,
+            false,
+            false,
+            true,
+            &[],
+        );
+        // SAFETY: raw injection must observe the previous dispatch first.
+        unsafe { list.d3d_list().OMSetStencilRef(7) };
+        assert!(!c.is_stream_capturing());
+        assert!(!c.push_dispatch(&list, 8, 1, 1));
+        // SAFETY: an open fake list after the raw injection.
+        unsafe { list.d3d_list_direct().Dispatch(8, 1, 1) };
+        assert!(!c.push_stencil_ref(&list, 3));
+        list.direct_set_stencil_ref(3);
+        list.close_immediate();
+        assert_eq!(c.early_materialized_cmds(), 1);
+        assert_eq!(
+            *journal.ops.lock().unwrap(),
+            [
+                FakePixCall::OMSetStencilRef(17),
+                FakePixCall::Dispatch(4, 1, 1),
+                FakePixCall::OMSetStencilRef(7),
+                FakePixCall::Dispatch(8, 1, 1),
+                FakePixCall::OMSetStencilRef(3),
+                FakePixCall::Close,
+            ]
+        );
+        c.clear_recording();
+        assert_eq!(c.stream.lock().unwrap().fg_tag, FgPassTag::Unknown);
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_unarmed_split_cannot_consume_a_worker_phase_ordinal() {
+        use crate::direct_native::{next_phase_slot, with_recording_phase};
+        use crate::host::pix_test_support::mock_host_list;
+
+        let first = with_recording_phase(Some(243), next_phase_slot);
+        assert_ne!(first, 0);
+        let (mut list, journal) = mock_host_list();
+        list.mark_for_title();
+        let c = &list.coalesce;
+        c.mark_opened(true);
+        with_recording_phase(Some(243), || {
+            // A split continuation never receives a title Reset.
+            assert!(c.push_stencil_ref(&list, 4));
+            assert_eq!(next_phase_slot(), first);
+        });
+        c.discard_stream();
+        c.mark_opened(true);
+        c.arm_after_reset(0);
+        with_recording_phase(Some(243), || {
+            assert!(c.push_stencil_ref(&list, 8));
+            assert_eq!(next_phase_slot(), first + 1);
+        });
+        c.discard_stream();
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_ordered_barriers_train_and_record_without_a_replayed_prefix() {
+        use crate::host::pix_test_support::{FakePixCall, mock_host_list};
+
+        for prior in 1..=2 {
+            let (mut list, journal) = mock_host_list();
+            list.mark_for_title();
+            let c = &list.coalesce;
+            c.mark_opened(true);
+            c.arm_after_reset(prior);
+            let wait = [barriers::FULL];
+            c.capture_barriers(&wait, &[]);
+            let captured = c.push_enhanced_barrier(&list, &wait, &[]);
+            assert_eq!(captured, prior == 1);
+            if !captured {
+                list.record_native_barriers(&wait, &[], &[]);
+            }
+            for _ in 0..early_replay_min_cmds() {
+                assert_eq!(c.push_draw_instanced(&list, 3, 1, 0, 0), captured);
+                if !captured {
+                    // SAFETY: recording on an open fake list.
+                    unsafe { list.d3d_list_direct().DrawInstanced(3, 1, 0, 0) };
+                }
+            }
+            assert_eq!(c.finish_title_recording(None), 2);
+            if captured {
+                c.discard_stream();
+            } else {
+                assert_eq!(c.early_materialized_cmds(), 0);
+                assert!(c.is_non_pure_barrier());
+                let ops = journal.ops.lock().unwrap();
+                assert_eq!(ops[0], FakePixCall::Barrier(1));
+                assert_eq!(ops[1], FakePixCall::DrawInstanced(3, 1, 0, 0));
+                assert_eq!(ops.len(), early_replay_min_cmds() + 1);
+            }
+            journal.assert_clean();
+        }
+    }
+
+    #[test]
+    fn d47_changed_native_prefix_captures_compute_tail_on_its_own_host() {
+        use crate::host::pix_test_support::{FakePixCall, make_fake_root, mock_host_list};
+
+        let (mut list, journal) = mock_host_list();
+        list.mark_for_title();
+        let c = &list.coalesce;
+        c.mark_opened(true);
+        c.arm_after_reset(2);
+        assert!(!c.push_stencil_ref(&list, 17));
+        list.direct_set_stencil_ref(17);
+        assert!(!c.push_draw_instanced(&list, 3, 1, 0, 0));
+        // SAFETY: recording on an open fake list.
+        unsafe { list.d3d_list_direct().DrawInstanced(3, 1, 0, 0) };
+        list.record_native_barriers(&[barriers::FULL], &[], &[]);
+        let root = make_fake_root();
+        assert!(c.push_root_signature(&list, true, &root));
+        assert!(c.push_dispatch(&list, 5, 1, 1));
+        assert!(c.push_stencil_ref(&list, 0));
+        assert!(c.push_draw_instanced(&list, 9, 1, 0, 0));
+        assert!(!c.is_auto_async_compute_eligible());
+        assert_eq!(c.finish_title_recording(None), 0);
+        list.close();
+        assert!(!c.is_stream_capturing());
+        assert_eq!(c.early_materialized_cmds(), 4);
+        list.finish_close();
+        assert_eq!(
+            *journal.ops.lock().unwrap(),
+            [
+                FakePixCall::OMSetStencilRef(17),
+                FakePixCall::DrawInstanced(3, 1, 0, 0),
+                FakePixCall::Barrier(1),
+                FakePixCall::SetComputeRootSignature(root.as_raw() as usize),
+                FakePixCall::Dispatch(5, 1, 1),
+                FakePixCall::OMSetStencilRef(0),
+                FakePixCall::DrawInstanced(9, 1, 0, 0),
+                FakePixCall::Close,
+            ]
+        );
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_changed_clear_is_captured_and_disqualifies_a_native_start() {
+        use crate::host::{fake_resource::stand_in, pix_test_support::mock_host_list};
+
+        let (mut list, journal) = mock_host_list();
+        list.mark_for_title();
+        let c = &list.coalesce;
+        c.mark_opened(true);
+        c.arm_after_reset(2);
+        assert!(!c.push_draw_instanced(&list, 3, 1, 0, 0));
+        // SAFETY: recording on an open fake list.
+        unsafe { list.d3d_list_direct().DrawInstanced(3, 1, 0, 0) };
+        let rt = stand_in(0x3000);
+        assert!(c.push_clear_rtv(&list, &rt, None, [0.25; 4], None));
+        assert_eq!(c.finish_title_recording(None), 0);
+        assert_eq!(c.stream_cmd_count(), 1);
+        c.discard_stream();
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_native_from_first_graphics_command_and_ordered_donor() {
+        use crate::host::pix_test_support::{FakePixCall, mock_host_list};
+
+        let (mut host, journal) = mock_host_list();
+        host.mark_for_title();
+        host.coalesce.mark_opened(true);
+        host.coalesce.arm_after_reset(2);
+        assert!(!host.coalesce.push_stencil_ref(&host, 7));
+        host.direct_set_stencil_ref(7);
+        assert!(!host.coalesce.push_draw_instanced(&host, 3, 1, 0, 0));
+        // SAFETY: the fake list is open for recording.
+        unsafe { host.d3d_list_direct().DrawInstanced(3, 1, 0, 0) };
+        assert_eq!(host.coalesce.stream_cmd_count(), 0);
+        assert_eq!(host.coalesce.early_materialized_cmds(), 0);
+        assert!(!host.coalesce.stream_dirty.load(Ordering::Relaxed));
+        assert_eq!(host.effective_materialized_cmds(), 2);
+        assert!(host.coalesce.is_non_pure_barrier());
+        assert!(!host.is_direct_gpu_empty());
+        assert_eq!(journal.ops.lock().unwrap().len(), 2);
+
+        let (mut donor, donor_journal) = mock_host_list();
+        donor.mark_for_title();
+        donor.coalesce.mark_opened(true);
+        assert!(donor.coalesce.push_dispatch(&donor, 4, 1, 1));
+        donor.finish_close_discard();
+        DeferredClose::new(
+            &host,
+            0,
+            true,
+            vec![ReplaySegment::Stream {
+                source: &donor,
+                merged: true,
+            }],
+            BarrierBatch::default(),
+        )
+        .finish();
+        host.finish_close();
+        assert_eq!(
+            *journal.ops.lock().unwrap(),
+            [
+                FakePixCall::OMSetStencilRef(7),
+                FakePixCall::DrawInstanced(3, 1, 0, 0),
+                FakePixCall::Dispatch(4, 1, 1),
+                FakePixCall::Close,
+            ]
+        );
+        assert_eq!(*donor_journal.ops.lock().unwrap(), [FakePixCall::Close]);
+        journal.assert_clean();
+        donor_journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_native_state_first_learns_across_hosts_and_rejects_changed_work() {
+        use crate::host::pix_test_support::{
+            FakePixCall, make_fake_heap, make_fake_pso, mock_host_list,
+        };
+
+        let heaps = [Some(make_fake_heap())];
+        let pso = make_fake_pso();
+        let mut prior = 0;
+        for pass in 0..3 {
+            let (mut list, journal) = mock_host_list();
+            list.mark_for_title();
+            let c = &list.coalesce;
+            c.mark_opened(true);
+            c.arm_after_reset(prior);
+            let capture = pass < 2;
+            assert_eq!(c.push_descriptor_heaps(&list, &heaps), capture);
+            if !capture {
+                list.direct_set_descriptor_heaps(&heaps);
+            }
+            assert_eq!(c.push_pipeline_state(&list, &pso), capture);
+            if !capture {
+                list.direct_set_pipeline_state(&pso);
+            }
+            for _ in 2..early_replay_min_cmds() {
+                assert_eq!(c.push_draw_instanced(&list, 3, 1, 0, 0), capture);
+                if !capture {
+                    // SAFETY: the mock is open with the test pipeline.
+                    unsafe { list.d3d_list_direct().DrawInstanced(3, 1, 0, 0) };
+                }
+            }
+            prior = c.finish_title_recording(None);
+            assert_eq!(prior, (pass + 1).min(2));
+            if capture {
+                assert!(journal.ops.lock().unwrap().is_empty());
+                c.discard_stream();
+            } else {
+                assert!(!c.is_stream_capturing());
+                assert_eq!(c.native_push_count(), early_replay_min_cmds());
+                assert_eq!(c.early_materialized_cmds(), 0);
+                assert!(!c.stream_dirty.load(Ordering::Relaxed));
+                assert!(!c.maybe_schedule_early_replay(&list));
+                DeferredClose::new(&list, 0, true, vec![], BarrierBatch::default()).finish();
+                let ops = journal.ops.lock().unwrap();
+                assert_eq!(ops.len(), early_replay_min_cmds() + 1);
+                assert_eq!(ops.last(), Some(&FakePixCall::Close));
+            }
+            journal.assert_clean();
+        }
+        let (mut list, journal) = mock_host_list();
+        list.mark_for_title();
+        let c = &list.coalesce;
+        c.mark_opened(true);
+        c.arm_after_reset(prior);
+        assert!(c.push_dispatch(&list, 4, 1, 1));
+        assert!(c.push_draw_instanced(&list, 3, 1, 0, 0));
+        assert_eq!(c.finish_title_recording(None), 0);
+        c.clear_recording();
+        c.mark_opened(true);
+        assert!(c.push_stencil_ref(&list, 7));
+        assert_eq!(c.native_push_count(), 0);
+        c.discard_stream();
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn d47_native_opt_out_and_compute_root_fallback() {
+        use crate::host::pix_test_support::{make_fake_root, mock_host_list};
+
+        let (mut list, journal) = mock_host_list();
+        list.mark_for_title();
+        let c = &list.coalesce;
+        c.mark_opened(true);
+        c.arm_after_reset(2);
+        let root = make_fake_root();
+        assert!(c.push_root_signature(&list, true, &root));
+        assert!(c.push_dispatch(&list, 1, 1, 1));
+        assert_eq!(c.finish_title_recording(None), 0);
+        c.discard_stream();
+
+        c.mark_opened(true);
+        c.arm_after_reset(2);
+        let captured = c.push_root_signature(&list, false, &root);
+        let flag = pegasus_core::env::var("PEGASUS_ZERO_REPLAY").ok();
+        let on = crate::direct_native::parse_direct_native_env(flag.as_deref())
+            && crate::direct_native::active_for_recording()
+            && !crate::direct_native::strict_mode()
+            && crate::direct_native::graphics_hooks_allow_native();
+        assert_eq!(captured, !on);
+        if !captured {
+            list.direct_set_root_signature(false, &root);
+        }
+        assert_eq!(c.native_push_count(), usize::from(on));
+        assert_eq!(c.finish_title_recording(Some(false)), 0);
+        c.discard_stream();
+        c.mark_opened(false);
+        c.arm_after_reset(2);
+        assert!(!c.push_stencil_ref(&list, 3));
+        assert_eq!(c.native_push_count(), 0);
+        journal.assert_clean();
+    }
 
     fn compute_uav(after: u32) -> GlobalBarrier {
         test_global_barrier([SYNC_COMPUTE; 2], [ACCESS_UNORDERED_ACCESS, after])
@@ -5900,5 +6868,31 @@ mod tests {
                 .expect("second stream resource must resolve");
             assert_eq!(found.as_raw(), r.as_raw());
         }
+    }
+
+    #[test]
+    fn replay_tracker_elides_identical_depth_bias_and_resets_on_pso_switch() {
+        assert!(!is_dag_work_or_barrier(StreamCmd::RSSetDepthBias {
+            bias: -10.0,
+            clamp: 0.0,
+            slope: 2.0,
+        }));
+
+        let mut tr = ReplayTracker::fresh_empty();
+        assert!(!tr.dirty_depth_bias);
+        // First PSO bind sets tracked PSO and keeps bias clean.
+        assert!(!tr.try_elide_pso(0x1000));
+        // First RSSetDepthBias emits and marks dirty.
+        assert!(!tr.try_elide_depth_bias(-100.0, 0.0, 1.5));
+        assert!(tr.dirty_depth_bias);
+        // Repeat identical RSSetDepthBias is elided.
+        assert!(tr.try_elide_depth_bias(-100.0, 0.0, 1.5));
+        // Changing bias on the SAME PSO (elided PSO) emits new bias.
+        assert!(tr.try_elide_pso(0x1000));
+        assert!(!tr.try_elide_depth_bias(-200.0, 0.01, 2.5));
+        // Switching to a NEW PSO resets cached depth bias (D3D12 spec), so repeating (-200, 0.01, 2.5) MUST emit!
+        assert!(!tr.try_elide_pso(0x2000));
+        assert!(!tr.dirty_depth_bias);
+        assert!(!tr.try_elide_depth_bias(-200.0, 0.01, 2.5));
     }
 }

@@ -2771,3 +2771,266 @@ fn c41_mesh_fold_full_corpus_validate() {
         "NV Wave32 1M mesh folding had NEW dxil.dll validation failures!"
     );
 }
+
+#[test]
+#[ignore = "Phase 3 dual-host (NV Wave32 1M + AMD Wave64 2M) retail hot-shader dxil.dll audit"]
+fn phase3_dual_host_retail_hot_validation() {
+    let _host_guard = crate::emit::EmitHostTestGuard::lock();
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .unwrap_or_else(|_| r"cache\pipelines\created-shaders.bin".to_owned());
+    let containers = load_hot_containers(Path::new(&bin_path));
+    assert!(
+        !containers.is_empty(),
+        "no hot shaders loaded from {bin_path}"
+    );
+    let val_path = Validator::default_path().expect("dxil.dll must be available");
+    let mut val = Validator::load(Some(&val_path)).expect("load dxil.dll");
+
+    for (tag, is_nv, wave, null_slot, heap_size, dg_mask) in [
+        (
+            "NV_W32_1M",
+            true,
+            32u32,
+            999_999u32,
+            1_000_000u32,
+            crate::emit::DG_ALL,
+        ),
+        (
+            "AMD_W64_2M",
+            false,
+            64u32,
+            2_097_151u32,
+            2_097_152u32,
+            crate::emit::DG_CROSS_VENDOR,
+        ),
+    ] {
+        set_host_nvidia(is_nv);
+        set_host_max_wave(wave);
+        crate::emit::set_view_heap_limit(null_slot);
+        crate::emit::set_view_title_limit(heap_size - (131_072 + 262_144 + 2));
+
+        let mut base_ops = 0usize;
+        let mut p3_ops = 0usize;
+        let mut ok_n = 0usize;
+        let mut fails = Vec::new();
+
+        for &(hash, _, name) in HOT_SHADERS {
+            let Some(raw) = containers.get(hash) else {
+                continue;
+            };
+            let (base_res, (b_cnt, _), _) = shader::capturing_op_stats(|| {
+                crate::emit::with_c61_opt(0, || {
+                    crate::emit::with_driver_guards(0, || {
+                        crate::emit::with_tuning_opt(0, || {
+                            crate::emit::with_corrections_opt(0, || translate(raw))
+                        })
+                    })
+                })
+            });
+            let (p3_res, (p_cnt, _), _) = shader::capturing_op_stats(|| {
+                crate::emit::with_c61_opt(crate::emit::C61_ALL, || {
+                    crate::emit::with_driver_guards(dg_mask, || {
+                        crate::emit::with_tuning_opt(crate::emit::TUNING_ALL, || {
+                            crate::emit::with_corrections_opt(crate::emit::FIX_ALL, || {
+                                translate(raw)
+                            })
+                        })
+                    })
+                })
+            });
+            if base_res.is_ok() {
+                base_ops += b_cnt;
+            }
+            match p3_res {
+                Ok(mut host) => {
+                    p3_ops += p_cnt;
+                    match val.validate(&mut host.dxil) {
+                        Ok(()) => ok_n += 1,
+                        Err(e) => fails.push(format!("{tag} {hash} ({name}): {e:?}")),
+                    }
+                }
+                Err(e) => fails.push(format!("{tag} {hash} ({name}) translate err: {e:?}")),
+            }
+        }
+        let delta = p3_ops as isize - base_ops as isize;
+        let pct = delta as f64 * 100.0 / base_ops.max(1) as f64;
+        println!(
+            "[{tag}] validated={ok_n}/{} fails={} ops: base={base_ops} -> p3={p3_ops} ({delta:+} / {pct:+.2}%)",
+            containers.len(),
+            fails.len()
+        );
+        for f in &fails {
+            println!("  FAIL: {f}");
+        }
+        assert!(
+            fails.is_empty(),
+            "{tag} had {} dxil.dll validation failures!",
+            fails.len()
+        );
+    }
+}
+
+#[test]
+#[ignore = "Phase 3.5 per-pass & per-guard op-count X-ray on 42 retail hot shaders (no dxil.dll)"]
+fn phase3_per_pass_op_xray() {
+    use crate::emit::*;
+    let _host_guard = EmitHostTestGuard::lock();
+    let bin_path = std::env::var("PEGASUS_CORPUS_BIN")
+        .unwrap_or_else(|_| r"cache\pipelines\created-shaders.bin".to_owned());
+    let containers = load_hot_containers(Path::new(&bin_path));
+    assert!(
+        !containers.is_empty(),
+        "no hot shaders loaded from {bin_path}"
+    );
+
+    let hot_items: Vec<(String, f64, &[u8])> = HOT_SHADERS
+        .iter()
+        .filter_map(|&(hash, ms, name)| {
+            containers
+                .get(hash)
+                .map(|raw| (format!("{hash} {name}"), ms, raw.as_slice()))
+        })
+        .collect();
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(12))
+        .unwrap_or(8);
+
+    let run_cfg =
+        |c61: u32, dg: u32, tun: u32, fix: u32| -> (usize, usize, Vec<(String, f64, usize)>) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let next = AtomicUsize::new(0);
+            let results: Vec<std::sync::Mutex<Option<(String, f64, usize)>>> = (0..hot_items.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            std::thread::scope(|sc| {
+                for _ in 0..n_threads {
+                    let items = &hot_items;
+                    let next_ref = &next;
+                    let res_ref = &results;
+                    sc.spawn(move || {
+                        loop {
+                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if i >= items.len() {
+                                break;
+                            }
+                            let (ref label, ms, raw) = items[i];
+                            let (res, (ops, _), _) = shader::capturing_op_stats(|| {
+                                with_c61_opt(c61, || {
+                                    with_driver_guards(dg, || {
+                                        with_tuning_opt(tun, || {
+                                            with_corrections_opt(fix, || translate(raw))
+                                        })
+                                    })
+                                })
+                            });
+                            if res.is_ok() {
+                                *res_ref[i].lock().unwrap() = Some((label.clone(), ms, ops));
+                            }
+                        }
+                    });
+                }
+            });
+            let mut total_ops = 0usize;
+            let mut per_shader = Vec::with_capacity(hot_items.len());
+            for slot in results {
+                if let Some(item) = slot.into_inner().unwrap() {
+                    total_ops += item.2;
+                    per_shader.push(item);
+                }
+            }
+            (total_ops, per_shader.len(), per_shader)
+        };
+
+    for (tag, is_nv, wave, null_slot, heap_size, full_dg) in [
+        ("NV_W32_1M", true, 32u32, 999_999u32, 1_000_000u32, DG_ALL),
+        (
+            "AMD_W64_2M",
+            false,
+            64u32,
+            2_097_151u32,
+            2_097_152u32,
+            DG_CROSS_VENDOR,
+        ),
+    ] {
+        set_host_nvidia(is_nv);
+        set_host_max_wave(wave);
+        set_view_heap_limit(null_slot);
+        set_view_title_limit(heap_size - (131_072 + 262_144 + 2));
+
+        let (base_ops, n, base_vec) = run_cfg(0, 0, 0, 0);
+        println!("\n================ {tag} (n={n}, base_ops={base_ops}) ================");
+
+        let configs: Vec<(&str, u32, u32, u32, u32)> = vec![
+            ("C61_ANSWERS", C61_ANSWERS, 0, 0, 0),
+            ("C61_SHARED_RAYS", C61_SHARED_RAYS, 0, 0, 0),
+            ("C61_LATE_LINES", C61_LATE_LINES, 0, 0, 0),
+            ("C61_AGAIN", C61_AGAIN, 0, 0, 0),
+            ("C61_FOLDS", C61_FOLDS, 0, 0, 0),
+            ("C61_EDGES", C61_EDGES, 0, 0, 0),
+            ("C61_LEAST_TEXEL", C61_LEAST_TEXEL, 0, 0, 0),
+            ("C61_ALL", C61_ALL, 0, 0, 0),
+            ("DG_NUMBERS", 0, DG_NUMBERS, 0, 0),
+            ("DG_ADDS", 0, DG_ADDS, 0, 0),
+            ("DG_HELPERS", 0, DG_HELPERS, 0, 0),
+            ("DG_MEETS", 0, DG_MEETS, 0, 0),
+            ("DG_POINTS", 0, DG_POINTS, 0, 0),
+            ("DG_RECIPROCALS", 0, DG_RECIPROCALS, 0, 0),
+            ("DG_HOST_DEF", 0, full_dg, 0, 0),
+            ("TUN_SUN_MARCH", 0, 0, TUNING_SUN_MARCH, 0),
+            ("TUN_STEP_READS", 0, 0, TUNING_STEP_READS, 0),
+            ("TUN_RAY_JOBS", 0, 0, TUNING_RAY_JOBS, 0),
+            ("TUN_HAIR_SEARCH", 0, 0, TUNING_HAIR_SEARCH, 0),
+            ("TUN_HAIR_SHAPES", 0, 0, TUNING_HAIR_SHAPES, 0),
+            ("TUN_EARLY_READS", 0, 0, TUNING_EARLY_READS, 0),
+            ("TUN_ONE_FILL", 0, 0, TUNING_ONE_FILL, 0),
+            ("TUN_ONE_LEVEL", 0, 0, TUNING_ONE_LEVEL, 0),
+            ("TUN_ONE_TEXEL", 0, 0, TUNING_ONE_TEXEL, 0),
+            ("TUNING_ALL", 0, 0, TUNING_ALL, 0),
+            ("FIX_ALL", 0, 0, 0, FIX_ALL),
+            ("PHASE3_COMBINED", C61_ALL, full_dg, TUNING_ALL, FIX_ALL),
+        ];
+
+        for (label, c61, dg, tun, fix) in configs {
+            let (ops, _, vec) = run_cfg(c61, dg, tun, fix);
+            let delta = ops as isize - base_ops as isize;
+            let pct = delta as f64 * 100.0 / base_ops.max(1) as f64;
+            let changed_n = vec
+                .iter()
+                .zip(base_vec.iter())
+                .filter(|(a, b)| a.2 != b.2)
+                .count();
+            let ms_w: f64 = vec
+                .iter()
+                .zip(base_vec.iter())
+                .map(|(a, b)| (a.2 as f64 - b.2 as f64) * a.1)
+                .sum();
+            println!(
+                "  {label:<18} ops={ops:7}  delta={delta:+7} ({pct:+6.2}%)  hit_shaders={changed_n:2}/{n}  ms_weighted={ms_w:+9.1}"
+            );
+            if delta > 0
+                || label == "PHASE3_COMBINED"
+                || label == "C61_ALL"
+                || label == "DG_HOST_DEF"
+                || label == "TUNING_ALL"
+            {
+                let mut diffs: Vec<(isize, f64, &str, usize, usize)> = vec
+                    .iter()
+                    .zip(base_vec.iter())
+                    .map(|(a, b)| (a.2 as isize - b.2 as isize, a.1, a.0.as_str(), b.2, a.2))
+                    .filter(|(d, ..)| *d != 0)
+                    .collect();
+                diffs.sort_by_key(|(d, ..)| -*d);
+                for (d, ms, sname, bo, ao) in diffs.iter().take(6) {
+                    println!("      TOP {label}: {d:+6} ({bo} -> {ao}, {ms:.2}ms) {sname}");
+                }
+                if diffs.last().is_some_and(|(d, ..)| *d < 0) {
+                    for (d, ms, sname, bo, ao) in diffs.iter().rev().take(4) {
+                        if *d < 0 {
+                            println!("      WIN {label}: {d:+6} ({bo} -> {ao}, {ms:.2}ms) {sname}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

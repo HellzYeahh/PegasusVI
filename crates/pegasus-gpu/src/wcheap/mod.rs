@@ -81,7 +81,7 @@ mod pins;
 pub(crate) use birth::creation_under_way;
 pub(crate) use birth::registering;
 pub use birth::{create_ended, created_borrowed, creating};
-pub use birth::{object_rings_making, ring_filling, taken_rings_making};
+pub use birth::{current_ring_context, object_rings_making, ring_filling, taken_rings_making};
 #[cfg(feature = "diagnostics")]
 pub(crate) use book::seen_any;
 #[cfg(any(test, feature = "diagnostics"))]

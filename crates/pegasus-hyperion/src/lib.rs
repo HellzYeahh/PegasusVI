@@ -10,8 +10,11 @@ pub mod baker;
 pub mod ds_codec;
 pub mod error;
 pub mod format;
+pub mod lz4_hc4;
 pub mod manifest;
+pub mod pieces;
 pub mod reader;
+pub mod rpf9;
 pub mod source;
 pub mod ttpf;
 
@@ -27,17 +30,44 @@ pub use format::{
     FLAG_HAS_GDEFLATE_ENTRIES, FLAG_HAS_ZLIB_ENTRIES, FLAG_HAS_ZSTD_ENTRIES,
     FLAG_PC_ROW_PITCH_256B, PGTX_ALIGN, PGTX_ENTRY_SIZE, PGTX_HEADER_SIZE, PGTX_MAGIC,
     PGTX_VERSION, PcMipLayout, PgtxCodec, PgtxEntry, PgtxHeader, PgtxKey, PgtxLayoutKind,
-    archive_id_from_name, compute_pc_mip_layout,
+    archive_id_from_name, compute_pc_mip_layout, decompress_zlib_exact, decompress_zlib_into,
+};
+pub use lz4_hc4::{
+    Lz4Hc4Encoder, Lz4Hc4Level, compress_bound as lz4_compress_bound, compress_hc4,
+    compress_hc4_level, decompress_block as lz4_decompress_block,
+    decompress_block_into as lz4_decompress_block_into,
 };
 pub use manifest::{
     ArchiveBakeStatus, ArchiveManifestEntry, HyperionManifest, MANIFEST_FILENAME, hash_file_blake3,
     hex_decode_32, hex_encode_32,
 };
+pub use pieces::{
+    BvhFactsPackReport, CpuChunkBakeInput, CpuChunkPackReport, DEFAULT_GEOMETRY_CORPUS_ENTRY_COUNT,
+    DEFAULT_GEOMETRY_CORPUS_RAW_BYTES, DEFAULT_OFFLINE_SHARD_RAW_BYTES, FLAG_DS_ALIGNED_64B,
+    FLAG_HAS_GDEFLATE, FLAG_HAS_RAW, FLAG_HAS_ZSTD, PGBF_ENTRY_SIZE, PGBF_HEADER_SIZE, PGBF_MAGIC,
+    PGBF_VERSION, PGLZ_ENTRY_SIZE, PGLZ_HEADER_SIZE, PGLZ_MAGIC, PGLZ_VERSION, PGPC_ALIGN,
+    PGPC_ENTRY_SIZE, PGPC_HEADER_SIZE, PGPC_MAGIC, PGPC_MAX_SERVABLE_BYTES,
+    PGPC_MIN_SERVABLE_BYTES, PGPC_VERSION, PgbfEntry, PgbfHeader, PgbfPack, PglzCodec, PglzEntry,
+    PglzHeader, PglzKey, PglzPack, PgpcCodec, PgpcEntry, PgpcHeader, PgpcKey, PgpcPack,
+    PieceBakeEstimate, PieceBakeInput, PieceBakeReport, PieceCaptureStagingSummary, PiecePackStore,
+    PieceVerifyReport, PiecesDirectoryVerifyReport, Rpf9OfflineBakeConfig, Rpf9OfflineBakeReport,
+    bake_bvh_facts_pack, bake_cpu_chunk_pack, bake_piece_pack, bake_piece_pack_with_instance,
+    bake_rpf9_offline, compute_piece_content_hash, load_piece_inputs_from_dir,
+    scan_staged_capture_dir, verify_bvh_facts_pack, verify_cpu_chunk_pack, verify_piece_pack,
+    verify_piece_pack_with_instance, verify_pieces_directory,
+};
 pub use reader::{PackStore, PgtxPack};
+pub use rpf9::{
+    BvhHeaderFacts, DecodedRpf9Resource, RETAIL_EXE_BLAKE3_HEX, RETAIL_EXE_FILENAME,
+    RPF9_HEADER_SIZE, RPF9_MAGIC, RetailPeKeyStore, Rpf9Archive, Rpf9CorpusSummary, Rpf9Entry,
+    Rpf9EntryKind, Rpf9Header, SyntheticRpf9BinaryFile, SyntheticRpf9Resource,
+    decode_resource_payload, discover_rpf9_archives, extract_bvh_header_words,
+    write_synthetic_mixed_rpf9, write_synthetic_rpf9,
+};
 pub use source::{
     BakeScope, BakeTextureInput, DiscoveredArchive, SYNTHETIC_BUNDLE_MAGIC, SourceContainerKind,
-    SourceEncoding, discover_game_archives, discover_game_archives_filtered, read_synthetic_bundle,
-    write_synthetic_bundle,
+    SourceEncoding, discover_game_archives, discover_game_archives_filtered, discover_piece_packs,
+    read_synthetic_bundle, write_synthetic_bundle,
 };
 pub use ttpf::{
     DetiledEtpfMip, EtpfStorageLayout, EtpfTexture, Rds5Chunk, Rds5ChunkReader, TtpfArchive,
@@ -612,5 +642,36 @@ mod hyperion_tests {
         .unwrap_err();
         assert!(matches!(err_c, HyperionError::Cancelled));
         assert!(!cancelled_path.exists());
+    }
+
+    #[test]
+    fn single_shot_zlib_decompress_slice_roundtrip_and_error_rejection() {
+        // 1. Empty payload roundtrip.
+        let z_empty = format::compress_zlib(b"").expect("compress empty");
+        assert!(decompress_zlib_exact(&z_empty, 0).unwrap().is_empty());
+        assert!(decompress_zlib_exact(&z_empty, 1).is_err());
+        assert!(decompress_zlib_exact(b"", 0).is_err());
+
+        // 2. Small + 256 KiB binary roundtrip via single-shot `decompress_zlib_exact` & `decompress_zlib_into`.
+        for len in [1usize, 17, 4096, 262_144] {
+            let plain = pattern_bytes(len, (len & 0xFF) as u8);
+            let comp = format::compress_zlib(&plain).expect("compress");
+            assert_eq!(decompress_zlib_exact(&comp, len).unwrap(), plain);
+            let mut into = vec![0u8; len];
+            decompress_zlib_into(&comp, &mut into).unwrap();
+            assert_eq!(into, plain);
+            // Short expected length (overrun) and long expected length (mismatch) both fail cleanly.
+            if len > 1 {
+                assert!(decompress_zlib_exact(&comp, len - 1).is_err());
+            }
+            assert!(decompress_zlib_exact(&comp, len + 1).is_err());
+            // Truncated stream fails cleanly.
+            assert!(decompress_zlib_exact(&comp[..comp.len() - 1], len).is_err());
+            // Corrupted Adler32 checksum byte fails cleanly.
+            let mut bad = comp.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 0xFF;
+            assert!(decompress_zlib_exact(&bad, len).is_err());
+        }
     }
 }

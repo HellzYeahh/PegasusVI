@@ -1,8 +1,8 @@
-//! The compile queue: three lanes under one lock, and each pipeline's
+//! The compile queue: four lanes under one lock, and each pipeline's
 //! place in them.
 //!
 //! A pipeline's place (`Pending::place`) only moves forward while it is in
-//! the queue: idle, queued (listed or created, nobody asked yet), asked (a
+//! the queue: idle, queued (listed or created, nobody asked yet), hot (likely use), asked (a
 //! draw or dispatch is waiting on it) and taken (a compile thread or a
 //! title thread builds it). Every change of place happens under the queue
 //! lock, so the decision to release a warmed pipeline (`Pending::build`)
@@ -18,12 +18,17 @@ use super::Pending;
 
 pub(super) const IDLE: u8 = 0;
 pub(super) const QUEUED: u8 = 1;
-pub(super) const ASKED: u8 = 2;
-pub(super) const TAKEN: u8 = 3;
+pub(super) const HOT: u8 = 2;
+pub(super) const ASKED: u8 = 3;
+pub(super) const TAKEN: u8 = 4;
 
 pub(super) struct Lanes {
     /// Pipelines a draw or dispatch waits on: always first.
     asked: VecDeque<Arc<Pending>>,
+    /// Drawn on earlier runs, or already bound by this run.
+    hot: VecDeque<Arc<Pending>>,
+    hot_run: u8,
+    compute_run: u8,
     /// Compute pipelines, ahead of graphics: they are the slowest to build
     /// and should start while every thread is free, not trail at the end.
     compute: VecDeque<Arc<Pending>>,
@@ -34,12 +39,15 @@ impl Lanes {
     pub(super) const fn new() -> Self {
         Lanes {
             asked: VecDeque::new(),
+            hot: VecDeque::new(),
+            hot_run: 0,
+            compute_run: 0,
             compute: VecDeque::new(),
             graphics: VecDeque::new(),
         }
     }
 
-    /// Moves `p` forward to `level` (`QUEUED` or `ASKED`). `None` if it was
+    /// Moves `p` forward to `level` (`QUEUED`, `HOT` or `ASKED`). `None` if it was
     /// already there or further; otherwise whether it was idle before (new
     /// to the queue).
     pub(super) fn push(&mut self, p: &Arc<Pending>, level: u8) -> Option<bool> {
@@ -50,6 +58,7 @@ impl Lanes {
         p.place.store(level, Ordering::Relaxed);
         let lane = match level {
             ASKED => &mut self.asked,
+            HOT => &mut self.hot,
             _ if p.is_compute() => &mut self.compute,
             _ => &mut self.graphics,
         };
@@ -57,12 +66,33 @@ impl Lanes {
         Some(was == IDLE)
     }
 
+    // Bound both streaks, including under a continuous stream of new work.
+    // Demand always bypasses the quotas and does not consume a slot.
+    fn background(&mut self) -> Option<Arc<Pending>> {
+        if self.hot_run < 3
+            && let Some(p) = front_at(&mut self.hot, HOT)
+        {
+            self.hot_run += 1;
+            return Some(p);
+        }
+        self.hot_run = 0;
+        if self.compute_run < 3
+            && let Some(p) = front_at(&mut self.compute, QUEUED)
+        {
+            self.compute_run += 1;
+            return Some(p);
+        }
+        if let Some(p) = front_at(&mut self.graphics, QUEUED) {
+            self.compute_run = 0;
+            return Some(p);
+        }
+        front_at(&mut self.compute, QUEUED).or_else(|| front_at(&mut self.hot, HOT))
+    }
+
     /// The next pipeline for compile thread `index`, marked taken and
     /// tagged with the thread under the lock.
     pub(super) fn take(&mut self, index: usize) -> Option<Arc<Pending>> {
-        let next = front_at(&mut self.asked, ASKED)
-            .or_else(|| front_at(&mut self.compute, QUEUED))
-            .or_else(|| front_at(&mut self.graphics, QUEUED))?;
+        let next = front_at(&mut self.asked, ASKED).or_else(|| self.background())?;
         next.place.store(TAKEN, Ordering::Relaxed);
         next.builder
             .store(super::boost::tag_of(index), Ordering::Release);
@@ -89,6 +119,15 @@ pub(super) fn lock() -> MutexGuard<'static, Lanes> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+pub(super) fn promote(p: &Arc<Pending>) {
+    let mut lanes = lock();
+    // The worker could have released it between the bind and this lock.
+    if p.place.load(Ordering::Relaxed) == QUEUED {
+        lanes.push(p, HOT);
+        WORK.notify_one();
+    }
+}
+
 /// Put `p` in the queue at `level`, or move it to the asked lane. Without
 /// compile threads, the first caller builds it on the spot.
 pub(super) fn enqueue(p: &Arc<Pending>, level: u8) {
@@ -98,12 +137,40 @@ pub(super) fn enqueue(p: &Arc<Pending>, level: u8) {
         return;
     }
     if !super::workers::running() {
-        if p.place.swap(TAKEN, Ordering::Relaxed) == IDLE {
+        let guard = lock();
+        if p.place.load(Ordering::Relaxed) == IDLE {
+            p.place.store(TAKEN, Ordering::Relaxed);
+            drop(guard);
             p.build();
         }
         return;
     }
+    submit(&mut lock(), p, level);
+}
+
+/// Only the progress thread schedules optional work. It must never call
+/// enqueue's synchronous fallback. Recheck the idle decision under the same
+/// lock that serializes demand, without doing any driver or OS queries here.
+pub(super) fn predict(p: &Arc<Pending>, before: u64, active_predictive: u64) -> bool {
     let mut lanes = lock();
+    let external_waiting = super::waiting().saturating_sub(active_predictive);
+    if external_waiting != 0
+        || !lanes.asked.is_empty()
+        || !super::progress::can_predict()
+        || p.place.load(Ordering::Relaxed) != IDLE
+        || p.asked_in_frame().is_some()
+        || p.built.get().is_some()
+        || p.is_driver_warmed()
+        || super::resident::lru_contains(p.run_key())
+    {
+        return false;
+    }
+    p.prediction.store(before, Ordering::Relaxed);
+    submit(&mut lanes, p, QUEUED);
+    true
+}
+
+fn submit(lanes: &mut Lanes, p: &Arc<Pending>, level: u8) {
     let Some(fresh) = lanes.push(p, level) else {
         return;
     };
@@ -131,12 +198,12 @@ pub(super) fn next_for(index: usize) -> Arc<Pending> {
     }
 }
 
-/// Takes `p` for the calling title thread to build, if it is queued or
-/// asked and no compile thread has it (they skip it from then on).
+/// Takes `p` for the calling title thread to build, only if asked
+/// and no compile thread has it (they skip it from then on).
 pub(super) fn take_here(p: &Pending) -> bool {
     let _lanes = lock();
     let place = p.place.load(Ordering::Relaxed);
-    let claimable = place == QUEUED || place == ASKED;
+    let claimable = place == ASKED;
     if claimable {
         p.place.store(TAKEN, Ordering::Relaxed);
     }

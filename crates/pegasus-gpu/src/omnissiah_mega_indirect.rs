@@ -42,7 +42,6 @@
 //!     followed by all pure graphics buckets back-to-back with zero compute switches in between.
 
 use std::cell::RefCell;
-#[cfg(test)]
 use std::ffi::OsStr;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +54,7 @@ use windows::core::{Interface, s};
 
 use crate::descriptor::stage::WordHasher;
 use crate::host::{FastMap, HostList, root_constants, root_signature_of, root_view};
+use crate::native_desc::telemetry::ShardedCounters;
 use crate::pipeline::host::HostPipeline;
 
 /// Minimum draws in a bucket required to collapse into a `MegaIndirect` `ExecuteIndirect` batch.
@@ -108,7 +108,6 @@ const GATHER_HLSL: &str = include_str!("../shaders/fg_mega_gather.hlsl");
 /// Pure toggle evaluation helper shared by unit tests.
 /// `PEGASUS_FG_MEGA_INDIRECT` defaults ON whenever `master_on` (`PEGASUS_FRAMEGRAPH`) is ON,
 /// and is force-disabled when `master_on == false` or env is `0` / `off` / `false`.
-#[cfg(test)]
 #[inline]
 pub(crate) fn evaluate_mega_toggle(master_on: bool, raw: Option<&OsStr>) -> bool {
     if !master_on {
@@ -126,6 +125,31 @@ pub(crate) fn evaluate_mega_toggle(master_on: bool, raw: Option<&OsStr>) -> bool
 #[inline]
 pub(crate) fn opt_fg_mega_indirect() -> bool {
     pegasus_framegraph::mega_indirect_enabled()
+}
+
+/// Evaluated only inside the existing Phase 4 capture gate.
+#[inline]
+pub(crate) fn direct_pair_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_FG_MEGA_BASELINE");
+        evaluate_mega_toggle(true, raw.as_deref())
+    })
+}
+
+static DIRECT_PAIR: ShardedCounters<3> = ShardedCounters::new();
+
+pub(crate) enum DirectPairEvent {
+    CopyGuard,
+    Selected,
+    Admitted,
+}
+
+impl DirectPairEvent {
+    #[inline]
+    pub(crate) fn note(self) {
+        DIRECT_PAIR.add(self as usize, 1);
+    }
 }
 
 /// Pure toggle evaluation helper for `PEGASUS_FG_MEGA_INDIRECT_GPU` (opt-in, default OFF).
@@ -338,6 +362,12 @@ fn swap_window_snapshot() -> MegaTelemetrySnapshot {
 pub(crate) fn report_framegraph_phase4_line(frame_count: f64) {
     if !opt_fg_mega_indirect() || frame_count <= 0.0 {
         return;
+    }
+    let [copy_guard, selected, admitted] = DIRECT_PAIR.snapshot();
+    if selected != 0 || copy_guard != 0 {
+        tracing::info!(
+            "direct mega baseline totals copy_guard={copy_guard} selected={selected} admitted={admitted}"
+        );
     }
     let win = swap_window_snapshot();
     let f_rt = TELEMETRY.flush_rt.swap(0, Ordering::Relaxed);
@@ -1153,16 +1183,14 @@ fn emit_compute_root_sig(list: &HostList, root: &ID3D12RootSignature) {
     if list.coalesce.push_root_signature(list, true, root) {
         return;
     }
-    // SAFETY: `list` is open and `root` lives for `'static`.
-    unsafe { list.d3d_list().SetComputeRootSignature(root) };
+    list.direct_set_root_signature(true, root);
 }
 
 fn emit_pipeline_state(list: &HostList, pso: &ID3D12PipelineState) {
     if list.coalesce.push_pipeline_state(list, pso) {
         return;
     }
-    // SAFETY: `list` is open and `pso` lives for `'static`.
-    unsafe { list.d3d_list().SetPipelineState(pso) };
+    list.direct_set_pipeline_state(pso);
 }
 
 fn emit_compute_constants(list: &HostList, param: u32, words: &[u32]) {
@@ -1174,7 +1202,7 @@ fn emit_compute_constants(list: &HostList, param: u32, words: &[u32]) {
     }
     // SAFETY: `list` is open with gather compute root signature bound.
     unsafe {
-        list.d3d_list().SetComputeRoot32BitConstants(
+        list.d3d_list_direct().SetComputeRoot32BitConstants(
             param,
             words.len() as u32,
             words.as_ptr().cast(),
@@ -1195,7 +1223,7 @@ fn emit_compute_srv(list: &HostList, param: u32, gpu_va: u64) {
     }
     // SAFETY: `list` is open with gather compute root signature bound and live GPU VA.
     unsafe {
-        list.d3d_list()
+        list.d3d_list_direct()
             .SetComputeRootShaderResourceView(param, gpu_va)
     };
 }
@@ -1212,7 +1240,7 @@ fn emit_compute_uav(list: &HostList, param: u32, gpu_va: u64) {
     }
     // SAFETY: `list` is open with gather compute root signature bound and live GPU VA.
     unsafe {
-        list.d3d_list()
+        list.d3d_list_direct()
             .SetComputeRootUnorderedAccessView(param, gpu_va);
     }
 }
@@ -1222,7 +1250,7 @@ fn emit_compute_dispatch(list: &HostList, groups_x: u32) {
         return;
     }
     // SAFETY: `list` is open with gather compute pipeline bound.
-    unsafe { list.d3d_list().Dispatch(groups_x, 1, 1) };
+    unsafe { list.d3d_list_direct().Dispatch(groups_x, 1, 1) };
 }
 
 fn emit_execute_indirect_graphics(
@@ -1244,10 +1272,13 @@ fn emit_execute_indirect_graphics(
         return;
     }
     // SAFETY: `list` is open with graphics state bound and `sig` / `arg_buf` are kept for flight.
+    // Custom multi-argument `ExecuteIndirect` signatures invalidate `DirectStateTracker`
+    // immediately afterwards so subsequent direct state setters never assume stale state.
     unsafe {
-        list.d3d_list()
+        list.d3d_list_direct()
             .ExecuteIndirect(sig, count, arg_buf, arg_off, None, 0);
     }
+    list.invalidate_direct_state();
 }
 
 // -----------------------------------------------------------------------------
@@ -1711,20 +1742,23 @@ pub(crate) fn plan_flush_waves(
     (waves, rel_offsets)
 }
 
-/// Tracks PSO, RootSignature, and `OMSetStencilRef` across consecutive buckets inside one flush
-/// wave so buckets differing ONLY in `stencil_ref` emit ONLY `OMSetStencilRef` + `ExecuteIndirect`
-/// with zero redundant `SetPipelineState` or `SetGraphicsRootSignature` calls.
+/// Tracks PSO, RootSignature, `OMSetStencilRef`, and `RSSetDepthBias` across consecutive buckets
+/// inside one flush wave so buckets differing ONLY in `stencil_ref` or `dynamic_depth_bias`
+/// elide redundant `SetPipelineState` and `SetGraphicsRootSignature` calls while respecting
+/// D3D12's reset of dynamic depth bias on every `SetPipelineState`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WaveEmitState {
     pub(crate) last_pso: Option<usize>,
     pub(crate) last_root_sig: Option<usize>,
     pub(crate) last_stencil_ref: Option<u32>,
+    pub(crate) last_depth_bias: Option<(u32, u32, u32)>,
 }
 
 /// Minimal per-bucket binding diff computed by [`WaveEmitState::advance`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BucketBindDiff {
     pub(crate) emit_stencil_ref: Option<u32>,
+    pub(crate) emit_depth_bias: Option<(f32, f32, f32)>,
     pub(crate) rebind_pipeline: bool,
     pub(crate) root_changed: bool,
 }
@@ -1736,6 +1770,7 @@ impl WaveEmitState {
         pso_raw: usize,
         root_raw: usize,
         stencil_ref: Option<u32>,
+        dynamic_depth_bias: Option<(u32, u32, u32)>,
     ) -> BucketBindDiff {
         let emit_stencil_ref = match stencil_ref {
             Some(sr) if self.last_stencil_ref != Some(sr) => {
@@ -1746,10 +1781,24 @@ impl WaveEmitState {
         };
         let root_changed = self.last_root_sig != Some(root_raw);
         let rebind_pipeline = self.last_pso != Some(pso_raw) || root_changed;
+        let pso_changed = self.last_pso != Some(pso_raw);
         self.last_pso = Some(pso_raw);
         self.last_root_sig = Some(root_raw);
+        let decode_bias =
+            |(b, c, s): (u32, u32, u32)| (f32::from_bits(b), f32::from_bits(c), f32::from_bits(s));
+        let emit_depth_bias = if pso_changed {
+            // D3D12 resets dynamic depth bias to (0, 0, 0) on every SetPipelineState.
+            self.last_depth_bias = dynamic_depth_bias;
+            dynamic_depth_bias.map(decode_bias)
+        } else if self.last_depth_bias != dynamic_depth_bias {
+            self.last_depth_bias = dynamic_depth_bias;
+            Some(dynamic_depth_bias.map_or((0.0, 0.0, 0.0), decode_bias))
+        } else {
+            None
+        };
         BucketBindDiff {
             emit_stencil_ref,
+            emit_depth_bias,
             rebind_pipeline,
             root_changed,
         }
@@ -1930,6 +1979,10 @@ pub(crate) struct MegaBucketKey {
     /// `Some(stencil_ref)` when `pipeline.stencil_enable` is true; `None` when stencil is disabled
     /// (allowing stencil-off opaque draws to collapse across `OMSetStencilRef` changes).
     pub(crate) stencil_ref: Option<u32>,
+    /// Raw IEEE-754 bit pattern of `(bias, clamp, slope)` when the bucket's pipeline uses
+    /// `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`, keeping bias variants in distinct buckets
+    /// even when they share one underlying COM `ID3D12PipelineState*`.
+    pub(crate) dynamic_depth_bias: Option<(u32, u32, u32)>,
     pub(crate) invariant_count: u8,
     pub(crate) invariants: [InvariantRootArg; MAX_INVARIANT_ARGS],
     /// Hash of bound host VB/IB views (`0` for `DispatchMesh`).
@@ -2047,6 +2100,7 @@ pub(crate) trait MegaEmitSink {
     fn on_compute_gather_dispatched(&mut self);
     fn set_bucket_stencil_ref(&mut self, list: &HostList, reference: u32);
     fn restore_stencil_ref(&mut self, list: &HostList);
+    fn set_bucket_depth_bias(&mut self, list: &HostList, bias: f32, clamp: f32, slope: f32);
     fn bind_bucket_state(&mut self, list: &HostList, spec: &BucketBindSpec<'_>);
     fn forget_mutated_root_param(&mut self, param: u32);
     fn set_passthrough_root_arg(&mut self, list: &HostList, arg: MegaRootArg, words: &[u32]);
@@ -2426,6 +2480,7 @@ impl MegaDrawCollector {
                     bucket.key.pso_raw,
                     bucket.key.root_raw,
                     bucket.key.stencil_ref,
+                    bucket.key.dynamic_depth_bias,
                 );
                 if let Some(sr) = diff.emit_stencil_ref {
                     sink.set_bucket_stencil_ref(list, sr);
@@ -2466,6 +2521,9 @@ impl MegaDrawCollector {
                         bind_ib,
                     },
                 );
+                if let Some((bias, clamp, slope)) = diff.emit_depth_bias {
+                    sink.set_bucket_depth_bias(list, bias, clamp, slope);
+                }
 
                 match scratch.exec_plan[b_idx] {
                     BucketExecPlan::DirectMega { rel_offset } => {
@@ -3272,7 +3330,7 @@ mod tests {
         let mut pso_rebinds = Vec::new();
         for bucket in buckets {
             let (pso, root, sr) = bucket.key;
-            let diff = emit_state.advance(pso, root, sr);
+            let diff = emit_state.advance(pso, root, sr, None);
             if let Some(next_sr) = diff.emit_stencil_ref
                 && host_stencil != Some(next_sr)
             {
@@ -3365,7 +3423,7 @@ mod tests {
 
         for bucket in buckets {
             let (pso, root, sr) = bucket.key;
-            let diff = emit_state.advance(pso, root, sr);
+            let diff = emit_state.advance(pso, root, sr, None);
             rebind_flags.push(diff.rebind_pipeline);
             if let Some(next_sr) = diff.emit_stencil_ref {
                 host_stencil = Some(next_sr);
@@ -3412,18 +3470,21 @@ mod tests {
 
         // Identical stencil_ref and identical PSO/RootSig elide redundant emissions.
         let mut emit_state = WaveEmitState::default();
-        let d0 = emit_state.advance(0xAA, 0x11, Some(7));
+        let d0 = emit_state.advance(0xAA, 0x11, Some(7), None);
         assert_eq!(d0.emit_stencil_ref, Some(7));
+        assert_eq!(d0.emit_depth_bias, None);
         assert!(d0.rebind_pipeline);
         assert!(d0.root_changed);
 
-        let d1 = emit_state.advance(0xAA, 0x11, Some(7));
+        let d1 = emit_state.advance(0xAA, 0x11, Some(7), None);
         assert_eq!(d1.emit_stencil_ref, None);
+        assert_eq!(d1.emit_depth_bias, None);
         assert!(!d1.rebind_pipeline);
         assert!(!d1.root_changed);
 
-        let d2 = emit_state.advance(0xBB, 0x11, Some(7));
+        let d2 = emit_state.advance(0xBB, 0x11, Some(7), None);
         assert_eq!(d2.emit_stencil_ref, None);
+        assert_eq!(d2.emit_depth_bias, None);
         assert!(d2.rebind_pipeline);
         assert!(!d2.root_changed);
     }
@@ -3815,5 +3876,57 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![901]
         );
+    }
+
+    #[test]
+    fn mega_bucket_key_and_wave_emit_state_separate_dynamic_depth_bias_and_elide_pso() {
+        let bits = |b: f32, c: f32, s: f32| Some((b.to_bits(), c.to_bits(), s.to_bits()));
+        let k_c0 = MegaBucketKey {
+            pso_raw: 0xAA00,
+            root_raw: 0x1100,
+            kind: MegaDrawKind::DispatchMesh,
+            source_mode: MegaSourceMode::DirectCpu,
+            stencil_ref: None,
+            dynamic_depth_bias: bits(-100.0, 0.0, 1.5),
+            invariant_count: 0,
+            invariants: [InvariantRootArg::EMPTY; MAX_INVARIANT_ARGS],
+            vb_ib_hash: 0,
+        };
+        let k_c1 = MegaBucketKey {
+            dynamic_depth_bias: bits(-250.0, 0.01, 3.0),
+            ..k_c0
+        };
+        assert_ne!(
+            k_c0, k_c1,
+            "shared COM PSO wrappers with different dynamic depth bias MUST form separate buckets"
+        );
+
+        let mut sched: MegaBatchScheduler<MegaBucketKey, (), u32> = MegaBatchScheduler::default();
+        sched.push(k_c0, false, || (), 0);
+        sched.push(k_c0, false, || (), 1);
+        sched.push(k_c1, false, || (), 2);
+        sched.push(k_c1, false, || (), 3);
+        assert_eq!(sched.bucket_count(), 2);
+
+        let mut emit = WaveEmitState::default();
+        // Bucket 0: binds PSO + emits cascade-0 depth bias.
+        let d0 = emit.advance(k_c0.pso_raw, k_c0.root_raw, None, k_c0.dynamic_depth_bias);
+        assert!(d0.rebind_pipeline);
+        assert_eq!(d0.emit_depth_bias, Some((-100.0, 0.0, 1.5)));
+
+        // Bucket 1: SAME COM PSO, different cascade-1 bias -> ELIDES SetPipelineState, emits ONLY RSSetDepthBias!
+        let d1 = emit.advance(k_c1.pso_raw, k_c1.root_raw, None, k_c1.dynamic_depth_bias);
+        assert!(!d1.rebind_pipeline);
+        assert_eq!(d1.emit_depth_bias, Some((-250.0, 0.01, 3.0)));
+
+        // Bucket 2: different COM PSO with the SAME numeric bias -> rebinds PSO AND re-emits RSSetDepthBias!
+        let d2 = emit.advance(0xBB00, k_c1.root_raw, None, k_c1.dynamic_depth_bias);
+        assert!(d2.rebind_pipeline);
+        assert_eq!(d2.emit_depth_bias, Some((-250.0, 0.01, 3.0)));
+
+        // Bucket 3: non-biased PSO -> rebinds PSO, emits NO RSSetDepthBias.
+        let d3 = emit.advance(0xCC00, k_c1.root_raw, None, None);
+        assert!(d3.rebind_pipeline);
+        assert_eq!(d3.emit_depth_bias, None);
     }
 }

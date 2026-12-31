@@ -49,6 +49,7 @@ impl Asked<'_> {
             backing: self.backing,
             host,
             gpu_only_taken: false,
+            native_texture: std::sync::Mutex::new(crate::native_book::NativeHandle::INVALID),
         };
         Box::new(fresh)
     }
@@ -59,7 +60,19 @@ impl Asked<'_> {
     fn hand_out(self, iid: *const Iid, out: *mut This) -> HRESULT {
         let mut made = self.object();
         if made.is_texture() {
-            enter_texture(&made);
+            // Only publish a successfully transferred object. A probe or failed
+            // IID must never replace a live target, even momentarily.
+            if out.is_null() {
+                return object::hand_out(RESOURCE, made, iid, &RESOURCE_IIDS, out);
+            }
+            let mut this = std::ptr::null();
+            let hr = object::hand_out(RESOURCE, made, iid, &RESOURCE_IIDS, &mut this);
+            if hr == S_OK {
+                enter_texture(resource(this));
+            }
+            // SAFETY: Non-null caller-provided output. Failure clears it too.
+            unsafe { out.write(this) };
+            hr
         } else {
             enter_buffer(&made);
             // A buffer at a piece's address (`crate::pieces`) is no title
@@ -83,18 +96,22 @@ impl Asked<'_> {
                 }
                 crate::shadow::register(made.key(), start, made.desc.width);
             }
+            object::hand_out(RESOURCE, made, iid, &RESOURCE_IIDS, out)
         }
-        object::hand_out(RESOURCE, made, iid, &RESOURCE_IIDS, out)
     }
 }
 
 impl Drop for Resource {
     fn drop(&mut self) {
         let key = self.key();
-        // Out of the tables first: whoever looks at the textures in them
-        // does so under their locks.
         if self.is_texture() {
-            leave(self);
+            // The live table must already be drained before exclusive Drop.
+            debug_assert!(with_live_texture(key, || ()).is_none());
+            let handle = *self
+                .native_texture
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::native_book::release_title_texture(handle);
         }
         let side = self
             .host
@@ -105,7 +122,7 @@ impl Drop for Resource {
         #[cfg(feature = "diagnostics")]
         if side
             .as_ref()
-            .is_some_and(|(copy, _)| Arc::strong_count(copy) > 1)
+            .is_some_and(|binding| Arc::strong_count(&binding.get(false).0) > 1)
         {
             // Freeing such a copy while lists that had not run yet used it
             // was a GPU page fault before lists held their textures. A staged
@@ -124,11 +141,11 @@ impl Drop for Resource {
         }
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
-        if let Some((copy, twin)) = side {
-            crate::host::retire(copy);
-            if let Some(twin) = twin {
-                crate::host::retire(twin);
-            }
+        if let Some(mut binding) = side {
+            // Detach a partial alias after its ticket has been merged. The
+            // original host submit guard still protects work in recording.
+            binding.link(crate::native_book::NativeHandle::INVALID);
+            crate::host::retire(binding);
         }
         if let Backing::Address(start) = self.backing {
             poolheap::gone(key, start as usize);
@@ -466,7 +483,12 @@ fn object_at_handle(
         .host
         .made
         .get_mut()
-        .unwrap_or_else(|e| e.into_inner()) = Some((copy, None));
+        .unwrap_or_else(|e| e.into_inner()) = Some(crate::native_book::book::Binding::new(
+        crate::native_book::book::Kind::Texture,
+        0,
+        (copy, None),
+        crate::native_book::NativeHandle::INVALID,
+    ));
     object.host.mark_host_written();
     // If the hand-out fails, dropping the object here makes it let go of the
     // handle again.
@@ -536,7 +558,15 @@ pub(super) extern "system" fn resource_query(
 
 /// `Release`.
 pub(super) extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    object::release_boxed_held::<Resource, _>(this, || {
+        // Called only after the final decrement, while the allocation is
+        // still raw. Unpublish under shared access and drain existing readers
+        // before release_boxed_held reconstructs the exclusive Box<Resource>.
+        let r = resource(this);
+        if r.is_texture() {
+            leave(r);
+        }
+    })
 }
 
 /// `Map`. Memory is always mapped (subresources are not told apart yet); a

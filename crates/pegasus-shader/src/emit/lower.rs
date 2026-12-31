@@ -126,6 +126,9 @@ pub(crate) struct Lowered {
     /// True iff any UAV handle (`props.0 & 0x1000 != 0`) targeted a non-Table/non-Descriptor
     /// source (e.g. `RootType::ResourceHeap` dynamic heap index).
     pub writes_resource_heap: bool,
+    /// True iff any inline DXR ray-query site resolved its TLAS dynamically from
+    /// `ResourceDescriptorHeap` (`RootType::ResourceHeap`) rather than static `t248+`.
+    pub uses_heap_rtas: bool,
     /// Exact emitted `[lds_dwords x i32]` global size in bytes (`0` when no LDS global emitted).
     #[cfg(test)]
     pub lds_allocated_bytes: u32,
@@ -1177,6 +1180,9 @@ struct Lower<'a> {
     /// True when any UAV handle (`props.0 & 0x1000 != 0`) originated outside statically
     /// enumerated `RootType::Table` / `RootType::Descriptor` (e.g. `RootType::ResourceHeap`).
     writes_resource_heap: bool,
+    /// True when any inline DXR ray-query site resolved a dynamic TLAS from
+    /// `ResourceDescriptorHeap` (`RootType::ResourceHeap`).
+    uses_heap_rtas: bool,
 }
 
 /// Computes the 2-bit GFX10 `MODE[3:2]` FP16/FP64 rounding mode after `insn`
@@ -3310,7 +3316,9 @@ static HOST_MIN_WAVE: AtomicU32 = AtomicU32::new(32);
 static HOST_IS_NVIDIA: AtomicBool = AtomicBool::new(false);
 static HOST_SM62_16BIT: AtomicBool = AtomicBool::new(true);
 static HOST_AMD_RDNA2: AtomicBool = AtomicBool::new(false);
+static HOST_AMD_RDNA3: AtomicBool = AtomicBool::new(false);
 static HOST_RADV: AtomicBool = AtomicBool::new(false);
+static HOST_MIN_FILTER: AtomicBool = AtomicBool::new(true);
 
 /// Configures NVIDIA-specific shader fast paths (kept disabled on AMD/Intel GPUs).
 pub fn set_host_nvidia(enabled: bool) {
@@ -3332,6 +3340,29 @@ pub fn set_host_amd_rdna2(enabled: bool) {
 #[inline]
 pub fn host_amd_rdna2() -> bool {
     HOST_AMD_RDNA2.load(Ordering::Relaxed)
+}
+
+/// Configures AMD RDNA 3 (`RX 7000`) conservative-rasterization / cable workarounds.
+pub fn set_host_amd_rdna3(enabled: bool) {
+    HOST_AMD_RDNA3.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether explicit AMD RDNA 3 host mode was set.
+#[inline]
+pub fn host_amd_rdna3() -> bool {
+    HOST_AMD_RDNA3.load(Ordering::Relaxed)
+}
+
+/// Configures whether the host adapter supports minimum/maximum reduction sampler filters
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS::MinMaxFiltering`, used by `C61_LEAST_TEXEL`).
+pub fn set_host_min_filter(enabled: bool) {
+    HOST_MIN_FILTER.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether minimum-reduction static samplers are supported on the host adapter.
+#[inline]
+pub fn host_min_filter() -> bool {
+    HOST_MIN_FILTER.load(Ordering::Relaxed)
 }
 
 /// Configures Linux/Proton RADV host workarounds (e.g. `0aa7934094794dbf` LDS cache).
@@ -5075,6 +5106,7 @@ impl<'a> Lower<'a> {
             anim_cache_lds_base,
             anim_cache_base: None,
             writes_resource_heap: false,
+            uses_heap_rtas: false,
         }
     }
 
@@ -5887,6 +5919,22 @@ impl<'a> Lower<'a> {
         }
         let user_data = self.user_reads.into_values().collect();
         self.s.samplers = self.samplers.len() as u32;
+        self.s.prog_hash = super::by_hash::current_hash();
+        self.s.static_sampler_descs = self
+            .samplers
+            .iter()
+            .enumerate()
+            .map(|(slot, entry)| match *entry {
+                LowerSampler::Words(words) => {
+                    let mut desc = super::StaticSampler::from_words(words);
+                    if (self.s.cmp_samplers >> slot) & 1 != 0 {
+                        desc.filter |= 0x80;
+                    }
+                    desc
+                }
+                LowerSampler::Direct(desc) => desc,
+            })
+            .collect();
         let slots =
             |bindings: &[(u8, V)]| bindings.iter().map(|&(slot, _)| slot).collect::<Vec<_>>();
         let (root_cbvs, root_uavs) = (slots(&self.s.root_cbvs), slots(&self.s.root_uavs));
@@ -5898,12 +5946,14 @@ impl<'a> Lower<'a> {
             .typed_buffer_accesses()
             .map(|(op_name, props, mask)| (String::from(op_name), props, mask))
             .collect();
-        #[cfg(test)]
-        let lds_allocated_bytes = self.s.lds_allocated_bytes();
-        let (dxil_bytes, root_srvs) = {
+        let (dxil_bytes, root_srvs, added_samplers, post_lds_allocated_bytes) = {
             let _tracy_write = pegasus_tracy::zone!("shader: write DXIL");
-            self.s.finish_with_root_srvs()
+            self.s.finish_with_lowering_state()
         };
+        #[cfg(test)]
+        let lds_allocated_bytes = post_lds_allocated_bytes;
+        #[cfg(not(test))]
+        let _ = post_lds_allocated_bytes;
         let half_access_count = self.half_accesses;
         let lds_sync_counts = self.lds_counts;
         let reads_by_entry = self.constant_reads;
@@ -5914,7 +5964,7 @@ impl<'a> Lower<'a> {
         let mut promoted: Vec<super::promote::PromotedBinding> =
             self.promoted_emitted.into_values().collect();
         promoted.sort_by_key(|b| (b.kind, b.register));
-        let mut raw_samplers = Vec::with_capacity(self.samplers.len());
+        let mut raw_samplers = Vec::with_capacity(self.samplers.len() + added_samplers.len());
         let mut direct_samplers = Vec::new();
         for (slot, entry) in self.samplers.into_iter().enumerate() {
             match entry {
@@ -5924,6 +5974,12 @@ impl<'a> Lower<'a> {
                     direct_samplers.push((slot, desc));
                 }
             }
+        }
+        for (slot, desc) in added_samplers {
+            if slot >= raw_samplers.len() {
+                raw_samplers.resize(slot + 1, [0; 4]);
+            }
+            direct_samplers.push((slot, desc));
         }
         Ok(Lowered {
             dxil: dxil_bytes,
@@ -5942,6 +5998,7 @@ impl<'a> Lower<'a> {
             constant_reads: table_constant_spans,
             promoted,
             writes_resource_heap: self.writes_resource_heap,
+            uses_heap_rtas: self.uses_heap_rtas,
             #[cfg(test)]
             lds_allocated_bytes,
             #[cfg(all(test, windows))]
@@ -18477,7 +18534,10 @@ fn by_name_tables(
 }
 
 #[cfg(test)]
-mod lowering_probe_tests {
+pub(crate) use lowering_probe_tests::EmitHostTestGuard;
+
+#[cfg(test)]
+pub(crate) mod lowering_probe_tests {
     //! Small hand-assembled GFX10 programs run through the whole lowering. The emitted DXIL is
     //! inspected with a minimal reader of LLVM's bitstream that understands only unabbreviated
     //! records, which is all the module writer produces.
@@ -18495,20 +18555,23 @@ mod lowering_probe_tests {
     }
 
     /// Serializes tests that mutate or observe process-global emit host state
-    /// (`HOST_IS_NVIDIA`, `HOST_MIN_WAVE`, `HOST_MAX_WAVE`, `HOST_AMD_RDNA2`, `HOST_RADV`, `VIEW_LIMIT`)
-    /// and restores prior values on drop.
-    struct EmitHostTestGuard {
+    /// (`HOST_IS_NVIDIA`, `HOST_MIN_WAVE`, `HOST_MAX_WAVE`, `HOST_AMD_RDNA2`, `HOST_AMD_RDNA3`,
+    /// `HOST_RADV`, `HOST_MIN_FILTER`, `VIEW_LIMIT`) and restores prior values on drop.
+    pub(crate) struct EmitHostTestGuard {
         _guard: std::sync::MutexGuard<'static, ()>,
         prev_nvidia: bool,
         prev_min_wave: u32,
         prev_max_wave: u32,
         prev_amd_rdna2: bool,
+        prev_amd_rdna3: bool,
         prev_radv: bool,
+        prev_min_filter: bool,
         prev_view_limit: u32,
+        prev_view_title_limit: u32,
     }
 
     impl EmitHostTestGuard {
-        fn lock() -> Self {
+        pub(crate) fn lock() -> Self {
             let guard = EMIT_HOST_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
@@ -18519,8 +18582,11 @@ mod lowering_probe_tests {
                 prev_min_wave: super::HOST_MIN_WAVE.load(super::Ordering::Relaxed),
                 prev_max_wave: super::HOST_MAX_WAVE.load(super::Ordering::Relaxed),
                 prev_amd_rdna2: super::HOST_AMD_RDNA2.load(super::Ordering::Relaxed),
+                prev_amd_rdna3: super::HOST_AMD_RDNA3.load(super::Ordering::Relaxed),
                 prev_radv: super::HOST_RADV.load(super::Ordering::Relaxed),
+                prev_min_filter: super::HOST_MIN_FILTER.load(super::Ordering::Relaxed),
                 prev_view_limit: crate::emit::view_heap_limit(),
+                prev_view_title_limit: crate::emit::view_title_limit(),
             }
         }
     }
@@ -18531,8 +18597,11 @@ mod lowering_probe_tests {
             crate::emit::set_host_min_wave(self.prev_min_wave);
             crate::emit::set_host_max_wave(self.prev_max_wave);
             crate::emit::set_host_amd_rdna2(self.prev_amd_rdna2);
+            crate::emit::set_host_amd_rdna3(self.prev_amd_rdna3);
             crate::emit::set_host_radv(self.prev_radv);
+            crate::emit::set_host_min_filter(self.prev_min_filter);
             crate::emit::set_view_heap_limit(self.prev_view_limit);
+            crate::emit::set_view_title_limit(self.prev_view_title_limit);
             IN_EMIT_HOST_GUARD.set(false);
         }
     }
@@ -19991,6 +20060,118 @@ mod lowering_probe_tests {
             baseline.root_srvs.contains(&super::super::SLOT_TABLES),
             "baseline graphics shader must retain t252 SLOT_TABLES"
         );
+    }
+
+    #[test]
+    fn c6_all_stage_promotes_graphics_table_cbv_to_scalar_cache_cbv_and_honors_compute_only_fallback()
+     {
+        let layout = vec![root_param(RootType::Table, 1, 0, 0)];
+        let used = vec![table_binding(ResourceType::Cbv, 4, 0, 0)];
+        let mut code = Gfx10::default();
+        code.s_mov(1, ZERO)
+            .s_load(0x02, 8, 0)
+            .s_buffer_load_dword(16, 8)
+            .vop1(0x001, 4, 16)
+            .word(0xF800_180F) // exp mrt0 v4, v4, v4, v4 done vm
+            .word(0x0404_0404)
+            .s_endpgm();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout,
+            used,
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: code.bytes(),
+        };
+        let target0 = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let prog = shader_ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+
+        // Compiler 6.0 All-Stage Scalar-Cache mode (`PEGASUS_C6_TABLES=1` opt-in):
+        // graphics PS promotes to `PromotedKind::Cbv` (`b0, space2`) lowering to
+        // hardware constant-cache `cbufferLoadLegacy` and eliding `t252`.
+        let c6_all = super::super::promote::parse_promote_policy_with_c6(None, None, true);
+        let mut promoted = super::super::promote::with_promote_mode(
+            c6_all.scope,
+            c6_all.promote_textures,
+            c6_all.graphics_scalar_cbv,
+            || run_lower_with(&native, &prog, vec![target0.clone()]),
+        );
+        assert_eq!(promoted.promoted.len(), 1);
+        assert_eq!(
+            promoted.promoted[0],
+            super::super::promote::PromotedBinding {
+                table_slot: 0,
+                table_dword: 0,
+                kind: super::super::promote::PromotedKind::Cbv,
+                register: 0,
+                dxil_shape: 13,
+                comp_ty: 16,
+                cbv_bytes: 16,
+            }
+        );
+        assert!(
+            count_dxil_calls(&promoted.dxil, "dx.op.cbufferLoadLegacy.i32")
+                + count_dxil_calls(&promoted.dxil, "dx.op.cbufferLoadLegacy.f32")
+                >= 1,
+            "all-stage scalar-cache promoted graphics CBV must lower via cbufferLoadLegacy"
+        );
+        assert!(
+            !promoted.root_srvs.contains(&super::super::SLOT_TABLES),
+            "promoted graphics PS whose only table entry was promoted must elide t252 SLOT_TABLES"
+        );
+        validate_if_possible(
+            &mut promoted.dxil,
+            "all-stage scalar-cache graphics space2 CBV DXIL must validate",
+        );
+
+        // Read the same descriptor with a variable byte offset from user s2.
+        // The 16-byte extent inferred for the static case would be unsafe here.
+        let mut dynamic = native.clone();
+        dynamic
+            .layout
+            .push(root_param(RootType::Constants, 1, 2, 1));
+        code.words[4] = 2 << 25;
+        dynamic.code = code.bytes();
+        let dynamic_ir = shader_ir::build(&dynamic.code, dynamic.wave64, dynamic.vgprs).unwrap();
+        let indirect = super::super::promote::with_promote_mode(
+            c6_all.scope,
+            c6_all.promote_textures,
+            c6_all.graphics_scalar_cbv,
+            || run_lower_with(&dynamic, &dynamic_ir, vec![target0.clone()]),
+        );
+        assert!(indirect.promoted.is_empty());
+        assert!(indirect.root_srvs.contains(&super::super::SLOT_TABLES));
+
+        // Default (`PEGASUS_C6_TABLES` unset / `ComputeOnly`) must leave graphics on baseline.
+        let defaults = super::super::promote::parse_promote_policy(None, None);
+        let compute_only = super::super::promote::with_promote_mode(
+            defaults.scope,
+            defaults.promote_textures,
+            defaults.graphics_scalar_cbv,
+            || run_lower_with(&native, &prog, vec![target0]),
+        );
+        assert!(
+            compute_only.promoted.is_empty(),
+            "ComputeOnly (PEGASUS_C6_TABLES=0) must not promote graphics stages"
+        );
+        assert!(compute_only.root_srvs.contains(&super::super::SLOT_TABLES));
     }
 
     #[test]

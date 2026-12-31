@@ -243,6 +243,25 @@ mod tests {
     }
 
     #[test]
+    fn staging_gameplay_image_preserves_pre_entry_tls_callbacks() {
+        // Windows dispatches these before .pgtext. A prepare-only branch in
+        // the runtime bootstrap could not prevent this title code from running.
+        let mut original = build_synthetic_xbox_exe();
+        let tls = layout::data_directory_offset(&original, 9).unwrap();
+        original[tls..tls + 4].copy_from_slice(&0x3100u32.to_le_bytes());
+        original[tls + 4..tls + 8].copy_from_slice(&40u32.to_le_bytes());
+        // Synthetic .data starts at file offset 0xe00 and RVA 0x3000.
+        let callbacks = 0xf00 + layout::TLS64_ADDRESS_OF_CALLBACKS;
+        let base = 0x1_4000_0000u64;
+        original[callbacks..callbacks + 8].copy_from_slice(&(base + 0x3140).to_le_bytes());
+        original[0xf40..0xf48].copy_from_slice(&(base + 0x1010).to_le_bytes());
+        let built = build_native_pe(&original).unwrap();
+        let info = ImageInfo::parse(&built.bytes).unwrap();
+        assert_eq!(info.entry_rva, built.pgtext_rva);
+        assert_eq!(info.tls.unwrap().callback_rvas, [0x1010]);
+    }
+
+    #[test]
     fn builds_valid_native_pe_with_sorted_exports_agility_reloc_named_gameinput_and_stub() {
         let orig = build_synthetic_xbox_exe();
         let orig_sha = sha256::digest(&orig);
@@ -510,6 +529,26 @@ mod tests {
         let rebuilt =
             ensure_cached_native_pe(&orig_exe, &cache_dir, &bin_dir).expect("schema rebuild");
         assert!(!rebuilt.cache_hit);
+
+        // Regression guard: mutating the staged cache copy in-place MUST NEVER
+        // alias or overwrite `<bin_dir>\pegasus_runtime.dll` (no NTFS hardlink aliasing).
+        let staged_dll = rebuilt.native_dir.join(RUNTIME_DLL_NAME);
+        let staged_agility = rebuilt.native_dir.join("D3D12").join("D3D12Core.dll");
+        fs::write(&staged_dll, b"corrupted-cache-dll-overwrite").unwrap();
+        fs::write(&staged_agility, b"corrupted-cache-agility").unwrap();
+        assert_eq!(
+            fs::read(bin_dir.join(RUNTIME_DLL_NAME)).unwrap(),
+            b"fake-runtime-dll",
+            "mutating cache\\native\\pegasus_runtime.dll must NEVER modify bin\\pegasus_runtime.dll"
+        );
+        assert_eq!(
+            fs::read(bin_dir.join("D3D12").join("D3D12Core.dll")).unwrap(),
+            b"fake-agility",
+            "mutating cache\\native\\D3D12\\D3D12Core.dll must NEVER modify bin\\D3D12\\D3D12Core.dll"
+        );
+        // Re-running staging cleanly repairs the modified cache copy from bin_dir.
+        stage_native_runtime_dir(&rebuilt.native_dir, &bin_dir).expect("restage repair");
+        assert_eq!(fs::read(&staged_dll).unwrap(), b"fake-runtime-dll");
 
         let _ = fs::remove_dir_all(&root);
     }

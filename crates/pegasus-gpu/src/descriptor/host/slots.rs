@@ -32,6 +32,47 @@ impl HostHeap {
         }
     }
 
+    /// The CPU-only (`FLAG_NONE`) shadow handle of title slot `slot`, if paired.
+    #[inline]
+    pub(super) fn shadow_cpu(&self, slot: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let (_, base) = self.shadow.as_ref()?;
+        if slot >= self.count {
+            return None;
+        }
+        let offset = (self.place.step as usize).checked_mul(slot as usize)?;
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: base.checked_add(offset)?,
+        })
+    }
+
+    /// Returns `true` when this heap carries a paired CPU-only shadow heap for direct copies.
+    #[inline]
+    pub(in super::super) fn has_shadow_heap(&self) -> bool {
+        self.shadow.is_some()
+    }
+
+    /// Returns the Stage `43B` [`crate::native_desc::NativeHeapMapping`] for this heap, if active.
+    #[inline]
+    pub(crate) fn native_map(&self) -> Option<&crate::native_desc::NativeHeapMapping> {
+        self.native_map.as_deref()
+    }
+
+    /// Lock-free invalidation of title slot `slot` in [`Self::native_map`].
+    #[inline]
+    pub(in super::super) fn invalidate_native_slot(&self, slot: u32) {
+        if let Some(map) = self.native_map.as_deref() {
+            map.invalidate_slot(slot);
+        }
+    }
+
+    /// Lock-free range invalidation of `[first_slot .. first_slot + count)` in [`Self::native_map`].
+    #[inline]
+    pub(in super::super) fn invalidate_native_range(&self, first_slot: u32, count: u32) {
+        if let Some(map) = self.native_map.as_deref() {
+            map.invalidate_range(first_slot, count);
+        }
+    }
+
     /// The null slot right after the title's slots in a view heap; a list
     /// points entries that have no view at it.
     #[inline]
@@ -139,6 +180,28 @@ impl HostHeap {
     /// The table of raw view shifts' buffer.
     pub(crate) fn shift_table_buffer(&self) -> Option<&ID3D12Resource> {
         self.tables.shifts.as_ref().map(|(buffer, ..)| buffer)
+    }
+
+    /// Returns the cached raw-view byte shift (`0..=12`) for host descriptor `slot`.
+    #[inline]
+    pub(crate) fn shift_of(&self, slot: u32) -> u32 {
+        self.tables
+            .shifts
+            .as_ref()
+            .and_then(|(_, _, table)| table.shift_of(slot))
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` when `slot` falls inside the per-list dynamic slot ring.
+    #[inline]
+    pub(crate) fn is_dynamic_slot(&self, slot: u32) -> bool {
+        slot >= self.ring.base && slot < self.ring.base.saturating_add(self.ring.len)
+    }
+
+    /// Returns the permanent heap-view base slot (`HEAP_VIEW_SLOT`) when initialized.
+    #[inline]
+    pub(crate) fn heap_view_slot_base(&self) -> u32 {
+        self.ring.base
     }
 
     /// Records that host slot `slot` now holds a view starting `lead` bytes

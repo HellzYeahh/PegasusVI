@@ -727,6 +727,7 @@ impl Module {
             }
         }
         if repl.iter().any(Option::is_some) {
+            repl.resize(self.insts.len(), None);
             self.apply_replacements(&repl);
         }
         changed
@@ -990,6 +991,11 @@ mod tests {
             sh.m.opt_c4_mask = C4_CFG_ICACHE;
             sh.m.opt_c41_mask = C41_CLASS_CONE;
             sh.m.opt_c5_mask = c5_mask;
+            sh.m.opt_c6_mask = 0;
+            sh.m.opt_c61_mask = 0;
+            sh.m.opt_driver_guards = 0;
+            sh.m.opt_tuning_mask = 0;
+            sh.m.opt_corrections_mask = 0;
             sh.m.opt_p24_mask = 0;
             sh.outputs = vec![SigElement {
                 name: "SV_Target".into(),

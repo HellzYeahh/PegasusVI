@@ -178,7 +178,10 @@ extern "system" fn hook_tex_create_resource(grc_tex: usize, init_params: usize) 
         // SAFETY: On success (`al != 0`), `[grc_tex + 0x20]` holds the created `ID3D12Resource*`.
         let d3d_res = unsafe { TitleImage::read::<usize>(grc_tex + env.spec.tex_resource_at) };
         if d3d_res != 0 {
-            let _ = direct_tex::register_direct_texture_owner(grc_tex, d3d_res);
+            if direct_tex::is_enabled() {
+                let _ = direct_tex::register_direct_texture_owner(grc_tex, d3d_res);
+            }
+            crate::title_hooks::native_seams::on_texture_created(d3d_res);
         }
     }
     ok
@@ -205,7 +208,10 @@ extern "system" fn hook_tex_create_placed(a0: u64, a1: u64, a2: u64, a3: u64, a4
             )
         };
         if d3d_res != 0 {
-            let _ = direct_tex::register_direct_placed_resource(d3d_res, base_va);
+            if direct_tex::is_enabled() {
+                let _ = direct_tex::register_direct_placed_resource(d3d_res, base_va);
+            }
+            crate::title_hooks::native_seams::on_placed_texture_created(d3d_res, base_va);
         }
     }
     ok
@@ -353,9 +359,9 @@ pub fn install(build_hash: &str, img: TitleImage) {
         }
     }
 
-    // 3. Install direct `HostTextureHandle` hooks (`+0x0193_DE10` & `+0x01E8_6440`)
-    //    when `PEGASUS_DIRECT_TEX_HANDLES` is enabled.
-    if direct_tex::is_enabled() {
+    // 3. Install direct `HostTextureHandle` & Stage `43A` native-book texture hooks
+    //    (`+0x0193_DE10` & `+0x01E8_6440`) when either subsystem is enabled (zero double-detour).
+    if direct_tex::is_enabled() || crate::title_hooks::native_seams::is_enabled() {
         for (label, target, hook_fn, slot) in [
             (
                 "grcTexture::CreateResource",

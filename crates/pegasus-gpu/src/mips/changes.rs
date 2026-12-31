@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::detile::{Detiled, Piece, copyable, host_sub, layout_layers};
+use super::given_up::{self, AsyncShrinkJob, GivenUpTracker};
 use super::loaded::LoadedState;
 use super::report::{Doubt, Tally, doubt, tally};
 use super::stock::{Hashes, Name, Stock, kept_check};
@@ -224,6 +225,13 @@ enum Origin {
         hashes: Hashes,
         check_pair: Option<Arc<Mutex<HyperionCheckPair>>>,
     },
+    /// Phase 4C `given_up`: deferred mip drop keeping the larger backing texture live.
+    DeferredShrink {
+        backing_first: u32,
+        given_up_bytes: u64,
+    },
+    /// Phase 4C `given_up`: instant zero-copy upgrade covered by the live backing texture.
+    DeferredUpgrade { new_given_up_bytes: u64 },
 }
 
 pub(super) struct Change {
@@ -251,6 +259,13 @@ impl Change {
         matches!(self.origin, Origin::Hyperion { .. })
     }
 
+    pub(super) fn is_deferred(&self) -> bool {
+        matches!(
+            self.origin,
+            Origin::DeferredShrink { .. } | Origin::DeferredUpgrade { .. }
+        )
+    }
+
     pub(super) fn hyperion_check_pair(&self) -> Option<Arc<Mutex<HyperionCheckPair>>> {
         match &self.origin {
             Origin::Hyperion { check_pair, .. } => check_pair.clone(),
@@ -261,7 +276,10 @@ impl Change {
     pub(super) fn stored_hashes(&self) -> Option<Arc<Hashes>> {
         match &self.origin {
             Origin::Stored(hashes) => hashes.clone(),
-            Origin::Reads(_) | Origin::Hyperion { .. } => None,
+            Origin::Reads(_)
+            | Origin::Hyperion { .. }
+            | Origin::DeferredShrink { .. }
+            | Origin::DeferredUpgrade { .. } => None,
         }
     }
 }
@@ -281,10 +299,13 @@ pub(super) struct HandleState {
     pub(super) key: [u32; 14],
     pub(super) showing: Option<Showing>,
     /// First level of the newest change.
-    aim: u32,
+    pub(super) aim: u32,
     /// Changes not finished, oldest first.
     pub(super) open_changes: VecDeque<Change>,
     numbered: u64,
+    /// Monotonic generation guard bumped on every residency change/release so
+    /// asynchronous `given_up` shrinks never race live upgrades or destruction.
+    pub(super) shrink_gen: u64,
     level0: Level0,
     /// Only for a loaded handle.
     pub(super) loaded: Option<Box<LoadedState>>,
@@ -299,6 +320,7 @@ impl HandleState {
             showing: None,
             open_changes: VecDeque::with_capacity(2),
             numbered: 0,
+            shrink_gen: 0,
             level0: Level0::default(),
             loaded,
         }
@@ -492,6 +514,87 @@ pub fn set_levels(id: u64, first: u32) {
         let Ok(held) = layer.table.get(handle) else {
             return None;
         };
+
+        // Phase 4C `given_up` zero-copy upgrade: if the live backing texture STILL covers
+        // `first` (whether currently tracked in `layer.given_up` or with an async shrink
+        // still in flight off-lock), satisfy instantly with zero reads and zero GPU copies,
+        // and bump `shrink_gen` so any in-flight async shrink aborts cleanly!
+        if first < was
+            && held.open_changes.is_empty()
+            && let Some(showing) = held.showing.as_ref()
+            && first >= showing.first
+        {
+            let new_given_up_bytes = if first == showing.first {
+                0
+            } else {
+                given_up::estimate_given_up_bytes(&held.key, &showing.form, &showing.texture, first)
+                    .unwrap_or(0)
+            };
+            held.shrink_gen = held.shrink_gen.wrapping_add(1);
+            let change_number = held.numbered;
+            held.numbered += 1;
+            held.aim = first;
+            held.open_changes.push_back(Change {
+                number: change_number,
+                first,
+                brings: (first, first),
+                texture: Some((Arc::clone(&showing.form), Arc::clone(&showing.texture))),
+                outstanding: 0,
+                all_asked: false,
+                filled: BTreeSet::new(),
+                name: None,
+                origin: Origin::DeferredUpgrade { new_given_up_bytes },
+            });
+            return None;
+        }
+
+        // Phase 4C `given_up` deferred mip drop: when lowering residency (`first > was`)
+        // under a positive unified retention budget, keep the existing larger texture live
+        // instead of allocating and copying immediately.
+        if first > was
+            && given_up::is_enabled()
+            && held.open_changes.is_empty()
+            && !held.range.cpu_reads_level0
+            && let Some(showing) = held.showing.as_ref()
+            && first > showing.first
+        {
+            let ceiling = layer.store.unified_ceiling();
+            if ceiling > 0
+                && let Some(delta) = given_up::estimate_given_up_bytes(
+                    &held.key,
+                    &showing.form,
+                    &showing.texture,
+                    first,
+                )
+                && delta > 0
+                && delta <= ceiling
+            {
+                let backing_first = showing.first;
+                held.shrink_gen = held.shrink_gen.wrapping_add(1);
+                let change_number = held.numbered;
+                held.numbered += 1;
+                held.aim = first;
+                held.open_changes.push_back(Change {
+                    number: change_number,
+                    first,
+                    brings: (first, first),
+                    texture: Some((Arc::clone(&showing.form), Arc::clone(&showing.texture))),
+                    outstanding: 0,
+                    all_asked: false,
+                    filled: BTreeSet::new(),
+                    name: None,
+                    origin: Origin::DeferredShrink {
+                        backing_first,
+                        given_up_bytes: delta,
+                    },
+                });
+                return None;
+            }
+        }
+
+        // Regular growth/drop path: bump shrink generation and cancel any deferred shrink.
+        held.shrink_gen = held.shrink_gen.wrapping_add(1);
+        layer.given_up.cancel(handle);
         open(&mut layer.store, held, first, (first, was.max(first)))
     });
     if let Some(job) = dispatch
@@ -518,7 +621,8 @@ pub fn wants_reads(id: u64) -> bool {
         let Ok(held) = layer.mip(id) else { return true };
         let skip = held.open_changes.back().is_some_and(|c| {
             !c.all_asked
-                && ((c.found() && !kept_check())
+                && (c.is_deferred()
+                    || (c.found() && !kept_check())
                     || (c.is_hyperion() && !hyperion_dstorage::check_mode()))
         });
         !skip
@@ -529,21 +633,30 @@ pub fn wants_reads(id: u64) -> bool {
 /// it finishes once they land (now, if there were none).
 pub fn issued(id: u64) {
     let handle = id;
-    with_layer(|layer| {
+    let shrink_jobs = with_layer(|layer| {
         if let Err(reason) = layer.mip(handle) {
-            return doubt(reason, || format!("issued({handle:#x})"));
+            doubt(reason, || format!("issued({handle:#x})"));
+            return Vec::new();
         }
         let Ok(held) = layer.table.get(handle) else {
-            return;
+            return Vec::new();
         };
         let Some(change) = held.open_changes.iter_mut().rev().find(|c| !c.all_asked) else {
-            return doubt(Doubt::NoChange, || {
+            doubt(Doubt::NoChange, || {
                 format!("issued({handle:#x}) with nothing waiting")
             });
+            return Vec::new();
         };
         change.all_asked = true;
-        settle(&mut layer.store, handle, held);
+        let check_overflow = settle(&mut layer.store, &mut layer.given_up, handle, held);
+        if check_overflow {
+            let ceiling = layer.store.unified_ceiling();
+            collect_overflow_shrink_jobs(layer, ceiling, 8)
+        } else {
+            Vec::new()
+        }
     });
+    given_up::dispatch_async_shrinks(shrink_jobs);
 }
 
 /// Whether a read into the handle has yet to land. The title's
@@ -575,6 +688,7 @@ pub fn release(id: u64) {
         }
         tally(Tally::ReleasedMips, 1);
         if let Ok(held) = layer.table.get(handle) {
+            held.shrink_gen = held.shrink_gen.wrapping_add(1);
             drop_users(&mut layer.store, held);
         }
         layer.evict(handle);
@@ -643,7 +757,7 @@ pub(super) fn filled(
         );
     }
     change.outstanding -= 1;
-    settle(&mut layer.store, handle, held);
+    let _ = settle(&mut layer.store, &mut layer.given_up, handle, held);
 }
 
 /// Called by the Hyperion streaming worker once an async `.pgtx` load for
@@ -677,7 +791,7 @@ pub(crate) fn hyperion_filled(
             );
         }
         change.outstanding = change.outstanding.saturating_sub(1);
-        settle(&mut layer.store, handle, held);
+        let _ = settle(&mut layer.store, &mut layer.given_up, handle, held);
     });
 }
 
@@ -735,8 +849,15 @@ fn cpu_top_of_volume_is_one_piece_with_all_depth_planes() {
 }
 
 /// Finishes `held`'s changes from the oldest while they are ready; stops at
-/// the first that is not.
-pub(super) fn settle(store: &mut Stock, handle: u64, held: &mut HandleState) {
+/// the first that is not. Returns `true` if a `DeferredShrink` settled and
+/// unified retention budget should be checked for overflow.
+pub(super) fn settle(
+    store: &mut Stock,
+    given_up: &mut GivenUpTracker,
+    handle: u64,
+    held: &mut HandleState,
+) -> bool {
+    let mut check_overflow = false;
     loop {
         let can_finish = matches!(
             held.open_changes.front(),
@@ -748,8 +869,9 @@ pub(super) fn settle(store: &mut Stock, handle: u64, held: &mut HandleState) {
         let Some(change) = held.open_changes.pop_front() else {
             break;
         };
-        finish(store, handle, held, change);
+        check_overflow |= finish(store, given_up, handle, held, change);
     }
+    check_overflow
 }
 
 /// Change `change` of `handle` is ready. The levels it keeps are copied on
@@ -757,19 +879,68 @@ pub(super) fn settle(store: &mut Stock, handle: u64, held: &mut HandleState) {
 /// drain rebuilds the handle's slots after those copies. A texture with
 /// every piece filled joins the store; the one shown before is let go. A
 /// change the store answered just shows its texture.
-fn finish(store: &mut Stock, handle: u64, held: &mut HandleState, change: Change) {
+fn finish(
+    store: &mut Stock,
+    given_up: &mut GivenUpTracker,
+    handle: u64,
+    held: &mut HandleState,
+    change: Change,
+) -> bool {
+    match change.origin {
+        Origin::DeferredShrink {
+            backing_first,
+            given_up_bytes,
+        } => {
+            given_up.defer(
+                handle,
+                backing_first,
+                change.first,
+                given_up_bytes,
+                held.shrink_gen,
+            );
+            return true;
+        }
+        Origin::DeferredUpgrade { new_given_up_bytes } => {
+            if let Some(saved) = given_up.apply_zero_copy_upgrade(
+                handle,
+                change.first,
+                new_given_up_bytes,
+                held.shrink_gen,
+            ) {
+                super::stock::note_read_saved(saved);
+            } else if new_given_up_bytes > 0
+                && let Some(showing) = held.showing.as_ref()
+                && change.first > showing.first
+            {
+                // Handle was already popped for an in-flight async shrink that our
+                // `shrink_gen` bump just invalidated; keep tracking any remaining
+                // given-up top mips so unified retention accounting never leaks.
+                given_up.defer(
+                    handle,
+                    showing.first,
+                    change.first,
+                    new_given_up_bytes,
+                    held.shrink_gen,
+                );
+            }
+            return false;
+        }
+        _ => {}
+    }
     let Some((shape, hosted)) = change.texture else {
-        return;
+        return false;
     };
     if let Origin::Stored(hashes) = change.origin {
-        let Some(name) = change.name else { return };
+        let Some(name) = change.name else {
+            return false;
+        };
         let already = held
             .showing
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(&s.texture, &hosted));
         if already {
             store.drop_user(name, &hosted);
-            return;
+            return false;
         }
         show(handle, held.key, change.first, &shape, &hosted, Vec::new());
         replace_showing(
@@ -784,11 +955,13 @@ fn finish(store: &mut Stock, handle: u64, held: &mut HandleState, change: Change
                 hashes,
             },
         );
-        return;
+        return false;
     }
     let mut hashes = match change.origin {
         Origin::Reads(hashes) | Origin::Hyperion { hashes, .. } => hashes,
-        Origin::Stored(_) => return,
+        Origin::Stored(_) | Origin::DeferredShrink { .. } | Origin::DeferredUpgrade { .. } => {
+            return false;
+        }
     };
     let laid = shape.layout();
     let layers = layout_layers(laid);
@@ -812,7 +985,7 @@ fn finish(store: &mut Stock, handle: u64, held: &mut HandleState, change: Change
         .as_ref()
         .is_some_and(|s| s.first == change.first);
     if from == to && same {
-        return;
+        return false;
     }
     let mut complete = unfilled == 0;
     let mut filled_mask = 0u32;
@@ -905,6 +1078,100 @@ fn finish(store: &mut Stock, handle: u64, held: &mut HandleState, change: Change
             name: indexed,
             whole: complete,
             hashes: shared,
+        },
+    );
+    false
+}
+
+/// Enforces the unified retention cap (`Stock::idle_bytes + given_up::total_bytes <= ceiling`),
+/// trimming idle `Stock` entries first and then popping the oldest eligible lowered handles
+/// into off-lock [`AsyncShrinkJob`]s bounded by available async queue capacity. Handles with
+/// open changes stay accounted in `layer.given_up` so zero VRAM bytes ever leak.
+pub(super) fn collect_overflow_shrink_jobs(
+    layer: &mut Layer,
+    ceiling: u64,
+    max_batch: usize,
+) -> Vec<AsyncShrinkJob> {
+    if layer.given_up.len() == 0 {
+        return Vec::new();
+    }
+    let effective_batch = max_batch.min(given_up::available_async_shrink_slots());
+    if effective_batch == 0 {
+        return Vec::new();
+    }
+    layer
+        .store
+        .trim_idle_for_unified_cap(layer.given_up.total_bytes(), ceiling);
+    let table = &layer.table;
+    let victims = layer.given_up.pop_overflow_victims_where(
+        layer.store.idle_bytes,
+        ceiling,
+        effective_batch,
+        |v| {
+            let Ok(held) = table.get_ref(v.handle) else {
+                // Dead handle: pop and discard cleanly below.
+                return true;
+            };
+            // Keep busy handles (`!open_changes.is_empty()`) accounted until settled.
+            if !held.open_changes.is_empty() {
+                return false;
+            }
+            if held.shrink_gen != v.generation {
+                // Stale generation: pop and discard below.
+                return true;
+            }
+            held.showing.is_some()
+                && crate::texevents::handle_shape(&held.key, v.logical_first).is_some()
+        },
+    );
+    let mut jobs = Vec::with_capacity(victims.len());
+    for v in victims {
+        let Ok(held) = layer.table.get(v.handle) else {
+            continue;
+        };
+        if held.shrink_gen != v.generation || !held.open_changes.is_empty() {
+            continue;
+        }
+        let Some(showing) = held.showing.as_ref() else {
+            continue;
+        };
+        let Some(target_shape) = crate::texevents::handle_shape(&held.key, v.logical_first) else {
+            continue;
+        };
+        jobs.push(AsyncShrinkJob {
+            handle: v.handle,
+            desc_key: held.key,
+            backing_first: showing.first,
+            target_first: v.logical_first,
+            given_up_bytes: v.given_up_bytes,
+            expected_generation: held.shrink_gen,
+            expected_backing: Arc::clone(&showing.texture),
+            target_shape,
+        });
+    }
+    jobs
+}
+
+/// Updates `held.showing` after a race-verified async shrink commits its copy+swap.
+pub(super) fn replace_showing_after_async_shrink(
+    store: &mut Stock,
+    held: &mut HandleState,
+    first: u32,
+    form: Arc<LevelShape>,
+    texture: Arc<RegistryTexture>,
+    whole: bool,
+    hashes: Option<Arc<Hashes>>,
+) {
+    replace_showing(
+        store,
+        held,
+        Showing {
+            first,
+            form,
+            texture,
+            name: None,
+            whole,
+            hashes,
         },
     );
 }
@@ -1085,5 +1352,183 @@ mod hyperion_intercept_tests {
         assert_eq!(seq_slot_2.load(Ordering::Acquire), u64::MAX);
         gate_2.arm_and_release_builder(std::ptr::from_ref(&seq_slot_2) as usize, 777);
         assert_eq!(seq_slot_2.load(Ordering::Acquire), 777);
+    }
+
+    #[test]
+    fn given_up_deferred_shrink_zero_copy_upgrade_overflow_and_races() {
+        let _serial = super::super::pins::serial();
+        struct TestGuard;
+        impl Drop for TestGuard {
+            fn drop(&mut self) {
+                super::super::pins::UNHOSTED.with(|on| on.set(false));
+                given_up::TEST_CEILING.with(|c| c.set(None));
+            }
+        }
+        let _guard = TestGuard;
+        super::super::pins::UNHOSTED.with(|on| on.set(true));
+        // Large enough to retain 1 lowered 256x256 RGBA8 texture, small enough to overflow on 2!
+        let desc = test_tex2d(256, 256, 9, 28);
+        let key = crate::resource::placed_desc_key(&desc);
+        let full_shape = crate::texevents::handle_shape(&key, 0).expect("shape 0");
+        let small_shape = crate::texevents::handle_shape(&key, 2).expect("shape 2");
+        let single_delta = full_shape
+            .layout()
+            .bytes_from(0)
+            .saturating_sub(small_shape.layout().bytes_from(2));
+        assert!(single_delta > 0);
+        given_up::TEST_CEILING.with(|c| c.set(Some(single_delta + single_delta / 2)));
+
+        let mk = |label: usize| RangeAsk {
+            kind: RangeKind::InPlace,
+            texinfo_label: label,
+            class_key: 0,
+            console_desc: desc,
+            first_level: 0,
+            size: full_shape.layout().size,
+            cpu_reads_level0: false,
+            starts_at_first: false,
+            content_name: None,
+            name_hash: 0,
+        };
+
+        // 1. Hand out handle A at level 0 and lower to level 2 -> deferred with ZERO copy!
+        let a = hand_out(&mk(0xA001));
+        issued(a);
+        assert_eq!(super::super::take_queued().len(), 1); // initial swap
+
+        set_levels(a, 2);
+        assert!(!wants_reads(a));
+        issued(a);
+        assert!(
+            super::super::take_queued().is_empty(),
+            "deferred shrink must emit ZERO DrainStep::Copy/Swap while within unified budget"
+        );
+        assert_eq!(super::super::given_up_telemetry().live_bytes, single_delta);
+
+        // 2. Camera pans back: upgrade A from 2 -> 0 -> instant zero-copy upgrade, wants_reads=false!
+        set_levels(a, 0);
+        assert!(!wants_reads(a));
+        issued(a);
+        assert!(super::super::take_queued().is_empty());
+        assert_eq!(super::super::given_up_telemetry().live_bytes, 0);
+
+        // 3. Lower A (0 -> 2) again, then lower B (0 -> 2) -> overflows unified cap!
+        set_levels(a, 2);
+        issued(a);
+        let b = hand_out(&mk(0xB002));
+        issued(b);
+        let _ = super::super::take_queued();
+
+        // Manually collect overflow jobs (same path as `issued` / `trim_given_up`) to test
+        // deterministic commit AND race abort cleanly with unhosted mock textures!
+        let jobs_for_a = with_layer(|layer| {
+            let entry_a = layer.given_up.get(a).expect("a deferred");
+            assert_eq!(entry_a.logical_first, 2);
+            collect_overflow_shrink_jobs(layer, 0, 4)
+        });
+        assert_eq!(jobs_for_a.len(), 1);
+        assert_eq!(jobs_for_a[0].handle, a);
+
+        // 4. Race test A: upgrade A concurrently BEFORE async shrink commits -> MUST abort!
+        set_levels(a, 0);
+        issued(a);
+        let mock_small = RegistryTexture::unhosted(&jobs_for_a[0].target_shape);
+        let res_race = given_up::execute_async_shrink_job(
+            AsyncShrinkJob {
+                handle: jobs_for_a[0].handle,
+                desc_key: jobs_for_a[0].desc_key,
+                backing_first: jobs_for_a[0].backing_first,
+                target_first: jobs_for_a[0].target_first,
+                given_up_bytes: jobs_for_a[0].given_up_bytes,
+                expected_generation: jobs_for_a[0].expected_generation,
+                expected_backing: Arc::clone(&jobs_for_a[0].expected_backing),
+                target_shape: Arc::clone(&jobs_for_a[0].target_shape),
+            },
+            given_up::ShrinkAllocMode::Inject(mock_small),
+        );
+        assert_eq!(
+            res_race,
+            given_up::ShrinkCommitCheck::AbortGenerationMismatch
+        );
+        assert!(super::super::take_queued().is_empty());
+
+        // 5. Queue-full & transient alloc-failure re-queueing (zero VRAM accounting leak!):
+        set_levels(b, 2);
+        issued(b);
+        assert_eq!(super::super::given_up_telemetry().live_bytes, single_delta);
+        let jobs_for_b_fail = with_layer(|layer| collect_overflow_shrink_jobs(layer, 0, 4));
+        assert_eq!(jobs_for_b_fail.len(), 1);
+        assert_eq!(super::super::given_up_telemetry().live_bytes, 0);
+        // Simulate full shrink queue (cap=0) -> overflow job returned and re-queued cleanly!
+        let mut tiny_q = VecDeque::new();
+        let overflow = given_up::enqueue_shrink_jobs_bounded(&mut tiny_q, jobs_for_b_fail, 0);
+        assert_eq!(overflow.len(), 1);
+        given_up::requeue_failed_shrinks(overflow);
+        assert_eq!(
+            super::super::given_up_telemetry().live_bytes,
+            single_delta,
+            "queue-full overflow MUST restore given_up byte accounting"
+        );
+        // Simulate transient D3D12 allocation failure ->
+        // victim MUST be re-inserted back into `given_up` rather than leaking VRAM!
+        let jobs_for_b_alloc_fail = with_layer(|layer| collect_overflow_shrink_jobs(layer, 0, 4));
+        assert_eq!(jobs_for_b_alloc_fail.len(), 1);
+        let res_alloc_fail = given_up::execute_async_shrink_job(
+            jobs_for_b_alloc_fail.into_iter().next().unwrap(),
+            given_up::ShrinkAllocMode::SimulateAllocFailure,
+        );
+        assert_eq!(
+            res_alloc_fail,
+            given_up::ShrinkCommitCheck::AbortBackingChanged
+        );
+        assert_eq!(
+            super::super::given_up_telemetry().live_bytes,
+            single_delta,
+            "transient allocation failure MUST restore given_up byte accounting"
+        );
+
+        // 6. Clean async shrink commit on B (pop job, commit with unhosted tex):
+        let jobs_for_b = with_layer(|layer| collect_overflow_shrink_jobs(layer, 0, 4));
+        assert_eq!(jobs_for_b.len(), 1);
+        let mock_small_b = RegistryTexture::unhosted(&jobs_for_b[0].target_shape);
+        let res_ok = given_up::execute_async_shrink_job(
+            AsyncShrinkJob {
+                handle: jobs_for_b[0].handle,
+                desc_key: jobs_for_b[0].desc_key,
+                backing_first: jobs_for_b[0].backing_first,
+                target_first: jobs_for_b[0].target_first,
+                given_up_bytes: jobs_for_b[0].given_up_bytes,
+                expected_generation: jobs_for_b[0].expected_generation,
+                expected_backing: Arc::clone(&jobs_for_b[0].expected_backing),
+                target_shape: Arc::clone(&jobs_for_b[0].target_shape),
+            },
+            given_up::ShrinkAllocMode::Inject(mock_small_b),
+        );
+        assert_eq!(res_ok, given_up::ShrinkCommitCheck::Commit);
+        // Cleanly emitted Copy + Swap!
+        let drained = super::super::take_queued();
+        assert_eq!(drained.len(), 2);
+        assert!(matches!(drained[0], DrainStep::Copy { .. }));
+        assert!(matches!(drained[1], DrainStep::Swap { .. }));
+
+        // 7. Race test B: release B while a second stale shrink job tries to commit -> AbortMissingHandle!
+        release(b);
+        let mock_small_b2 = RegistryTexture::unhosted(&small_shape);
+        let res_gone = given_up::execute_async_shrink_job(
+            AsyncShrinkJob {
+                handle: b,
+                desc_key: key,
+                backing_first: 0,
+                target_first: 2,
+                given_up_bytes: single_delta,
+                expected_generation: 0,
+                expected_backing: RegistryTexture::unhosted(&full_shape),
+                target_shape: Arc::clone(&small_shape),
+            },
+            given_up::ShrinkAllocMode::Inject(mock_small_b2),
+        );
+        assert_eq!(res_gone, given_up::ShrinkCommitCheck::AbortMissingHandle);
+        release(a);
+        let _ = super::super::take_queued();
     }
 }

@@ -85,6 +85,10 @@ const MAX_EWMA_SAMPLE_US: u64 = 20_000;
 const MAX_READINESS_SAMPLE_US: u64 = 35_000;
 /// Retail `type_id` for the critical-path `lighting` subrender phase.
 const LIGHTING_PHASE_TYPE_ID: u32 = 1;
+/// Retail `type_id` for `phase_78` (`DL_BUILD_BVH` / RT TLAS+BLAS build phase).
+/// Promoted to head-of-line on Frame 1 (and whenever immediately ready) so RT-build
+/// starts at `t = 0 ms` without waiting for EWMA warmup or trailing batch slots.
+const RT_BUILD_PHASE_TYPE_ID: u32 = 78;
 /// EWMA duration threshold (µs) used when opt-in cooperative priority boost is enabled.
 const CRITICAL_PHASE_BOOST_US: u64 = 8_000;
 /// Retail RAGE subrender drawlist `type_id` range (`0x0C..=0x0F`, sitting immediately after
@@ -317,6 +321,14 @@ static ACTIVE_SUBRENDER_WORKERS: AtomicU32 = AtomicU32::new(0);
 static CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
 static BATCH_PUSHING: AtomicBool = AtomicBool::new(false);
 static BATCH_START_NS: AtomicU64 = AtomicU64::new(0);
+/// Slot index of `phase_78` (`RT_BUILD_PHASE_TYPE_ID`) in the current batch (`u32::MAX` = not seen yet).
+static RT_BUILD_SLOT_IDX: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Flips `true` as soon as `rage-render-main` advances past `RT_BUILD_SLOT_IDX`, proving
+/// `phase_78` has already been pushed into the worker ring.
+static RT_BUILD_IN_RING: AtomicBool = AtomicBool::new(false);
+/// Ensures strictly ONE non-sweeper worker breaks out of the `BATCH_PUSHING` hold early
+/// to start `phase_78` immediately while remaining workers wait ~40 µs for `lighting`/`water`.
+static RT_BUILD_EARLY_CLAIMED: AtomicBool = AtomicBool::new(false);
 
 /// Number of subrender workers currently executing drawlist phases inside `exec_slot`.
 /// Queried lock-free by `cpu_turbo` for phase-aware `SysDependency` spin budgeting.
@@ -362,6 +374,8 @@ static STAT_PRIORITY_BOOSTS: AtomicU64 = AtomicU64::new(0);
 static STAT_BATCH_WAITS: AtomicU64 = AtomicU64::new(0);
 static STAT_BATCH_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static STAT_UNLOCK_BEFORE_WAKE: AtomicU64 = AtomicU64::new(0);
+static STAT_RT_BUILD_HOL_PROMOTIONS: AtomicU64 = AtomicU64::new(0);
+static STAT_RT_BUILD_EARLY_RELEASES: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_INSTALL_BASE: AtomicUsize = AtomicUsize::new(0);
 /// Cooperative priority boost defaults OFF so subrender workers stay at `placement.rs`'s
 /// `+1` tier and never invert priority against `sim (0)`, `rage-render-main (0)`,
@@ -538,10 +552,36 @@ pub(crate) const fn should_boost_phase_priority(type_id: u32, ewma_us: u64) -> b
     type_id == LIGHTING_PHASE_TYPE_ID && ewma_us >= CRITICAL_PHASE_BOOST_US
 }
 
+/// Returns `true` when `type_id` is `phase_78` (RT-build) and ready now, granting
+/// explicit head-of-line promotion on Frame 1 (before EWMA warmup) and every ready frame
+/// while still yielding to `ready_at` deferral, Worker 0 FIFO sweep, and Co-Sweeper mode.
+#[inline]
+pub(crate) const fn is_rt_build_hol_phase(type_id: u32, is_ready: bool) -> bool {
+    type_id == RT_BUILD_PHASE_TYPE_ID && is_ready
+}
+
+/// Pure single-worker early-release gate during `BATCH_PUSHING`: once `phase_78` has been
+/// pushed into the worker ring and is ready at batch start (`ready_at <= READY_AT_LOOKAHEAD_US`,
+/// including Frame 1 where `ready_at == 0`), releases strictly ONE non-sweeper worker
+/// immediately so RT-build starts without waiting for the remaining batch slots, while
+/// other workers stay held until `sentinel_lock` so `lighting` and `water` enter the ring.
+#[inline]
+pub(crate) fn should_release_early_for_rt_build(
+    rt_build_in_ring: bool,
+    rt_build_ready_at_us: u64,
+    early_claimed: &AtomicBool,
+) -> bool {
+    rt_build_in_ring
+        && rt_build_ready_at_us <= READY_AT_LOOKAHEAD_US
+        && early_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+}
+
 /// Unwind-safe RAII guard that (when `PEGASUS_LPT_PRIORITY_BOOST=1` is explicitly opted in)
 /// ensures at most one `lighting` subrender worker runs at `THREAD_PRIORITY_ABOVE_NORMAL`
 /// (+1), strictly never using `THREAD_PRIORITY_HIGHEST` (+2) so `pegasus-submit` (+1),
-/// `pegasus-frame-pacer` (+2), and `sim` / `rage-render-main` are never starved.
+/// `pegasus-frame-pacer` (+2), and `sim` / `rage-render-main` (+1) are never starved.
 struct ThreadPriorityBoostGuard {
     #[cfg(windows)]
     prev_priority: Option<i32>,
@@ -689,6 +729,7 @@ where
     let mut best_slot_ptr: usize = usize::MAX;
     let mut best_in_window = false;
     let mut best_ready = false;
+    let mut best_rt_hol = false;
     let mut best_priority: u64 = 0;
     let ready_horizon_us = batch_elapsed_us.saturating_add(READY_AT_LOOKAHEAD_US);
 
@@ -725,14 +766,18 @@ where
                 best_ready = ready;
             }
         } else {
-            let (ready, prio) = type_id_of(ptr).map_or((true, 0), |tid| {
+            let (ready, rt_hol, prio) = type_id_of(ptr).map_or((true, false, 0), |tid| {
                 if is_late_sink_phase(tid) {
                     // Never promote late post-water/post-fx sink phases (`0x0C..=0x0F`) ahead
                     // of earlier slots; let them drain in natural FIFO tail order.
-                    (false, 0)
+                    (false, false, 0)
                 } else {
                     let is_ready = phase_ready_at_us(ready_at, tid) <= ready_horizon_us;
-                    (is_ready, phase_priority_us(ewma, tid))
+                    (
+                        is_ready,
+                        is_rt_build_hol_phase(tid, is_ready),
+                        phase_priority_us(ewma, tid),
+                    )
                 }
             });
             let better = match best_ring_idx {
@@ -740,14 +785,17 @@ where
                 Some(_) => {
                     (ready && !best_ready)
                         || (ready == best_ready
-                            && (prio > best_priority
-                                || (prio == best_priority && ptr < best_slot_ptr)))
+                            && ((rt_hol && !best_rt_hol)
+                                || (rt_hol == best_rt_hol
+                                    && (prio > best_priority
+                                        || (prio == best_priority && ptr < best_slot_ptr)))))
                 }
             };
             if better {
                 best_ring_idx = Some(idx);
                 best_slot_ptr = ptr;
                 best_ready = ready;
+                best_rt_hol = rt_hol;
                 best_priority = prio;
             }
         }
@@ -783,6 +831,9 @@ extern "system" fn hook_slot_init(
     };
     if slot_idx == 0 {
         BATCH_START_NS.store(now_ns(), Ordering::Relaxed);
+        RT_BUILD_SLOT_IDX.store(u32::MAX, Ordering::Relaxed);
+        RT_BUILD_IN_RING.store(false, Ordering::Relaxed);
+        RT_BUILD_EARLY_CLAIMED.store(false, Ordering::Relaxed);
         BATCH_PUSHING.store(true, Ordering::Release);
     } else if slot_idx >= BATCH_HOLD_MAX_COUNT {
         // Release LPT workers early if a batch ever approaches ring capacity.
@@ -791,7 +842,19 @@ extern "system" fn hook_slot_init(
     // SAFETY: Matches verified 5-arg `0x1455cc030` ABI.
     let orig: extern "system" fn(usize, usize, u32, u32, u32) -> u64 =
         unsafe { std::mem::transmute(sched.orig_slot_init) };
-    orig(slot, node, batch_idx, slot_idx, rank)
+    let ret = orig(slot, node, batch_idx, slot_idx, rank);
+    if slot >= sched.slot_table_lo && slot < sched.slot_table_hi {
+        // SAFETY: `orig` initialized `slot` inside the mapped title slot table (`0x149c3be60`).
+        let tid = unsafe { TitleImage::read::<u32>(slot + sched.slot_type_id_offset) };
+        if tid == RT_BUILD_PHASE_TYPE_ID {
+            RT_BUILD_SLOT_IDX.store(slot_idx, Ordering::Release);
+        } else if slot_idx > RT_BUILD_SLOT_IDX.load(Ordering::Acquire) {
+            // `rage-render-main` already pushed `phase_78` into `ring_entries` before advancing
+            // to this subsequent slot; signal that one non-sweeper worker may claim it immediately.
+            RT_BUILD_IN_RING.store(true, Ordering::Release);
+        }
+    }
+    ret
 }
 
 extern "system" fn hook_sentinel_lock(mutex: usize) -> u64 {
@@ -827,6 +890,17 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
         let start_ns = BATCH_START_NS.load(Ordering::Relaxed);
         let wait_enter_ns = now_ns();
         while BATCH_PUSHING.load(Ordering::Acquire) {
+            // Frame-1 / immediate-ready RT-build head-of-line fast release: let strictly ONE
+            // non-sweeper worker grab `phase_78` the instant it enters the ring instead of
+            // sitting behind the remaining 40+ batch slots.
+            if should_release_early_for_rt_build(
+                RT_BUILD_IN_RING.load(Ordering::Acquire),
+                phase_ready_at_us(&PHASE_READY_AT, RT_BUILD_PHASE_TYPE_ID),
+                &RT_BUILD_EARLY_CLAIMED,
+            ) {
+                STAT_RT_BUILD_EARLY_RELEASES.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
             // SAFETY: `ring_count` is a mapped aligned u32 global in title `.bss`.
             let cur_count = unsafe { TitleImage::read_volatile::<u32>(sched.ring_count) };
             if cur_count >= BATCH_HOLD_MAX_COUNT {
@@ -914,6 +988,15 @@ extern "system" fn hook_worker_pop_lock(mutex: usize) -> u64 {
                         STAT_READY_DEFERRED.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                if !sweeper
+                    && !pick.co_swept
+                    && ring[pick.ring_idx] >= sched.slot_table_lo
+                    && ring[pick.ring_idx] < sched.slot_table_hi
+                    && TitleImage::read::<u32>(ring[pick.ring_idx] + sched.slot_type_id_offset)
+                        == RT_BUILD_PHASE_TYPE_ID
+                {
+                    STAT_RT_BUILD_HOL_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
+                }
                 ring.swap(head, pick.ring_idx);
                 STAT_REORDERED_POPS.fetch_add(1, Ordering::Relaxed);
             }
@@ -947,7 +1030,9 @@ extern "system" fn hook_worker_exec_slot(slot: usize, worker_ctx: usize, async_c
     // SAFETY: Matches verified 3-arg `0x1443c4370` execution ABI.
     let orig: extern "system" fn(usize, usize, usize) -> u64 =
         unsafe { std::mem::transmute(sched.orig_exec_slot) };
-    let ret = orig(slot, worker_ctx, async_ctx);
+    let ret = pegasus_gpu::direct_native::with_recording_phase(type_id, || {
+        orig(slot, worker_ctx, async_ctx)
+    });
     if let Some(tid) = type_id {
         let elapsed_us = now_ns().saturating_sub(t0) / 1_000;
         if elapsed_us >= 15_000 {
@@ -1995,5 +2080,119 @@ mod tests {
             assert!(!defer_wake_if_active(999));
         }
         assert_eq!(flushed.len(), DEFERRED_WAKE_CAP);
+    }
+
+    #[test]
+    fn frame1_rt_build_gets_head_of_line_promotion_while_preserving_deadlock_and_readiness_guards()
+    {
+        let ewma = fresh_ewma();
+        let ready = fresh_ready_at();
+        // Simulate a pathological skew where another phase temporarily recorded 25 ms EWMA
+        // while phase_78 is still on its Frame-1 unmeasured prior (or shorter EWMA).
+        ewma[1].store(25_000 | MEASURED_BIT, Ordering::Relaxed);
+        ewma[69].store(18_000 | MEASURED_BIT, Ordering::Relaxed);
+        ewma[78].store(12_000, Ordering::Relaxed);
+
+        let s_early = 0x4000usize;
+        let s_depth = 0x4030usize;
+        let s_rt = 0x4000 + 44 * TEST_STRIDE;
+        let s_light = 0x4000 + 77 * TEST_STRIDE;
+        let types: HashMap<usize, u32> = [
+            (s_early, 5),
+            (s_depth, 69),
+            (s_rt, RT_BUILD_PHASE_TYPE_ID),
+            (s_light, 1),
+        ]
+        .into();
+
+        let mut ring = [0usize; 128];
+        ring[0] = s_early;
+        ring[1] = s_light;
+        ring[2] = s_depth;
+        ring[3] = s_rt;
+
+        // 1. Non-sweeper LPT worker on Frame 1 immediately promotes phase_78 head-of-line
+        //    ahead of lighting (25 ms) and depth (18 ms).
+        let pick_lpt = select_ring_entry(
+            &ring,
+            127,
+            4,
+            false,
+            0,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[pick_lpt.ring_idx], s_rt);
+        assert!(!pick_lpt.co_swept);
+
+        // 2. Worker 0 (strict FIFO sweeper) STILL picks s_early (deadlock-freedom preserved!).
+        let pick_w0 = select_ring_entry(
+            &ring,
+            127,
+            4,
+            true,
+            0,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[pick_w0.ring_idx], s_early);
+
+        // 3. Under low borrow pool (Co-Sweeper mode), non-sweeper yields to head-of-line s_early.
+        let pick_cosweep = select_ring_entry(
+            &ring,
+            127,
+            4,
+            false,
+            0,
+            Some(TEST_WATERMARK),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[pick_cosweep.ring_idx], s_early);
+        assert!(pick_cosweep.co_swept);
+
+        // 4. If phase_78 later learns a visibility readiness offset > lookahead, lighting still
+        //    runs ahead of blocked phase_78 until the readiness window arrives.
+        ready[RT_BUILD_PHASE_TYPE_ID as usize].store(4_000, Ordering::Relaxed);
+        let pick_deferred = select_ring_entry(
+            &ring,
+            127,
+            4,
+            false,
+            200,
+            Some(32),
+            TEST_WATERMARK,
+            TEST_RANK_WINDOW,
+            TEST_STRIDE,
+            |p| types.get(&p).copied(),
+            &ewma,
+            &ready,
+        );
+        assert_eq!(ring[pick_deferred.ring_idx], s_light);
+
+        // 5. Early single-worker release lets strictly ONE worker exit BATCH_PUSHING when
+        //    phase_78 is in the ring and immediately ready (Frame 1 ready_at == 0).
+        let claimed = AtomicBool::new(false);
+        assert!(!should_release_early_for_rt_build(false, 0, &claimed));
+        assert!(!should_release_early_for_rt_build(true, 4_000, &claimed));
+        assert!(should_release_early_for_rt_build(true, 0, &claimed));
+        assert!(
+            !should_release_early_for_rt_build(true, 0, &claimed),
+            "only one non-sweeper worker may break BATCH_PUSHING early"
+        );
     }
 }

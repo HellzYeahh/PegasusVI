@@ -10,6 +10,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 mod compiler4;
 pub(crate) mod compiler41;
 mod compiler5;
+pub(in crate::emit) mod compiler6;
+pub(in crate::emit) mod compiler61;
+pub(in crate::emit) mod driver_guards;
 pub mod opt;
 pub(super) mod pairs;
 mod pegasus_opt;
@@ -83,13 +86,13 @@ impl Hasher for MixHasher {
     }
 }
 
-pub(super) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(in crate::emit) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Ty(u32);
+pub(crate) struct Ty(pub(in crate::emit) u32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TypeDef {
+pub(in crate::emit) enum TypeDef {
     Void,
     Int(u32),
     Half,
@@ -114,18 +117,18 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
-struct Global {
-    name: String,
-    ty: Ty,
+pub(in crate::emit) struct Global {
+    pub(in crate::emit) name: String,
+    pub(in crate::emit) ty: Ty,
     /// Its pointer type.
-    ptr: Ty,
-    space: u32,
+    pub(in crate::emit) ptr: Ty,
+    pub(in crate::emit) space: u32,
     /// An internal constant with this initialiser (a constant table).
-    init: Option<u32>,
+    pub(in crate::emit) init: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Const {
+pub(in crate::emit) enum Const {
     Int(i64),
     Float(u32),
     Half(u16),
@@ -217,7 +220,7 @@ pub(crate) mod pred {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(in crate::emit) enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
@@ -237,9 +240,9 @@ enum Op {
 }
 
 #[derive(Debug, Clone)]
-struct Inst {
-    ty: Ty,
-    op: Op,
+pub(in crate::emit) struct Inst {
+    pub(in crate::emit) ty: Ty,
+    pub(in crate::emit) op: Op,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -250,10 +253,10 @@ pub(crate) enum Term {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Block {
-    phis: Vec<u32>,
-    body: Vec<u32>,
-    term: Option<Term>,
+pub(in crate::emit) struct Block {
+    pub(in crate::emit) phis: Vec<u32>,
+    pub(in crate::emit) body: Vec<u32>,
+    pub(in crate::emit) term: Option<Term>,
 }
 
 /// Function attributes of a `dx.op` declaration.
@@ -266,11 +269,11 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
-struct Func {
-    name: String,
-    ty: Ty,
-    attr: Option<Attr>,
-    body: bool,
+pub(in crate::emit) struct Func {
+    pub(in crate::emit) name: String,
+    pub(in crate::emit) ty: Ty,
+    pub(in crate::emit) attr: Option<Attr>,
+    pub(in crate::emit) body: bool,
 }
 
 /// A metadata node operand.
@@ -417,16 +420,16 @@ impl ScalarTypeCache {
 
 #[derive(Default)]
 pub(crate) struct Module {
-    types: Vec<TypeDef>,
+    pub(in crate::emit) types: Vec<TypeDef>,
     type_ids: FastMap<TypeDef, u32>,
     scalars: ScalarTypeCache,
-    consts: Vec<(Ty, Const)>,
+    pub(in crate::emit) consts: Vec<(Ty, Const)>,
     const_ids: FastMap<(Ty, Const), u32>,
-    globals: Vec<Global>,
-    funcs: Vec<Func>,
+    pub(in crate::emit) globals: Vec<Global>,
+    pub(in crate::emit) funcs: Vec<Func>,
     func_ids: FastMap<String, u32>,
-    insts: Vec<Inst>,
-    blocks: Vec<Block>,
+    pub(in crate::emit) insts: Vec<Inst>,
+    pub(in crate::emit) blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// Attach `"fp32-denorm-mode"="ftz"` attribute group to the entry point.
@@ -447,6 +450,20 @@ pub(crate) struct Module {
     pub(crate) opt_c41_mask: u32,
     /// Compiler 5.0 optimization bitmask (`PEGASUS_C5_OPT`).
     pub(crate) opt_c5_mask: u32,
+    /// Compiler 6.0 optimization bitmask (`PEGASUS_C6_OPT`).
+    pub(crate) opt_c6_mask: u32,
+    /// Compiler 6.1 optimization bitmask (`PEGASUS_C61_MASK`).
+    pub(crate) opt_c61_mask: u32,
+    /// Active post-opt NVIDIA / cross-vendor driver correctness guard bitmask (`PEGASUS_DRIVER_GUARDS`).
+    pub(crate) opt_driver_guards: u32,
+    /// Opt-in full aggressive `DG_NUMBERS` compare & store wrapping (`PEGASUS_DG_NUMBERS_FULL=1`).
+    pub(crate) opt_dg_numbers_full: bool,
+    /// Per-shader algorithmic tuning bitmask (`PEGASUS_TUNING_MASK`).
+    pub(crate) opt_tuning_mask: u32,
+    /// Retail Rockstar shader bugfix bitmask (`PEGASUS_CORRECTIONS_MASK`).
+    pub(crate) opt_corrections_mask: u32,
+    /// Host adapter supports `D3D12_FILTER_MINIMUM_*` reduction samplers (`C61_LEAST_TEXEL`).
+    pub(crate) opt_min_filter_supported: bool,
     /// Host supports SM 6.2 native 16-bit shader ops (`half` / `i16`).
     pub(crate) opt_native_16bit: bool,
     /// Host view-heap null slot limit (`view_heap_limit()`, `0` = unknown/unclamped).
@@ -2534,11 +2551,11 @@ macro_rules! visit_operand_slots {
     }};
 }
 
-fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
+pub(in crate::emit) fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     visit_operand_slots!(op, |slot: &V| f(*slot));
 }
 
-fn rewrite_operands(op: &mut Op, mut transform: impl FnMut(V) -> V) {
+pub(in crate::emit) fn rewrite_operands(op: &mut Op, mut transform: impl FnMut(V) -> V) {
     visit_operand_slots!(op, |slot: &mut V| *slot = transform(*slot));
 }
 
@@ -2693,7 +2710,7 @@ impl AsRef<[usize]> for Succs {
     }
 }
 
-fn successors(term: Option<Term>) -> Succs {
+pub(in crate::emit) fn successors(term: Option<Term>) -> Succs {
     match term {
         None | Some(Term::Ret) => Succs::Exit,
         Some(Term::CondBr(_, yes, no)) => Succs::Branch([yes, no]),

@@ -21,19 +21,22 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod copies;
+mod depth_copy;
 mod draws;
 mod handoff;
+mod indirect_mesh;
 mod markers;
 mod split;
 mod values;
+mod wide_clear;
 
 use std::cell::UnsafeCell;
 use std::mem::offset_of;
 use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
-#[cfg(any(debug_assertions, test))]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed,
+};
 
 use crate::draw::State as DrawState;
 use crate::host::HostList;
@@ -377,6 +380,72 @@ impl SingleWriterDrawState {
     }
 }
 
+/// Lock-free lightweight shadow of bound list state used by Phase 4A
+/// `wide-clear` and `depth-copy` interceptions without mutating `DrawState`.
+struct ListDietTrack {
+    pipeline: AtomicUsize,
+    compute_table0: AtomicU64,
+    rtv_count: AtomicU8,
+    rtv_targets: [AtomicUsize; 8],
+}
+
+impl ListDietTrack {
+    const fn new() -> Self {
+        Self {
+            pipeline: AtomicUsize::new(0),
+            compute_table0: AtomicU64::new(0),
+            rtv_count: AtomicU8::new(0),
+            rtv_targets: [const { AtomicUsize::new(0) }; 8],
+        }
+    }
+
+    #[inline]
+    fn reset(&self, pipeline: This) {
+        self.pipeline.store(pipeline as usize, Relaxed);
+        self.compute_table0.store(0, Relaxed);
+        self.rtv_count.store(0, Relaxed);
+    }
+
+    #[inline]
+    fn set_pipeline(&self, pipeline: This) {
+        self.pipeline.store(pipeline as usize, Relaxed);
+    }
+
+    #[inline]
+    fn set_compute_table0(&self, handle: u64) {
+        self.compute_table0.store(handle, Relaxed);
+    }
+
+    #[inline]
+    fn set_rtvs(&self, rtv_resources: &[usize]) {
+        let n = rtv_resources.len().min(8);
+        for (dst, &res) in self.rtv_targets.iter().zip(rtv_resources.iter().take(n)) {
+            dst.store(res, Relaxed);
+        }
+        self.rtv_count.store(n as u8, Relaxed);
+    }
+
+    #[inline]
+    fn bound_rtvs(&self) -> ([usize; 8], usize) {
+        let n = usize::from(self.rtv_count.load(Relaxed)).min(8);
+        let mut out = [0usize; 8];
+        for (dst, src) in out.iter_mut().zip(self.rtv_targets.iter()).take(n) {
+            *dst = src.load(Relaxed);
+        }
+        (out, n)
+    }
+
+    #[inline]
+    fn bound_pipeline(&self) -> This {
+        self.pipeline.load(Relaxed) as This
+    }
+
+    #[inline]
+    fn bound_compute_table0(&self) -> u64 {
+        self.compute_table0.load(Relaxed)
+    }
+}
+
 /// A title command list: the console layout, then ours. The fields after
 /// [`Console`] drop in the order written.
 #[repr(C)]
@@ -389,6 +458,9 @@ struct TitleList {
     /// Lock-free dirty flag set when `blocks` becomes non-empty so `strip`
     /// and `reset` skip locking `blocks` when no upload blocks were allocated.
     has_blocks: AtomicBool,
+    /// Unkeyed heavy graphics recordings. Host lists can be swapped
+    /// out at detach, so this hint belongs to the logical title list.
+    hot_graphics: AtomicU8,
     /// The host list the calls record into now; none without a host GPU.
     host: Option<HostList>,
     /// The draw state the title has set (Pass 29C-1 lockless single-writer cell).
@@ -398,6 +470,8 @@ struct TitleList {
     submitted: Submitted,
     /// PIX events open on this list ([`markers`]).
     scopes: Mutex<Scopes>,
+    /// Lightweight Phase 4A state shadow (`wide-clear`, `depth-copy`).
+    diet: ListDietTrack,
 }
 
 const _: () = assert!(offset_of!(TitleList, kind) == 0x10);
@@ -427,6 +501,17 @@ impl TitleList {
     #[inline(always)]
     fn draw_state(&self) -> DrawStateGuard<'_> {
         self.draw.borrow_mut()
+    }
+
+    /// Consume once. A second reset without Close abandons the hint.
+    fn take_hot_graphics(&self) -> u8 {
+        self.hot_graphics.swap(0, Relaxed)
+    }
+
+    /// None for an unsplit recording, otherwise whether the split contains draws.
+    fn split_draws(&self) -> Option<bool> {
+        (!self.split.closed.is_empty() || !self.split.gate.is_empty())
+            .then(|| self.recorded().any(|part| part.coalesce.has_draws()))
     }
 
     /// The host queue the list's submissions go to is the compute one.
@@ -754,6 +839,9 @@ fn make_list(
         crate::host::host().and_then(|gpu| match gpu.new_list_for(compute_queue(list_type)) {
             Ok(mut recording) => {
                 recording.mark_for_title();
+                if !recording.is_compute() {
+                    recording.coalesce.arm_title_phase();
+                }
                 Some(recording)
             }
             Err(error) => {
@@ -769,11 +857,17 @@ fn make_list(
         console: Console::zeroed(),
         blocks: Mutex::new(Vec::new()),
         has_blocks: AtomicBool::new(false),
+        hot_graphics: AtomicU8::new(0),
         host,
         draw: SingleWriterDrawState::new(draw),
         split: Split::uncut(),
         submitted: Submitted::new(),
         scopes: Mutex::new(Scopes::default()),
+        diet: {
+            let d = ListDietTrack::new();
+            d.reset(first_pipeline);
+            d
+        },
     });
     object::hand_out(object::LIST, fresh, asked, &LIST_IIDS, made)
 }
@@ -821,6 +915,14 @@ extern "system" fn close(this: This) -> HRESULT {
     with_state_no_blas_flush(this, |host, draw| {
         draw.flush_pending_with(host, crate::omnissiah_mega_indirect::FlushReason::ListClose);
         draw.transfer_counts_to_host(host);
+        // SAFETY: the recording callback runs on this live title list.
+        let list = unsafe { TitleList::at(this) };
+        if !host.is_compute() {
+            // Only the first host owns the native-start prediction.
+            let first = list.split.closed.first().map_or(host, |part| &part.host);
+            let hot = first.coalesce.finish_title_recording(list.split_draws());
+            list.hot_graphics.store(hot, Relaxed);
+        }
         host.close();
     });
     if let Some(host) = host_list_raw(this) {
@@ -867,10 +969,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     crate::dlssfg::forget_recording(this);
     list.split.clear();
     list.submitted.forget();
+    list.diet.reset(pipeline);
     list.draw.reset_owner();
     unpoisoned(list.scopes.get_mut()).clear();
+    let prior_hot = list.take_hot_graphics();
     with_state_no_blas_flush(this, |recording, draw| {
         recording.reset();
+        if !recording.is_compute() {
+            recording.coalesce.arm_after_reset(prior_hot);
+        }
         crate::cardzones::own(recording, crate::cardzones::LIST_OPEN_ZONE);
         draw.reset(pipeline);
     });
@@ -1093,11 +1200,13 @@ fn test_list(list_type: u32, host: Option<HostList>) -> Box<TitleList> {
         console: Console::zeroed(),
         blocks: Mutex::new(Vec::new()),
         has_blocks: AtomicBool::new(false),
+        hot_graphics: AtomicU8::new(0),
         host,
         draw: SingleWriterDrawState::new(DrawState::default()),
         split: Split::uncut(),
         submitted: Submitted::new(),
         scopes: Mutex::new(Scopes::default()),
+        diet: ListDietTrack::new(),
     })
 }
 
@@ -1105,6 +1214,75 @@ fn test_list(list_type: u32, host: Option<HostList>) -> Box<TitleList> {
 mod single_writer_draw_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn d47_split_draws_include_the_tail_and_closed_middle_parts() {
+        use crate::host::fake_resource::stand_in;
+        use crate::host::pix_test_support::mock_host_list;
+
+        let (copy, copy_log) = mock_host_list();
+        copy.coalesce.mark_opened(true);
+        assert!(copy.coalesce.push_copy_buffer_region(
+            &copy,
+            &stand_in(0x1000),
+            0,
+            &stand_in(0x2000),
+            0,
+            16,
+        ));
+        copy.close_immediate();
+        let (draw, draw_log) = mock_host_list();
+        draw.coalesce.mark_opened(true);
+        let mut title = test_list(0, Some(draw));
+        assert_eq!(title.split_draws(), None);
+        title.split.closed.push(split::Part {
+            waits: vec![],
+            host: copy,
+        });
+        title.split.gate.push(ValueWait::pinned(0x3000, 3, 0, None));
+        assert_eq!(title.split_draws(), Some(false));
+        let draw = title.host.as_ref().unwrap();
+        assert!(draw.coalesce.push_draw_instanced(draw, 3, 1, 0, 0));
+        assert_eq!(title.split_draws(), Some(true));
+
+        draw.close_immediate();
+        let (tail, _) = mock_host_list();
+        title.split.closed.push(split::Part {
+            waits: std::mem::take(&mut title.split.gate),
+            host: title.host.replace(tail).unwrap(),
+        });
+        assert_eq!(title.split_draws(), Some(true));
+        title.hot_graphics.store(2, Relaxed);
+        assert_eq!(close(std::ptr::from_ref(&*title).cast()), S_OK);
+        assert_eq!(title.take_hot_graphics(), 0);
+        copy_log.assert_clean();
+        draw_log.assert_clean();
+    }
+
+    #[test]
+    fn d47_native_title_close_carries_history_across_host_swap_once() {
+        use crate::host::pix_test_support::mock_host_list;
+
+        let mut title = test_list(0, None);
+        for pass in 0..2 {
+            let (mut host, journal) = mock_host_list();
+            host.mark_for_title();
+            host.coalesce.mark_opened(true);
+            title.host = Some(host);
+            let host = title.host.as_ref().unwrap();
+            host.coalesce.arm_after_reset(title.take_hot_graphics());
+            for _ in 0..crate::pegasus_coalesce::early_replay_min_cmds() {
+                assert!(host.coalesce.push_draw_instanced(host, 3, 1, 0, 0));
+            }
+            // Drain explicitly to exercise a spill without starting workers.
+            host.materialize_stream();
+            assert_eq!(close(std::ptr::from_ref(&*title).cast()), S_OK);
+            assert_eq!(title.hot_graphics.load(Relaxed), pass + 1);
+            journal.assert_clean();
+        }
+        assert_eq!(title.take_hot_graphics(), 2);
+        assert_eq!(title.take_hot_graphics(), 0);
+    }
 
     #[test]
     fn single_writer_draw_allows_clean_close_and_cross_thread_handoff() {

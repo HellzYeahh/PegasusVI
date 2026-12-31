@@ -46,6 +46,11 @@ pub const CRIMSON_BORDER: D2D1_COLOR_F = rgb(0x69, 0x29, 0x2E);
 pub const SLATE_PILL_BG: D2D1_COLOR_F = rgb(0x19, 0x20, 0x30);
 pub const SLATE_PILL_BORDER: D2D1_COLOR_F = rgb(0x2E, 0x39, 0x50);
 
+// Muted Grayish-Blue (completed / inactive Full Native Prepare button)
+pub const SLATE_BLUE_BG: D2D1_COLOR_F = rgb(0x23, 0x30, 0x44);
+pub const SLATE_BLUE_BORDER: D2D1_COLOR_F = rgb(0x3B, 0x4F, 0x6B);
+pub const SLATE_BLUE_TEXT: D2D1_COLOR_F = rgb(0x94, 0xA8, 0xC4);
+
 // Typography
 pub const TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xEC, 0xEF, 0xF4);
 pub const TEXT_SECONDARY: D2D1_COLOR_F = rgb(0x9B, 0xA4, 0xB5);

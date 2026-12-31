@@ -345,6 +345,7 @@ pub(super) fn enqueue_built(
 /// Cancels any pending compaction entry when a BLAS is released.
 #[allow(dead_code)]
 pub(super) fn cancel(title_name: u64) {
+    super::static_index_cache::retire(title_name);
     let mut guard = lock_compactor();
     if let Some(state) = guard.as_mut() {
         let _ = state.cancel(title_name);
@@ -410,6 +411,7 @@ pub(super) fn drain_and_compact(
             "rt/blas_compact: reaping fence-verified uncompacted source BLAS"
         );
         let _ = crate::cardmem::reap_com(retired.old_bytes as usize, retired.payload);
+        super::static_index_cache::retire(retired.title_name);
     }
 
     if candidates.is_empty() {

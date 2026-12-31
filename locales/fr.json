@@ -328,6 +328,8 @@
     "setting.fg_rt_lights.about": "Améliore lumières RT locales et ombres solaires 1/2 RPP en direct (requiert Ombres locales RT).",
     "setting.fg_rt_water.label": "Eau 100 % RT",
     "setting.fg_rt_water.about": "Impose des reflets d'eau DXR 1.2 sans repli SSR ni coupe de budget. Immédiat.",
+    "setting.solarius_gi.label": "Solarius RT Overdrive",
+    "setting.solarius_gi.about": "Éclairage diffus RT multi-rebonds optionnel (2-4 rebonds), résolution temporelle et DLSS-RR. Désactivé par défaut ; requiert RT.",
     "setting.reflection_quality.label": "Cubemaps reflets",
     "setting.reflection_quality.about": "Résolution des cubemaps d'environnement (Faible : 128 px, Élevé : 256 px).",
     "setting.mirror_quality.label": "Reflets miroirs",
@@ -556,6 +558,18 @@
     "status.fg_rt_lights_armed": "Armé : en attente de passes d'ombres RT.",
     "status.fg_rt_lights_active": "Actif : {0} passes d'ombres RT améliorées.",
     "status.fg_rt_water_armed": "Armé : en attente de passes d'eau RT.",
-    "status.fg_rt_water_active": "Actif : {0} passes d'eau RT améliorées."
+    "status.fg_rt_water_active": "Actif : {0} passes d'eau RT améliorées.",
+
+    "hyperion.bake_mode.label": "Mode de préparation",
+    "hyperion.bake_mode.textures_only": "Textures uniquement",
+    "hyperion.bake_mode.textures_and_pieces": "Textures + Géométrie (Optionnel)",
+    "hyperion.bake_mode.textures_only_hint": "Par défaut : convertit uniquement les textures. Le jeu instantané sans bake reste actif (0 o).",
+    "hyperion.bake_mode.textures_and_pieces_hint": "Optionnel : ajoute des packs géométrie DirectStorage vérifiés avec les textures ({0} estimés).",
+    "hyperion.pieces.label": "Packs de géométrie (Optionnel)",
+    "hyperion.pieces.status_zero_bake": "Mode sans bake actif par défaut (0 pack, 0 o sur le disque).",
+    "hyperion.pieces.status_ready": "{0} pack(s) géométrie prêt(s) ({1} entrées, {2} sur le disque).",
+    "hyperion.pieces.status_corrupt": "{0} pack(s) géométrie ont échoué à la vérification et doivent être reconstruits.",
+    "hyperion.pieces.estimate": "Espace géométrie estimé : {0}",
+    "hyperion.pieces.confirm_note": "L'accélération géométrique est strictement optionnelle. Les fichiers du jeu ne sont jamais modifiés."
   }
 }

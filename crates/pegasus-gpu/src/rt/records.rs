@@ -191,9 +191,21 @@ pub(crate) fn record_unbuilt_tlas_inits(
     let to_init: Vec<u64> = {
         let built = GPU_BUILT_TLASES.lock().unwrap_or_else(|e| e.into_inner());
         let mut addrs = Vec::new();
+        let mut candidates = Vec::with_capacity(pending.len());
         for &(addr, _, _) in pending {
-            if addr != 0 && !built.contains(&addr) && !addrs.contains(&addr) {
-                addrs.push(addr);
+            if addr != 0 {
+                candidates.push(addr);
+                if !built.contains(&addr) && !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+        }
+        drop(built);
+        // Phase 4A `bvh_empty_scene`: include any TLAS that transitioned implicitly
+        // from non-empty -> empty so a fresh 0-instance TLAS build overwrites stale BLAS VAs.
+        for empty_addr in super::empty_scene::take_pending_zero_builds(&candidates) {
+            if empty_addr != 0 && !addrs.contains(&empty_addr) {
+                addrs.push(empty_addr);
             }
         }
         addrs
@@ -614,6 +626,8 @@ pub(super) fn end_at(name: u64) {
 /// key are parked in `BlasVault` (with no `RECORDS` lock held) instead of being destroyed.
 pub(super) fn ended(name: u64, taken: Option<HostStructure>) {
     clear_gpu_built_tlas(name);
+    super::empty_scene::forget(name);
+    super::static_index_cache::retire(name);
     super::slots::top_ended(name);
     super::omm::forget_blas(name);
     super::build::forget_static_seed(name);
@@ -654,6 +668,9 @@ pub(crate) fn released(start_at: usize, bytes: usize) {
         return;
     }
     let (start, end) = (start_at as u64, (start_at + bytes) as u64);
+    super::static_index_cache::retire_range(start, end);
+    super::packed_bvh_facts::unbind_dehydrated_range(start, end);
+    super::empty_scene::forget_range(start, end);
     let inside: Vec<(u64, HostStructure)> = {
         let mut guard = map();
         let Some(records) = guard.as_mut() else {
@@ -674,6 +691,43 @@ pub(crate) fn released(start_at: usize, bytes: usize) {
         super::hits::ended_with_memory(name);
         ended(name, Some(record));
     }
+}
+
+/// Pins top-level acceleration structure `name` (its buffer, mapping, `BottomKeep`,
+/// `bottom_copies`, and instance array) onto `bind_list`, marks `bind_list.mark_reads_rt()`,
+/// records a pending TLAS read if not yet GPU-built on this list, and returns
+/// `(tlas_gpu_va, instances_gpu_va, tlas_buffer)` without substituting the empty TLAS.
+pub(crate) fn mark_top_read_on_list(
+    bind_list: &HostList,
+    name: u64,
+) -> Option<(u64, u64, ID3D12Resource)> {
+    let setup = made()?;
+    let pool_start = setup.copies.pool.gpu;
+    let records = map_read();
+    let top = records.as_ref()?.get(&name).filter(|s| s.is_top)?;
+    bind_list.mark_reads_rt();
+    bind_list.keep(&top.buffer);
+    keep_span(bind_list, &top.mapping);
+    if !is_gpu_built_tlas(top.address) && !bind_list.has_tlas_build(top.address) {
+        bind_list.note_pending_tlas_read(top.address, top.buffer.clone(), top.mapping.clone());
+    }
+    if let Some(keep) = &top.keep {
+        keep_holds(bind_list, keep);
+    }
+    if let Some(copies) = &top.bottom_copies {
+        keep_bottom_copies(bind_list, copies);
+    }
+    let instances = top.positions.as_ref().map_or(pool_start, |array| {
+        keep_positions(bind_list, array);
+        pool_start + array.at
+    });
+    Some((top.address, instances, top.buffer.clone()))
+}
+
+/// Returns `(empty_tlas_gpu_va, empty_tlas_resource)` for safe unused Far-TLAS root binding.
+pub(crate) fn empty_top_info() -> Option<(u64, ID3D12Resource)> {
+    let setup = made()?;
+    Some((setup.empty.gpu, setup.empty.resource.clone()))
 }
 
 /// For a translated query (`draw.rs`): the card address of the top level its structure view

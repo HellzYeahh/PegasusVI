@@ -237,7 +237,7 @@ impl HeldArgs {
         {
             return;
         }
-        let gl = list.d3d_list();
+        let gl = list.d3d_list_direct();
         // SAFETY: as the caller promises.
         let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
         unsafe {
@@ -353,7 +353,7 @@ impl HeldArgs {
         {
             return;
         }
-        let gl = list.d3d_list();
+        let gl = list.d3d_list_direct();
         // SAFETY: as the caller promises. The words outside `run` are
         // already on the list under this signature and bind point, and D3D12
         // keeps root constants that are not written.

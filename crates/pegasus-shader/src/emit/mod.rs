@@ -110,6 +110,7 @@ mod shader;
 #[path = "sites.rs"]
 pub mod sites;
 mod threading;
+pub mod tunings;
 pub mod validator;
 mod wave;
 
@@ -184,17 +185,21 @@ fn dominators_across_diamond_backedge_and_disconnected_block() {
     assert!(!tree.dominates(0, 5));
 }
 
+#[cfg(test)]
+pub(crate) use lower::EmitHostTestGuard;
 pub use lower::{
-    amd_rdna2_safe, host_amd_rdna2, host_float_bits, host_is_nvidia, host_min_wave,
-    host_native_16bit, host_needs_wave32_pin, host_radv, host_uses_wave32, nv_mesh_ps_cbv_fix,
-    nv_mesh_ps_cbv_mode_tag, radv_anim_cache, set_host_amd_rdna2, set_host_max_wave,
+    amd_rdna2_safe, host_amd_rdna2, host_amd_rdna3, host_float_bits, host_is_nvidia,
+    host_min_filter, host_min_wave, host_native_16bit, host_needs_wave32_pin, host_radv,
+    host_uses_wave32, nv_mesh_ps_cbv_fix, nv_mesh_ps_cbv_mode_tag, radv_anim_cache,
+    set_host_amd_rdna2, set_host_amd_rdna3, set_host_max_wave, set_host_min_filter,
     set_host_min_wave, set_host_native_16bit, set_host_nvidia, set_host_radv,
 };
 pub use promote::{
     MAX_PROMOTED_CBV_BYTES, MAX_PROMOTED_CBVS, MAX_PROMOTED_GFX_RAW_CBVS, MAX_PROMOTED_ROOT_VIEWS,
-    MAX_PROMOTED_VIEWS, PROMOTED_SPACE, PromoteScope, PromotedBinding, PromotedKind,
-    parse_promote_policy, promote_enabled_for_hash, promote_enabled_for_stage,
-    root_signature_dwords, with_baseline_bindings,
+    MAX_PROMOTED_VIEWS, PROMOTED_SPACE, PromotePolicy, PromoteScope, PromotedBinding, PromotedKind,
+    c6_tables_enabled, parse_c6_tables, parse_promote_policy, parse_promote_policy_with_c6,
+    promote_enabled_for_hash, promote_enabled_for_stage, root_signature_dwords,
+    with_baseline_bindings,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -212,6 +217,10 @@ pub use shader::{
 pub use shader::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 pub use shader::{USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO};
 pub use shader::{USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+pub use tunings::corrections::{
+    BugStatus, RETAIL_BUG_AUDIT, RetailBugAudit, disable_conservative_raster_for,
+    is_cable_raster_shader,
+};
 
 /// The default loop limit without an override: `0` (uncapped).
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -293,6 +302,294 @@ thread_local! {
     static C4_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
     static C41_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
     static C5_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    static C6_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    static C61_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    static DRIVER_GUARDS_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    static DG_NUMBERS_FULL_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static TUNING_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    static CORRECTIONS_OPT_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Compiler 6.1 net-new general optimization bitmask (`PEGASUS_C61_MASK`, default [`C61_ALL`]):
+/// - [`C61_ANSWERS`] (`0x01`): Constant small-domain switch/if-else chains -> branchless bitmask shifts.
+/// - [`C61_SHARED_RAYS`] (`0x02`): Reuse one `RayQuery` local across non-overlapping trace lifetimes.
+/// - [`C61_LATE_LINES`] (`0x04`): Occupancy-aware pure-math sinking across loops/branches without LICM regressions.
+/// - [`C61_AGAIN`] (`0x08`): Consecutive identical-condition `if (cond) { A } ... if (cond) { B }` fusion.
+/// - [`C61_FOLDS`] (`0x10`): Octahedral normal unfold branchless sign-bit XOR idiom.
+/// - [`C61_EDGES`] (`0x20`): Fold `normalize(0)` guard epsilon into innermost `dot(v, v)` FMA.
+/// - [`C61_LEAST_TEXEL`] (`0x40`): 4-texel min-only depth gather -> single minimum-reduction `sampleLevel(0)`.
+pub const C61_ANSWERS: u32 = 1 << 0;
+pub const C61_SHARED_RAYS: u32 = 1 << 1;
+pub const C61_LATE_LINES: u32 = 1 << 2;
+pub const C61_AGAIN: u32 = 1 << 3;
+pub const C61_FOLDS: u32 = 1 << 4;
+pub const C61_EDGES: u32 = 1 << 5;
+pub const C61_LEAST_TEXEL: u32 = 1 << 6;
+pub const C61_ALL: u32 = C61_ANSWERS
+    | C61_SHARED_RAYS
+    | C61_LATE_LINES
+    | C61_AGAIN
+    | C61_FOLDS
+    | C61_EDGES
+    | C61_LEAST_TEXEL;
+
+/// Active Compiler 6.1 optimization bitmask from `PEGASUS_C61_MASK`
+/// (unset defaults to [`C61_ALL`]; `0` disables all Compiler 6.1 passes cleanly;
+/// decimal or `0x` hex selects individual passes). Included in `SWITCHES`.
+#[inline]
+pub fn c61_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = C61_OPT_OVERRIDE.with(Cell::get) {
+        return forced & C61_ALL;
+    }
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| parse_c61_opt(crate::env_var("PEGASUS_C61_MASK").ok().as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_c61_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            C61_OPT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = C61_OPT_OVERRIDE.with(|slot| slot.replace(Some(mask & C61_ALL)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Post-optimization NVIDIA / cross-vendor driver correctness guards (`PEGASUS_DRIVER_GUARDS`):
+/// - [`DG_NUMBERS`] (`0x01`): NaN-safe float compares on non-provably-finite operands + NaN UAV/RT store sanitization.
+/// - [`DG_ADDS`] (`0x02`): Negated GroupShared `InterlockedAdd` (`0 - x`, `~x + 1`) -> short CAS loop on NVIDIA.
+/// - [`DG_HELPERS`] (`0x04`): Pixel-shader `WaveReadLaneFirst` waterfall helper-lane escape (`isHelperLane`).
+/// - [`DG_MEETS`] (`0x08`): Uniformize `GroupMemoryBarrierWithGroupSync` out of divergent/early-return paths.
+/// - [`DG_POINTS`] (`0x10`): `+1/512` texel UV offset on exact integer-step point-sampler reads on NVIDIA.
+/// - [`DG_RECIPROCALS`] (`0x20`): 1-ULP FMA reciprocal refinement before `ceil`/`floor`/integer casts.
+pub const DG_NUMBERS: u32 = 1 << 0;
+pub const DG_ADDS: u32 = 1 << 1;
+pub const DG_HELPERS: u32 = 1 << 2;
+pub const DG_MEETS: u32 = 1 << 3;
+pub const DG_POINTS: u32 = 1 << 4;
+pub const DG_RECIPROCALS: u32 = 1 << 5;
+pub const DG_CROSS_VENDOR: u32 = DG_MEETS | DG_RECIPROCALS;
+pub const DG_ALL: u32 = DG_NUMBERS | DG_ADDS | DG_HELPERS | DG_MEETS | DG_POINTS | DG_RECIPROCALS;
+
+/// Active post-optimization driver correctness guards (`PEGASUS_DRIVER_GUARDS`):
+/// defaults to [`DG_ALL`] on NVIDIA and [`DG_CROSS_VENDOR`] on AMD/Intel when unset.
+#[inline]
+pub fn driver_guards() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = DRIVER_GUARDS_OVERRIDE.with(Cell::get) {
+        return forced & DG_ALL;
+    }
+    static ENV_OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
+    let env = *ENV_OVERRIDE.get_or_init(|| {
+        parse_u32_setting(crate::env_var("PEGASUS_DRIVER_GUARDS").ok().as_deref())
+            .map(|m| m & DG_ALL)
+    });
+    env.unwrap_or_else(|| {
+        if host_is_nvidia() {
+            DG_ALL
+        } else {
+            DG_CROSS_VENDOR
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_driver_guards<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DRIVER_GUARDS_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = DRIVER_GUARDS_OVERRIDE.with(|slot| slot.replace(Some(mask & DG_ALL)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Opt-in full aggressive float-compare & store wrapping for [`DG_NUMBERS`]
+/// (`PEGASUS_DG_NUMBERS_FULL=1`, default `false`). When `false`, [`DG_NUMBERS`]
+/// stays surgical: guards explicit `UNO`/`ORD` NaN probes on non-finite sources
+/// and sanitizes non-finite compute `textureStore.f32` UAV payloads without
+/// inflating ordinary finite lighting/geometry comparisons. Included in `SWITCHES`.
+#[inline]
+pub fn dg_numbers_full() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = DG_NUMBERS_FULL_OVERRIDE.with(Cell::get) {
+        return forced;
+    }
+    static FULL: OnceLock<bool> = OnceLock::new();
+    *FULL.get_or_init(|| {
+        crate::env_var("PEGASUS_DG_NUMBERS_FULL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_dg_numbers_full<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DG_NUMBERS_FULL_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = DG_NUMBERS_FULL_OVERRIDE.with(|slot| slot.replace(Some(enabled)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Per-shader bit-exact algorithmic tunings bitmask (`PEGASUS_TUNING_MASK`, default [`TUNING_ALL`]):
+/// - [`TUNING_SUN_MARCH`] (`0x001`): Prefetch first K cloud sun-march density + noise reads before loop.
+/// - [`TUNING_STEP_READS`] (`0x002`): Burst-prefetch late volumetric-fog texture reads under 144-VGPR cliff.
+/// - [`TUNING_RAY_JOBS`] (`0x004`): Wave32/Wave64-portable wave-cooperative RT tile-job binning.
+/// - [`TUNING_HAIR_SEARCH`] (`0x008`): Wave-parallel coarse + binary search replacing 1,024-step linear scan.
+/// - [`TUNING_HAIR_SHAPES`] (`0x010`): Conservative AABB/bounding-sphere pre-cull for hair collision shapes.
+/// - [`TUNING_EARLY_READS`] (`0x020`): Hoist independent G-buffer/history fetches upward past pure ALU.
+/// - [`TUNING_ONE_FILL`] (`0x040`): Fuse duplicate/disjoint LDS tile fills & drop redundant group barrier.
+/// - [`TUNING_ONE_LEVEL`] (`0x080`): Explicit `sampleLevel(..., 0.0)` on provably 1-mip views.
+/// - [`TUNING_ONE_TEXEL`] (`0x100`): Reuse full-res read-only SRV depth loads across UAV writes in GI resolve.
+pub const TUNING_SUN_MARCH: u32 = 1 << 0;
+pub const TUNING_STEP_READS: u32 = 1 << 1;
+pub const TUNING_RAY_JOBS: u32 = 1 << 2;
+pub const TUNING_HAIR_SEARCH: u32 = 1 << 3;
+pub const TUNING_HAIR_SHAPES: u32 = 1 << 4;
+pub const TUNING_EARLY_READS: u32 = 1 << 5;
+pub const TUNING_ONE_FILL: u32 = 1 << 6;
+pub const TUNING_ONE_LEVEL: u32 = 1 << 7;
+pub const TUNING_ONE_TEXEL: u32 = 1 << 8;
+pub const TUNING_ALL: u32 = TUNING_SUN_MARCH
+    | TUNING_STEP_READS
+    | TUNING_RAY_JOBS
+    | TUNING_HAIR_SEARCH
+    | TUNING_HAIR_SHAPES
+    | TUNING_EARLY_READS
+    | TUNING_ONE_FILL
+    | TUNING_ONE_LEVEL
+    | TUNING_ONE_TEXEL;
+
+/// Active per-shader algorithmic tuning bitmask from `PEGASUS_TUNING_MASK`
+/// (unset defaults to [`TUNING_ALL`]; `0` disables all tunings cleanly). Included in `SWITCHES`.
+#[inline]
+pub fn tuning_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = TUNING_OPT_OVERRIDE.with(Cell::get) {
+        return forced & TUNING_ALL;
+    }
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| parse_tuning_opt(crate::env_var("PEGASUS_TUNING_MASK").ok().as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_tuning_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TUNING_OPT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = TUNING_OPT_OVERRIDE.with(|slot| slot.replace(Some(mask & TUNING_ALL)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Retail Rockstar shader bugfix bitmask (`PEGASUS_CORRECTIONS_MASK`, default [`FIX_ALL`]).
+pub const FIX_REFLECTION_TILE: u32 = 1 << 0;
+pub const FIX_FULL_REFLECTIONS: u32 = 1 << 1;
+pub const FIX_LAMP_SHADOWS: u32 = 1 << 2;
+pub const FIX_LAMP_FILTER: u32 = 1 << 3;
+pub const FIX_UNTRACED_RAYS: u32 = 1 << 4;
+pub const FIX_FOG_TILES: u32 = 1 << 5;
+pub const FIX_WATER_COLUMNS: u32 = 1 << 6;
+pub const FIX_TILES_OUTSIDE: u32 = 1 << 7;
+pub const FIX_START_VALUES: u32 = 1 << 8;
+pub const FIX_TILE_EDGES: u32 = 1 << 9;
+pub const FIX_MESH_RECORD: u32 = 1 << 10;
+pub const FIX_CABLE_RASTER: u32 = 1 << 11;
+pub const FIX_ALL: u32 = FIX_REFLECTION_TILE
+    | FIX_FULL_REFLECTIONS
+    | FIX_LAMP_SHADOWS
+    | FIX_LAMP_FILTER
+    | FIX_UNTRACED_RAYS
+    | FIX_FOG_TILES
+    | FIX_WATER_COLUMNS
+    | FIX_TILES_OUTSIDE
+    | FIX_START_VALUES
+    | FIX_TILE_EDGES
+    | FIX_MESH_RECORD
+    | FIX_CABLE_RASTER;
+
+/// Active retail Rockstar shader bugfix bitmask from `PEGASUS_CORRECTIONS_MASK`
+/// (unset defaults to [`FIX_ALL`]; `0` disables net-new IR corrections). Included in `SWITCHES`.
+#[inline]
+pub fn corrections_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = CORRECTIONS_OPT_OVERRIDE.with(Cell::get) {
+        return forced & FIX_ALL;
+    }
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        parse_corrections_opt(crate::env_var("PEGASUS_CORRECTIONS_MASK").ok().as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_corrections_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CORRECTIONS_OPT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = CORRECTIONS_OPT_OVERRIDE.with(|slot| slot.replace(Some(mask & FIX_ALL)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Compiler 6.0 structured SSA optimization bitmask (`PEGASUS_C6_OPT`, default [`C6_ALL`]):
+/// - [`C6_LOAD4_COALESCE`] (`0x01`): Vendor-neutral intra-block raw-buffer (`+0/+4/+8/+12`)
+///   `Load2`/`Load4` coalescing (incl. cross-type `.f32`/`.i32` & alignment-proven offsets)
+///   and same-row `cbufferLoadLegacy` unification.
+/// - [`C6_ARM_HOIST_SINK`] (`0x02`): Pressure-bounded structured `if/else` diamond arm
+///   hoisting for duplicated CBV/SRV loads and post-merge sinking of single-diff tail pure ops.
+/// - [`C6_REDUNDANT_RELOAD`] (`0x04`): Dominator and intra-block elimination of redundant
+///   read-only CBV and raw-SRV loads (incl. lane-slice subsumption) across write/barrier-free paths.
+/// - [`C6_DEAD_DESC_MASK`] (`0x08`): Monotone known-zero-bit stripping of dead/subsumed
+///   descriptor-index bit-masks and redundant heap-limit `UMin` clamps.
+pub const C6_LOAD4_COALESCE: u32 = 1 << 0;
+pub const C6_ARM_HOIST_SINK: u32 = 1 << 1;
+pub const C6_REDUNDANT_RELOAD: u32 = 1 << 2;
+pub const C6_DEAD_DESC_MASK: u32 = 1 << 3;
+pub const C6_ALL: u32 =
+    C6_LOAD4_COALESCE | C6_ARM_HOIST_SINK | C6_REDUNDANT_RELOAD | C6_DEAD_DESC_MASK;
+
+/// Active Compiler 6.0 optimization bitmask from `PEGASUS_C6_OPT`
+/// (unset defaults to [`C6_ALL`]; `0` disables all Compiler 6.0 passes cleanly;
+/// decimal or `0x` hex selects individual passes). Included in `SWITCHES`.
+#[inline]
+pub fn c6_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(forced) = C6_OPT_OVERRIDE.with(Cell::get) {
+        return forced & C6_ALL;
+    }
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| parse_c6_opt(crate::env_var("PEGASUS_C6_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_c6_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            C6_OPT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = C6_OPT_OVERRIDE.with(|slot| slot.replace(Some(mask & C6_ALL)));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// Compiler 5.0 optimization bitmask (`PEGASUS_C5_OPT`, default [`C5_ALL`]):
@@ -535,6 +832,90 @@ fn parse_c5_opt(raw: Option<&str>) -> u32 {
     parse_u32_setting(raw).map_or(C5_ALL, |mask| mask & C5_ALL)
 }
 
+fn parse_c6_opt(raw: Option<&str>) -> u32 {
+    parse_u32_setting(raw).map_or(C6_ALL, |mask| mask & C6_ALL)
+}
+
+fn parse_c61_opt(raw: Option<&str>) -> u32 {
+    parse_u32_setting(raw).map_or(C61_ALL, |mask| mask & C61_ALL)
+}
+
+fn parse_tuning_opt(raw: Option<&str>) -> u32 {
+    parse_u32_setting(raw).map_or(TUNING_ALL, |mask| mask & TUNING_ALL)
+}
+
+fn parse_corrections_opt(raw: Option<&str>) -> u32 {
+    parse_u32_setting(raw).map_or(FIX_ALL, |mask| mask & FIX_ALL)
+}
+
+#[test]
+fn phase3_c61_driver_guards_tuning_and_correction_switches_parse_cleanly() {
+    assert_eq!(parse_c61_opt(None), C61_ALL);
+    assert_eq!(parse_c61_opt(Some("0")), 0);
+    assert_eq!(
+        parse_c61_opt(Some("0x55")),
+        C61_ANSWERS | C61_LATE_LINES | C61_FOLDS | C61_LEAST_TEXEL
+    );
+    assert_eq!(parse_c61_opt(Some("0xFFFF")), C61_ALL);
+    assert_eq!(with_c61_opt(0, c61_opt), 0);
+    assert_eq!(
+        with_c61_opt(C61_SHARED_RAYS | C61_AGAIN, c61_opt),
+        C61_SHARED_RAYS | C61_AGAIN
+    );
+
+    assert_eq!(with_driver_guards(0, driver_guards), 0);
+    assert_eq!(with_driver_guards(DG_ALL, driver_guards), DG_ALL);
+    assert_eq!(
+        with_driver_guards(DG_CROSS_VENDOR, driver_guards),
+        DG_MEETS | DG_RECIPROCALS
+    );
+    assert!(!with_dg_numbers_full(false, dg_numbers_full));
+    assert!(with_dg_numbers_full(true, dg_numbers_full));
+
+    assert_eq!(parse_tuning_opt(None), TUNING_ALL);
+    assert_eq!(parse_tuning_opt(Some("0")), 0);
+    assert_eq!(
+        parse_tuning_opt(Some("0x105")),
+        TUNING_SUN_MARCH | TUNING_RAY_JOBS | TUNING_ONE_TEXEL
+    );
+    assert_eq!(
+        with_tuning_opt(TUNING_HAIR_SEARCH, tuning_opt),
+        TUNING_HAIR_SEARCH
+    );
+
+    assert_eq!(parse_corrections_opt(None), FIX_ALL);
+    assert_eq!(parse_corrections_opt(Some("0")), 0);
+    assert_eq!(
+        parse_corrections_opt(Some("0x815")),
+        FIX_REFLECTION_TILE | FIX_LAMP_SHADOWS | FIX_UNTRACED_RAYS | FIX_CABLE_RASTER
+    );
+    assert_eq!(
+        with_corrections_opt(FIX_TILE_EDGES, corrections_opt),
+        FIX_TILE_EDGES
+    );
+}
+
+#[test]
+fn c6_opt_kill_switch_parses_defaults_hex_and_override() {
+    assert_eq!(parse_c6_opt(None), C6_ALL);
+    assert_eq!(parse_c6_opt(Some("bad")), C6_ALL);
+    assert_eq!(parse_c6_opt(Some("0")), 0);
+    assert_eq!(
+        parse_c6_opt(Some("0x5")),
+        C6_LOAD4_COALESCE | C6_REDUNDANT_RELOAD
+    );
+    assert_eq!(
+        parse_c6_opt(Some("0xA")),
+        C6_ARM_HOIST_SINK | C6_DEAD_DESC_MASK
+    );
+    assert_eq!(parse_c6_opt(Some("0xFF")), C6_ALL);
+    assert_eq!(with_c6_opt(0, c6_opt), 0);
+    assert_eq!(
+        with_c6_opt(C6_LOAD4_COALESCE | C6_DEAD_DESC_MASK, c6_opt),
+        C6_LOAD4_COALESCE | C6_DEAD_DESC_MASK
+    );
+}
+
 #[test]
 fn c5_opt_kill_switch_parses_defaults_hex_and_override() {
     assert_eq!(parse_c5_opt(None), C5_ALL);
@@ -678,6 +1059,10 @@ pub struct HostShader {
     /// statically enumerated `RootType::Table` / `RootType::Descriptor` (e.g.
     /// `RootType::ResourceHeap` dynamic heap index).
     pub writes_resource_heap: bool,
+    /// True iff any inline DXR ray-query site resolved a dynamic TLAS directly
+    /// from `ResourceDescriptorHeap` (`RootType::ResourceHeap`), requiring host
+    /// heap-RTAS residency and `SLOT_SHIFTS` `SHIFT_STRUCTURE` guards.
+    pub uses_heap_rtas: bool,
     /// Exact emitted `[lds_dwords x i32]` global size in bytes (`0` when no LDS global emitted).
     #[cfg(test)]
     pub lds_allocated_bytes: u32,
@@ -883,6 +1268,7 @@ pub fn quad_mask_ps(upstream_dxbc: &[u8]) -> Result<HostShader, ShaderError> {
         lds_meetings: [0, 0],
         promoted: Vec::new(),
         writes_resource_heap: false,
+        uses_heap_rtas: false,
         #[cfg(test)]
         lds_allocated_bytes: 0,
     })
@@ -1719,6 +2105,7 @@ fn emit_program(
         slot_views: lowered.slot_views,
         promoted: lowered.promoted,
         writes_resource_heap: lowered.writes_resource_heap,
+        uses_heap_rtas: lowered.uses_heap_rtas,
         #[cfg(test)]
         lds_allocated_bytes: lowered.lds_allocated_bytes,
     };

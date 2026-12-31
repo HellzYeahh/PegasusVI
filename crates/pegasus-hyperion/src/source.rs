@@ -439,3 +439,27 @@ pub fn extract_archive_inputs(archive: &DiscoveredArchive) -> Result<Vec<BakeTex
         SourceContainerKind::Ttpf => Ok(Vec::new()),
     }
 }
+
+/// Discovers all baked `.pgpc` geometry piece packs inside `pieces_dir` in deterministic sorted order.
+/// Returns an empty vector with zero error when `pieces_dir` does not exist (Zero-Bake default).
+#[must_use]
+pub fn discover_piece_packs(pieces_dir: &Path) -> Vec<PathBuf> {
+    if !pieces_dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(pieces_dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pgpc"))
+        })
+        .collect();
+    found.sort();
+    found
+}

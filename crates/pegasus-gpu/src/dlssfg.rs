@@ -1854,6 +1854,8 @@ impl PacerSession {
         for _ in 0..slot_count {
             surface_slots.push(SurfaceSlot::default());
         }
+        PRESENT_FENCE_NEXT.store(0, Ordering::Release);
+        PRESENT_FENCE_DONE.store(0, Ordering::Release);
         Some(PacerSession {
             swap: sc.clone(),
             win_spec,
@@ -1988,11 +1990,13 @@ impl PacerSession {
     ) -> Option<u64> {
         // SAFETY: live present fence.
         let completed = unsafe { self.present_fence.GetCompletedValue() };
+        PRESENT_FENCE_DONE.store(completed, Ordering::Release);
         self.present_retire_queue.retain(|(fv, _)| *fv > completed);
 
         let slot_idx = Self::acquire_cmd_slot(gpu, &mut self.present_cmd_pool, completed)?;
         let slot = &mut self.present_cmd_pool[slot_idx];
         let next_fv = self.present_seq + 1;
+        PRESENT_FENCE_NEXT.store(next_fv, Ordering::Release);
         // SAFETY: allocator & list are idle (`fence_val <= completed`), reset, recorded, closed,
         // and submitted on the dedicated high-priority `present_queue`.
         let submit_res = unsafe {
@@ -2110,9 +2114,9 @@ impl PacerSession {
                 } else {
                     Some(STATE_PICTURE_IDLE)
                 };
-                if let Some((s_uav, s_rb)) =
-                    crate::sentinel::tap_post_upscale_world(host, cmd, blit_tex, blit_fmt, src_st)
-                {
+                if let Some((s_uav, s_rb)) = crate::sentinel::tap_post_upscale_world(
+                    host, cmd, blit_tex, blit_fmt, src_st, true,
+                ) {
                     overlay_hold_sentinel = Some((s_uav, s_rb));
                 }
             }
@@ -2436,6 +2440,21 @@ fn build_fg_feature(cmd: &d3d12::ID3D12GraphicsCommandList, key: FeatureKey) -> 
         }
     }
     Some(FgFeature { backend, key })
+}
+
+/// Lock-free `present_fence` mirror for `sentinel::gpu` post-upscale readbacks so
+/// `Pegasus PRESENT` slots are strictly fence-retired without touching `SESSION_LOCK`.
+static PRESENT_FENCE_NEXT: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+static PRESENT_FENCE_DONE: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
+/// Returns `(next_to_signal, last_observed_completed)` for the active FG `present_fence`.
+/// Returns `(0, 0)` when no FG pacer session is active.
+#[inline]
+pub(crate) fn present_fence_progress() -> (u64, u64) {
+    (
+        PRESENT_FENCE_NEXT.load(Ordering::Acquire),
+        PRESENT_FENCE_DONE.load(Ordering::Acquire),
+    )
 }
 
 fn build_ngx_fg(
@@ -3337,6 +3356,7 @@ pub(crate) fn release_before_resize() {
         }
         sess.eval_retire_queue.clear();
         sess.present_retire_queue.clear();
+        PRESENT_FENCE_DONE.store(sess.present_seq, Ordering::Release);
     }
     drop(guard);
     *lock_unpoison(&INPUT_CACHE) = None;
@@ -3377,6 +3397,8 @@ pub(crate) fn release_for_swap_chain_recreate() {
         }
         sess.present_cmd_pool.clear();
         sess.eval_cmd_pool.clear();
+        PRESENT_FENCE_NEXT.store(0, Ordering::Release);
+        PRESENT_FENCE_DONE.store(0, Ordering::Release);
         sess.eval_retire_queue.clear();
         sess.present_retire_queue.clear();
         drop(sess);
@@ -3548,24 +3570,19 @@ fn pacer_thread_main() {
                 }
 
                 let mut next_ready_early = false;
-                while Instant::now() < due_at {
+                const FG_PACER_SPIN_TAIL: Duration = Duration::from_micros(200);
+                let _ = crate::frame::sleep_until_fg_slot(due_at, FG_PACER_SPIN_TAIL, || {
                     if DRAINING_FLAG.load(Ordering::Acquire) {
-                        break;
+                        return true;
                     }
                     let next_fv = NEXT_EVAL_READY_TARGET.load(Ordering::Acquire);
                     // SAFETY: live eval fence.
                     if next_fv != 0 && unsafe { eval_fence.GetCompletedValue() } >= next_fv {
                         next_ready_early = true;
-                        break;
+                        return true;
                     }
-                    let rem = due_at.saturating_duration_since(Instant::now());
-                    const PRECISE_TAIL: Duration = Duration::from_micros(1_500);
-                    if rem <= PRECISE_TAIL {
-                        crate::frame::sleep_until_precise(due_at);
-                        break;
-                    }
-                    std::thread::sleep((rem - PRECISE_TAIL).min(Duration::from_millis(1)));
-                }
+                    false
+                });
 
                 if DRAINING_FLAG.load(Ordering::Acquire) {
                     let rem_synth = total_slots.saturating_sub(idx + 1) as u64;

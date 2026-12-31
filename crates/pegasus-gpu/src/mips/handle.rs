@@ -109,6 +109,21 @@ impl<T> Table<T> {
         }
     }
 
+    /// Immutable lookup behind `word` without taking `&mut self`.
+    pub(super) fn get_ref(&self, word: u64) -> Result<&T, Doubt> {
+        let Some((slot, age)) = split(word) else {
+            return Err(Doubt::Unknown);
+        };
+        let Some(cell) = self.cells.get(slot as usize) else {
+            return Err(Doubt::Unknown);
+        };
+        match age {
+            0 => Err(Doubt::Unknown),
+            a if a != cell.age => Err(Doubt::Stale),
+            _ => cell.item.as_ref().ok_or(Doubt::Stale),
+        }
+    }
+
     /// Frees the slot of `word` for reuse, its age moved on.
     pub(super) fn evict(&mut self, word: u64) {
         let Some((slot, _)) = split(word) else { return };

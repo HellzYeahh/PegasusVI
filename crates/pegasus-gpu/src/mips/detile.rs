@@ -24,7 +24,8 @@ pub(crate) type Piece = (u32, u32);
 pub(super) struct Detiled {
     pub(super) upload: Option<DrainStep>,
     /// Start of the upload buffer's mapping (footprint offsets count from
-    /// it); null when nothing was uploaded.
+    /// it); null when nothing was uploaded or when the upload buffer is an
+    /// unmapped GPU-detiled `DEFAULT` resource.
     pub(super) base: *const u8,
     pub(super) pieces: Vec<Piece>,
     /// Some level of the read was cut by its edges, or none fit at all.
@@ -311,6 +312,50 @@ pub(super) fn detile_read(to: Target<'_>, read: Read<'_>, wants: Wants) -> Detil
     if slots.is_empty() {
         return out;
     }
+
+    // Cross-vendor GPU compute detile path (`Pass 39A`): runs for supported 2D
+    // non-XOR surfaces when CPU readback (`level0`) and diagnostic hashing
+    // (`hashes`) are not required and the batch exceeds the sub-threshold floor.
+    if !wants.level0
+        && !wants.hashes
+        && super::gpu_detile::is_enabled()
+        && size >= super::gpu_detile::MIN_GPU_DETILE_BYTES
+        && super::gpu_detile::classify_2d_swizzle(layout).is_some()
+        && let Some(jobs) = slots
+            .iter()
+            .map(|s| {
+                super::gpu_detile::plan_subresource_job(
+                    layout,
+                    s.title_level - first,
+                    s.slice,
+                    read.offset,
+                    len,
+                    s.fp.Offset,
+                    s.fp.Footprint.RowPitch,
+                    s.row_count,
+                )
+            })
+            .collect::<Option<Vec<_>>>()
+        && let Some(dst_linear) = super::gpu_detile::detile_batch_on_gpu(read.bytes, &jobs, size)
+    {
+        let mut copies = Vec::with_capacity(slots.len());
+        for s in &slots {
+            out.pieces.push((s.title_level, s.slice));
+            let moved = u64::from(s.fp.Footprint.Depth)
+                * u64::from(s.row_count)
+                * u64::from(s.fp.Footprint.RowPitch);
+            tally(wants.bytes_to, moved);
+            copies.push((s.sub, s.fp));
+        }
+        out.base = std::ptr::null();
+        out.upload = Some(DrainStep::Upload {
+            into: to.hosted.clone(),
+            buffer: dst_linear,
+            footprints: copies,
+        });
+        return out;
+    }
+
     let Some((buffer, offset, mapped)) = texevents::upload_memory(size) else {
         tally(Tally::NoUploadMemory, 1);
         return out;

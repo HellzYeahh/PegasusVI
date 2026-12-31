@@ -130,9 +130,10 @@ pub(crate) fn texture_census() -> TextureCensus {
         let place = usize::from(!in_pool(r));
         let pooled = place == 0;
         let kind = kind_of(r.desc.flags);
-        let side = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let side = owner.as_ref().map(|binding| binding.get(false));
         if pooled {
-            let made_bytes = side.as_ref().map_or(0, |(copy, _)| copy.bytes);
+            let made_bytes = side.map_or(0, |(copy, _)| copy.bytes);
             found.pool_objects.push((
                 begins,
                 begins + title_bytes(&r.desc) as usize,
@@ -140,7 +141,7 @@ pub(crate) fn texture_census() -> TextureCensus {
                 kind,
             ));
         }
-        let Some((copy, twin)) = side.as_ref() else {
+        let Some((copy, twin)) = side else {
             let memory = title_bytes(&r.desc);
             found.totals[UNMADE] += 1;
             found.totals[UNMADE + 1] += memory;

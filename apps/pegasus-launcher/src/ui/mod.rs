@@ -17,12 +17,12 @@ use crate::crash_doctor::{self, DoctorAction, DoctorReport};
 use crate::diagnostics::{self, DossierSummary};
 use crate::hardware::HardwareProfile;
 use crate::health::{self, HealthAction, HealthReport};
-use crate::hyperion::{self, BakeProgressFrame, HyperionPackStatus};
+use crate::hyperion::{self, BakeProgressFrame, HyperionBakeMode, HyperionPackStatus};
 use crate::runtime::{LauncherConfig, settings_ini_path};
 use crate::saves_mods::{self, ModItem, SaveSlotSummary};
 use crate::settings_io::{
     self, ConsoleProfile, FrameGenPreset, HudMode, InquisitorSensitivity, Provider, QuickEdit,
-    QuickSettings,
+    QuickSettings, SolariusGiMode,
 };
 use crate::shaders::prepare::{Control, View};
 use crate::shaders::{self, PrewarmProgress, ShaderCacheStats};
@@ -157,6 +157,7 @@ pub enum ActionId {
     SetGenerator(Provider),
     SetFrameGen(FrameGenPreset),
     ToggleHighVramResident,
+    SetSolariusGi(SolariusGiMode),
     ToggleVisualSentinel,
     ToggleInquisitorMode,
     ToggleInquisitorPause,
@@ -181,6 +182,7 @@ pub enum ActionId {
     ClearShaderCache,
     OpenCacheFolder,
     HyperionStartBake,
+    HyperionSetLearning(bool),
     PromptNativeRenderBake,
     ConfirmNativeRenderBake,
     CancelNativeRenderBake,
@@ -194,6 +196,7 @@ pub enum ActionId {
     HyperionResetFolder,
     HyperionSetCodec(PgtxCodec),
     HyperionSetScope(BakeScope),
+    HyperionSetBakeMode(HyperionBakeMode),
     HyperionInstallDirectStorage,
     BackupCurrentSaves,
     PickAndMigrateSaves,
@@ -311,18 +314,31 @@ pub struct NativeBakePrompt {
     pub codec: PgtxCodec,
     pub scope: BakeScope,
     pub level: CompressionLevel,
+    pub bake_mode: HyperionBakeMode,
     pub total_archives: usize,
     pub remaining_archives: usize,
     pub estimated_bytes: u64,
     pub available_disk_bytes: Option<u64>,
     pub sufficient_space: bool,
     pub packs_dir: PathBuf,
+    pub pieces_dir: PathBuf,
+    pub pieces_pack_count: usize,
+    pub pieces_entry_count: u64,
+    pub pieces_existing_bytes: u64,
+    pub pieces_corrupt_packs: usize,
+    pub pieces_staged_files: usize,
+    pub pieces_additional_bytes: u64,
     pub dstorage_gpu: bool,
 }
 
 impl NativeBakePrompt {
     #[must_use]
-    pub fn from_status(status: &HyperionPackStatus, codec: PgtxCodec, from_setup: bool) -> Self {
+    pub fn from_status(
+        status: &HyperionPackStatus,
+        codec: PgtxCodec,
+        bake_mode: HyperionBakeMode,
+        from_setup: bool,
+    ) -> Self {
         let remaining_archives = status.total_archives.saturating_sub(status.ready_archives);
         let dstorage_gpu = matches!(codec, PgtxCodec::Zstd | PgtxCodec::GDeflate)
             && status.dstorage_ready
@@ -336,14 +352,46 @@ impl NativeBakePrompt {
             codec,
             scope: BakeScope::All,
             level: CompressionLevel::Default,
+            bake_mode,
             total_archives: status.total_archives,
             remaining_archives,
             estimated_bytes: status.disk.estimated_required_bytes,
             available_disk_bytes: status.disk.available_disk_bytes,
-            sufficient_space: status.disk.sufficient_space,
+            sufficient_space: status.sufficient_space_for(bake_mode),
             packs_dir: status.packs_dir.clone(),
+            pieces_dir: status.pieces.pieces_dir.clone(),
+            pieces_pack_count: status.pieces.pack_count,
+            pieces_entry_count: status.pieces.entry_count,
+            pieces_existing_bytes: status.pieces.existing_bytes,
+            pieces_corrupt_packs: status.pieces.corrupt_packs,
+            pieces_staged_files: status.pieces.staged_capture_files,
+            pieces_additional_bytes: status.pieces.estimate.additional_bytes_needed,
             dstorage_gpu,
         }
+    }
+
+    /// Combined estimated additional bytes required for the currently selected [`HyperionBakeMode`].
+    #[must_use]
+    pub const fn total_estimated_bytes(&self) -> u64 {
+        match self.bake_mode {
+            HyperionBakeMode::TexturesOnly => self.estimated_bytes,
+            HyperionBakeMode::TexturesAndPieces => self
+                .estimated_bytes
+                .saturating_add(self.pieces_additional_bytes),
+        }
+    }
+
+    /// Recomputes `sufficient_space` for `mode` (preserving 1 GiB safety reserve).
+    pub fn set_bake_mode(&mut self, mode: HyperionBakeMode) {
+        const DISK_HEADROOM_BYTES: u64 = 1u64 << 30;
+        self.bake_mode = mode;
+        let needed = self.total_estimated_bytes();
+        self.sufficient_space = if needed == 0 {
+            true
+        } else {
+            self.available_disk_bytes
+                .is_none_or(|avail| avail >= needed.saturating_add(DISK_HEADROOM_BYTES))
+        };
     }
 }
 
@@ -353,6 +401,7 @@ pub struct HyperionUiState {
     pub selected_codec: PgtxCodec,
     pub selected_scope: BakeScope,
     pub selected_level: CompressionLevel,
+    pub bake_mode: HyperionBakeMode,
     pub running: bool,
     pub verifying: bool,
     pub paused: bool,
@@ -365,15 +414,64 @@ pub struct HyperionUiState {
 }
 
 impl HyperionUiState {
+    fn record_progress(&mut self, frame: BakeProgressFrame) {
+        use hyperion::BakeEventKind;
+        // A texture-only completion can arrive after the geometry verdict.
+        if frame.event == BakeEventKind::Complete
+            && self.last_frame.as_ref().is_some_and(|last| {
+                matches!(
+                    last.event,
+                    BakeEventKind::PiecesSkipped
+                        | BakeEventKind::PiecesVerified
+                        | BakeEventKind::Error
+                        | BakeEventKind::Cancelled
+                )
+            })
+        {
+            return;
+        }
+        self.observe_verification(&frame);
+        self.paused = frame.paused;
+        self.status_line = frame.status_line();
+        self.last_frame = Some(frame);
+    }
+
+    fn observe_verification(&mut self, frame: &BakeProgressFrame) {
+        if frame.verification_version > self.status.pieces.version
+            && let Some(healthy) = frame.pieces_healthy
+        {
+            self.status.pieces.version = frame.verification_version;
+            self.status.pieces.verification_failed =
+                !healthy || frame.pieces_corrupt.unwrap_or(0) != 0;
+        }
+    }
+
+    /// The scan paired with a bake or verify only checks indexes. Keep
+    /// its explicit failure even if the CLI could not write the marker.
+    /// Independent refreshes still pick up a successful external reverify.
+    fn apply_completion_scan(&mut self, mut status: HyperionPackStatus) {
+        if status.pieces.pieces_dir == self.status.pieces.pieces_dir {
+            status.pieces.verification_failed |= self.status.pieces.verification_failed;
+        }
+        self.apply_scan(status);
+    }
+
+    fn apply_scan(&mut self, status: HyperionPackStatus) {
+        if status.pieces.version > self.status.pieces.version {
+            self.status = status;
+        }
+    }
+
     pub fn from_status(mut status: HyperionPackStatus) -> Self {
         let selected_codec = hyperion::default_native_bake_codec(&status);
         status.reestimate_disk(selected_codec);
-        let status_line = status.badge.summary().to_owned();
+        let status_line = status.native_summary();
         Self {
             status,
             selected_codec,
             selected_scope: BakeScope::All,
             selected_level: CompressionLevel::Default,
+            bake_mode: HyperionBakeMode::TexturesOnly,
             running: false,
             verifying: false,
             paused: false,
@@ -416,6 +514,9 @@ impl HyperionUiState {
         self.status.disk.existing_pack_bytes > 0
             || self.status.manifest_updated_unix_secs.is_some()
             || self.status.corrupt_archives > 0
+            || self.status.pieces.pack_count > 0
+            || self.status.pieces.existing_bytes > 0
+            || self.status.pieces.corrupt_packs > 0
     }
 }
 
@@ -626,11 +727,14 @@ impl LauncherState {
     }
 
     pub fn prompt_native_render_bake(&mut self) -> bool {
+        if !self.allows(&ActionId::PromptNativeRenderBake) {
+            return false;
+        }
         if self.config.title_exe().is_none() {
             let msg = if self.setup.open {
-                "Locate game_scarlett_master.exe in Step 01 first before starting Native Render Bake."
+                "Locate game_scarlett_master.exe in Step 01 first before starting Full Native Prepare."
             } else {
-                "Locate game_scarlett_master.exe first before starting Native Render Bake."
+                "Locate game_scarlett_master.exe first before starting Full Native Prepare."
             };
             self.set_toast(ToastTone::Warning, msg);
             return false;
@@ -638,7 +742,7 @@ impl LauncherState {
         if self.game_running || self.prewarm.running {
             self.set_toast(
                 ToastTone::Warning,
-                "Close the running game before starting Native Render Bake.",
+                "Close the running game before starting Full Native Prepare.",
             );
             return false;
         }
@@ -652,7 +756,7 @@ impl LauncherState {
         if self.prepare.active() {
             self.set_toast(
                 ToastTone::Warning,
-                "Wait for Prepare Game to finish or cancel it before starting Native Render Bake.",
+                "Wait for Prepare Game to finish or cancel it before starting Full Native Prepare.",
             );
             return false;
         }
@@ -669,7 +773,14 @@ impl LauncherState {
         if codec != initial_codec {
             fresh.reestimate_disk(codec);
         }
-        let prompt = NativeBakePrompt::from_status(&fresh, codec, self.setup.open);
+        let default_mode = if fresh.can_offer_learning()
+            || (fresh.textures_ready() && fresh.needs_native_preparation())
+        {
+            HyperionBakeMode::TexturesAndPieces
+        } else {
+            self.hyperion.bake_mode
+        };
+        let prompt = NativeBakePrompt::from_status(&fresh, codec, default_mode, self.setup.open);
         self.hyperion.native_bake_prompt = Some(prompt);
         true
     }
@@ -679,10 +790,10 @@ impl LauncherState {
             if prompt.from_setup {
                 self.set_toast(
                     ToastTone::Info,
-                    "Native Render Bake cancelled. Continue Easy Setup or reopen anytime.",
+                    "Full Native Prepare cancelled. Continue Easy Setup or reopen anytime.",
                 );
             } else {
-                self.set_toast(ToastTone::Info, "Native Render Bake cancelled.");
+                self.set_toast(ToastTone::Info, "Full Native Prepare cancelled.");
             }
             return true;
         }
@@ -699,6 +810,7 @@ impl LauncherState {
         self.hyperion.selected_scope = prompt.scope;
         self.hyperion.selected_codec = prompt.codec;
         self.hyperion.selected_level = prompt.level;
+        self.hyperion.bake_mode = prompt.bake_mode;
         self.refresh_hyperion_status();
 
         if prompt.from_setup && self.setup.open {
@@ -719,9 +831,9 @@ impl LauncherState {
             self.hyperion.selected_codec,
             self.hyperion.selected_scope,
         );
-        self.hyperion.status = status;
+        self.hyperion.apply_scan(status);
         if !self.hyperion.is_busy() {
-            self.hyperion.status_line = self.hyperion.status.badge.summary().to_owned();
+            self.hyperion.status_line = self.hyperion.status.native_summary();
         }
     }
 
@@ -782,15 +894,18 @@ impl LauncherState {
         if self.closing {
             return false;
         }
-        if self.hyperion.native_bake_prompt.is_some() {
+        if let Some(prompt) = self.hyperion.native_bake_prompt.as_ref() {
             return match action {
-                ActionId::CancelNativeRenderBake => true,
+                ActionId::CancelNativeRenderBake | ActionId::HyperionSetBakeMode(_) => true,
                 ActionId::ConfirmNativeRenderBake => {
+                    let needs_disk = prompt.remaining_archives > 0
+                        || (prompt.bake_mode.include_pieces() && prompt.pieces_staged_files > 0);
                     !self.game_running
                         && !self.prewarm.running
                         && !self.prepare.active()
                         && !self.hyperion.is_busy()
                         && has_title()
+                        && (!needs_disk || prompt.sufficient_space)
                 }
                 _ => false,
             };
@@ -832,6 +947,12 @@ impl LauncherState {
             return false;
         }
         match action {
+            ActionId::PromptNativeRenderBake => {
+                self.setup.open
+                    || !self.play_home()
+                    || self.hyperion.status.needs_native_preparation()
+                    || self.hyperion.status.can_offer_learning()
+            }
             ActionId::PrepareGame
             | ActionId::LaunchGame
             | ActionId::StartPrewarm
@@ -839,7 +960,10 @@ impl LauncherState {
             | ActionId::Setup(setup::Action::Prepare) => has_title(),
             ActionId::HyperionStartBake => {
                 has_title()
-                    && self.hyperion.status.disk.sufficient_space
+                    && self
+                        .hyperion
+                        .status
+                        .sufficient_space_for(self.hyperion.bake_mode)
                     && self.hyperion.selected_codec_supported()
             }
             ActionId::HyperionClearPacks => self.hyperion.can_clear(),
@@ -1167,6 +1291,7 @@ mod prepare_tests {
             ToggleD3d12Debug,
             SetConsoleProfile(ConsoleProfile::SeriesS),
             RestoreConsoleParity,
+            SetSolariusGi(SolariusGiMode::High),
             RefreshShaderStats,
             ClearShaderCache,
             CheckUpdates,
@@ -1350,6 +1475,38 @@ mod prepare_tests {
     }
 
     #[test]
+    fn hyperion_completion_keeps_skips_and_failures_visible_with_old_textures() {
+        use hyperion::{BakeEventKind, parse_progress_line};
+        let mut state =
+            preview::tests::fixture(std::env::temp_dir().join("launcher-completion-fixture"));
+        let job = &mut state.hyperion;
+        job.status.badge = hyperion::PackBadge::Ready;
+        job.status.scope = BakeScope::All;
+        job.status.ready_archives = 57;
+        job.status.total_archives = 57;
+        let skipped = parse_progress_line(r#"{"event":"pieces_skipped"}"#).unwrap();
+        let complete = parse_progress_line(r#"{"event":"complete","phase":"done","archives_done":57,"archives_total":57,"textures_done":9,"textures_total":9,"bytes_written":1,"skipped":0,"paused":false,"current_archive":"","message":"Ready"}"#).unwrap();
+        for event in [
+            BakeEventKind::PiecesSkipped,
+            BakeEventKind::Cancelled,
+            BakeEventKind::Error,
+        ] {
+            let mut f = skipped.clone();
+            f.event = event;
+            job.last_frame = None;
+            job.record_progress(f.clone());
+            let verdict = job.status_line.clone();
+            job.record_progress(complete.clone());
+            assert_eq!(job.status_line, verdict);
+            assert_eq!(job.last_frame.as_ref().unwrap().event, event);
+        }
+        assert_eq!(
+            job.status.native_summary(),
+            "Textures ready 57/57 · No geometry captured"
+        );
+    }
+
+    #[test]
     fn native_render_bake_prompt_gates_cancels_and_confirms_cleanly() {
         use crate::first_run::SetupStatus;
 
@@ -1404,9 +1561,11 @@ mod prepare_tests {
         assert!(p.estimated_bytes > 0);
         assert!(p.dstorage_gpu);
 
-        // While modal is open, ONLY Confirm and Cancel are allowed; tabs/Launch/EasySetup blocked.
+        // While modal is open, ONLY Confirm, Cancel, and BakeMode toggle are allowed; tabs/Launch/EasySetup blocked.
         assert!(state.allows(&ConfirmNativeRenderBake));
         assert!(state.allows(&CancelNativeRenderBake));
+        assert!(state.allows(&HyperionSetBakeMode(HyperionBakeMode::TexturesOnly)));
+        assert!(state.allows(&HyperionSetBakeMode(HyperionBakeMode::TexturesAndPieces)));
         for blocked in [
             LaunchGame,
             PrepareGame,
@@ -1422,13 +1581,38 @@ mod prepare_tests {
             );
         }
 
-        // Cancel from Tab::Play returns cleanly without mutating selected codec/scope or disk.
+        // Default bake mode is TexturesOnly; without staged captures geometry estimate is 0 B,
+        // and with staged captures switching to TexturesAndPieces adds real geometry estimate.
+        {
+            let p_mut = state.hyperion.native_bake_prompt.as_mut().unwrap();
+            assert_eq!(p_mut.bake_mode, HyperionBakeMode::TexturesOnly);
+            let tex_only_est = p_mut.total_estimated_bytes();
+            assert_eq!(p_mut.pieces_additional_bytes, 0);
+            p_mut.pieces_staged_files = 1;
+            p_mut.pieces_additional_bytes = 65_536;
+            p_mut.set_bake_mode(HyperionBakeMode::TexturesAndPieces);
+            assert_eq!(p_mut.bake_mode, HyperionBakeMode::TexturesAndPieces);
+            assert_eq!(p_mut.total_estimated_bytes(), tex_only_est + 65_536);
+        }
+
+        // Cancel from Tab::Play returns cleanly without mutating selected codec/scope/bake_mode or disk.
         assert!(state.cancel_native_render_bake());
         assert!(state.hyperion.native_bake_prompt.is_none());
         assert!(!state.has_modal());
+        // Outside modal, HyperionSetBakeMode respects the idle runtime guard just like codec/scope.
+        assert!(state.allows(&HyperionSetBakeMode(HyperionBakeMode::TexturesAndPieces)));
+        state.game_running = true;
+        assert!(!state.allows(&HyperionSetBakeMode(HyperionBakeMode::TexturesAndPieces)));
+        state.game_running = false;
+        // Presence of `.pgpc` packs enables `can_clear()` even when `.pgtx` packs are absent.
+        assert!(!state.hyperion.can_clear());
+        state.hyperion.status.pieces.pack_count = 1;
+        assert!(state.hyperion.can_clear());
+        state.hyperion.status.pieces.pack_count = 0;
         assert_eq!(state.active_tab, Tab::Play);
         assert_eq!(state.hyperion.selected_codec, PgtxCodec::Uncompressed);
         assert_eq!(state.hyperion.selected_scope, BakeScope::HotDriving);
+        assert_eq!(state.hyperion.bake_mode, HyperionBakeMode::TexturesOnly);
         assert!(!root.join("pegasus-launcher.ini").exists());
 
         // 3. Open prompt from inside Easy Setup -> Cancel keeps Easy Setup open!
@@ -1450,8 +1634,14 @@ mod prepare_tests {
         assert!(state.setup.open);
         assert!(state.setup.visible());
 
-        // 4. Open again from Easy Setup -> Confirm applies defaults, closes Easy Setup, switches to Shaders & scrolls!
+        // 4. Open again from Easy Setup, opt into Geometry Pieces -> Confirm applies mode + defaults!
         assert!(state.prompt_native_render_bake());
+        state
+            .hyperion
+            .native_bake_prompt
+            .as_mut()
+            .unwrap()
+            .set_bake_mode(HyperionBakeMode::TexturesAndPieces);
         assert!(state.confirm_native_render_bake());
         assert!(state.hyperion.native_bake_prompt.is_none());
         assert!(!state.setup.visible());
@@ -1461,6 +1651,96 @@ mod prepare_tests {
         assert_eq!(state.hyperion.selected_codec, PgtxCodec::Zstd);
         assert_eq!(state.hyperion.selected_scope, BakeScope::All);
         assert_eq!(state.hyperion.selected_level, CompressionLevel::Default);
+        assert_eq!(
+            state.hyperion.bake_mode,
+            HyperionBakeMode::TexturesAndPieces
+        );
+
+        // Texture-only installations without staged captures have no pending work.
+        state.show_play(None);
+        state.hyperion.status.scope = BakeScope::All;
+        state.hyperion.status.badge = hyperion::PackBadge::Partial;
+        assert!(!state.hyperion.status.is_full_native_ready());
+        assert!(state.allows(&PromptNativeRenderBake));
+
+        state.hyperion.status.badge = hyperion::PackBadge::Ready;
+        state.hyperion.status.pieces.pack_count = 0;
+        state.hyperion.status.pieces.corrupt_packs = 0;
+        state.hyperion.status.pieces.staged_capture_files = 0;
+        state
+            .hyperion
+            .status
+            .pieces
+            .estimate
+            .additional_bytes_needed = 0;
+        assert!(state.hyperion.status.textures_ready());
+        assert!(!state.hyperion.status.is_full_native_ready());
+        assert!(state.allows(&PromptNativeRenderBake));
+        assert!(state.allows(&HyperionSetLearning(true)));
+        state.hyperion.status.pieces.learning_enabled = true;
+        assert!(state.allows(&HyperionSetLearning(false)));
+        assert!(!state.allows(&PromptNativeRenderBake));
+        assert!(!state.prompt_native_render_bake());
+        state.game_running = true;
+        assert!(!state.allows(&HyperionSetLearning(false)));
+        state.game_running = false;
+
+        state.hyperion.status.pieces.staged_capture_files = 3;
+        state
+            .hyperion
+            .status
+            .pieces
+            .estimate
+            .additional_bytes_needed = 4 << 20;
+        assert!(!state.hyperion.status.is_full_native_ready());
+        assert!(state.allows(&PromptNativeRenderBake));
+
+        state.hyperion.status.pieces.pack_count = 51;
+        state.hyperion.status.pieces.entry_count = 30;
+        state.hyperion.status.pieces.covered_capture_files = 3;
+        state
+            .hyperion
+            .status
+            .pieces
+            .estimate
+            .additional_bytes_needed = 0;
+        assert!(state.hyperion.status.is_full_native_ready());
+        assert!(!state.allows(&PromptNativeRenderBake));
+
+        let from_index = state.hyperion.status.clone();
+        let failed = hyperion::parse_progress_line(r#"{"event":"pieces_verified","healthy":false,"corrupt_packs":0,"total_entries":30,"verified_entries":0}"#).unwrap();
+        state.hyperion.observe_verification(&failed);
+        state.hyperion.apply_scan(from_index.clone());
+        assert!(!state.hyperion.status.is_full_native_ready());
+        assert!(state.allows(&PromptNativeRenderBake));
+        let verified = hyperion::parse_progress_line(r#"{"event":"pieces_verified","healthy":true,"total_entries":30,"verified_entries":30}"#).unwrap();
+        state.hyperion.observe_verification(&verified);
+        state.hyperion.apply_scan(from_index);
+        assert!(state.hyperion.status.is_full_native_ready());
+
+        let mut obsolete = state.hyperion.status.clone();
+        obsolete.pieces.verification_failed = true;
+        let mut external_repair = state.hyperion.status.clone();
+        let later_failure =
+            hyperion::parse_progress_line(r#"{"event":"pieces_verified","healthy":false}"#)
+                .unwrap();
+        state.hyperion.observe_verification(&later_failure);
+        assert!(!state.hyperion.status.is_full_native_ready());
+        // The verifier could not persist its marker. Its own completion scan
+        // has matching indexes but cannot negate the explicit failure.
+        let mut completion = external_repair.clone();
+        completion.pieces.version = hyperion::next_scan_version();
+        state.hyperion.apply_completion_scan(completion);
+        assert!(!state.hyperion.status.is_full_native_ready());
+        external_repair.pieces.version = hyperion::next_scan_version();
+        state.hyperion.apply_scan(external_repair);
+        state.hyperion.apply_scan(obsolete);
+        state.hyperion.observe_verification(&later_failure);
+        assert!(state.hyperion.status.is_full_native_ready());
+
+        state.hyperion.status.pieces.corrupt_packs = 1;
+        assert!(!state.hyperion.status.is_full_native_ready());
+        assert!(state.allows(&PromptNativeRenderBake));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -408,6 +408,7 @@ fn flush_and_terminate() -> ! {
     crate::modules::xgamesave::flush_pending_commits();
     crate::modules::gameinput::shutdown();
     pegasus_gpu::pipeline::save_pipeline_cache();
+    let _ = pegasus_gpu::hyperion_pieces::flush_recorded_pieces();
     pegasus_core::inquisitor::flush_reports();
     pegasus_core::inquisitor::shutdown();
     // SAFETY: Mirrors Xbox console termination once suspend routines finish or time out.

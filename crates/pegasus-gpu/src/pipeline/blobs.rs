@@ -155,6 +155,7 @@ struct InflightCompile {
 thread_local! {
     static THREAD_PIPELINE_LABEL: RefCell<String> = const { RefCell::new(String::new()) };
     static WARM_SKIP_STATE: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    static CACHED_ONLY_STATE: Cell<(bool, bool)> = const { Cell::new((false, false)) };
     static LAST_REQUESTED_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
     static LAST_PSO_BLOB_BYTES: Cell<u64> = const { Cell::new(0) };
 }
@@ -483,12 +484,29 @@ pub(crate) fn take_probed_key() -> Option<String> {
     LAST_REQUESTED_KEY.with(|slot| slot.borrow_mut().take())
 }
 
+/// Records `blob_key` as the most recently probed blob key on this thread when an
+/// in-process shared COM PSO cache hit bypassed [`pipeline`].
+#[inline]
+pub(crate) fn note_shared_pso_hit(blob_key: &str) {
+    LAST_REQUESTED_KEY.with(|slot| *slot.borrow_mut() = Some(blob_key.to_owned()));
+}
+
 /// Runs `op` in optional warmup-skip mode: when `blob_only_warmup` is true, non-compute
 /// PSOs that already have a blob queued or on disk abort cleanly without invoking D3D12.
 pub(crate) fn unless_on_disk<T>(blob_only_warmup: bool, op: impl FnOnce() -> T) -> (T, bool) {
     WARM_SKIP_STATE.set((blob_only_warmup, false));
     let output = op();
     let (_, was_skipped) = WARM_SKIP_STATE.replace((false, false));
+    (output, was_skipped)
+}
+
+/// Runs `op` in cached-blob-only mode for background predictive warming: when `cached_only`
+/// is true and no verified `VICBLOB1` blob exists on disk, aborts cleanly in `< 0.05 ms`
+/// instead of burning `800–3,250 ms` of CPU time on a speculative cold DXIL->SASS compile.
+pub(crate) fn only_if_cached<T>(cached_only: bool, op: impl FnOnce() -> T) -> (T, bool) {
+    CACHED_ONLY_STATE.set((cached_only, false));
+    let output = op();
+    let (_, was_skipped) = CACHED_ONLY_STATE.replace((false, false));
     (output, was_skipped)
 }
 
@@ -562,6 +580,95 @@ pub(super) fn persistence_failed() -> bool {
         || METRICS.disk_write_errors.load(Ordering::Relaxed) != 0
 }
 
+// Keep the title identity across retries and rectangle/stream fallbacks.
+// The driver's blob key alone cannot join an API call to a waiting draw.
+thread_local! {
+    static RUN_KEY: Cell<[u8; 32]> = const { Cell::new([0; 32]) };
+}
+
+pub(super) fn with_run_key<T>(key: &str, f: impl FnOnce() -> T) -> T {
+    struct Restore([u8; 32]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RUN_KEY.set(self.0);
+        }
+    }
+    let _restore = Restore(RUN_KEY.replace(key.as_bytes().try_into().unwrap_or_default()));
+    f()
+}
+
+fn observe_create(stats: &LatencyStats, success: bool, elapsed: Duration) -> bool {
+    // The HUD counts successful driver objects, never a failed blob probe.
+    if success {
+        stats.observe(elapsed);
+    }
+    elapsed >= Duration::from_millis(16)
+}
+
+fn timed_create<T>(
+    blob_key: &str,
+    kind: &str,
+    with_blob: bool,
+    create: impl FnOnce() -> windows::core::Result<T>,
+) -> (windows::core::Result<T>, Duration) {
+    let slot = PsoCategory::from_label(kind).slot();
+    let (stats, action, name) = if with_blob {
+        (&METRICS.hit_latency[slot], "load", "blobs::pipeline_load")
+    } else {
+        (
+            &METRICS.miss_latency[slot],
+            "make",
+            "blobs::pipeline_compile",
+        )
+    };
+    let frame = crate::frame::frame_index();
+    let presented = crate::queue::presented();
+    let (result, elapsed) = {
+        let _guard = CompileTracker::enter(action, blob_key);
+        let _span = pegasus_core::inquisitor::span(
+            pegasus_core::inquisitor::SpanKind::PsoCompile,
+            name,
+            slot as u64,
+        );
+        let start = Instant::now();
+        let result = create();
+        (result, start.elapsed())
+    };
+    let success = result.is_ok();
+    let slow = observe_create(stats, success, elapsed);
+    let key = RUN_KEY.get();
+    let pipeline = std::str::from_utf8(&key)
+        .unwrap_or_default()
+        .trim_matches('\0');
+    let driver_us = elapsed.as_micros() as u64;
+    if slow {
+        tracing::info!(
+            pipeline,
+            blob_key,
+            kind,
+            with_blob,
+            success,
+            frame,
+            presented,
+            driver_us,
+            "pipeline: slow driver creation"
+        );
+    } else {
+        tracing::trace!(
+            pipeline,
+            blob_key,
+            kind,
+            with_blob,
+            success,
+            frame,
+            presented,
+            driver_us,
+            "pipeline: driver creation"
+        );
+    }
+    (result, elapsed)
+}
+
 fn trail_pipeline(start: Instant, miss: Option<&str>) {
     crate::host::trail(|| {
         let label = current_thread_label();
@@ -593,15 +700,11 @@ pub(crate) fn pipeline(
     use std::borrow::Cow;
     let (miss_reason, overwrite_disk) = match load_cached_blob(blob_key) {
         CacheLookup::Hit(cached_bytes) => {
-            let api_start = Instant::now();
-            let attempt = {
-                let _guard = CompileTracker::enter("load", blob_key);
-                create_fn(Some(&cached_bytes))
-            };
+            let (attempt, _) =
+                timed_create(blob_key, kind_tag, true, || create_fn(Some(&cached_bytes)));
             match attempt {
                 Ok(pso) => {
                     let blob_len = cached_bytes.len() as u64;
-                    METRICS.hit_latency[category.slot()].observe(api_start.elapsed());
                     METRICS.loaded_bytes[category.slot()].fetch_add(blob_len, Ordering::Relaxed);
                     LAST_PSO_BLOB_BYTES.set(blob_len);
                     LOADED.fetch_add(1, Ordering::Relaxed);
@@ -627,27 +730,25 @@ pub(crate) fn pipeline(
             }
         }
         CacheLookup::Miss => {
+            if CACHED_ONLY_STATE.get().0 {
+                CACHED_ONLY_STATE.set((true, true));
+                return Err(windows::core::Error::from(E_ABORT));
+            }
             METRICS.cache_miss.fetch_add(1, Ordering::Relaxed);
             (Cow::Borrowed("cache miss"), false)
         }
         CacheLookup::Corrupt => {
+            if CACHED_ONLY_STATE.get().0 {
+                CACHED_ONLY_STATE.set((true, true));
+                return Err(windows::core::Error::from(E_ABORT));
+            }
             METRICS.corrupt_entries.fetch_add(1, Ordering::Relaxed);
             (Cow::Borrowed("corrupt blob"), true)
         }
     };
 
-    let compile_start = Instant::now();
-    let pso = {
-        let _inq_span = pegasus_core::inquisitor::span(
-            pegasus_core::inquisitor::SpanKind::PsoCompile,
-            "blobs::pipeline_compile",
-            u64::from(category as u8),
-        );
-        let _guard = CompileTracker::enter("make", blob_key);
-        create_fn(None)?
-    };
-    let compile_elapsed = compile_start.elapsed();
-    METRICS.miss_latency[category.slot()].observe(compile_elapsed);
+    let (pso, compile_elapsed) = timed_create(blob_key, kind_tag, false, || create_fn(None));
+    let pso = pso?;
     MADE.fetch_add(1, Ordering::Relaxed);
     if pegasus_core::inquisitor::is_enabled() {
         let lbl = current_thread_label();
@@ -991,6 +1092,20 @@ pub(crate) fn diagnostics_summary() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_successes_are_visible_for_both_paths_without_reclassifying_rejections() {
+        let hit = LatencyStats::zero();
+        let miss = LatencyStats::zero();
+        assert!(observe_create(&hit, true, Duration::from_millis(420)));
+        assert!(observe_create(&miss, true, Duration::from_millis(52)));
+        assert!(observe_create(&hit, false, Duration::from_millis(500)));
+        assert!(!observe_create(&hit, true, Duration::from_micros(45)));
+        assert_eq!(hit.samples_taken(), 2);
+        assert_eq!(hit.peak_us.load(Ordering::Relaxed), 420_000);
+        assert_eq!(miss.samples_taken(), 1);
+        assert_eq!(miss.peak_us.load(Ordering::Relaxed), 52_000);
+    }
 
     #[test]
     fn prepare_first_launch_reads_without_catalogs_and_rejects_failed_or_evicted_blobs() {

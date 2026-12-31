@@ -1,8 +1,8 @@
-//! Four Byte-Verified RAGE Engine Crash-Prevention Shields (`game_scarlett_master.exe`).
+//! Seven Byte-Verified RAGE Engine Crash-Prevention Shields (`game_scarlett_master.exe`).
 //!
 //! Each shield verifies its exact retail instruction anchors and prologues before
 //! patching a single byte, skipping cleanly with a warning on any mismatch.
-//! Disable all four via `PEGASUS_CRASH_SHIELDS=0` for diagnostics.
+//! Disable all shields via `PEGASUS_CRASH_SHIELDS=0` for diagnostics.
 //!
 //! 1. **Visible Object List Bounds Guard (`+0x025E_6310`):** Prevents dense city /
 //!    Ultra LOD frames from overflowing the 47,500-entry record array (`0x0940_BFF0`)
@@ -19,13 +19,41 @@
 //! 4. **Script VM Null-Object (`+0x03DE_5CEA`, `+0x053F_3510`) & Handle-Cleanup
 //!    (`+0x03DE_5028` / `+0x03DE_5030`) Guards:** Intercepts null/despawned entity and
 //!    handle dereferences cleanly without faulting the script VM thread.
+//! 5. **Entity & Model-Key Invalid-Slot OOB Guard (`+0x0516_2130`, `+0x0007_38C0`):**
+//!    Guards invalid `0x1FFFF` handle slots, null entities, and uninitialized component
+//!    index tables before indexed `word ptr [r9 + 2*rax]` lookups (`fix_no_model_key`).
+//! 6. **`ExternalAlloc_AllocEntry` Null-Pointer Deref Guard (`+0x023D_5E44`):**
+//!    Fixes a retail branch bug (`je +7` skips `[rcx] = 0` then falls directly into
+//!    `mov [rcx + 8], rsi; mov [rcx + 0x10], bl`) via a 24-byte PIC `call_stub`
+//!    skipping all three writes whenever `rcx < 0x10000` (`fix_empty_request`).
+//! 7. **`scrThread::ResetFrames` Unwind Bounds Guard (`+0x03DE_1CF0`):**
+//!    Fixes a retail double-reset / empty-stack crash where `[this + 0x40] == 0` and
+//!    `[this + 0x48] == 0` fails `cmp rcx, [rax - 0x38]` and writes zero to `0x30`
+//!    in an unbounded backward loop (`fix_script_end`).
+//!
+//! ## Phase 5A 12-Class Retail Crash-Shield Audit Matrix
+//!
+//! | Failure Class          | Status          | Verified Coverage / Disposition |
+//! |------------------------|-----------------|---------------------------------|
+//! | `fix_no_model_key`     | **Protected**   | Shield 5 (`+0x0516_2130`, `+0x0007_38C0`) |
+//! | `fix_empty_request`    | **Protected**   | Shield 6 (`+0x023D_5E44` PIC `call_stub`) |
+//! | `fix_record_sets`      | **Protected**   | Shields 1 & 2 (`+0x025E_6310`, `+0x00CC_8170`, `+0x04F3_FAD0`) |
+//! | `fix_script_end`       | **Protected**   | Shields 4 & 7 (`+0x03DE_5CEA`, `+0x053F_3510`, `+0x03DE_5028`, `+0x03DE_1CF0`) |
+//! | `fix_rain_fog`         | **Protected**   | `rendering::rain_height_range` (`+0x0200_E050`, `+0x0359_DEFD`, `+0x0359_DF10`) |
+//! | `fix_reflections_reset`| **Protected**   | `rendering::gi_ultra_and_sr_control` (`+0x0358_D170`, `+0x01EE_A9E0`, `+0x01EE_7BC0`) |
+//! | `fix_broken_halves`    | **Audited**     | Fail-closed (0 speculative bytes); awaiting live crash/Ghidra retail RVA isolation |
+//! | `fix_missing_part`     | **Audited**     | Fail-closed (0 speculative bytes); awaiting live crash/Ghidra retail RVA isolation |
+//! | `fix_late_unsubscribe` | **Audited**     | Fail-closed (0 speculative bytes); awaiting live crash/Ghidra retail RVA isolation |
+//! | `fix_reset_pass`       | **Audited**     | Fail-closed (0 speculative bytes); awaiting live crash/Ghidra retail RVA isolation |
+//! | `fix_menu_idle`        | **Audited**     | Fail-closed (0 speculative bytes); awaiting live crash/Ghidra retail RVA isolation |
+//! | `fix_vehicle_buffers`  | **Audited**     | Fail-closed (0 speculative bytes); awaiting live crash/Ghidra retail RVA isolation |
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use pegasus_game::hooks::CrashShields as CrashShieldsSpec;
+use pegasus_game::hooks::{CrashShields as CrashShieldsSpec, Function};
 
 use crate::title_mem::{TitleImage, TrampolineSlot};
 
@@ -142,12 +170,98 @@ static DRAW_ALLOC_ORIG: TrampolineSlot = TrampolineSlot::empty();
 static FRAME_CTX_ALLOC_ORIG: TrampolineSlot = TrampolineSlot::empty();
 static FRAME_POOL_ALLOC_ORIG: TrampolineSlot = TrampolineSlot::empty();
 static SCRIPT_LOOKUP_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static MODEL_COMP_LOOKUP_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static ENTITY_COMP_LOOKUP_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static SCR_RESET_FRAMES_ORIG: TrampolineSlot = TrampolineSlot::empty();
+static COMP_STORE_BASE_ADDR: AtomicUsize = AtomicUsize::new(0);
 
 static STAT_VISIBLE_DROPS: AtomicU64 = AtomicU64::new(0);
 static STAT_DRAW_RECORD_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static STAT_FRAME_CTX_YIELDS: AtomicU64 = AtomicU64::new(0);
 static STAT_FRAME_POOL_YIELDS: AtomicU64 = AtomicU64::new(0);
 static STAT_SCRIPT_NULL_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+static STAT_MODEL_KEY_GUARDS: AtomicU64 = AtomicU64::new(0);
+static STAT_SCR_RESET_UNWIND_GUARDS: AtomicU64 = AtomicU64::new(0);
+
+// === Phase 5A Verified Retail Constants for Shields 5–7 ===
+
+// Shield 5 (`fix_no_model_key`): Component-store lookups (`0x14ABBF3B0`, stride `0x238`).
+const COMP_STORE_BASE_RVA: usize = 0x0ABB_F3B0;
+const COMP_STORE_STRIDE: usize = 0x238;
+const COMP_STORE_ROW_STRIDE_OFF: usize = 0x14;
+const COMP_STORE_INDEX_TABLE_OFF: usize = 0x20;
+const COMP_STORE_STORAGE_TABLE_OFF: usize = 0x30;
+const COMP_STORE_MODEL_ID_OFF: usize = 0x60;
+const COMP_STORE_ENTITY_ID_OFF: usize = 0x79;
+const ENTITY_HANDLE_OFF: usize = 0x9C;
+/// Invalid 17-bit entity/model slot sentinel in RAGE component handles (`handle & 0x1FFFF`).
+pub(crate) const INVALID_COMPONENT_SLOT: u32 = 0x1_FFFF;
+
+const GET_MODEL_COMPONENT_FN: Function = Function {
+    rva: 0x0516_2130,
+    entry: &[
+        0xB8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x74, 0xD2, 0xA5, 0x05,
+    ],
+    rip_fixups: &[8],
+};
+const GET_MODEL_COMPONENT_ANCHOR_RVA: usize = 0x0516_2162;
+const GET_MODEL_COMPONENT_ANCHOR: [u8; 16] = [
+    0x81, 0xE1, 0xFF, 0xFF, 0x01, 0x00, 0x4C, 0x8B, 0x4A, 0x20, 0x0F, 0xAF, 0xC1, 0x44, 0x01, 0xC0,
+];
+
+const GET_ENTITY_COMPONENT_FN: Function = Function {
+    rva: 0x0007_38C0,
+    entry: &[
+        0x56, 0x44, 0x8B, 0x81, 0x9C, 0x00, 0x00, 0x00, 0xB8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x89,
+        0xCA,
+    ],
+    rip_fixups: &[],
+};
+const GET_ENTITY_COMPONENT_ANCHOR_RVA: usize = 0x0007_38FD;
+const GET_ENTITY_COMPONENT_ANCHOR: [u8; 20] = [
+    0x45, 0x89, 0xC2, 0x4C, 0x8B, 0x59, 0x20, 0x41, 0x81, 0xE2, 0xFF, 0xFF, 0x01, 0x00, 0x41, 0x0F,
+    0xAF, 0xC2, 0x44, 0x01,
+];
+
+// Shield 6 (`fix_empty_request`): `ExternalAlloc_AllocEntry` (`+0x023D_5E44`) null-deref fix.
+const EXT_ALLOC_ENTRY_NULL_SITE_RVA: usize = 0x023D_5E44;
+const EXT_ALLOC_ENTRY_NULL_SITE_BYTES: [u8; 19] = [
+    0x48, 0x85, 0xC9, 0x74, 0x07, 0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0x71, 0x08,
+    0x88, 0x59, 0x10,
+];
+
+/// Position-independent 24-byte stub replacing `+0x023D_5E44..+0x023D_5E57`.
+///
+/// Retail executes `test rcx, rcx; je +7; mov [rcx], 0` and falls straight into
+/// `mov [rcx + 8], rsi; mov [rcx + 0x10], bl` when `rcx == NULL`. This stub skips
+/// all three stores whenever `rcx < 0x10000`.
+pub(crate) const EXT_ALLOC_ENTRY_NULL_STUB: [u8; 24] = [
+    0x48, 0x81, 0xF9, 0x00, 0x00, 0x01, 0x00, // cmp rcx, 0x10000  (0x00..0x07)
+    0x72, 0x0E, // jb skip (0x07..0x09 -> 0x17)
+    0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00, // mov qword ptr [rcx], 0 (0x09..0x10)
+    0x48, 0x89, 0x71, 0x08, // mov qword ptr [rcx + 8], rsi (0x10..0x14)
+    0x88, 0x59, 0x10, // mov byte ptr [rcx + 0x10], bl (0x14..0x17)
+    0xC3, // ret (0x17..0x18)
+];
+
+// Shield 7 (`fix_script_end`): `scrThread::ResetFrames` (`+0x03DE_1CF0`) unwind bounds guard.
+const SCR_THREAD_STACK_BASE_OFF: usize = 0x40;
+const SCR_THREAD_CUR_FRAME_OFF: usize = 0x48;
+const SCR_THREAD_FRAME_STRIDE: usize = 0x38;
+const SCR_THREAD_MAX_FRAMES: usize = 4096;
+
+const SCR_THREAD_RESET_FRAMES_FN: Function = Function {
+    rva: 0x03DE_1CF0,
+    entry: &[
+        0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x41, 0x40, 0x48, 0x89, 0xCE,
+    ],
+    rip_fixups: &[],
+};
+const SCR_THREAD_RESET_FRAMES_ANCHOR_RVA: usize = 0x03DE_1CFC;
+const SCR_THREAD_RESET_FRAMES_ANCHOR: [u8; 20] = [
+    0x48, 0x8B, 0x49, 0x48, 0x48, 0x8D, 0x50, 0xC8, 0x48, 0x39, 0xD1, 0x74, 0x20, 0x48, 0x83, 0xC1,
+    0x38, 0x48, 0x89, 0xCA,
+];
 
 fn parse_shields_env(raw: Option<&OsStr>) -> bool {
     match raw {
@@ -731,7 +845,306 @@ fn install_script_vm_shield(spec: &CrashShieldsSpec, img: TitleImage) -> bool {
     armed
 }
 
-/// Installs all four byte-verified RAGE engine crash-prevention shields unless disabled
+/// Returns `true` when a RAGE component handle's 17-bit slot index is not the invalid sentinel.
+#[inline]
+pub(crate) const fn is_valid_component_slot(handle: u32) -> bool {
+    (handle & INVALID_COMPONENT_SLOT) != INVALID_COMPONENT_SLOT
+}
+
+/// Returns `true` when `scrThread::ResetFrames` can safely execute its backward `0x38`-byte
+/// frame-unwind loop (`[this + 0x48]` down to `[this + 0x40]`) without null/underflow faulting.
+#[inline]
+pub(crate) const fn is_valid_scr_frame_unwind(stack_base: usize, cur_frame: usize) -> bool {
+    if stack_base < 0x10000 {
+        return false;
+    }
+    if cur_frame == stack_base.wrapping_sub(SCR_THREAD_FRAME_STRIDE) {
+        return true;
+    }
+    if cur_frame < stack_base {
+        return false;
+    }
+    let delta = cur_frame - stack_base;
+    delta.is_multiple_of(SCR_THREAD_FRAME_STRIDE)
+        && (delta / SCR_THREAD_FRAME_STRIDE) < SCR_THREAD_MAX_FRAMES
+}
+
+// === Shield 5: Entity & Model-Key Invalid-Slot OOB Guard (`+0x0516_2130`, `+0x0007_38C0`) ===
+
+extern "system" fn hook_get_model_component(handle: u32) -> usize {
+    if !is_valid_component_slot(handle) {
+        let n = STAT_MODEL_KEY_GUARDS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                guarded = n,
+                handle = format_args!("{handle:#010x}"),
+                "crash_shields: guarded invalid model-key handle (+0x5162130)"
+            );
+        }
+        return 0;
+    }
+    let store_base = COMP_STORE_BASE_ADDR.load(Ordering::Acquire);
+    if store_base >= 0x10000 {
+        let store_id = ((handle >> 17) & 0x1F) as usize;
+        let store = store_base + store_id * COMP_STORE_STRIDE;
+        // SAFETY: Verified 32-entry component store array at `0x14ABBF3B0`.
+        let (row_stride, comp_id, index_table, storage_table) = unsafe {
+            (
+                TitleImage::read::<u32>(store + COMP_STORE_ROW_STRIDE_OFF),
+                TitleImage::read::<u8>(store + COMP_STORE_MODEL_ID_OFF),
+                TitleImage::read::<usize>(store + COMP_STORE_INDEX_TABLE_OFF),
+                TitleImage::read::<usize>(store + COMP_STORE_STORAGE_TABLE_OFF),
+            )
+        };
+        if row_stride == 0 || comp_id == 0xFF || index_table < 0x10000 || storage_table < 0x10000 {
+            return 0;
+        }
+    }
+    // SAFETY: Matches verified 1-arg `0x145162130(handle: u32) -> usize`.
+    let orig: extern "system" fn(u32) -> usize = unsafe { MODEL_COMP_LOOKUP_ORIG.load_fn() };
+    orig(handle)
+}
+
+extern "system" fn hook_get_entity_component(entity: usize) -> usize {
+    if entity < 0x10000 {
+        let n = STAT_MODEL_KEY_GUARDS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                guarded = n,
+                entity = format_args!("{entity:#x}"),
+                "crash_shields: guarded null entity component lookup (+0x738C0)"
+            );
+        }
+        return 0;
+    }
+    // SAFETY: Verified retail offset `[entity + 0x9C]` read unconditionally at `+0x0007_38C1`.
+    let handle = unsafe { TitleImage::read::<u32>(entity + ENTITY_HANDLE_OFF) };
+    if !is_valid_component_slot(handle) {
+        let n = STAT_MODEL_KEY_GUARDS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                guarded = n,
+                handle = format_args!("{handle:#010x}"),
+                "crash_shields: guarded invalid entity-key handle (+0x738C0)"
+            );
+        }
+        return 0;
+    }
+    let store_base = COMP_STORE_BASE_ADDR.load(Ordering::Acquire);
+    if store_base >= 0x10000 {
+        let store_id = ((handle >> 17) & 0x1F) as usize;
+        let store = store_base + store_id * COMP_STORE_STRIDE;
+        // SAFETY: Verified 32-entry component store array at `0x14ABBF3B0`.
+        let (row_stride, comp_id, index_table) = unsafe {
+            (
+                TitleImage::read::<u32>(store + COMP_STORE_ROW_STRIDE_OFF),
+                TitleImage::read::<u8>(store + COMP_STORE_ENTITY_ID_OFF),
+                TitleImage::read::<usize>(store + COMP_STORE_INDEX_TABLE_OFF),
+            )
+        };
+        if row_stride == 0 || comp_id == 0xFF || index_table < 0x10000 {
+            return 0;
+        }
+    }
+    // SAFETY: Matches verified 1-arg `0x1400738C0(entity: usize) -> usize`.
+    let orig: extern "system" fn(usize) -> usize = unsafe { ENTITY_COMP_LOOKUP_ORIG.load_fn() };
+    orig(entity)
+}
+
+// === Shield 7: `scrThread::ResetFrames` Unwind Bounds Guard (`+0x03DE_1CF0`) ===
+
+extern "system" fn hook_scr_thread_reset_frames(thread: usize) {
+    if thread < 0x10000 {
+        return;
+    }
+    // SAFETY: Verified `scrThread` frame-stack fields `[+0x40]` (base) and `[+0x48]` (current).
+    let (stack_base, cur_frame) = unsafe {
+        (
+            TitleImage::read::<usize>(thread + SCR_THREAD_STACK_BASE_OFF),
+            TitleImage::read::<usize>(thread + SCR_THREAD_CUR_FRAME_OFF),
+        )
+    };
+    if !is_valid_scr_frame_unwind(stack_base, cur_frame) {
+        let n = STAT_SCR_RESET_UNWIND_GUARDS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                guarded = n,
+                stack_base = format_args!("{stack_base:#x}"),
+                cur_frame = format_args!("{cur_frame:#x}"),
+                "crash_shields: guarded scrThread::ResetFrames empty/corrupt unwind (+0x3DE1CF0)"
+            );
+        }
+        // Temporarily align `[thread + 0x48]` to `stack_base - 0x38` so retail skips the
+        // crashing backward loop while still executing full TLS cleanup and restoring `[+0x48]`
+        // (`0` when `stack_base == 0`, or `stack_base - 0x38` otherwise) in its epilogue.
+        // SAFETY: `thread` is a live `scrThread` owned by the resetting thread.
+        unsafe {
+            TitleImage::write::<usize>(
+                thread + SCR_THREAD_CUR_FRAME_OFF,
+                stack_base.wrapping_sub(SCR_THREAD_FRAME_STRIDE),
+            );
+        }
+    }
+    // SAFETY: Matches verified 1-arg `0x143DE1CF0(thread: usize)`.
+    let orig: extern "system" fn(usize) = unsafe { SCR_RESET_FRAMES_ORIG.load_fn() };
+    orig(thread);
+}
+
+fn install_model_key_shield(img: TitleImage) -> bool {
+    COMP_STORE_BASE_ADDR.store(img.rva(COMP_STORE_BASE_RVA), Ordering::Release);
+    let mut armed = false;
+
+    // 5a. `+0x0516_2130` (`GetModelComponent`).
+    // SAFETY: Mapped retail `.text` prior to startup; body anchor verified before detour.
+    let model_ok = unsafe {
+        img.code_slice(
+            GET_MODEL_COMPONENT_ANCHOR_RVA,
+            GET_MODEL_COMPONENT_ANCHOR.len(),
+        ) == GET_MODEL_COMPONENT_ANCHOR
+    };
+    if !model_ok {
+        tracing::warn!(
+            rva = format_args!("{:#x}", GET_MODEL_COMPONENT_ANCHOR_RVA),
+            "crash_shields: GetModelComponent anchor mismatch; skipping +0x5162130"
+        );
+    } else {
+        // SAFETY: Prologue + RIP fixup verified inside `install_detour`.
+        match unsafe {
+            img.install_detour(
+                &GET_MODEL_COMPONENT_FN,
+                hook_get_model_component as *const () as usize,
+                &MODEL_COMP_LOOKUP_ORIG,
+            )
+        } {
+            Ok(()) => armed = true,
+            Err(err) => tracing::warn!(
+                rva = format_args!("{:#x}", GET_MODEL_COMPONENT_FN.rva),
+                "crash_shields: GetModelComponent detour failed ({err})"
+            ),
+        }
+    }
+
+    // 5b. `+0x0007_38C0` (`GetEntityComponent`).
+    // SAFETY: Mapped retail `.text` prior to startup; body anchor verified before detour.
+    let entity_ok = unsafe {
+        img.code_slice(
+            GET_ENTITY_COMPONENT_ANCHOR_RVA,
+            GET_ENTITY_COMPONENT_ANCHOR.len(),
+        ) == GET_ENTITY_COMPONENT_ANCHOR
+    };
+    if !entity_ok {
+        tracing::warn!(
+            rva = format_args!("{:#x}", GET_ENTITY_COMPONENT_ANCHOR_RVA),
+            "crash_shields: GetEntityComponent anchor mismatch; skipping +0x738C0"
+        );
+    } else {
+        // SAFETY: Prologue verified inside `install_detour`.
+        match unsafe {
+            img.install_detour(
+                &GET_ENTITY_COMPONENT_FN,
+                hook_get_entity_component as *const () as usize,
+                &ENTITY_COMP_LOOKUP_ORIG,
+            )
+        } {
+            Ok(()) => armed = true,
+            Err(err) => tracing::warn!(
+                rva = format_args!("{:#x}", GET_ENTITY_COMPONENT_FN.rva),
+                "crash_shields: GetEntityComponent detour failed ({err})"
+            ),
+        }
+    }
+
+    if armed {
+        tracing::info!(
+            model_comp = format_args!("{:#x}", GET_MODEL_COMPONENT_FN.rva),
+            entity_comp = format_args!("{:#x}", GET_ENTITY_COMPONENT_FN.rva),
+            "crash_shields: armed Shield 5 (Entity & Model-Key Invalid-Slot OOB Guard)"
+        );
+    }
+    armed
+}
+
+fn install_empty_request_shield(img: TitleImage) -> bool {
+    // SAFETY: Mapped retail `.text`; exact 19-byte site verified before `call_stub`.
+    let site_ok = unsafe {
+        img.code_slice(
+            EXT_ALLOC_ENTRY_NULL_SITE_RVA,
+            EXT_ALLOC_ENTRY_NULL_SITE_BYTES.len(),
+        ) == EXT_ALLOC_ENTRY_NULL_SITE_BYTES
+    };
+    if !site_ok {
+        tracing::warn!(
+            rva = format_args!("{:#x}", EXT_ALLOC_ENTRY_NULL_SITE_RVA),
+            "crash_shields: ExternalAlloc_AllocEntry null-site mismatch; skipping Shield 6"
+        );
+        return false;
+    }
+    // SAFETY: Exact 19-byte span verified above; 24-byte PIC stub preserves all live registers.
+    match unsafe {
+        pegasus_loader::call_stub(
+            img.rva(EXT_ALLOC_ENTRY_NULL_SITE_RVA),
+            &EXT_ALLOC_ENTRY_NULL_SITE_BYTES,
+            &EXT_ALLOC_ENTRY_NULL_STUB,
+        )
+    } {
+        Ok(()) => {
+            tracing::info!(
+                rva = format_args!("{:#x}", EXT_ALLOC_ENTRY_NULL_SITE_RVA),
+                "crash_shields: armed Shield 6 (ExternalAlloc_AllocEntry Null-Pointer Guard)"
+            );
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                rva = format_args!("{:#x}", EXT_ALLOC_ENTRY_NULL_SITE_RVA),
+                "crash_shields: Shield 6 call_stub failed ({err})"
+            );
+            false
+        }
+    }
+}
+
+fn install_script_reset_unwind_shield(img: TitleImage) -> bool {
+    // SAFETY: Mapped retail `.text`; unwind loop anchor verified prior to detour.
+    let loop_ok = unsafe {
+        img.code_slice(
+            SCR_THREAD_RESET_FRAMES_ANCHOR_RVA,
+            SCR_THREAD_RESET_FRAMES_ANCHOR.len(),
+        ) == SCR_THREAD_RESET_FRAMES_ANCHOR
+    };
+    if !loop_ok {
+        tracing::warn!(
+            rva = format_args!("{:#x}", SCR_THREAD_RESET_FRAMES_ANCHOR_RVA),
+            "crash_shields: scrThread::ResetFrames anchor mismatch; skipping Shield 7"
+        );
+        return false;
+    }
+    // SAFETY: Prologue verified inside `install_detour`.
+    match unsafe {
+        img.install_detour(
+            &SCR_THREAD_RESET_FRAMES_FN,
+            hook_scr_thread_reset_frames as *const () as usize,
+            &SCR_RESET_FRAMES_ORIG,
+        )
+    } {
+        Ok(()) => {
+            tracing::info!(
+                rva = format_args!("{:#x}", SCR_THREAD_RESET_FRAMES_FN.rva),
+                "crash_shields: armed Shield 7 (scrThread::ResetFrames Unwind Bounds Guard)"
+            );
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                rva = format_args!("{:#x}", SCR_THREAD_RESET_FRAMES_FN.rva),
+                "crash_shields: Shield 7 detour failed ({err})"
+            );
+            false
+        }
+    }
+}
+
+/// Installs all seven byte-verified RAGE engine crash-prevention shields unless disabled
 /// via `PEGASUS_CRASH_SHIELDS=0`.
 pub fn install(build_hash: &str, img: TitleImage) {
     if !parse_shields_env(pegasus_core::env::var_os("PEGASUS_CRASH_SHIELDS").as_deref()) {
@@ -748,6 +1161,9 @@ pub fn install(build_hash: &str, img: TitleImage) {
     armed += u32::from(install_draw_record_pool_shield(&spec, img));
     armed += u32::from(install_frame_yield_shield(&spec, img));
     armed += u32::from(install_script_vm_shield(&spec, img));
+    armed += u32::from(install_model_key_shield(img));
+    armed += u32::from(install_empty_request_shield(img));
+    armed += u32::from(install_script_reset_unwind_shield(img));
     tracing::info!(
         armed_shields = armed,
         "crash_shields: RAGE crash-prevention shields initialized"
@@ -821,5 +1237,114 @@ mod tests {
         assert_eq!(0x16 + SCRIPT_HANDLE_DEREF_STUB[0x15] as usize, zero_ret);
         assert_eq!(0x23 + SCRIPT_HANDLE_DEREF_STUB[0x22] as usize, zero_ret);
         assert_eq!(&SCRIPT_HANDLE_DEREF_STUB[zero_ret..], &[0x31, 0xD2, 0xC3]);
+    }
+
+    #[test]
+    fn phase5a_shields_predicates_and_ext_alloc_stub_are_exact() {
+        // Shield 5: 0x1FFFF invalid-slot sentinel rejected across all store IDs.
+        assert!(!is_valid_component_slot(0x0001_FFFF));
+        assert!(!is_valid_component_slot(0xFFFF_FFFF));
+        assert!(!is_valid_component_slot(0x0003_FFFF));
+        assert!(is_valid_component_slot(0x0000_0000));
+        assert!(is_valid_component_slot(0x0005_1234));
+
+        // Shield 6: 24-byte PIC stub fits relay slot and jumps cleanly to `ret` at 0x17.
+        assert!(EXT_ALLOC_ENTRY_NULL_STUB.len() <= 48);
+        assert_eq!(0x09 + EXT_ALLOC_ENTRY_NULL_STUB[0x08] as usize, 0x17);
+        assert_eq!(EXT_ALLOC_ENTRY_NULL_STUB[0x17], 0xC3);
+
+        // Shield 7: scrThread::ResetFrames unwind bounds.
+        assert!(!is_valid_scr_frame_unwind(0, 0));
+        assert!(!is_valid_scr_frame_unwind(0x1000, 0x1000));
+        let base = 0x0010_0000usize;
+        assert!(is_valid_scr_frame_unwind(
+            base,
+            base - SCR_THREAD_FRAME_STRIDE
+        ));
+        assert!(is_valid_scr_frame_unwind(base, base));
+        assert!(is_valid_scr_frame_unwind(
+            base,
+            base + 10 * SCR_THREAD_FRAME_STRIDE
+        ));
+        assert!(!is_valid_scr_frame_unwind(base, base - 0x70));
+        assert!(!is_valid_scr_frame_unwind(base, base + 4));
+        assert!(!is_valid_scr_frame_unwind(
+            base,
+            base + SCR_THREAD_MAX_FRAMES * SCR_THREAD_FRAME_STRIDE
+        ));
+    }
+
+    /// Optional read-only PE byte check for Shields 5–7 when `PEGASUS_RETAIL_EXE` is set.
+    #[test]
+    fn optional_readonly_retail_pe_phase5a_shields_byte_verification() {
+        let Ok(exe_path) = std::env::var("PEGASUS_RETAIL_EXE") else {
+            return;
+        };
+        let pe = std::fs::read(&exe_path).expect("failed to read PEGASUS_RETAIL_EXE");
+        let pe_off = u32::from_le_bytes(pe[0x3C..0x40].try_into().unwrap()) as usize;
+        let n_sec = u16::from_le_bytes(pe[pe_off + 6..pe_off + 8].try_into().unwrap()) as usize;
+        let opt_sz = u16::from_le_bytes(pe[pe_off + 20..pe_off + 22].try_into().unwrap()) as usize;
+        let sec_base = pe_off + 24 + opt_sz;
+
+        let rva_to_off = |rva: usize| -> usize {
+            for i in 0..n_sec {
+                let s = sec_base + i * 40;
+                let vsize = u32::from_le_bytes(pe[s + 8..s + 12].try_into().unwrap()) as usize;
+                let vaddr = u32::from_le_bytes(pe[s + 12..s + 16].try_into().unwrap()) as usize;
+                let rsize = u32::from_le_bytes(pe[s + 16..s + 20].try_into().unwrap()) as usize;
+                let rptr = u32::from_le_bytes(pe[s + 20..s + 24].try_into().unwrap()) as usize;
+                if rva >= vaddr && rva < vaddr + vsize.max(rsize) {
+                    return rptr + (rva - vaddr);
+                }
+            }
+            panic!("RVA {rva:#x} not found in PE sections");
+        };
+
+        let checks: &[(&str, usize, &[u8])] = &[
+            (
+                "GET_MODEL_COMPONENT_FN",
+                GET_MODEL_COMPONENT_FN.rva,
+                GET_MODEL_COMPONENT_FN.entry,
+            ),
+            (
+                "GET_MODEL_COMPONENT_ANCHOR",
+                GET_MODEL_COMPONENT_ANCHOR_RVA,
+                &GET_MODEL_COMPONENT_ANCHOR,
+            ),
+            (
+                "GET_ENTITY_COMPONENT_FN",
+                GET_ENTITY_COMPONENT_FN.rva,
+                GET_ENTITY_COMPONENT_FN.entry,
+            ),
+            (
+                "GET_ENTITY_COMPONENT_ANCHOR",
+                GET_ENTITY_COMPONENT_ANCHOR_RVA,
+                &GET_ENTITY_COMPONENT_ANCHOR,
+            ),
+            (
+                "EXT_ALLOC_ENTRY_NULL_SITE",
+                EXT_ALLOC_ENTRY_NULL_SITE_RVA,
+                &EXT_ALLOC_ENTRY_NULL_SITE_BYTES,
+            ),
+            (
+                "SCR_THREAD_RESET_FRAMES_FN",
+                SCR_THREAD_RESET_FRAMES_FN.rva,
+                SCR_THREAD_RESET_FRAMES_FN.entry,
+            ),
+            (
+                "SCR_THREAD_RESET_FRAMES_ANCHOR",
+                SCR_THREAD_RESET_FRAMES_ANCHOR_RVA,
+                &SCR_THREAD_RESET_FRAMES_ANCHOR,
+            ),
+        ];
+
+        for &(label, rva, expected) in checks {
+            let off = rva_to_off(rva);
+            assert_eq!(
+                &pe[off..off + expected.len()],
+                expected,
+                "retail PE byte mismatch at {label} (+{rva:#x})"
+            );
+        }
     }
 }

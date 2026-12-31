@@ -71,6 +71,39 @@ fn behind(book: &[u64], first_page: usize, page: usize, stamp: u64) -> bool {
             .is_none_or(|&taken| taken == 0 || stamp > taken)
 }
 
+/// Evaluates [`Shadow::stale_why`] across `declared` byte spans, clipping each
+/// span through `direct_native::clip_watch_ask_span(..., false, ...)` so partial
+/// GPU-owned / readback overlaps match `ask_watch` and `ask_once` without
+/// spurious `NOT_ASKED` settles.
+fn stale_why_over_declared(
+    declared: &[(usize, usize)],
+    book: &[u64],
+    book_base: usize,
+    written: &mut Vec<(usize, u64)>,
+    mut asked_into: impl FnMut(usize, usize, &mut Vec<(usize, u64)>) -> Option<u64>,
+) -> Option<usize> {
+    let mut sub_spans = Vec::new();
+    for &(lo, hi) in declared {
+        sub_spans.clear();
+        crate::direct_native::clip_watch_ask_span(lo, hi, false, &mut sub_spans);
+        if sub_spans.is_empty() {
+            continue;
+        }
+        for &(sub_lo, sub_hi) in &sub_spans {
+            if asked_into(sub_lo, sub_hi, written).is_none() {
+                return Some(NOT_ASKED);
+            }
+            if written
+                .iter()
+                .any(|&(page, stamp)| behind(book, book_base, page, stamp))
+            {
+                return Some(WRITTEN);
+            }
+        }
+    }
+    None
+}
+
 /// What became of one page in [`Shadow::merge_under_writes`].
 enum PageMerge {
     /// Title memory was not there; the page is looked at next time.
@@ -95,11 +128,27 @@ impl Shadow {
         let Some((from, to)) = self.clip(address, address + len) else {
             return 0;
         };
+        // Short-circuit redundant watch/refresh on ranges provably GPU-owned / non-CPU-writable
+        // (`regions::owned`, `heapfeed`, `pieces`, or authoritative `NativeResourceBook`
+        // `GpuOnly`/`Readback` + host readback shelves), never skipping mirrored CPU writes.
+        if crate::direct_native::watch_exempt(from, to) {
+            crate::native_book::note_watch_bypassed();
+            return 0;
+        }
         let mut excluded = self.declared_over(from, to, true);
-        // Never refresh title CPU bytes inside GPU-owned taken buffers (`wcheap`):
-        // a live frame reset can place a taken buffer inside an active loose window
-        // or root view span whose bytes now live strictly on the GPU.
-        if crate::regions::touches_taken(from, to - from) {
+        // Exclude provably GPU-owned / non-CPU-writable sub-ranges inside mirrored/loose
+        // windows (`regions::owned` alias pool + taken WC-heap buffers, authoritative
+        // `NativeResourceBook` `GpuOnly`/`Readback` sub-spans, `heapfeed`, and `pieces`)
+        // before `GetWriteWatch` / `PAGE_READONLY` VEH guards ever run.
+        if crate::direct_native::watch_diet_active() {
+            let mut gpu_holes = Vec::new();
+            crate::direct_native::collect_gpu_exempt_subranges(from, to, &mut gpu_holes);
+            if !gpu_holes.is_empty() {
+                crate::native_book::note_watch_bypassed();
+                excluded.extend(gpu_holes);
+                excluded = joined(excluded);
+            }
+        } else if crate::regions::touches_taken(from, to - from) {
             let taken = crate::regions::taken_ranges_meeting(from, to - from);
             if !taken.is_empty() {
                 excluded.extend(taken);
@@ -136,6 +185,9 @@ impl Shadow {
         // submissions have some, and taking the gaps whole cost about a
         // second a frame.
         let gaps = outside(from, to, excluded);
+        if gaps.is_empty() {
+            return 0;
+        }
         if crate::finals::touches(from, to)
             && let Some(taken) = self.refresh_with_finals(&gaps)
         {
@@ -233,7 +285,7 @@ impl Shadow {
             cpu_read_needed: false,
             window_evictable: self.window,
         };
-        crate::uma_reclaim::reclaim_candidate(candidate, 0);
+        crate::uma_reclaim::enqueue_wc_reclaim(candidate);
     }
 
     /// Diagnostics (`crate::askwhy`): the bytes of `gaps` that were final.
@@ -416,6 +468,39 @@ impl Shadow {
         healed
     }
 
+    // A partial request with no previous whole-page stamp is always stale,
+    // and cannot earn a stamp. Copy exactly those bytes without resetting
+    // write-watch bits or arming new guards. Another mirror can still need
+    // the kernel's dirty bits. Keep the same lock through the copy as take_stale.
+    fn unstamped_partial(
+        &self,
+        lo: usize,
+        hi: usize,
+    ) -> Option<std::sync::MutexGuard<'_, Vec<u64>>> {
+        if lo >= hi || lo / PAGE != (hi - 1) / PAGE || !crate::direct_native::watch_diet_active() {
+            return None;
+        }
+        let (start, end) = self.ends();
+        if lo < start
+            || hi > end
+            || !self.mirrored()
+            || ((lo == start || lo.is_multiple_of(PAGE)) && (hi == end || hi.is_multiple_of(PAGE)))
+        {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::writers::watching_writers() {
+            return None;
+        }
+        let book = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        (book.get(lo / PAGE - start / PAGE) == Some(&0)).then_some(book)
+    }
+
+    /// A hint only. Batching may widen the request, so refresh checks again.
+    pub(crate) fn skip_partial_prefetch(&self, lo: usize, hi: usize) -> bool {
+        self.unstamped_partial(lo, hi).is_some()
+    }
+
     /// Refreshes `pieces` (ascending, apart, all inside `span`) with one
     /// ask of the watch over their whole extent. `None` when the copy is
     /// unwatched or the watch cannot answer (the copy is then marked
@@ -423,6 +508,14 @@ impl Shadow {
     fn refresh_group(&self, pieces: &[(usize, usize)], span: (usize, usize)) -> Option<usize> {
         let (lo, hi) = (pieces[0].0, pieces[pieces.len() - 1].1);
         if !self.unwatched() {
+            if pieces == [span]
+                && let Some(_book) = self.unstamped_partial(lo, hi)
+            {
+                #[cfg(feature = "diagnostics")]
+                self.why_stale(pieces, lo / PAGE, true);
+                crate::watch::note_partial_copy();
+                return Some(self.copy(lo, hi));
+            }
             #[cfg(feature = "diagnostics")]
             let asked_at = std::time::Instant::now();
             let mut written = WATCH_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
@@ -677,7 +770,14 @@ impl Shadow {
     /// after the copy's stamp (whole pages: the title may have written other
     /// bytes of the page than the declared ones).
     pub(crate) fn stale_why(&self, at: usize, bytes: usize) -> Option<usize> {
+        if !self.mirrored() {
+            return None;
+        }
         let (from, to) = self.clip(at, at + bytes)?;
+        if crate::direct_native::watch_exempt(from, to) {
+            crate::native_book::note_watch_bypassed();
+            return None;
+        }
         let declared = self.declared_over(from, to, true);
         if declared.is_empty() {
             return None;
@@ -694,15 +794,13 @@ impl Shadow {
         let book_base = self.start as usize / PAGE;
         let book = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = WATCH_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-        let reason = declared.into_iter().find_map(|(lo, hi)| {
-            if crate::watch::asked_into(lo, hi, &mut written).is_none() {
-                return Some(NOT_ASKED);
-            }
-            written
-                .iter()
-                .any(|&(page, stamp)| behind(&book, book_base, page, stamp))
-                .then_some(WRITTEN)
-        });
+        let reason = stale_why_over_declared(
+            &declared,
+            &book,
+            book_base,
+            &mut written,
+            crate::watch::asked_into,
+        );
         return_scratch(&WATCH_SCRATCH, written);
         reason
     }
@@ -846,5 +944,83 @@ impl Shadow {
             count(n);
         }
         PageMerge::Done
+    }
+}
+
+#[cfg(test)]
+mod p43c_tests {
+    use super::*;
+
+    #[test]
+    fn stale_why_clips_partial_gpu_owned_overlap_without_spurious_not_asked() {
+        const BASE: usize = 0x0000_743C_D000_0000;
+        const OWNED_LO: usize = BASE + PAGE;
+        const END: usize = BASE + 3 * PAGE;
+        const P0: usize = BASE / PAGE;
+
+        // Mark middle page `[BASE + PAGE, BASE + 2*PAGE)` GPU-owned.
+        assert!(crate::regions::take(OWNED_LO, PAGE));
+
+        // Simulate `ask_watch`/`ask_once` journal containing ONLY the clipped writable
+        // sub-spans (NOT the skipped GPU-owned middle page!).
+        let mut prefetched = Vec::new();
+        crate::direct_native::clip_watch_ask_span(BASE, END, false, &mut prefetched);
+        assert_eq!(prefetched, vec![(BASE, OWNED_LO), (OWNED_LO + PAGE, END)]);
+
+        let book = vec![10u64; 3]; // all 3 pages taken at stamp 10
+        let mut scratch = Vec::new();
+
+        // 1. Clean writable sub-spans covered by journal -> `None` (no spurious `NOT_ASKED`!).
+        let clean =
+            stale_why_over_declared(&[(BASE, END)], &book, P0, &mut scratch, |lo, hi, out| {
+                out.clear();
+                prefetched
+                    .iter()
+                    .any(|&(p_lo, p_hi)| p_lo <= lo && hi <= p_hi)
+                    .then_some(10)
+            });
+        assert_eq!(clean, None);
+
+        // 2. Dirty write on writable tail page (stamp 11 > 10) -> detected as `Some(WRITTEN)`.
+        let dirty =
+            stale_why_over_declared(&[(BASE, END)], &book, P0, &mut scratch, |lo, hi, out| {
+                out.clear();
+                if !prefetched
+                    .iter()
+                    .any(|&(p_lo, p_hi)| p_lo <= lo && hi <= p_hi)
+                {
+                    return None;
+                }
+                if lo <= OWNED_LO + PAGE && hi > OWNED_LO + PAGE {
+                    out.push((P0 + 2, 11));
+                }
+                Some(11)
+            });
+        assert_eq!(dirty, Some(WRITTEN));
+
+        // 3. Wholly GPU-owned declared span -> `None` without ever calling `asked_into`.
+        let mut called = false;
+        let fully_owned = stale_why_over_declared(
+            &[(OWNED_LO, OWNED_LO + PAGE)],
+            &book,
+            P0,
+            &mut scratch,
+            |_, _, _| {
+                called = true;
+                None
+            },
+        );
+        assert_eq!(fully_owned, None);
+        assert!(!called);
+
+        // 4. Writable sub-span missing from journal -> still reports `Some(NOT_ASKED)`.
+        let missing =
+            stale_why_over_declared(&[(BASE, END)], &book, P0, &mut scratch, |_, _, out| {
+                out.clear();
+                None
+            });
+        assert_eq!(missing, Some(NOT_ASKED));
+
+        assert!(crate::regions::untake(OWNED_LO));
     }
 }

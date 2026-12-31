@@ -660,24 +660,60 @@ pub fn compress_zlib_level(plain: &[u8], level: CompressionLevel) -> Result<Vec<
     Ok(buf)
 }
 
-/// Inflates an RFC 1950 zlib stream into an exact `expected_len` output buffer.
+/// Single-shot whole-buffer RFC 1950 zlib inflate into an exact `expected_len` output
+/// slice via `zlib_rs::decompress_slice` (eliminates streaming `Inflate` state overhead).
+pub fn decompress_zlib_into(compressed: &[u8], out: &mut [u8]) -> Result<()> {
+    let expected_len = out.len();
+    let (decoded, rc) =
+        zlib_rs::decompress_slice(out, compressed, zlib_rs::InflateConfig { window_bits: 15 });
+    if rc != zlib_rs::ReturnCode::Ok {
+        return Err(HyperionError::Zlib {
+            reason: match rc {
+                zlib_rs::ReturnCode::BufError => "truncated zlib stream or output buffer exhausted",
+                zlib_rs::ReturnCode::DataError => "corrupt zlib stream",
+                _ => "zlib single-shot decompress_slice failed",
+            },
+        });
+    }
+    if decoded.len() != expected_len {
+        return Err(HyperionError::Zlib {
+            reason: "decompressed length mismatch",
+        });
+    }
+    Ok(())
+}
+
+/// Inflates an RFC 1950 zlib stream into an exact `expected_len` output buffer
+/// using single-shot `zlib_rs::decompress_slice`.
 pub fn decompress_zlib_exact(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut inflater = zlib_rs::Inflate::new(true, 15);
     let mut out = vec![0u8; expected_len];
+    decompress_zlib_into(compressed, &mut out)?;
+    Ok(out)
+}
+
+/// Inflates one RFC 1950 zlib stream from the start of `compressed` (which may be
+/// followed by additional concatenated streams), returning `(decompressed_bytes, bytes_consumed)`.
+pub fn decompress_zlib_stream_one(
+    compressed: &[u8],
+    max_output_len: usize,
+) -> Result<(Vec<u8>, usize)> {
+    let mut inflater = zlib_rs::Inflate::new(true, 15);
+    let mut out = Vec::with_capacity(max_output_len.min(64 << 10));
+    let mut scratch = [0u8; 16 << 10];
     let mut src_cursor = 0usize;
-    let mut dst_cursor = 0usize;
-    let mut zero_probe = [0u8; 1];
 
     loop {
-        let target: &mut [u8] = if expected_len == 0 {
-            &mut zero_probe
+        let before_out = inflater.total_out() as usize;
+        let remain_cap = max_output_len.saturating_sub(out.len());
+        let target_len = if remain_cap == 0 {
+            1
         } else {
-            &mut out[dst_cursor..]
+            remain_cap.min(scratch.len())
         };
         let status = inflater
             .decompress(
                 &compressed[src_cursor..],
-                target,
+                &mut scratch[..target_len],
                 zlib_rs::InflateFlush::NoFlush,
             )
             .map_err(|_| HyperionError::Zlib {
@@ -685,28 +721,22 @@ pub fn decompress_zlib_exact(compressed: &[u8], expected_len: usize) -> Result<V
             })?;
         let next_in = inflater.total_in() as usize;
         let next_out = inflater.total_out() as usize;
+        let produced = next_out.saturating_sub(before_out);
+        if out.len().saturating_add(produced) > max_output_len {
+            return Err(HyperionError::Zlib {
+                reason: "decompressed stream exceeded expected length",
+            });
+        }
+        out.extend_from_slice(&scratch[..produced]);
         match status {
-            zlib_rs::Status::StreamEnd => {
-                if next_out != expected_len {
-                    return Err(HyperionError::Zlib {
-                        reason: "decompressed length mismatch",
-                    });
-                }
-                return Ok(out);
-            }
+            zlib_rs::Status::StreamEnd => return Ok((out, next_in)),
             zlib_rs::Status::Ok => {
-                if next_in == src_cursor && next_out == dst_cursor {
+                if next_in == src_cursor && produced == 0 {
                     return Err(HyperionError::Zlib {
                         reason: "truncated zlib stream or output buffer exhausted",
                     });
                 }
                 src_cursor = next_in;
-                dst_cursor = next_out;
-                if dst_cursor > expected_len {
-                    return Err(HyperionError::Zlib {
-                        reason: "decompressed stream exceeded expected length",
-                    });
-                }
             }
             zlib_rs::Status::BufError => {
                 return Err(HyperionError::Zlib {
@@ -715,4 +745,57 @@ pub fn decompress_zlib_exact(compressed: &[u8], expected_len: usize) -> Result<V
             }
         }
     }
+}
+
+/// Inflates ONLY the first `dst.len()` bytes of an RFC 1950 zlib stream (used to
+/// extract compact BVH4 header words without decompressing megabytes of console BVH bodies).
+pub fn decompress_zlib_prefix(compressed: &[u8], dst: &mut [u8]) -> Result<usize> {
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    let mut inflater = zlib_rs::Inflate::new(true, 15);
+    let mut src_cursor = 0usize;
+    let mut dst_cursor = 0usize;
+    while dst_cursor < dst.len() {
+        let status = inflater
+            .decompress(
+                &compressed[src_cursor..],
+                &mut dst[dst_cursor..],
+                zlib_rs::InflateFlush::NoFlush,
+            )
+            .map_err(|_| HyperionError::Zlib {
+                reason: "corrupt zlib prefix stream",
+            })?;
+        let next_in = inflater.total_in() as usize;
+        let next_out = inflater.total_out() as usize;
+        if next_out > dst.len() {
+            return Err(HyperionError::Zlib {
+                reason: "zlib prefix overrun",
+            });
+        }
+        dst_cursor = next_out;
+        match status {
+            zlib_rs::Status::StreamEnd => return Ok(dst_cursor),
+            zlib_rs::Status::Ok => {
+                if dst_cursor == dst.len() {
+                    return Ok(dst_cursor);
+                }
+                if next_in == src_cursor {
+                    return Err(HyperionError::Zlib {
+                        reason: "truncated zlib prefix stream",
+                    });
+                }
+                src_cursor = next_in;
+            }
+            zlib_rs::Status::BufError => {
+                if dst_cursor == dst.len() {
+                    return Ok(dst_cursor);
+                }
+                return Err(HyperionError::Zlib {
+                    reason: "zlib prefix buffer error",
+                });
+            }
+        }
+    }
+    Ok(dst_cursor)
 }

@@ -497,6 +497,37 @@ fn poke(address: usize, bytes: &[u8]) {
 }
 
 #[test]
+fn d47_watch_unstamped_subpage_copies_every_write_without_arming() {
+    let _one = super::pins::serial();
+    let base = watched_title(1);
+    let mut data = vec![0u8; PAGE];
+    let copy = fake(base, PAGE, data.as_mut_ptr());
+    let enabled = crate::direct_native::watch_diet_active();
+    assert_eq!(copy.skip_partial_prefetch(base + 7, base + 23), enabled);
+    assert!(!copy.skip_partial_prefetch(base, base + PAGE));
+    assert_eq!(copy.update(base + 7, 16), 16);
+    poke(base + 8, &[0x93]);
+    assert_eq!(copy.update(base + 7, 16), 16);
+    assert_eq!(&data[7..23], read_at(base + 7, 16));
+    assert_eq!((data[6], data[23]), (0, 0));
+    assert_eq!(copy.copied.lock().unwrap()[0], 0);
+    assert_eq!(copy.watched.load(Ordering::Relaxed), u8::from(!enabled));
+
+    // A whole page must establish a stamp, then a partial ask needs the watch.
+    assert_eq!(copy.update(base, PAGE), PAGE);
+    assert!(!copy.skip_partial_prefetch(base + 7, base + 23));
+    assert_eq!(copy.update(base + 7, 16), 0);
+    poke(base + 8, &[0x54]);
+    assert_eq!(copy.update(base + 7, 16), 16);
+    assert_eq!(data[8], 0x54);
+
+    // The entire clipped first/last page of a short mirror is stampable too.
+    let short = fake(base + 7, 16, data.as_mut_ptr());
+    assert_eq!(short.update(base + 7, 16), 16);
+    assert_eq!(short.update(base + 7, 16), 0);
+}
+
+#[test]
 fn watched_refreshes_copy_only_written_pages() {
     let _one = super::pins::serial();
     let base = watched_title(4);

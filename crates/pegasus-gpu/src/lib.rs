@@ -21,6 +21,7 @@ mod primitive;
 mod allocators;
 mod barriers;
 mod chronos;
+pub mod direct_native;
 pub mod direct_rage;
 mod draw;
 pub mod fence;
@@ -55,6 +56,8 @@ mod hostmem;
 pub mod low_vram;
 mod made;
 mod memory;
+pub mod native_book;
+pub mod native_desc;
 mod ownedslab;
 pub mod pager;
 pub mod pieces;
@@ -93,6 +96,7 @@ mod titleviews;
 
 // --- Textures & Mip Streaming ---
 pub mod hyperion_dstorage;
+pub mod hyperion_pieces;
 pub mod mips;
 pub mod streamed;
 pub mod texevents;
@@ -135,6 +139,11 @@ pub mod rt_omm {
 
 pub mod rt_control {
     pub use crate::rt::{is_user_disabled, set_user_disabled, user_status_text};
+}
+
+pub mod rt_solarius {
+    pub use crate::rt::solarius::{is_active, is_requested, mode, set_mode, status_text};
+    pub use crate::rt::solarius_abi::{SolariusDebugView, SolariusMode};
 }
 
 /// Pass 29C-1 unified `CLWB` exact-dirty-range bus (`PEGASUS_CLWB_LEDGER`).

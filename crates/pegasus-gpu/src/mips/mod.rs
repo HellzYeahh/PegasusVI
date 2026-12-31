@@ -52,8 +52,12 @@
 //! **Doubts.** What the design takes from the title and might be wrong is
 //! counted and logged once per kind in every build ([`report`]).
 
+pub(crate) mod ahead;
 mod changes;
+mod decommit;
 mod detile;
+mod given_up;
+mod gpu_detile;
 mod handle;
 mod landing;
 mod loaded;
@@ -68,6 +72,7 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Resource};
 
+pub(crate) use ahead::trim_to_pressure as trim_ahead_pool;
 pub(crate) use changes::{HyperionCheckPair, JobGateGuard, hyperion_filled};
 pub use changes::{
     begin_residency_job, cpu_image, finish_residency_job, hand_out, issued, reads_pending, release,
@@ -218,12 +223,14 @@ pub(crate) fn take_queued() -> Vec<DrainStep> {
     std::mem::take(&mut *queue)
 }
 
-/// The handles, their transient buffers (by address) and the store.
+/// The handles, their transient buffers (by address), the store, and
+/// deferred mip-shrink retention tracking.
 #[derive(Default)]
 struct Layer {
     table: handle::Table<HandleState>,
     pending: BTreeMap<usize, landing::Pending>,
     store: stock::Stock,
+    given_up: given_up::GivenUpTracker,
 }
 
 impl Layer {
@@ -256,19 +263,90 @@ impl Layer {
     /// registry entry goes under this lock, so a change finishing on a worker
     /// finds no state and shows nothing at the handle again.
     fn evict(&mut self, gone: u64) {
+        self.given_up.cancel(gone);
         self.table.evict(gone);
         crate::texevents::handle_released(gone);
     }
 }
 
 static LAYER: Mutex<Option<Layer>> = Mutex::new(None);
+/// Set when [`trim_given_up`] fires from `resident::apply_state` while the calling
+/// thread (or a concurrent thread) already holds [`LAYER`] — e.g. when `with_layer`
+/// queries `cardmem::figures()` inside `Stock::unified_ceiling()` or `Stock::look()`.
+/// Drained cleanly right before releasing [`LAYER`] in [`with_layer`] so re-entrant
+/// pressure transitions can never self-deadlock.
+static PENDING_GIVEN_UP_TRIM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn with_layer<T>(work: impl FnOnce(&mut Layer) -> T) -> T {
     let mut guard = LAYER.lock().unwrap_or_else(|e| e.into_inner());
     let layer = guard.get_or_insert_with(Layer::default);
     let out = work(layer);
-    stock::sync_idle_mirrors(&layer.store);
+    let deferred_jobs = if PENDING_GIVEN_UP_TRIM.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let ceiling = layer.store.unified_ceiling();
+        changes::collect_overflow_shrink_jobs(layer, ceiling, 16)
+    } else {
+        Vec::new()
+    };
+    stock::sync_idle_mirrors(
+        &layer.store,
+        layer.given_up.len(),
+        layer.given_up.total_bytes(),
+    );
+    drop(guard);
+    if !deferred_jobs.is_empty() {
+        given_up::dispatch_async_shrinks(deferred_jobs);
+    }
     out
+}
+
+/// Evaluates the unified retention cap (`Stock` + `given_up`) under current VRAM
+/// pressure and dispatches asynchronous shrink jobs off `LAYER` lock if over cap.
+///
+/// Uses `try_lock()` because `resident::apply_state()` can invoke this re-entrantly
+/// from inside `cardmem::figures()` while the same thread already holds `LAYER`
+/// (e.g. inside `mips::changes::issued()` -> `Stock::unified_ceiling()` or `Stock::look()`).
+/// If `LAYER` is busy, records `PENDING_GIVEN_UP_TRIM` for immediate drain before the
+/// active `with_layer` call releases `LAYER`.
+pub(crate) fn trim_given_up() {
+    let jobs = match LAYER.try_lock() {
+        Ok(mut guard) => {
+            let layer = guard.get_or_insert_with(Layer::default);
+            let ceiling = layer.store.unified_ceiling();
+            let jobs = changes::collect_overflow_shrink_jobs(layer, ceiling, 16);
+            stock::sync_idle_mirrors(
+                &layer.store,
+                layer.given_up.len(),
+                layer.given_up.total_bytes(),
+            );
+            jobs
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut guard = e.into_inner();
+            let layer = guard.get_or_insert_with(Layer::default);
+            let ceiling = layer.store.unified_ceiling();
+            let jobs = changes::collect_overflow_shrink_jobs(layer, ceiling, 16);
+            stock::sync_idle_mirrors(
+                &layer.store,
+                layer.given_up.len(),
+                layer.given_up.total_bytes(),
+            );
+            jobs
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            PENDING_GIVEN_UP_TRIM.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+    };
+    if !jobs.is_empty() {
+        given_up::dispatch_async_shrinks(jobs);
+    }
+}
+
+/// Snapshot of deferred mip-shrink retention counters.
+#[allow(dead_code)]
+pub(crate) fn given_up_telemetry() -> given_up::GivenUpTelemetry {
+    with_layer(|layer| layer.given_up.telemetry())
 }
 
 /// (live handles, buffers awaiting bytes), for the periodic line.
@@ -350,5 +428,29 @@ pub(crate) fn view_of(texture: &[u32; 14], words: &[u32; 16], target: u64, via_d
     });
     if target != 0 {
         crate::descriptor::write_mip_view(target, View::Placed(false, *texture, *words));
+    }
+}
+
+#[cfg(test)]
+mod trim_reentrancy_tests {
+    use super::*;
+
+    #[test]
+    fn trim_given_up_reentrant_inside_with_layer_never_deadlocks_and_drains_on_exit() {
+        PENDING_GIVEN_UP_TRIM.store(false, std::sync::atomic::Ordering::SeqCst);
+        with_layer(|_layer| {
+            // Simulates `Stock::unified_ceiling()` / `Stock::look()` -> `cardmem::figures()`
+            // -> `resident::apply_state()` -> `mips::trim_given_up()` while this thread
+            // already holds `LAYER`. Must NOT deadlock; must defer via `PENDING_GIVEN_UP_TRIM`.
+            trim_given_up();
+            assert!(
+                PENDING_GIVEN_UP_TRIM.load(std::sync::atomic::Ordering::Acquire),
+                "re-entrant trim_given_up must arm deferred trim flag instead of deadlocking"
+            );
+        });
+        assert!(
+            !PENDING_GIVEN_UP_TRIM.load(std::sync::atomic::Ordering::Acquire),
+            "with_layer must drain deferred trim flag before returning"
+        );
     }
 }

@@ -452,11 +452,21 @@ unsafe fn sphere_cull_avx512_impl(
         let m_bound = _mm512_cmpgt_epi32_mask(vcount, vidx);
         let mask = m_dist & m_bound;
         if mask != 0 {
+            let count = mask.count_ones();
+            // Register compress + prefix masked store avoids Zen 4 / Ice Lake microcoded
+            // memory-destination `vpcompressd` (~20-cycle penalty, matching `rt_gather_simd.rs`).
+            let prefix_mask = if count == 16 {
+                u16::MAX
+            } else {
+                (1u16 << count) - 1
+            };
+            let comp_idx = _mm512_maskz_compress_epi32(mask, vidx);
+            let comp_d2 = _mm512_maskz_compress_ps(mask, d2);
             unsafe {
-                _mm512_mask_compressstoreu_epi32(out_indices.add(out) as *mut i32, mask, vidx);
-                _mm512_mask_compressstoreu_ps(out_dist2.add(out), mask, d2);
+                _mm512_mask_storeu_epi32(out_indices.add(out) as *mut i32, prefix_mask, comp_idx);
+                _mm512_mask_storeu_ps(out_dist2.add(out), prefix_mask, comp_d2);
             }
-            out += mask.count_ones() as usize;
+            out += count as usize;
         }
         vidx = _mm512_add_epi32(vidx, step16);
         chunk += 2;
@@ -480,11 +490,19 @@ unsafe fn sphere_cull_avx512_impl(
         let m_bound = _mm256_cmpgt_epi32_mask(vcount8, vidx8);
         let mask = m_dist & m_bound;
         if mask != 0 {
+            let count = mask.count_ones();
+            let prefix_mask = if count == 8 {
+                u8::MAX
+            } else {
+                (1u8 << count) - 1
+            };
+            let comp_idx = _mm256_maskz_compress_epi32(mask, vidx8);
+            let comp_d2 = _mm256_maskz_compress_ps(mask, d2);
             unsafe {
-                _mm256_mask_compressstoreu_epi32(out_indices.add(out) as *mut i32, mask, vidx8);
-                _mm256_mask_compressstoreu_ps(out_dist2.add(out), mask, d2);
+                _mm256_mask_storeu_epi32(out_indices.add(out) as *mut i32, prefix_mask, comp_idx);
+                _mm256_mask_storeu_ps(out_dist2.add(out), prefix_mask, comp_d2);
             }
-            out += mask.count_ones() as usize;
+            out += count as usize;
         }
     }
 
@@ -752,9 +770,11 @@ fn install_cpu_scheduler_hooks(build_hash: &str, img: TitleImage) {
 }
 
 /// Installs Pass 23A CPU scheduler/priority hooks (`PEGASUS_CPU_PRIO_FIX` /
-/// `PEGASUS_JOB_POOL_TRIM`) and Pass 4 Zen 4 / AVX-512 native RAGE hot-loop
-/// replacements when `PEGASUS_RAGE_HOOKS` is enabled.
+/// `PEGASUS_JOB_POOL_TRIM`), Pass 4 Zen 4 / AVX-512 native RAGE hot-loop
+/// replacements, and Pass 42 multi-CPU occlusion & RT-gather SIMD kernels
+/// when `PEGASUS_RAGE_HOOKS` is enabled.
 pub fn rage_accel(build_hash: &str, img: TitleImage) {
+    super::native_seams::init_startup(build_hash);
     install_cpu_scheduler_hooks(build_hash, img);
     if !rage_hooks_on() {
         return;
@@ -779,6 +799,8 @@ pub fn rage_accel(build_hash: &str, img: TitleImage) {
             ),
         }
     }
+    super::occlusion_simd::install(build_hash, img);
+    super::rt_gather_simd::install(build_hash, img);
 }
 
 #[cfg(test)]

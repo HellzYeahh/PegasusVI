@@ -19,6 +19,7 @@ pub(crate) mod blas_compact;
 mod build;
 mod compute;
 mod device;
+pub(crate) mod empty_scene;
 mod flags;
 #[cfg(feature = "diagnostics")]
 mod hits;
@@ -26,6 +27,7 @@ mod inputs;
 mod memory;
 pub(crate) mod omm;
 pub(crate) mod omm_abi;
+pub mod packed_bvh_facts;
 mod pool;
 #[cfg(test)]
 mod proof;
@@ -33,6 +35,9 @@ mod records;
 #[cfg(feature = "diagnostics")]
 mod report;
 mod slots;
+pub mod solarius;
+pub mod solarius_abi;
+pub(crate) mod static_index_cache;
 mod superbatch;
 mod tallies;
 pub(crate) mod vault;
@@ -40,6 +45,12 @@ pub(crate) mod vault;
 // --- Public & Crate-Visible API Surface ---
 pub use self::device::{is_user_disabled, set_user_disabled, user_status_text};
 pub use self::omm::{pair_bvh_geometry, record_hit_record_tls, register_hit_record_table};
+#[allow(unused_imports)]
+pub use self::packed_bvh_facts::{
+    BvhHeaderFacts, PgbfFactRecord, bind_dehydrated_address, deserialize_facts,
+    deserialize_pgbf_facts, load_facts_bytes, load_facts_file, lookup_header_words,
+    lookup_pgbf_header_words, pgbf_entry_key, register_facts, serialize_facts,
+};
 
 pub(crate) use self::build::{built, copied, prebuild, rehydrated};
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_imports))]
@@ -50,7 +61,8 @@ pub(crate) use self::device::{
 pub(crate) use self::memory::{block, freed, overlaps_rt_block, window_opened};
 pub(crate) use self::omm::{
     OmmPolicy as OmmPolicySnapshot, OmmTelemetry as OmmTelemetrySnapshot,
-    active_policy as omm_policy_snapshot, telemetry as omm_telemetry,
+    active_policy as omm_policy_snapshot,
+    poll_summaries_on_present as poll_omm_summaries_on_present, telemetry as omm_telemetry,
     telemetry as omm_telemetry_snapshot, trim_to_pressure as trim_omm,
 };
 pub(crate) use self::records::{
@@ -60,6 +72,7 @@ pub(crate) use self::records::{
 #[cfg(feature = "diagnostics")]
 pub(crate) use self::report::report;
 pub(crate) use self::slots::{heap_structures, show};
+pub(crate) use self::static_index_cache::trim_to_pressure as trim_static_indices;
 pub(crate) use self::superbatch::{
     SuperBatchFlushReason, SuperBatchSnapshot, discard_pending_blas, flush_pending_blas,
     report_superbatch_line, superbatch_telemetry_snapshot,

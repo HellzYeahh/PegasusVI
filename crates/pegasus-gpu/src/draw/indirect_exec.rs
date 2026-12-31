@@ -27,6 +27,7 @@ use windows::core::Interface;
 use super::fixed::TOPOLOGY_RECTS;
 use super::{Feed, Seeker, State};
 use crate::host::HostList;
+use crate::native_desc::telemetry::ShardedCounters;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
@@ -46,9 +47,111 @@ const STAT_QUEUED_BATCHES: usize = 5;
 const STAT_EPOCH_BREAKS: usize = 6;
 static COALESCE_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// Emits one periodic diagnostic line summarizing per-frame `ExecuteIndirect` coalescing.
+// One sharded increment per eligible call, including the disabled control.
+static MESH_BASELINE: ShardedCounters<3> = ShardedCounters::new();
+const BYPASSED: usize = 0;
+const SELECTED: usize = 1;
+const FAILED: usize = 2;
+
+fn mesh_baseline_setting(raw: Option<&str>) -> bool {
+    !matches!(raw.map(str::trim), Some(s) if s == "0" || s.eq_ignore_ascii_case("off"))
+}
+
+#[inline]
+fn mesh_baseline_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var("PEGASUS_MESH_INDIRECT_BASELINE");
+        mesh_baseline_setting(raw.as_deref().ok())
+    })
+}
+
+#[inline]
+fn single_mesh_candidate(
+    max: u32,
+    count: Option<u64>,
+    fast: bool,
+    coalesce: bool,
+    pending: bool,
+    masked: bool,
+    special: bool,
+) -> bool {
+    max == 1 && count.is_none() && fast && !coalesce && !pending && !masked && !special
+}
+
+#[inline]
+fn has_scalar_root(roots: impl IntoIterator<Item = pegasus_shader::emit::PromotedKind>) -> bool {
+    roots
+        .into_iter()
+        .any(|kind| kind == pegasus_shader::emit::PromotedKind::Cbv)
+}
+
+#[inline]
+fn mesh_companion(host: &HostPipeline) -> Option<&HostPipeline> {
+    let base = host.baseline_fallback()?;
+    // Use only the published pair with the same input feed. Compact tables
+    // alongside a scalar root are fine. Table-only and raw SRV plans stay promoted.
+    if !base.mesh || base.compute || base.has_promoted || base.slots != host.slots {
+        return None;
+    }
+    if host.stages.iter().any(|s| s.masked) || base.stages.iter().any(|s| s.masked) {
+        return None;
+    }
+    has_scalar_root(
+        host.stages
+            .iter()
+            .flat_map(|s| s.promoted_cbvs.iter().map(|(binding, _)| binding.kind)),
+    )
+    .then_some(base)
+}
+
+// Preparation binds and retains the complete PSO/root pair. No draw has
+// been emitted on failure, so the ordinary primary path can still run.
+#[inline]
+fn prepare_mesh_pair<'a, T>(
+    primary: &'a T,
+    companion: &'a T,
+    enabled: bool,
+    stats: &ShardedCounters<3>,
+    mut prepare: impl FnMut(&'a T) -> bool,
+) -> bool {
+    if !enabled {
+        stats.add(BYPASSED, 1);
+    } else if prepare(companion) {
+        stats.add(SELECTED, 1);
+        return true;
+    } else {
+        stats.add(FAILED, 1);
+    }
+    prepare(primary)
+}
+
+#[inline]
+fn indirect_diagnostics_active() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::passrec::is_recording()
+        || crate::capture::bytes_wanted().is_some()
+        || crate::capture::listed(crate::queue::presented().saturating_add(1))
+    {
+        return true;
+    }
+    crate::diag_snapshot::is_recording()
+}
+
+/// Reports mesh preparation totals independently of optional legacy batching.
 pub(crate) fn report_coalesce_line(frame_count: f64) {
-    if !crate::perf_flags::opt_indirect_coalesce() || frame_count <= 0.0 {
+    if frame_count <= 0.0 {
+        return;
+    }
+    if !crate::perf_flags::opt_indirect_coalesce() {
+        if crate::perf_flags::opt_fast_indirect() {
+            let [bypassed, selected, failed] = MESH_BASELINE.snapshot();
+            tracing::info!(
+                "mesh indirect baseline totals enabled={} eligible={} selected={selected} failed={failed}",
+                mesh_baseline_enabled(),
+                bypassed + selected + failed,
+            );
+        }
         return;
     }
     let fast_a = COALESCE_STATS[STAT_FAST_A_BATCHES].swap(0, Ordering::Relaxed);
@@ -348,7 +451,7 @@ fn emit_execute_indirect(
     }
     // SAFETY: `list` is open with bound state; all COM objects are kept for the flight.
     unsafe {
-        list.d3d_list()
+        list.d3d_list_direct()
             .ExecuteIndirect(sig, max_count, arg_buf, arg_off, count_buf, count_off);
     }
 }
@@ -370,7 +473,7 @@ fn emit_copy_buffer_region(
     }
     // SAFETY: `list` is open and both buffers are live for the flight.
     unsafe {
-        list.d3d_list()
+        list.d3d_list_direct()
             .CopyBufferRegion(dst, dst_off, src, src_off, bytes);
     }
 }
@@ -406,6 +509,27 @@ enum FlushStrategy {
     FastPathAContiguous(u32),
     FastPathBGather(usize),
     ScatteredDirect(usize),
+}
+
+#[inline]
+const fn requires_indirect_rebind(promoted: bool, compute_baseline: bool) -> bool {
+    promoted || compute_baseline
+}
+
+/// Pure decision helper returning `true` when a fast-indirect compute call must
+/// bypass speculative `can_continue` coalescing and `last_fast_indirect` stamping.
+#[inline]
+pub(super) const fn is_special_compute_fast(
+    fg_hook_swapped: bool,
+    dispatch: bool,
+    has_shadow_atlas_hook: bool,
+    has_rr_hook: bool,
+    has_rt_plugin_hook: bool,
+    has_solarius_hook: bool,
+) -> bool {
+    fg_hook_swapped
+        || (dispatch
+            && (has_shadow_atlas_hook || has_rr_hook || has_rt_plugin_hook || has_solarius_hook))
 }
 
 /// Pure decision helper mirroring `flush_pending_indirect` for unit verification.
@@ -686,6 +810,11 @@ impl State {
                 }
             }
         }
+
+        // Mega capture or an ordered flush below can drain a previous batch.
+        // Keep such transitions on their original preparation path.
+        let mesh_pending = class == Some(Indirect::Mesh)
+            && (self.pending_indirect.is_some() || !self.mega_collector.is_empty());
 
         // Phase 4 Omnissiah Frame Graph: capture single-record graphics/mesh
         // `ExecuteIndirect(1)` draws (even when `b0` constants or Root CBV/SRVs
@@ -1172,7 +1301,35 @@ impl State {
         let prepared = match class {
             Some(Indirect::Plain) => self.prepare_with(list, host, Feed::Vertices),
             Some(Indirect::Indexed) => self.prepare_with(list, host, Feed::Indexed),
-            Some(Indirect::Mesh) => self.prepare_with(list, host, Feed::Mesh),
+            Some(Indirect::Mesh) => {
+                // Any title mask goes through normal quad resolution, including
+                // masks with no available variant. Keep `host` primary for both
+                // continuation guards even when the companion is bound.
+                if host.has_promoted
+                    && single_mesh_candidate(
+                        max,
+                        count,
+                        fast_indirect,
+                        indirect_coalesce,
+                        mesh_pending,
+                        self.quad.mask.is_some(),
+                        fg_hook_swapped || parts.is_some() || probed,
+                    )
+                    && !list.has_pending_indirect()
+                    && !list.has_pending_blas()
+                    && !list.has_plane_pass_state_left()
+                    && !list.queries().any_open()
+                    && !crate::host::dred_on()
+                    && !indirect_diagnostics_active()
+                    && let Some(base) = mesh_companion(host)
+                {
+                    prepare_mesh_pair(host, base, mesh_baseline_enabled(), &MESH_BASELINE, |p| {
+                        self.prepare_with(list, p, Feed::Mesh)
+                    })
+                } else {
+                    self.prepare_with(list, host, Feed::Mesh)
+                }
+            }
             Some(Indirect::Dispatch) => self.bind(list, host, true),
             None => false,
         };
@@ -1191,34 +1348,51 @@ impl State {
                 }
                 crate::shadow_atlas::restore_before_trace(list, self, hash);
             }
+            if (!fast_indirect || host.has_solarius_hook) && crate::rt::solarius::is_active() {
+                match crate::rt::solarius_abi::classify_hook_hash(hash) {
+                    crate::rt::solarius_abi::SolariusHookKind::CaptureLightsAndSky
+                    | crate::rt::solarius_abi::SolariusHookKind::CaptureHitRecords => {
+                        crate::rt::solarius::on_capture_compute(list, self, host, hash);
+                    }
+                    crate::rt::solarius_abi::SolariusHookKind::TemporalResolve => {
+                        crate::rt::solarius::on_pre_dispatch_temporal_resolve(
+                            list, self, host, hash,
+                        );
+                    }
+                    crate::rt::solarius_abi::SolariusHookKind::None => {}
+                }
+            }
         }
 
         // Eligible for zero-overhead speculative same-state continuation on call #2+?
         // Call #1 emits immediately with zero COM clones or deferred flushes; only if
         // call #2 arrives at identical `(list_id, state_epoch, fence_epoch, kind, stride)`
         // does `PendingIndirect` activate for zero-rebind Fast-path A/B coalescing.
-        let special_compute = fg_hook_swapped
-            || if fast_indirect {
-                dispatch
-                    && (host.has_shadow_atlas_hook || host.has_rr_hook || host.has_rt_plugin_hook)
-            } else {
-                program.is_some_and(|h| {
+        let special_compute = if fast_indirect {
+            is_special_compute_fast(
+                fg_hook_swapped,
+                dispatch,
+                host.has_shadow_atlas_hook,
+                host.has_rr_hook,
+                host.has_rt_plugin_hook,
+                host.has_solarius_hook,
+            )
+        } else {
+            fg_hook_swapped
+                || program.is_some_and(|h| {
                     crate::shadow_atlas::touches_shader(h)
                         || crate::rr::touches_shader(h)
+                        || crate::rt::solarius_abi::is_solarius_hooked_hash(h)
                         || (pegasus_framegraph::has_hooks()
                             && crate::omnissiah_rt_plugins::touches_shader(h))
                 })
-            };
-        #[cfg(feature = "diagnostics")]
-        let diag_active = crate::passrec::is_recording()
-            || crate::capture::bytes_wanted().is_some()
-            || crate::capture::listed(crate::queue::presented().saturating_add(1))
-            || crate::diag_snapshot::is_recording();
-        #[cfg(not(feature = "diagnostics"))]
-        let diag_active = crate::diag_snapshot::is_recording();
+        };
+        let diag_active = indirect_diagnostics_active();
+        // Cost selection changes the PSO, never the original continuation policy.
+        let must_rebind = requires_indirect_rebind(host.has_promoted, host.cost_compute_baseline);
         let can_continue = indirect_coalesce
             && !diag_active
-            && !host.has_promoted
+            && !must_rebind
             && max == 1
             && count.is_none()
             && parts.is_none()
@@ -1227,7 +1401,7 @@ impl State {
             && !list.queries().any_open()
             && !crate::host::dred_on();
 
-        if host.has_promoted {
+        if must_rebind {
             self.last_indirect = None;
             self.last_fast_indirect = None;
         }
@@ -1320,8 +1494,11 @@ impl State {
                     {
                         // SAFETY: open list with bound state.
                         unsafe {
-                            list.d3d_list()
-                                .SetComputeRoot32BitConstant(*root, first_group, *word);
+                            list.d3d_list_direct().SetComputeRoot32BitConstant(
+                                *root,
+                                first_group,
+                                *word,
+                            );
                         }
                     }
                     let record = at + u64::from(part) * crate::indirect::PART_BYTES;
@@ -1341,7 +1518,10 @@ impl State {
                     .push_root_constant(list, true, *root, 0, *word)
                 {
                     // SAFETY: open list with bound state.
-                    unsafe { list.d3d_list().SetComputeRoot32BitConstant(*root, 0, *word) };
+                    unsafe {
+                        list.d3d_list_direct()
+                            .SetComputeRoot32BitConstant(*root, 0, *word)
+                    };
                 }
                 self.on_list.forget(true, *root);
             }
@@ -1396,7 +1576,7 @@ impl State {
             && !indirect_coalesce
             && feed_kind != u8::MAX
             && !diag_active
-            && !host.has_promoted
+            && !must_rebind
             && parts.is_none()
             && !may_split_single
             && !probed
@@ -1425,6 +1605,7 @@ impl State {
             return true;
         }
         self.counts.dispatches += 1;
+        host.note_cost_dispatch(true);
         if crate::diag_snapshot::is_recording() {
             crate::cardzones::set_current_forensic_meta(list, |m| {
                 m.kind = crate::diag_snapshot::passes::PassKind::IndirectDispatch;
@@ -1611,6 +1792,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn d47_compute_cost_baseline_requires_the_original_indirect_rebind() {
+        assert!(!requires_indirect_rebind(false, false));
+        assert!(requires_indirect_rebind(true, false));
+        assert!(requires_indirect_rebind(false, true));
+    }
+
+    #[test]
+    fn single_mesh_baseline_is_on_by_default_with_explicit_opt_out() {
+        assert!(mesh_baseline_setting(None));
+        assert!(mesh_baseline_setting(Some("1")));
+        assert!(!mesh_baseline_setting(Some("0")));
+        assert!(!mesh_baseline_setting(Some(" OFF ")));
+    }
+
+    #[test]
+    fn single_mesh_baseline_excludes_counted_batched_and_special_work() {
+        let eligible = single_mesh_candidate;
+        assert!(eligible(1, None, true, false, false, false, false));
+        for max in [0, 2, u32::MAX] {
+            assert!(!eligible(max, None, true, false, false, false, false));
+        }
+        assert!(!eligible(1, Some(0), true, false, false, false, false));
+        assert!(!eligible(1, None, false, false, false, false, false));
+        assert!(!eligible(1, None, true, true, false, false, false));
+        assert!(!eligible(1, None, true, false, true, false, false));
+        assert!(!eligible(1, None, true, false, false, true, false));
+        assert!(!eligible(1, None, true, false, false, false, true));
+    }
+
+    #[test]
+    fn single_mesh_baseline_requires_scalar_cbv_among_promoted_roots() {
+        use pegasus_shader::emit::PromotedKind::{Cbv, RawCbvSrv, Srv};
+        assert!(!has_scalar_root([]));
+        assert!(!has_scalar_root([RawCbvSrv]));
+        assert!(!has_scalar_root([Srv, RawCbvSrv]));
+        assert!(has_scalar_root([Cbv]));
+        assert!(has_scalar_root([RawCbvSrv, Cbv]));
+    }
+
+    #[test]
+    fn single_mesh_baseline_retries_primary_only_on_failure_and_counts_outcomes() {
+        let stats = ShardedCounters::new();
+        let mut attempts = Vec::new();
+        for (enabled, succeeds) in [(false, true), (true, true), (true, false)] {
+            let prepared = prepare_mesh_pair(&0, &1, enabled, &stats, |&choice| {
+                attempts.push(choice);
+                choice == 0 || succeeds
+            });
+            assert!(prepared);
+        }
+        assert_eq!(attempts, [0, 1, 1, 0]);
+        assert_eq!(stats.snapshot(), [1, 1, 1]);
+        assert!(!prepare_mesh_pair(&0, &1, true, &stats, |_| false));
+        assert_eq!(stats.snapshot(), [1, 1, 2]);
+    }
+
+    #[test]
     fn contiguous_subruns_groups_adjacent_stride_runs_and_splits_gaps() {
         let entries = [
             (1u32, 0u64),
@@ -1756,5 +1994,30 @@ mod tests {
                 "dimension {idx} must invalidate FastIndirectBindStamp"
             );
         }
+    }
+
+    #[test]
+    fn solarius_hook_flag_disables_fast_indirect_coalescing() {
+        assert!(!is_special_compute_fast(
+            false, true, false, false, false, false
+        ));
+        assert!(is_special_compute_fast(
+            false, true, false, false, false, true
+        ));
+        assert!(!is_special_compute_fast(
+            false, false, false, false, false, true
+        ));
+        assert!(is_special_compute_fast(
+            false, true, true, false, false, false
+        ));
+        assert!(is_special_compute_fast(
+            false, true, false, true, false, false
+        ));
+        assert!(is_special_compute_fast(
+            false, true, false, false, true, false
+        ));
+        assert!(is_special_compute_fast(
+            true, false, false, false, false, false
+        ));
     }
 }

@@ -1,4 +1,4 @@
-//! Zero-overhead per-subsystem CPU stall and wait attribution.
+//! Zero-overhead per-subsystem CPU stall and wait attribution (`Detour 41`).
 //!
 //! Captures lock-free atomic per-frame and cumulative session stall durations
 //! across hot CPU, sync, streaming, RT, and present hooks with zero per-frame

@@ -79,10 +79,14 @@ impl VramTrimTier {
 /// Free VRAM heap slack threshold (`512 MiB`) that escalates trim tier when host
 /// RAM / Windows commit pressure is elevated (`host_pressure != Normal`).
 pub(crate) const SLACK_ESCALATE_UNDER_HOST_PRESSURE_BYTES: u64 = 512 << 20;
+/// Recovery hysteresis floor (`384 MiB`) for host-pressure slack escalation.
+pub(crate) const SLACK_CLEAR_UNDER_HOST_PRESSURE_BYTES: u64 = 384 << 20;
 /// Unconditional free VRAM heap slack threshold (`1024 MiB`) that escalates trim tier
 /// even on high-VRAM GPUs with plentiful local VRAM headroom so idle WDDM-backed heaps
 /// never accumulate multi-gigabyte commit bloat.
 pub(crate) const SLACK_ESCALATE_UNCONDITIONAL_BYTES: u64 = 1024 << 20;
+/// Recovery hysteresis floor (`768 MiB`) for unconditional slack escalation.
+pub(crate) const SLACK_CLEAR_UNCONDITIONAL_BYTES: u64 = 768 << 20;
 /// Hot working reserve kept for empty `CardMemory` slabs during proactive slack trimming
 /// (`256 MiB` = 2 x 128 MiB slabs on normal GPUs) so zero allocation churn occurs.
 pub(crate) const PROACTIVE_CARD_RESERVE_NORMAL_BYTES: u64 = 256 << 20;
@@ -93,6 +97,8 @@ pub(crate) const PROACTIVE_CARD_RESERVE_LOW_VRAM_BYTES: u64 = 64 << 20;
 /// Warm working reserve kept for empty `BarUpload` slabs (`64 MiB` = 1 slab) under
 /// normal / soft-capped pressure to avoid per-burst `CreateHeap` stalls.
 pub(crate) const PROACTIVE_BAR_RESERVE_BYTES: u64 = 64 << 20;
+/// Low-VRAM warm `BarUpload` reserve (`32 MiB` = 1 half-sized slab) below `High`/`PriorityDowngrade`.
+pub(crate) const PROACTIVE_BAR_RESERVE_LOW_VRAM_BYTES: u64 = 32 << 20;
 
 /// Classifies live local VRAM utilization into its proactive age-tiered trim band
 /// using overflow-free integer arithmetic (`in_use * 100` vs `budget * pct`).
@@ -140,6 +146,60 @@ pub const fn classify_vram_trim_tier_with_slack(
     }
 }
 
+/// Asymmetric hysteresis-damped VRAM trim tier classifier preventing boundary ping-pong.
+///
+/// - Enter VRAM% bands: `Warm >= 70%`, `Elevated >= 80%`, `High >= 88%`, `Critical >= 100%`.
+/// - Exit VRAM% bands (`5%` debounce): `Warm < 65%`, `Elevated < 75%`, `High < 83%`, `Critical < 95%`.
+/// - Slack escalation to `Elevated`: enter at `>= 1024 MiB` (`>= 512 MiB` under host pressure);
+///   hold when `prev >= Elevated` until `< 768 MiB` (`< 384 MiB` under host pressure).
+#[inline]
+pub const fn classify_vram_trim_tier_with_hysteresis(
+    budget_bytes: u64,
+    in_use_bytes: u64,
+    free_slack_bytes: u64,
+    host_pressure: crate::resident::Pressure,
+    prev: VramTrimTier,
+) -> VramTrimTier {
+    if budget_bytes == 0 {
+        return VramTrimTier::Calm;
+    }
+    let used_100 = (in_use_bytes as u128) * 100;
+    let budget = budget_bytes as u128;
+    let prev_u8 = prev as u8;
+
+    let vram_tier = if used_100 >= budget * 100
+        || (prev_u8 >= VramTrimTier::Critical as u8 && used_100 >= budget * 95)
+    {
+        VramTrimTier::Critical
+    } else if used_100 >= budget * 88
+        || (prev_u8 >= VramTrimTier::High as u8 && used_100 >= budget * 83)
+    {
+        VramTrimTier::High
+    } else if used_100 >= budget * 80
+        || (prev_u8 >= VramTrimTier::Elevated as u8 && used_100 >= budget * 75)
+    {
+        VramTrimTier::Elevated
+    } else if used_100 >= budget * 70
+        || (prev_u8 >= VramTrimTier::Warm as u8 && used_100 >= budget * 65)
+    {
+        VramTrimTier::Warm
+    } else {
+        VramTrimTier::Calm
+    };
+
+    let host_pressured = !matches!(host_pressure, crate::resident::Pressure::Normal);
+    let slack_enter = free_slack_bytes >= SLACK_ESCALATE_UNCONDITIONAL_BYTES
+        || (host_pressured && free_slack_bytes >= SLACK_ESCALATE_UNDER_HOST_PRESSURE_BYTES);
+    let slack_hold = prev_u8 >= VramTrimTier::Elevated as u8
+        && (free_slack_bytes >= SLACK_CLEAR_UNCONDITIONAL_BYTES
+            || (host_pressured && free_slack_bytes >= SLACK_CLEAR_UNDER_HOST_PRESSURE_BYTES));
+    if (slack_enter || slack_hold) && (vram_tier as u8) < (VramTrimTier::Elevated as u8) {
+        VramTrimTier::Elevated
+    } else {
+        vram_tier
+    }
+}
+
 /// Returns `(card_reserve_bytes, bar_reserve_bytes)` retained as warm empty working
 /// headroom during proactive slack trims so idle heaps are released back to WDDM
 /// without triggering allocation churn on active frames.
@@ -165,7 +225,10 @@ pub const fn proactive_slack_reserves(
         return (card, 0);
     }
     if low_vram {
-        (PROACTIVE_CARD_RESERVE_LOW_VRAM_BYTES, 0)
+        (
+            PROACTIVE_CARD_RESERVE_LOW_VRAM_BYTES,
+            PROACTIVE_BAR_RESERVE_LOW_VRAM_BYTES,
+        )
     } else {
         (
             PROACTIVE_CARD_RESERVE_NORMAL_BYTES,
@@ -582,18 +645,88 @@ pub fn ask(budget_bytes: Option<u64>) {
     }
 }
 
-fn sample_budget() -> (Option<CardFigures>, u64) {
+/// Side-effect-free cached budget snapshot for hot callers (`mips::Stock` holding `LAYER`,
+/// `BlasVault::park`, `overlay`, `may_grow`, `may_place`). Never invokes system-wide trims
+/// (`heaps::trim_idle_slabs`, `rt::trim_vault`, `rt::trim_omm`, `texheap` compaction) from
+/// inside caller locks — proactive maintenance runs strictly once per frame at `Present` via
+/// [`poll_on_present`].
+fn read_cached_budget() -> (Option<CardFigures>, u64) {
     let cur_frame = crate::frame::frame_index();
     let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    let still_fresh = guard
-        .sampled_at
-        .is_some_and(|ts| guard.frame_id == cur_frame && ts.elapsed() < CACHE_TTL);
-    if still_fresh {
+    // Once `poll_on_present` has populated the snapshot (or within TTL during boot before
+    // the first `Present`), serve purely from cache with zero DXGI/trim side effects.
+    let cache_usable = guard.sampled_at.is_some_and(|ts| {
+        (cur_frame > 0 && guard.frame_id == cur_frame)
+            || (cur_frame > 0 && ts.elapsed() < Duration::from_secs(1))
+            || ts.elapsed() < CACHE_TTL
+    });
+    if cache_usable {
         return (guard.last, guard.texheap_total);
     }
 
+    // Boot-only (or first-sample-before-Present) lightweight DXGI read without any trims.
     let cli_cap = STATE.cli_budget_cap.load(Ordering::Relaxed);
-    let (fresh_figs, dedicated_bytes) = crate::host::host()
+    let (fresh_figs, dedicated_bytes) = crate::host::host_if_made()
+        .map(|h| {
+            let dedicated = h.card_memory_bytes();
+            let figs = h
+                .video_memory()
+                .map(|[dxgi_budget, dxgi_used, _, shared_used]| CardFigures {
+                    budget_bytes: if cli_cap == 0 {
+                        dxgi_budget
+                    } else {
+                        dxgi_budget.min(cli_cap)
+                    },
+                    system_budget: dxgi_budget,
+                    in_use: dxgi_used,
+                    shared_in_use: shared_used,
+                });
+            (figs, dedicated)
+        })
+        .unwrap_or((None, 0));
+    let tex_bytes = crate::texheap::pool_bytes().map_or(0, |[total, _]| total);
+    let first_sample = guard.sampled_at.is_none();
+
+    guard.frame_id = cur_frame;
+    guard.sampled_at = Some(Instant::now());
+    guard.last = fresh_figs;
+    guard.texheap_total = tex_bytes;
+    STATE.placed_since_sample.store(0, Ordering::Relaxed);
+    drop(guard);
+
+    if first_sample && let Some(f) = fresh_figs {
+        crate::resident::update_from_sample(dedicated_bytes, f.budget_bytes, f.in_use);
+        crate::low_vram::update_from_sample(
+            dedicated_bytes,
+            f.budget_bytes,
+            f.in_use,
+            f.shared_in_use,
+            crate::resident::is_active(),
+        );
+    }
+    add(SAMPLE_COUNT, 1);
+    if fresh_figs.is_some_and(|f| f.in_use > f.working_ceiling()) {
+        add(SAMPLE_OVER_TARGET, 1);
+    }
+    (fresh_figs, tex_bytes)
+}
+
+/// Runs the once-per-frame DXGI VRAM budget poll and pressure-transition trims strictly
+/// at `Present` — outside `mips::LAYER`, `BlasVault`, and command-list recording locks.
+pub(crate) fn poll_on_present() {
+    let cur_frame = crate::frame::frame_index();
+    {
+        let guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .sampled_at
+            .is_some_and(|ts| guard.frame_id == cur_frame && ts.elapsed() < CACHE_TTL)
+        {
+            return;
+        }
+    }
+
+    let cli_cap = STATE.cli_budget_cap.load(Ordering::Relaxed);
+    let (fresh_figs, dedicated_bytes) = crate::host::host_if_made()
         .map(|h| {
             let dedicated = h.card_memory_bytes();
             let figs = h
@@ -613,12 +746,14 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
         .unwrap_or((None, 0));
     let tex_bytes = crate::texheap::pool_bytes().map_or(0, |[total, _]| total);
 
-    guard.frame_id = cur_frame;
-    guard.sampled_at = Some(Instant::now());
-    guard.last = fresh_figs;
-    guard.texheap_total = tex_bytes;
+    {
+        let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        guard.frame_id = cur_frame;
+        guard.sampled_at = Some(Instant::now());
+        guard.last = fresh_figs;
+        guard.texheap_total = tex_bytes;
+    }
     STATE.placed_since_sample.store(0, Ordering::Relaxed);
-    drop(guard);
 
     if let Some(f) = fresh_figs {
         crate::resident::update_from_sample(dedicated_bytes, f.budget_bytes, f.in_use);
@@ -631,14 +766,15 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
         );
         let free_slack_bytes = crate::hostmem::read_ledger().free_bytes[MemoryPlace::Vram as usize];
         let host_pressure = crate::resident::host_memory_pressure();
-        let trim_tier = classify_vram_trim_tier_with_slack(
+        let prev_tier = current_trim_tier();
+        let trim_tier = classify_vram_trim_tier_with_hysteresis(
             f.budget_bytes,
             f.in_use,
             free_slack_bytes,
             host_pressure,
+            prev_tier,
         );
-        let prev_tier =
-            VramTrimTier::from_u8(CURRENT_TRIM_TIER.swap(trim_tier as u8, Ordering::Relaxed));
+        CURRENT_TRIM_TIER.store(trim_tier as u8, Ordering::Relaxed);
         if trim_tier != prev_tier {
             tracing::info!(
                 from = prev_tier.label(),
@@ -686,7 +822,11 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
                 if trim_tier >= VramTrimTier::High {
                     crate::rt::trim_vault();
                     crate::rt::trim_omm();
-                    let keep_spares = usize::from(trim_tier != VramTrimTier::Critical);
+                    let keep_spares = if crate::low_vram::is_active() {
+                        crate::low_vram::card_spare_heaps()
+                    } else {
+                        usize::from(trim_tier != VramTrimTier::Critical)
+                    };
                     crate::heaps::trim_card_spares(keep_spares);
                 }
             }
@@ -702,12 +842,11 @@ fn sample_budget() -> (Option<CardFigures>, u64) {
     if fresh_figs.is_some_and(|f| f.in_use > f.working_ceiling()) {
         add(SAMPLE_OVER_TARGET, 1);
     }
-    (fresh_figs, tex_bytes)
 }
 
 /// Returns the cached VRAM [`CardFigures`] for the current frame, or `None` if DXGI is unavailable.
 pub(crate) fn figures() -> Option<CardFigures> {
-    sample_budget().0
+    read_cached_budget().0
 }
 
 /// Returns the effective adapter dedicated VRAM in bytes (capped by `--card-budget` if set),
@@ -767,10 +906,17 @@ pub fn mip_drop_status() -> String {
 }
 
 /// Checks whether streamed-texture heaps can grow by `delta_bytes` without exceeding `target()`.
+///
+/// On `< 10 GiB` GPUs while WDDM shared-memory spilling is latched, returns `false` so
+/// D3D12MA packs into existing blocks first (`ALLOCATION_FLAG_NEVER_ALLOCATE`) instead of
+/// growing fresh blocks while WDDM is demoting `NORMAL`-priority heaps to `NON_LOCAL`.
 pub(crate) fn may_grow(delta_bytes: u64) -> bool {
-    let (Some(figs), baseline_tex) = sample_budget() else {
+    let (Some(figs), baseline_tex) = read_cached_budget() else {
         return true;
     };
+    if crate::low_vram::is_shared_spill_latched() {
+        return false;
+    }
     let grown_since =
         crate::texheap::pool_bytes().map_or(0, |[total, _]| total.saturating_sub(baseline_tex));
     figs.in_use + grown_since + delta_bytes <= figs.working_ceiling()
@@ -879,7 +1025,7 @@ pub(crate) fn line(acct: &HostAccount, kept_mips: u64) -> String {
             }
             format!(
                 "; texheaps: {blk}x{}MB, standalone {}MB{extra}",
-                to_mb(crate::texheap::BLOCK),
+                to_mb(crate::texheap::active_block_bytes()),
                 to_mb(all.saturating_sub(pooled)),
             )
         });
@@ -1173,7 +1319,85 @@ mod tests {
         );
         assert_eq!(
             proactive_slack_reserves(VramTrimTier::Elevated, Pressure::Normal, true),
+            (64 * MIB, 32 * MIB)
+        );
+        assert_eq!(
+            proactive_slack_reserves(VramTrimTier::High, Pressure::Normal, true),
             (64 * MIB, 0)
+        );
+    }
+
+    #[test]
+    fn vram_trim_tier_hysteresis_eliminates_boundary_ping_pong() {
+        use crate::resident::Pressure;
+        let budget = 6_852 * MIB;
+
+        // 1. Live 8 GB RTX 5060 oscillation around 88% (6,030 MiB):
+        //    entering High at 6,035 MiB (>= 88%) holds High when dipping to 5,950 MiB (86.8% >= 83%),
+        //    and only steps down below 83% (5,687 MiB).
+        assert_eq!(
+            classify_vram_trim_tier_with_hysteresis(
+                budget,
+                6_035 * MIB,
+                400 * MIB,
+                Pressure::Normal,
+                VramTrimTier::Elevated
+            ),
+            VramTrimTier::High
+        );
+        assert_eq!(
+            classify_vram_trim_tier_with_hysteresis(
+                budget,
+                5_950 * MIB,
+                400 * MIB,
+                Pressure::Normal,
+                VramTrimTier::High
+            ),
+            VramTrimTier::High
+        );
+        assert_eq!(
+            classify_vram_trim_tier_with_hysteresis(
+                budget,
+                5_680 * MIB,
+                400 * MIB,
+                Pressure::Normal,
+                VramTrimTier::High
+            ),
+            VramTrimTier::Elevated
+        );
+
+        // 2. Live 8 GB oscillation around 1,024 MiB free_slack_mb (1,015 <-> 1,027 MiB):
+        //    entering Elevated at 1,027 MiB holds Elevated across 900..1,023 MiB and only
+        //    clears below 768 MiB.
+        assert_eq!(
+            classify_vram_trim_tier_with_hysteresis(
+                budget,
+                5_200 * MIB, // 75.9% -> Warm by VRAM%
+                1_027 * MIB,
+                Pressure::Normal,
+                VramTrimTier::Warm
+            ),
+            VramTrimTier::Elevated
+        );
+        assert_eq!(
+            classify_vram_trim_tier_with_hysteresis(
+                budget,
+                5_200 * MIB,
+                1_015 * MIB,
+                Pressure::Normal,
+                VramTrimTier::Elevated
+            ),
+            VramTrimTier::Elevated
+        );
+        assert_eq!(
+            classify_vram_trim_tier_with_hysteresis(
+                budget,
+                5_100 * MIB, // 74.4% (< 75% Elevated exit)
+                760 * MIB,   // < 768 MiB slack exit
+                Pressure::Normal,
+                VramTrimTier::Elevated
+            ),
+            VramTrimTier::Warm
         );
     }
 }

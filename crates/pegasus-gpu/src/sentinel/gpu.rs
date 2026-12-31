@@ -12,8 +12,7 @@ use windows::core::s;
 
 use super::detectors::{
     COLOR_TILE_COUNT, COLOR_TILES_X, COLOR_TILES_Y, GpuFrameReadback, MASK_TILE_COUNT,
-    MASK_TILE_OFFSET, MASK_TILES_X, MASK_TILES_Y, POST_TILE_OFFSET, PRE_TILE_OFFSET,
-    TOTAL_TILE_SLOTS, TileStats,
+    MASK_TILE_OFFSET, MASK_TILES_X, MASK_TILES_Y, PRE_TILE_OFFSET, TOTAL_TILE_SLOTS, TileStats,
 };
 use crate::barriers::{self, LAYOUT_UNORDERED_ACCESS};
 use crate::host::{self, Host, HostList, transition};
@@ -26,12 +25,130 @@ pub(crate) const SENTINEL_REDUCE_HLSL: &str =
     include_str!("../../../../shaders/sentinel_reduce.hlsl");
 
 const RING_SLOTS: usize = 3;
+const POST_RING_SLOTS: usize = 4;
 const CONST_DWORDS: u32 = 8;
 const DESCS_PER_DISPATCH: u32 = 3; // t0 (color), t1 (mask), u0 (out tiles)
-const HEAP_RING_SLOTS: u32 = 192; // 64 dispatches/frame headroom
+const HEAP_HALF_SLOTS: u32 = 96; // 32 dispatches/frame headroom per queue (MAIN vs PRESENT)
+const HEAP_RING_SLOTS: u32 = HEAP_HALF_SLOTS * 2;
 const SLOT_BYTES: u64 = (TOTAL_TILE_SLOTS * std::mem::size_of::<TileStats>()) as u64;
+const POST_SLOT_BYTES: u64 = (COLOR_TILE_COUNT * std::mem::size_of::<TileStats>()) as u64;
 
 static GPU_DISABLED: OnceLock<String> = OnceLock::new();
+
+struct PostReadbackSlot {
+    uav_buf: d3d12::ID3D12Resource,
+    readback_buf: d3d12::ID3D12Resource,
+    mapped_ptr: usize,
+    /// When recorded on `Pegasus PRESENT` (DLSS-G / FSR-FG), the `present_fence` value
+    /// signalled immediately after this list; `0` when recorded on `Pegasus MAIN`.
+    present_fence: u64,
+    /// `MAIN` fence value snapshot at record time (used when `present_fence == 0`).
+    main_fence: u64,
+    /// Monotonic post-write sequence so `rotate_and_poll_lagged` reads each retired post
+    /// snapshot at most once without ever sharing buffers with `Pegasus MAIN`.
+    write_seq: u64,
+    pending_read: bool,
+}
+
+// SAFETY: D3D12 COM objects and persistent readback pointer are exclusively accessed under `GPU_RT`.
+unsafe impl Send for PostReadbackSlot {}
+
+impl Drop for PostReadbackSlot {
+    fn drop(&mut self) {
+        if self.mapped_ptr != 0 {
+            // SAFETY: paired with persistent `Map(0, None, ...)` in `PostReadbackSlot::create`.
+            unsafe { self.readback_buf.Unmap(0, None) };
+            self.mapped_ptr = 0;
+        }
+    }
+}
+
+impl PostReadbackSlot {
+    fn create(device: &d3d12::ID3D12Device, idx: usize) -> Result<Self, String> {
+        let def_heap = d3d12::D3D12_HEAP_PROPERTIES {
+            Type: d3d12::D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let rb_heap = d3d12::D3D12_HEAP_PROPERTIES {
+            Type: d3d12::D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let uav_desc = d3d12::D3D12_RESOURCE_DESC {
+            Dimension: d3d12::D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: POST_SLOT_BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: dxgi::DXGI_FORMAT_UNKNOWN,
+            SampleDesc: dxgi::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: d3d12::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: d3d12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let rb_desc = d3d12::D3D12_RESOURCE_DESC {
+            Flags: d3d12::D3D12_RESOURCE_FLAG_NONE,
+            ..uav_desc
+        };
+        // SAFETY: creating dedicated post-upscale UAV + readback buffers isolated from MAIN slots.
+        let (uav_buf, readback_buf, mapped_ptr) = unsafe {
+            let mut uav: Option<d3d12::ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &def_heap,
+                    d3d12::D3D12_HEAP_FLAG_NONE,
+                    &uav_desc,
+                    d3d12::D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut uav,
+                )
+                .map_err(|e| format!("sentinel post uav buf: {e}"))?;
+            let uav = uav.ok_or_else(|| String::from("sentinel post uav buf null"))?;
+            host::name(&uav, || format!("sentinel: post uav [{idx}]"));
+
+            let mut rb: Option<d3d12::ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &rb_heap,
+                    d3d12::D3D12_HEAP_FLAG_NONE,
+                    &rb_desc,
+                    d3d12::D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb,
+                )
+                .map_err(|e| format!("sentinel post readback buf: {e}"))?;
+            let rb = rb.ok_or_else(|| String::from("sentinel post readback buf null"))?;
+            host::name(&rb, || format!("sentinel: post readback [{idx}]"));
+
+            let mut raw = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut raw))
+                .map_err(|e| format!("sentinel post readback map: {e}"))?;
+            (uav, rb, raw as usize)
+        };
+        Ok(Self {
+            uav_buf,
+            readback_buf,
+            mapped_ptr,
+            present_fence: 0,
+            main_fence: 0,
+            write_seq: 0,
+            pending_read: false,
+        })
+    }
+
+    fn read_tiles(&self) -> Vec<TileStats> {
+        if self.mapped_ptr == 0 {
+            return Vec::new();
+        }
+        // SAFETY: `mapped_ptr` points to `COLOR_TILE_COUNT` `TileStats` elements after GPU fence retirement.
+        let slice = unsafe {
+            std::slice::from_raw_parts(self.mapped_ptr as *const TileStats, COLOR_TILE_COUNT)
+        };
+        slice.to_vec()
+    }
+}
 
 struct ReadbackSlot {
     uav_buf: d3d12::ID3D12Resource,
@@ -65,7 +182,7 @@ impl Drop for ReadbackSlot {
 }
 
 impl ReadbackSlot {
-    fn create(device: &d3d12::ID3D12Device) -> Result<Self, String> {
+    fn create(device: &d3d12::ID3D12Device, idx: usize) -> Result<Self, String> {
         let def_heap = d3d12::D3D12_HEAP_PROPERTIES {
             Type: d3d12::D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -107,6 +224,7 @@ impl ReadbackSlot {
                 )
                 .map_err(|e| format!("sentinel uav buf: {e}"))?;
             let uav = uav.ok_or_else(|| String::from("sentinel uav buf null"))?;
+            host::name(&uav, || format!("sentinel: main uav [{idx}]"));
 
             let mut rb: Option<d3d12::ID3D12Resource> = None;
             device
@@ -120,6 +238,7 @@ impl ReadbackSlot {
                 )
                 .map_err(|e| format!("sentinel readback buf: {e}"))?;
             let rb = rb.ok_or_else(|| String::from("sentinel readback buf null"))?;
+            host::name(&rb, || format!("sentinel: main readback [{idx}]"));
 
             let mut raw = std::ptr::null_mut();
             rb.Map(0, None, Some(&mut raw))
@@ -164,9 +283,17 @@ struct SentinelGpu {
     cpu_base: usize,
     gpu_base: u64,
     stride: u32,
-    cursor: u32,
+    main_cursor: u32,
+    post_desc_cursor: u32,
+    /// Ring slots touched exclusively on `Pegasus MAIN` (`pre_upscale` + `local_shadow_mask`).
     slots: [ReadbackSlot; RING_SLOTS],
     active_slot: usize,
+    /// Disjoint ring slots touched exclusively by `record_post_upscale_world` (`Pegasus PRESENT`
+    /// under DLSS-G/FSR-FG, or `Pegasus MAIN` when FG is off) so `MAIN` and `PRESENT` never
+    /// concurrently write the same `ID3D12Resource` (`D3D12_DEBUG #1047`).
+    post_slots: [PostReadbackSlot; POST_RING_SLOTS],
+    post_slot_cursor: usize,
+    post_write_seq: u64,
 }
 
 // SAFETY: synchronized exclusively via `GPU_RT`.
@@ -273,9 +400,15 @@ impl SentinelGpu {
         };
 
         let slots = [
-            ReadbackSlot::create(device)?,
-            ReadbackSlot::create(device)?,
-            ReadbackSlot::create(device)?,
+            ReadbackSlot::create(device, 0)?,
+            ReadbackSlot::create(device, 1)?,
+            ReadbackSlot::create(device, 2)?,
+        ];
+        let post_slots = [
+            PostReadbackSlot::create(device, 0)?,
+            PostReadbackSlot::create(device, 1)?,
+            PostReadbackSlot::create(device, 2)?,
+            PostReadbackSlot::create(device, 3)?,
         ];
 
         tracing::info!("sentinel: Augur Sentinel SM 6.6 tile reduction pipeline initialized");
@@ -286,18 +419,27 @@ impl SentinelGpu {
             cpu_base,
             gpu_base,
             stride,
-            cursor: 0,
+            main_cursor: 0,
+            post_desc_cursor: 0,
             slots,
             active_slot: 0,
+            post_slots,
+            post_slot_cursor: 0,
+            post_write_seq: 0,
         })
     }
 
-    fn alloc_triple(&mut self) -> (u32, d3d12::D3D12_GPU_DESCRIPTOR_HANDLE) {
-        if self.cursor + DESCS_PER_DISPATCH > HEAP_RING_SLOTS {
-            self.cursor = 0;
+    fn alloc_triple(&mut self, is_post: bool) -> (u32, d3d12::D3D12_GPU_DESCRIPTOR_HANDLE) {
+        let (cursor, region_base) = if is_post {
+            (&mut self.post_desc_cursor, HEAP_HALF_SLOTS)
+        } else {
+            (&mut self.main_cursor, 0)
+        };
+        if *cursor + DESCS_PER_DISPATCH > HEAP_HALF_SLOTS {
+            *cursor = 0;
         }
-        let base = self.cursor;
-        self.cursor += DESCS_PER_DISPATCH;
+        let base = region_base + *cursor;
+        *cursor += DESCS_PER_DISPATCH;
         let gpu = d3d12::D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: self.gpu_base + u64::from(base * self.stride),
         };
@@ -311,7 +453,7 @@ impl SentinelGpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_reduce(
+    fn dispatch_reduce_into(
         &mut self,
         device: &d3d12::ID3D12Device,
         cmd: &d3d12::ID3D12GraphicsCommandList,
@@ -321,7 +463,11 @@ impl SentinelGpu {
         tiles_x: u32,
         tiles_y: u32,
         out_offset: usize,
+        num_elements: u32,
         white_thresh: f32,
+        is_post: bool,
+        uav_buf: d3d12::ID3D12Resource,
+        rb_buf: d3d12::ID3D12Resource,
     ) -> Option<(d3d12::ID3D12Resource, d3d12::ID3D12Resource)> {
         // SAFETY: live D3D12 texture resource.
         let desc = unsafe { src.GetDesc() };
@@ -335,14 +481,10 @@ impl SentinelGpu {
         let w = desc.Width as u32;
         let h = desc.Height;
 
-        let (base, gpu_table) = self.alloc_triple();
+        let (base, gpu_table) = self.alloc_triple(is_post);
         let srv0_cpu = self.cpu_handle(base);
         let srv1_cpu = self.cpu_handle(base + 1);
         let uav0_cpu = self.cpu_handle(base + 2);
-
-        let slot = &self.slots[self.active_slot];
-        let uav_buf = slot.uav_buf.clone();
-        let rb_buf = slot.readback_buf.clone();
 
         let tex_srv = d3d12::D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: srv_fmt,
@@ -370,7 +512,7 @@ impl SentinelGpu {
             Anonymous: d3d12::D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: d3d12::D3D12_BUFFER_UAV {
                     FirstElement: 0,
-                    NumElements: TOTAL_TILE_SLOTS as u32,
+                    NumElements: num_elements,
                     StructureByteStride: std::mem::size_of::<TileStats>() as u32,
                     ..Default::default()
                 },
@@ -491,17 +633,26 @@ pub(crate) fn record_pre_upscale(cmd_list: &HostList, color: &d3d12::ID3D12Resou
         color_srv_and_threshold(desc.Format, dxgi::DXGI_FORMAT_R16G16B16A16_FLOAT);
     let d3d_cmd = cmd_list.d3d_list();
     let kept = with_gpu(&host.device, |rt| {
-        let out = rt.dispatch_reduce(
-            &host.device,
-            d3d_cmd,
-            color,
-            srv_fmt,
-            0,
-            COLOR_TILES_X as u32,
-            COLOR_TILES_Y as u32,
-            PRE_TILE_OFFSET,
-            white_thresh,
-        );
+        let out = {
+            let slot = &rt.slots[rt.active_slot];
+            let uav = slot.uav_buf.clone();
+            let rb = slot.readback_buf.clone();
+            rt.dispatch_reduce_into(
+                &host.device,
+                d3d_cmd,
+                color,
+                srv_fmt,
+                0,
+                COLOR_TILES_X as u32,
+                COLOR_TILES_Y as u32,
+                PRE_TILE_OFFSET,
+                TOTAL_TILE_SLOTS as u32,
+                white_thresh,
+                false,
+                uav,
+                rb,
+            )
+        };
         if out.is_some() {
             rt.slots[rt.active_slot].has_pre = true;
         }
@@ -532,17 +683,26 @@ pub(crate) fn record_local_shadow_mask(cmd_list: &HostList, atlas: &d3d12::ID3D1
     );
     barriers::record_textures(d3d_cmd, &[into]);
     let kept = with_gpu(&host.device, |rt| {
-        let out = rt.dispatch_reduce(
-            &host.device,
-            d3d_cmd,
-            atlas,
-            dxgi::DXGI_FORMAT_R8_UINT,
-            1,
-            MASK_TILES_X as u32,
-            MASK_TILES_Y as u32,
-            MASK_TILE_OFFSET,
-            0.5,
-        );
+        let out = {
+            let slot = &rt.slots[rt.active_slot];
+            let uav = slot.uav_buf.clone();
+            let rb = slot.readback_buf.clone();
+            rt.dispatch_reduce_into(
+                &host.device,
+                d3d_cmd,
+                atlas,
+                dxgi::DXGI_FORMAT_R8_UINT,
+                1,
+                MASK_TILES_X as u32,
+                MASK_TILES_Y as u32,
+                MASK_TILE_OFFSET,
+                TOTAL_TILE_SLOTS as u32,
+                0.5,
+                false,
+                uav,
+                rb,
+            )
+        };
         if out.is_some() {
             rt.slots[rt.active_slot].has_mask = true;
         }
@@ -565,6 +725,7 @@ pub(crate) fn record_post_upscale_world(
     world_tex: &d3d12::ID3D12Resource,
     swap_fmt: dxgi::DXGI_FORMAT,
     src_state: Option<d3d12::D3D12_RESOURCE_STATES>,
+    on_fg_present_queue: bool,
 ) -> Option<(d3d12::ID3D12Resource, d3d12::ID3D12Resource)> {
     let _inq_span = pegasus_core::inquisitor::span(
         pegasus_core::inquisitor::SpanKind::SentinelReduce,
@@ -587,7 +748,10 @@ pub(crate) fn record_post_upscale_world(
         }
     }
     let kept = with_gpu(&host.device, |rt| {
-        let out = rt.dispatch_reduce(
+        let post_idx = rt.post_slot_cursor;
+        let uav = rt.post_slots[post_idx].uav_buf.clone();
+        let rb = rt.post_slots[post_idx].readback_buf.clone();
+        let out = rt.dispatch_reduce_into(
             &host.device,
             cmd,
             world_tex,
@@ -595,11 +759,27 @@ pub(crate) fn record_post_upscale_world(
             0,
             COLOR_TILES_X as u32,
             COLOR_TILES_Y as u32,
-            POST_TILE_OFFSET,
+            0,
+            COLOR_TILE_COUNT as u32,
             white_thresh,
+            true,
+            uav,
+            rb,
         );
         if out.is_some() {
-            rt.slots[rt.active_slot].has_post = true;
+            let present_next = if on_fg_present_queue {
+                crate::dlssfg::present_fence_progress().0
+            } else {
+                0
+            };
+            let (main_sig, _) = host.main_fence_status();
+            rt.post_write_seq = rt.post_write_seq.wrapping_add(1);
+            let slot = &mut rt.post_slots[post_idx];
+            slot.present_fence = present_next;
+            slot.main_fence = main_sig;
+            slot.write_seq = rt.post_write_seq;
+            slot.pending_read = true;
+            rt.post_slot_cursor = (post_idx + 1) % POST_RING_SLOTS;
         }
         out
     })
@@ -656,7 +836,30 @@ pub(crate) fn rotate_and_poll_lagged(
         cur.pending_read = true;
     }
 
-    // Advance to the next slot (3 frames lagged).
+    // Poll the oldest GPU-retired post-upscale slot from the isolated `post_slots` ring
+    // (never shares resources with `Pegasus MAIN`).
+    let (_, present_done) = crate::dlssfg::present_fence_progress();
+    let retired_post_idx = rt
+        .post_slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.pending_read
+                && if s.present_fence != 0 {
+                    present_done >= s.present_fence
+                } else {
+                    completed_now >= s.main_fence
+                }
+        })
+        .min_by_key(|(_, s)| s.write_seq)
+        .map(|(i, _)| i);
+    let post_tiles = retired_post_idx.map(|idx| {
+        let s = &mut rt.post_slots[idx];
+        s.pending_read = false;
+        s.read_tiles()
+    });
+
+    // Advance to the next MAIN slot (3 frames lagged).
     rt.active_slot = (rt.active_slot + 1) % RING_SLOTS;
     let next = &mut rt.slots[rt.active_slot];
     let mut ready: Option<GpuFrameReadback> = None;
@@ -672,14 +875,25 @@ pub(crate) fn rotate_and_poll_lagged(
             pre_tiles: next
                 .has_pre
                 .then(|| next.read_tiles(PRE_TILE_OFFSET, COLOR_TILE_COUNT)),
-            post_tiles: next
-                .has_post
-                .then(|| next.read_tiles(POST_TILE_OFFSET, COLOR_TILE_COUNT)),
+            post_tiles,
             mask_tiles: next
                 .has_mask
                 .then(|| next.read_tiles(MASK_TILE_OFFSET, MASK_TILE_COUNT)),
         });
         next.pending_read = false;
+    } else if let Some(post) = post_tiles {
+        ready = Some(GpuFrameReadback {
+            frame_seq,
+            qpc_ns,
+            cam_yaw_deg,
+            cam_pitch_deg,
+            reset_marker,
+            shadow_unpacks,
+            shadow_restores,
+            pre_tiles: None,
+            post_tiles: Some(post),
+            mask_tiles: None,
+        });
     }
     next.has_pre = false;
     next.has_post = false;

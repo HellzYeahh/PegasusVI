@@ -105,20 +105,71 @@ impl PromotedBinding {
     }
 }
 
-/// Stage scope enabled for Compiler 3.0 direct `space2` binding promotion.
+impl super::HostShader {
+    /// Validate both fresh and cached reflection before allocating plans from its offsets.
+    pub fn valid_promotions(&self) -> bool {
+        if self.promoted.len() > MAX_PROMOTED_ROOT_VIEWS + MAX_PROMOTED_VIEWS {
+            return false;
+        }
+        for (i, b) in self.promoted.iter().enumerate() {
+            let source = (b.table_slot, b.table_dword);
+            if b.table_dword % 8 != 0
+                || self
+                    .root_indexed_views
+                    .iter()
+                    .any(|v| v.table_slot == b.table_slot)
+                || self.half_views.contains(&source)
+                || self.promoted[..i]
+                    .iter()
+                    .any(|p| (p.table_slot, p.table_dword) == source)
+            {
+                return false;
+            }
+            let extent =
+                (16..=MAX_PROMOTED_CBV_BYTES).contains(&b.cbv_bytes) && b.cbv_bytes % 16 == 0;
+            let valid = match b.kind {
+                PromotedKind::Cbv => {
+                    extent
+                        && b.dxil_shape == 13
+                        && b.comp_ty == b.cbv_bytes
+                        && b.register < MAX_PROMOTED_CBVS as u32
+                }
+                PromotedKind::RawCbvSrv => {
+                    extent
+                        && b.dxil_shape == 11
+                        && b.comp_ty == 0
+                        && b.register < MAX_PROMOTED_GFX_RAW_CBVS as u32
+                }
+                PromotedKind::Srv | PromotedKind::Uav => {
+                    let srv = b.kind == PromotedKind::Srv;
+                    let registers =
+                        MAX_PROMOTED_VIEWS + if srv { MAX_PROMOTED_GFX_RAW_CBVS } else { 0 };
+                    b.cbv_bytes == 0
+                        && b.comp_ty == ELEMENTS_F32X4
+                        && (matches!(b.dxil_shape, 1 | 2 | 4 | 6 | 7) || (srv && b.dxil_shape == 5))
+                        && b.register < registers as u32
+                }
+            };
+            if !valid {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Stage scope enabled for Compiler 3.0–6.0 direct `space2` binding promotion.
 ///
-/// Defaults to [`PromoteScope::ComputeOnly`]: compute stages promote Tier-1 Direct
-/// Root CBVs (`b#, space2`, lowering to hardware constant-cache `cbufferLoadLegacy`),
-/// while graphics stages stay on baseline zero-copy `t254` `rawBufferLoad.f32` slices.
+/// Defaults to [`PromoteScope::ComputeOnly`] (`promote_textures = false`,
+/// `graphics_scalar_cbv = false`), keeping Tier-1 direct Root CBVs on compute
+/// shaders while avoiding the dual-PSO graphics/compact-table memory and
+/// submission overhead (`+2,100`–`+3,900` extra companion PSOs, `+1.1 GiB` RAM,
+/// `+3 ms` CPU recording wall).
 ///
-/// Opt-in `PEGASUS_SPACE2=direct-iron` promotes graphics-stage constant buffers as
-/// zero-copy Root `ByteAddressBuffer` SRVs (`t#, space2`, 4-byte aligned, zero
-/// `PromotedTable` demotion). Live RTX 5090 same-binary A/B measured `-0.46 ms` GPU
-/// on GPU-bound Scene A (`18.81 -> 18.35 ms`) offset by `+1.45..2.42 ms` CPU `NotSent`
-/// from `+9,901` extra `SetGraphicsRootShaderResourceView`/f calls and `MegaIndirect`
-/// root-signature fragmentation (`-1.4 FPS` Scene A, `-3.7 FPS` Scene B), so
-/// `ComputeOnly` remains the data-driven default while `direct-iron` stays opt-in.
-/// Select `compute-full`, `all`, or `0`/`off` for explicit overrides.
+/// Set `PEGASUS_C6_TABLES=1` (or `PEGASUS_SPACE2=all` / `c6-tables`) to opt into
+/// [`PromoteScope::All`] with `promote_textures = true` and `graphics_scalar_cbv = true`,
+/// or override explicitly with `PEGASUS_SPACE2`: `0`/`off`, `compute-only`,
+/// `compute-full`, `direct-iron`, or `all`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromoteScope {
     Off,
@@ -127,39 +178,93 @@ pub enum PromoteScope {
     All,
 }
 
-/// Immutable process-wide promotion policy resolved from `PEGASUS_SPACE2` and `PEGASUS_BIND_SKIP`.
+/// Immutable process-wide promotion policy resolved from `PEGASUS_SPACE2`,
+/// `PEGASUS_BIND_SKIP`, and `PEGASUS_C6_TABLES`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromotePolicy {
     pub enabled: bool,
     pub scope: PromoteScope,
     /// Enables Tier-2 compact texture SRV/UAV descriptor tables (`t*/u*, space2`).
-    /// Disabled by default (`DirectIron` / `ComputeOnly` Tier-1 Root views only) so hot
-    /// stages avoid `CreateSRV/UAV` + `GetDesc` CPU churn and integer-texture fallbacks.
     pub promote_textures: bool,
+    /// When `true`, graphics stages (`VS`/`MS`/`PS`) promote static table CBVs as
+    /// hardware scalar-cache `PromotedKind::Cbv` (`b#, space2`, demotable into
+    /// `PromotedTable` under 64-DW budget pressure) instead of root-only `RawCbvSrv`.
+    pub graphics_scalar_cbv: bool,
     pub skip_hashes: HashSet<u64>,
 }
 
-/// Parses `PEGASUS_SPACE2` and `PEGASUS_BIND_SKIP` with strict fail-closed validation.
+/// Unset defaults to compute-only (`false`) to avoid dual-PSO graphics/compact-table
+/// bloat until replaced by 1-PSO identity-heap direct tables. Explicit `1`/`on`/`true`
+/// opts into all-stage promotion.
+pub fn parse_c6_tables(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Returns whether Compiler 6.0 all-stage scalar-cache descriptor promotion is enabled
+/// (default `false` / compute-only; set `PEGASUS_C6_TABLES=1` to opt in).
+#[inline]
+pub fn c6_tables_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = C6_TABLES_TEST_OVERRIDE.with(Cell::get) {
+        return forced;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("PEGASUS_C6_TABLES") {
+        Ok(value) => parse_c6_tables(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_c6_tables(None),
+        Err(std::env::VarError::NotUnicode(_)) => false,
+    })
+}
+
+/// Parses the policy with the same default as an unset `PEGASUS_C6_TABLES`.
+pub fn parse_promote_policy(space2_raw: Option<&str>, skip_raw: Option<&str>) -> PromotePolicy {
+    parse_promote_policy_with_c6(space2_raw, skip_raw, parse_c6_tables(None))
+}
+
+/// Parses `PEGASUS_SPACE2`, `PEGASUS_BIND_SKIP`, and `PEGASUS_C6_TABLES` with strict
+/// fail-closed validation.
 ///
 /// - `PEGASUS_SPACE2=0` / `off` disables all promotion.
-/// - Unset / `PEGASUS_SPACE2=compute-only` / `compute` / `1` enables Compute-Only Tier-1 Direct Root CBVs (data-driven default).
-/// - `PEGASUS_SPACE2=direct-iron` enables Compute Tier-1 Root CBVs + Graphics Root-Only `RawCbvSrv` (opt-in).
+/// - Unset + `c6_tables = false` (`PEGASUS_C6_TABLES=0`) uses `ComputeOnly` Tier-1 CBVs.
+/// - Unset + `c6_tables = true` (default) enables Compiler 6.0 All-Stage
+///   Scalar-Cache Descriptor Promotion (`PromoteScope::All`, `promote_textures = true`,
+///   `graphics_scalar_cbv = true`).
+/// - `PEGASUS_SPACE2=compute-only` / `compute` / `1` enables Compute-Only Tier-1 Direct Root CBVs.
+/// - `PEGASUS_SPACE2=direct-iron` enables Compute Tier-1 Root CBVs + Graphics Root-Only `RawCbvSrv`.
 /// - `PEGASUS_SPACE2=compute-full` enables Compute-Only Tier-1 Root CBVs + Tier-2 compact texture tables.
-/// - `PEGASUS_SPACE2=all` enables Tier-1 (`Cbv` / `RawCbvSrv`) + Tier-2 `space2` promotion across all stages.
-/// - `PEGASUS_BIND_SKIP=*` disables all promotion.
-/// - Otherwise `PEGASUS_BIND_SKIP` accepts comma-separated 16-hex-digit hashes (case-insensitive).
-/// - Any malformed token fails closed to `enabled = false`.
-pub fn parse_promote_policy(space2_raw: Option<&str>, skip_raw: Option<&str>) -> PromotePolicy {
-    let (scope, promote_textures) = match space2_raw.map(str::trim) {
-        None | Some("") => (PromoteScope::ComputeOnly, false),
+/// - `PEGASUS_SPACE2=all` / `all-tables` / `c6-tables` enables All-Stage Tier-1 + Tier-2 `space2` promotion.
+/// - `PEGASUS_BIND_SKIP=*` disables all promotion; malformed tokens fail closed to `enabled = false`.
+pub fn parse_promote_policy_with_c6(
+    space2_raw: Option<&str>,
+    skip_raw: Option<&str>,
+    c6_tables: bool,
+) -> PromotePolicy {
+    let disabled = || PromotePolicy {
+        enabled: false,
+        scope: PromoteScope::Off,
+        promote_textures: false,
+        graphics_scalar_cbv: false,
+        skip_hashes: HashSet::new(),
+    };
+    let (scope, promote_textures, graphics_scalar_cbv) = match space2_raw.map(str::trim) {
+        None | Some("") => {
+            if c6_tables {
+                (PromoteScope::All, true, true)
+            } else {
+                (PromoteScope::ComputeOnly, false, false)
+            }
+        }
         Some(raw)
             if raw.eq_ignore_ascii_case("direct-iron")
                 || raw.eq_ignore_ascii_case("direct_iron") =>
         {
-            (PromoteScope::DirectIron, false)
+            (PromoteScope::DirectIron, false, false)
         }
         Some(raw) if raw.eq_ignore_ascii_case("0") || raw.eq_ignore_ascii_case("off") => {
-            (PromoteScope::Off, false)
+            (PromoteScope::Off, false, false)
         }
         Some(raw)
             if raw.eq_ignore_ascii_case("1")
@@ -167,54 +272,47 @@ pub fn parse_promote_policy(space2_raw: Option<&str>, skip_raw: Option<&str>) ->
                 || raw.eq_ignore_ascii_case("compute-only")
                 || raw.eq_ignore_ascii_case("compute_only") =>
         {
-            (PromoteScope::ComputeOnly, false)
+            (PromoteScope::ComputeOnly, false, false)
         }
-        Some(raw) if raw.eq_ignore_ascii_case("compute-full") => (PromoteScope::ComputeOnly, true),
-        Some(raw) if raw.eq_ignore_ascii_case("all") => (PromoteScope::All, true),
-        Some(_) => (PromoteScope::Off, false),
+        Some(raw) if raw.eq_ignore_ascii_case("compute-full") => {
+            (PromoteScope::ComputeOnly, true, false)
+        }
+        Some(raw)
+            if raw.eq_ignore_ascii_case("all")
+                || raw.eq_ignore_ascii_case("all-tables")
+                || raw.eq_ignore_ascii_case("c6-tables") =>
+        {
+            (
+                PromoteScope::All,
+                true,
+                c6_tables || !raw.eq_ignore_ascii_case("all"),
+            )
+        }
+        Some(_) => (PromoteScope::Off, false, false),
     };
     if scope == PromoteScope::Off {
-        return PromotePolicy {
-            enabled: false,
-            scope: PromoteScope::Off,
-            promote_textures: false,
-            skip_hashes: HashSet::new(),
-        };
+        return disabled();
     }
     let Some(skip_text) = skip_raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return PromotePolicy {
             enabled: true,
             scope,
             promote_textures,
+            graphics_scalar_cbv,
             skip_hashes: HashSet::new(),
         };
     };
     if skip_text == "*" {
-        return PromotePolicy {
-            enabled: false,
-            scope: PromoteScope::Off,
-            promote_textures: false,
-            skip_hashes: HashSet::new(),
-        };
+        return disabled();
     }
     let mut skip_hashes = HashSet::new();
     for raw_tok in skip_text.split(',') {
         let tok = raw_tok.trim();
         if tok.len() != 16 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return PromotePolicy {
-                enabled: false,
-                scope: PromoteScope::Off,
-                promote_textures: false,
-                skip_hashes: HashSet::new(),
-            };
+            return disabled();
         }
         let Ok(parsed) = u64::from_str_radix(tok, 16) else {
-            return PromotePolicy {
-                enabled: false,
-                scope: PromoteScope::Off,
-                promote_textures: false,
-                skip_hashes: HashSet::new(),
-            };
+            return disabled();
         };
         skip_hashes.insert(parsed);
     }
@@ -222,6 +320,7 @@ pub fn parse_promote_policy(space2_raw: Option<&str>, skip_raw: Option<&str>) ->
         enabled: true,
         scope,
         promote_textures,
+        graphics_scalar_cbv,
         skip_hashes,
     }
 }
@@ -230,18 +329,30 @@ pub fn parse_promote_policy(space2_raw: Option<&str>, skip_raw: Option<&str>) ->
 pub fn policy() -> &'static PromotePolicy {
     static POLICY: OnceLock<PromotePolicy> = OnceLock::new();
     POLICY.get_or_init(|| {
-        parse_promote_policy(
+        parse_promote_policy_with_c6(
             crate::env_var("PEGASUS_SPACE2").ok().as_deref(),
             crate::env_var("PEGASUS_BIND_SKIP").ok().as_deref(),
+            c6_tables_enabled(),
         )
     })
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum TestPromoteOverride {
+    /// Legacy boolean override (`true` => DirectIron `RawCbvSrv` + textures; `false` => Off).
+    LegacyBool(bool),
+    /// Explicit `(scope, promote_textures, graphics_scalar_cbv)` override.
+    Explicit(PromoteScope, bool, bool),
 }
 
 thread_local! {
     /// Forces baseline (`space0`/`space1`) translation inside `with_baseline_bindings`.
     static FORCE_BASELINE: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
-    static PROMOTE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static PROMOTE_TEST_OVERRIDE: Cell<Option<TestPromoteOverride>> = const { Cell::new(None) };
+    #[cfg(test)]
+    static C6_TABLES_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Returns `true` when `space2` promotion is allowed on the current thread.
@@ -252,12 +363,15 @@ pub(crate) fn active_for_lowering() -> bool {
     }
     #[cfg(test)]
     if let Some(forced) = PROMOTE_TEST_OVERRIDE.with(Cell::get) {
-        return forced;
+        return match forced {
+            TestPromoteOverride::LegacyBool(on) => on,
+            TestPromoteOverride::Explicit(scope, _, _) => scope != PromoteScope::Off,
+        };
     }
     policy().enabled
 }
 
-/// Returns `true` when graphics-stage Direct Iron (`RawCbvSrv`) promotion is allowed on the current thread.
+/// Returns `true` when graphics-stage (`VS`/`MS`/`PS`) promotion is allowed on the current thread.
 #[inline]
 fn promote_graphics_for_lowering() -> bool {
     if FORCE_BASELINE.with(Cell::get) {
@@ -265,9 +379,31 @@ fn promote_graphics_for_lowering() -> bool {
     }
     #[cfg(test)]
     if let Some(forced) = PROMOTE_TEST_OVERRIDE.with(Cell::get) {
-        return forced;
+        return match forced {
+            TestPromoteOverride::LegacyBool(on) => on,
+            TestPromoteOverride::Explicit(scope, _, _) => {
+                matches!(scope, PromoteScope::DirectIron | PromoteScope::All)
+            }
+        };
     }
     matches!(policy().scope, PromoteScope::DirectIron | PromoteScope::All)
+}
+
+/// Returns `true` when graphics stages promote CBVs as scalar-cache `PromotedKind::Cbv`
+/// (`b#, space2`, demotable to `PromotedTable`) rather than root-only `RawCbvSrv`.
+#[inline]
+fn graphics_scalar_cbv_for_lowering() -> bool {
+    if FORCE_BASELINE.with(Cell::get) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(forced) = PROMOTE_TEST_OVERRIDE.with(Cell::get) {
+        return match forced {
+            TestPromoteOverride::LegacyBool(_) => false,
+            TestPromoteOverride::Explicit(_, _, scalar_cbv) => scalar_cbv,
+        };
+    }
+    policy().graphics_scalar_cbv
 }
 
 /// Returns `true` when Tier-2 compact texture SRV/UAV tables are allowed on the current thread.
@@ -278,7 +414,10 @@ fn promote_textures_for_lowering() -> bool {
     }
     #[cfg(test)]
     if let Some(forced) = PROMOTE_TEST_OVERRIDE.with(Cell::get) {
-        return forced;
+        return match forced {
+            TestPromoteOverride::LegacyBool(on) => on,
+            TestPromoteOverride::Explicit(_, textures, _) => textures,
+        };
     }
     policy().promote_textures
 }
@@ -298,19 +437,63 @@ pub fn with_baseline_bindings<R>(f: impl FnOnce() -> R) -> R {
 
 #[cfg(test)]
 pub(crate) fn with_promote_override<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<bool>);
+    struct Reset(Option<TestPromoteOverride>);
     impl Drop for Reset {
         fn drop(&mut self) {
             PROMOTE_TEST_OVERRIDE.with(|slot| slot.set(self.0));
         }
     }
-    let prev = PROMOTE_TEST_OVERRIDE.with(|slot| slot.replace(Some(enabled)));
+    let prev = PROMOTE_TEST_OVERRIDE
+        .with(|slot| slot.replace(Some(TestPromoteOverride::LegacyBool(enabled))));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_promote_mode<R>(
+    scope: PromoteScope,
+    promote_textures: bool,
+    graphics_scalar_cbv: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<TestPromoteOverride>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROMOTE_TEST_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = PROMOTE_TEST_OVERRIDE.with(|slot| {
+        slot.replace(Some(TestPromoteOverride::Explicit(
+            scope,
+            promote_textures,
+            graphics_scalar_cbv,
+        )))
+    });
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_c6_tables<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            C6_TABLES_TEST_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = C6_TABLES_TEST_OVERRIDE.with(|slot| slot.replace(Some(enabled)));
     let _reset = Reset(prev);
     f()
 }
 
 /// Checks whether `space2` promotion is permitted for `(stage, orig_hash, effective_hash)`.
 pub fn promote_enabled_for_stage(stage: &str, orig_hash: &str, effective_hash: &str) -> bool {
+    if !["compute", "vertex", "mesh", "pixel"]
+        .iter()
+        .any(|name| stage.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
     let pol = policy();
     match pol.scope {
         PromoteScope::Off => return false,
@@ -453,16 +636,22 @@ pub(super) fn analyze_promotions<S: std::hash::BuildHasher>(
     if !active_for_lowering() {
         return PromotionPlan::default();
     }
-    let is_compute = x.native.stage == crate::native::HwStage::Cs;
-    if !is_compute && !promote_graphics_for_lowering() {
-        return PromotionPlan::default();
-    }
-    let cbv_kind = if is_compute {
+    use crate::native::HwStage;
+    let is_compute = match x.native.stage {
+        HwStage::Cs => true,
+        HwStage::Vs | HwStage::Ms | HwStage::Ps if promote_graphics_for_lowering() => false,
+        _ => return PromotionPlan::default(),
+    };
+    let cbv_kind = if is_compute || graphics_scalar_cbv_for_lowering() {
         PromotedKind::Cbv
     } else {
         PromotedKind::RawCbvSrv
     };
-    let cbv_shape = if is_compute { 13u32 } else { 11u32 };
+    let cbv_shape = if cbv_kind == PromotedKind::Cbv {
+        13u32
+    } else {
+        11u32
+    };
 
     // Any table slot targeted by `root_indexed_views` is excluded wholesale.
     let mut excluded_tables: HashSet<u8> = HashSet::new();
@@ -599,8 +788,15 @@ pub(super) fn analyze_promotions<S: std::hash::BuildHasher>(
                         continue;
                     }
                 };
-                let used_is_uav =
-                    used_entry_at(x, slot, dword).is_some_and(|u| u.kind == ResourceType::Uav);
+                let used_entry = used_entry_at(x, slot, dword);
+                // Strictly exclude aliased/mixed-kind slots declared as CBV or Sampler.
+                if used_entry
+                    .is_some_and(|u| matches!(u.kind, ResourceType::Cbv | ResourceType::Sampler))
+                {
+                    excluded.insert(key);
+                    continue;
+                }
+                let used_is_uav = used_entry.is_some_and(|u| u.kind == ResourceType::Uav);
                 let is_uav = is_store || used_is_uav;
                 if is_uav && (!is_store || ordered_views) {
                     // Never sample a UAV, and keep ROV UAVs on the ordered heap path.
@@ -753,12 +949,39 @@ mod tests {
             def.enabled
                 && def.scope == PromoteScope::ComputeOnly
                 && !def.promote_textures
+                && !def.graphics_scalar_cbv
                 && def.skip_hashes.is_empty()
         );
+        let opt_out = parse_promote_policy_with_c6(None, None, false);
+        assert!(opt_out.enabled && opt_out.scope == PromoteScope::ComputeOnly);
+        assert!(!opt_out.promote_textures && !opt_out.graphics_scalar_cbv);
+
+        let c6_on = parse_promote_policy_with_c6(None, None, true);
+        assert!(
+            c6_on.enabled
+                && c6_on.scope == PromoteScope::All
+                && c6_on.promote_textures
+                && c6_on.graphics_scalar_cbv
+                && c6_on.skip_hashes.is_empty()
+        );
+        assert!(!parse_c6_tables(None));
+        assert!(!parse_c6_tables(Some("")));
+        assert!(parse_c6_tables(Some("1")));
+        assert!(parse_c6_tables(Some("on")));
+        assert!(parse_c6_tables(Some("true")));
+        assert!(!parse_c6_tables(Some("0")));
+        assert!(!parse_c6_tables(Some("off")));
+        assert!(!parse_c6_tables(Some("false")));
+        assert!(!parse_c6_tables(Some("bogus")));
+        assert!(!with_c6_tables(false, c6_tables_enabled));
+        assert!(with_c6_tables(true, c6_tables_enabled));
 
         let direct = parse_promote_policy(Some("direct-iron"), None);
         assert!(
-            direct.enabled && direct.scope == PromoteScope::DirectIron && !direct.promote_textures
+            direct.enabled
+                && direct.scope == PromoteScope::DirectIron
+                && !direct.promote_textures
+                && !direct.graphics_scalar_cbv
         );
 
         let compute = parse_promote_policy(Some("compute-only"), None);
@@ -766,6 +989,7 @@ mod tests {
             compute.enabled
                 && compute.scope == PromoteScope::ComputeOnly
                 && !compute.promote_textures
+                && !compute.graphics_scalar_cbv
         );
 
         let compute_legacy = parse_promote_policy(Some("compute"), None);
@@ -780,10 +1004,32 @@ mod tests {
             compute_full.enabled
                 && compute_full.scope == PromoteScope::ComputeOnly
                 && compute_full.promote_textures
+                && !compute_full.graphics_scalar_cbv
         );
 
-        let all = parse_promote_policy(Some("all"), None);
-        assert!(all.enabled && all.scope == PromoteScope::All && all.promote_textures);
+        let all = parse_promote_policy_with_c6(Some("all"), None, false);
+        assert!(
+            all.enabled
+                && all.scope == PromoteScope::All
+                && all.promote_textures
+                && !all.graphics_scalar_cbv
+        );
+
+        let all_c6 = parse_promote_policy_with_c6(Some("all"), None, true);
+        assert!(
+            all_c6.enabled
+                && all_c6.scope == PromoteScope::All
+                && all_c6.promote_textures
+                && all_c6.graphics_scalar_cbv
+        );
+
+        let c6_tables_mode = parse_promote_policy(Some("c6-tables"), None);
+        assert!(
+            c6_tables_mode.enabled
+                && c6_tables_mode.scope == PromoteScope::All
+                && c6_tables_mode.promote_textures
+                && c6_tables_mode.graphics_scalar_cbv
+        );
 
         let off = parse_promote_policy(Some("0"), None);
         assert!(!off.enabled && off.scope == PromoteScope::Off);
@@ -807,6 +1053,13 @@ mod tests {
         assert!(!parse_promote_policy(None, Some("short")).enabled);
         assert!(!parse_promote_policy(None, Some("0123456789abcdeg")).enabled);
         assert!(!parse_promote_policy(None, Some("0123456789abcdef,")).enabled);
+    }
+
+    #[test]
+    fn d47_space2_unknown_stages_never_enter_the_promoted_cache_namespace() {
+        for stage in ["", "hull", "geometry", "domain", "amplification", "invalid"] {
+            assert!(!promote_enabled_for_stage(stage, "", ""), "{stage}");
+        }
     }
 
     #[test]

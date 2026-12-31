@@ -31,13 +31,13 @@ use crate::descriptor::View;
 use crate::host::HostList;
 use crate::object::This;
 use crate::omnissiah_mega_indirect::{
-    BucketBindSpec, FlushReason, InvariantRootArg, MAX_INVARIANT_ARGS, MAX_MEGA_RECORD_STRIDE,
-    MegaBucketKey, MegaDrawKind, MegaDrawTail, MegaEmitSink, MegaLayoutPlan, MegaRootArg,
-    MegaSourceMode, SmallVbViews,
+    BucketBindSpec, DirectPairEvent, FlushReason, InvariantRootArg, MAX_INVARIANT_ARGS,
+    MAX_MEGA_RECORD_STRIDE, MegaBucketKey, MegaDrawKind, MegaDrawTail, MegaEmitSink,
+    MegaLayoutPlan, MegaRootArg, MegaSourceMode, SmallVbViews,
 };
 #[cfg(test)]
 use crate::pipeline::host::classify_stage_fg_hazards;
-use crate::pipeline::host::{HostPipeline, PromotedTablePlan, Stage};
+use crate::pipeline::host::{HostPipeline, PromotedTablePlan, PromotionEvent, Stage};
 use crate::shadow::{self, Shadow};
 use crate::{cardzones, rt};
 #[cfg(feature = "diagnostics")]
@@ -45,6 +45,39 @@ use crate::{
     descriptor::host::{buffer_null_notes, drawstat},
     nullviews,
 };
+
+/// Converts an optional dynamic depth-bias triple to raw IEEE-754 bit patterns so state
+/// comparisons distinguish `-0.0` vs `+0.0` and never silently alias.
+#[inline]
+pub(super) fn depth_bias_bits(bias: Option<(f32, f32, f32)>) -> Option<(u32, u32, u32)> {
+    bias.map(|(b, c, s)| (b.to_bits(), c.to_bits(), s.to_bits()))
+}
+
+/// Computes whether `SetPipelineState` and/or `RSSetDepthBias` must be emitted on the host
+/// command list and updates `(host_pipeline, host_depth_bias)` to the post-bind state.
+///
+/// Per D3D12 spec, every `SetPipelineState` resets dynamic depth bias to `(0, 0, 0)`.
+/// Switching between two wrapper PSOs sharing one COM `ID3D12PipelineState*` elides
+/// `SetPipelineState` and emits only `RSSetDepthBias` when the bias triple changed.
+#[inline]
+pub(super) fn plan_pipeline_and_depth_bias_bind(
+    host_pipeline: &mut usize,
+    host_depth_bias: &mut Option<(u32, u32, u32)>,
+    next_pso: usize,
+    next_bias: Option<(f32, f32, f32)>,
+) -> (bool, Option<(f32, f32, f32)>) {
+    let next_bits = depth_bias_bits(next_bias);
+    if *host_pipeline != next_pso {
+        *host_pipeline = next_pso;
+        *host_depth_bias = next_bits;
+        (true, next_bias)
+    } else if *host_depth_bias != next_bits {
+        *host_depth_bias = next_bits;
+        (false, Some(next_bias.unwrap_or((0.0, 0.0, 0.0))))
+    } else {
+        (false, None)
+    }
+}
 
 /// Sentinel error tag signaling that resolving a promoted CBV requires a GPU-side
 /// `card_constants` copy/barrier and must flush pending `MegaIndirect` draws first instead
@@ -204,6 +237,28 @@ impl Default for StagedPromotedStage {
     }
 }
 
+/// Sample once before any promoted lookup, including raw fingerprint hits.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PromotedCacheEpoch {
+    list: u64,
+    refresh: (u64, u64),
+    cuts: u64,
+    stage: u64,
+    ended: u64,
+    opened: u64,
+}
+
+/// Stage `43B` O(1) block-epoch fast-check entry pointing into `State::promoted_tables`
+/// for a single-table `PromotedTableRange` (`PEGASUS_C6_TABLES=1`).
+pub(super) struct PromotedEpochHit {
+    pub(super) stamp: crate::native_desc::NativeTableEpochStamp,
+    pub(super) list_id: u64,
+    pub(super) refresh_epoch: (u64, u64),
+    pub(super) moved: u64,
+    pub(super) cuts: u64,
+    pub(super) cache_key: (usize, u64, u128),
+}
+
 /// Cached Tier-2 promoted `space2` compact descriptor table outcome for one raw-record fingerprint.
 pub(super) enum CachedPromotedTable {
     Ready {
@@ -214,6 +269,7 @@ pub(super) enum CachedPromotedTable {
         /// `tex_reads` were made readable and reported reusable (`Some(_)`).
         readable_epoch: Option<(u64, u64, u64, u64, u64, bool)>,
         tex_reads: Vec<(bool, ResourceType, View)>,
+        cacheable: bool,
     },
     /// Draw-time validation rejected this raw descriptor combination (e.g. integer texture format).
     Fallback(&'static str),
@@ -226,13 +282,92 @@ pub(super) enum ResolvedCompactEntry {
     Null { kind: PromotedKind, dxil_shape: u32 },
 }
 
+/// Heap::index rounds down. A promoted record must be a whole view, including
+/// when the table base is below the heap but its offset would land inside it.
+#[inline]
+fn promoted_record_address(table: u64, dword: u32, start: u64, end: u64) -> Option<u64> {
+    if !table.checked_sub(start)?.is_multiple_of(32) || !dword.is_multiple_of(8) {
+        return None;
+    }
+    let handle = table.checked_add(4 * u64::from(dword))?;
+    (handle.checked_add(32)? <= end).then_some(handle)
+}
+
+#[inline]
+fn promoted_declaration(binding: &PromotedBinding) -> (u32, u32) {
+    use crate::tablefill;
+    let class = match binding.kind {
+        PromotedKind::Srv => tablefill::SRV_RUN,
+        PromotedKind::Uav => tablefill::UAV_RUN,
+        PromotedKind::Cbv | PromotedKind::RawCbvSrv => tablefill::CBV_RUN,
+    };
+    (binding.table_dword / 8, class)
+}
+
+/// The full declared size determines the backing and padding once it covers
+/// the shader's minimum. Short views still need their own checked extent.
+#[inline]
+fn promoted_cbv_key(
+    addr: u64,
+    size: u32,
+    min_bytes: u32,
+    is_raw_srv: bool,
+) -> Option<(u64, u32, u32, bool)> {
+    if addr == 0 || size == 0 {
+        return None;
+    }
+    let key_min = if size >= min_bytes && min_bytes <= emit::MAX_PROMOTED_CBV_BYTES {
+        0
+    } else {
+        min_bytes
+    };
+    Some((addr, size, key_min, is_raw_srv))
+}
+
+struct Space2Warnings {
+    seen: [OnceLock<(Box<str>, &'static str)>; 24],
+    #[cfg(test)]
+    keys: std::sync::atomic::AtomicUsize,
+}
+
+impl Space2Warnings {
+    const fn new() -> Self {
+        Self {
+            seen: [const { OnceLock::new() }; 24],
+            #[cfg(test)]
+            keys: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn first(&self, pipeline: &str, reason: &'static str) -> bool {
+        // Slots fill in order. Once the last is published every later call
+        // takes just this check, including on other recording threads.
+        if self.seen[self.seen.len() - 1].get().is_some() {
+            return false;
+        }
+        for slot in &self.seen {
+            let mut inserted = false;
+            let (name, why) = slot.get_or_init(|| {
+                inserted = true;
+                #[cfg(test)]
+                self.keys.fetch_add(1, Relaxed);
+                (pipeline.into(), reason)
+            });
+            if inserted {
+                return true;
+            }
+            if *why == reason && name.as_ref() == pipeline {
+                return false;
+            }
+        }
+        false
+    }
+}
+
 fn note_space2_fallback(pipeline: &str, reason: &'static str) {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
-        std::sync::Mutex::new(None);
-    let key = format!("{pipeline}|{reason}");
-    let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(std::collections::HashSet::new);
-    if set.len() < 24 && set.insert(key) {
+    static WARNINGS: Space2Warnings = Space2Warnings::new();
+    if WARNINGS.first(pipeline, reason) {
         tracing::warn!(
             pipeline,
             reason,
@@ -281,6 +416,17 @@ fn raw_table_fingerprint(
     (u128::from(h1) << 64) | u128::from(h2)
 }
 
+/// Returns `true` when replaying promoted texture transitions (`make_readable`) on `list`
+/// must defer so pending `MegaIndirect` draws flush in exact program order first.
+#[inline]
+const fn should_defer_promoted_tex_replay(
+    allow_card_copy: bool,
+    has_tex_reads: bool,
+    epoch_matches: bool,
+) -> bool {
+    !allow_card_copy && has_tex_reads && !epoch_matches
+}
+
 #[inline]
 fn replay_promoted_tex_reads(list: &HostList, tex_reads: &[(bool, ResourceType, View)]) -> bool {
     let mut all_reusable = true;
@@ -292,6 +438,32 @@ fn replay_promoted_tex_reads(list: &HostList, tex_reads: &[(bool, ResourceType, 
     }
     PROGRAM_STORES.set(true);
     all_reusable
+}
+
+/// Pick the pipeline and packing plan together. A rejected companion leaves
+/// the entire original path available, including ordered-copy deferral.
+#[inline]
+fn mega_capture_plan<'a, P>(
+    primary: &'a P,
+    mode: MegaSourceMode,
+    companion: impl FnOnce() -> Option<&'a P>,
+    plan: impl Fn(&P) -> Option<MegaLayoutPlan>,
+) -> Option<(&'a P, MegaLayoutPlan)> {
+    if mode == MegaSourceMode::DirectCpu
+        && let Some(base) = companion()
+        && let Some(layout) = plan(base)
+    {
+        return Some((base, layout));
+    }
+    plan(primary).map(|layout| (primary, layout))
+}
+
+#[inline]
+fn mega_in_place_constant(view: Option<View>, in_place: impl FnOnce(u64, u32) -> bool) -> bool {
+    match view {
+        Some(View::Constant(addr, size)) => addr == 0 || size == 0 || in_place(addr, size),
+        _ => false,
+    }
 }
 
 /// What a stage's root views are bound from besides the title's roots.
@@ -1182,18 +1354,39 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(pipeline, compute);
-        if pipeline.has_promoted {
-            if !self.bind_promoted(list, pipeline, compute) {
-                return false;
+        let pipeline = if pipeline.has_promoted {
+            match self.bind_promoted(list, pipeline, compute) {
+                Ok(()) => {
+                    pipeline.note_promotion(PromotionEvent::Bound);
+                    pipeline
+                }
+                Err(reason) => {
+                    note_space2_fallback(&pipeline.name, reason);
+                    let Some(baseline) = pipeline.resolve_baseline_fallback() else {
+                        pipeline.note_promotion(PromotionEvent::BindFailed);
+                        return false;
+                    };
+                    self.bind_host_objects(list, baseline, compute);
+                    for stage in &baseline.stages {
+                        if !self.bind_stage(list, stage, compute) {
+                            pipeline.note_promotion(PromotionEvent::BindFailed);
+                            return false;
+                        }
+                    }
+                    pipeline.note_promotion(PromotionEvent::FallbackBound);
+                    baseline
+                }
             }
         } else {
+            debug_assert!(!pipeline.has_promoted);
             self.bind_host_objects(list, pipeline, compute);
             for stage in &pipeline.stages {
                 if !self.bind_stage(list, stage, compute) {
                     return false;
                 }
             }
-        }
+            pipeline
+        };
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|cast| cast.read_and_written) {
             crate::formatviews::both_ways(&pipeline.name);
@@ -1210,39 +1403,143 @@ impl State {
         true
     }
 
-    /// Reads the raw 32-byte title descriptor record at `binding`'s table slot
-    /// without decoding `View`, verifying it lies inside `title_heap`.
+    /// A heap range alone cannot distinguish two adjacent title tables.
+    #[inline]
+    fn promoted_record(
+        &self,
+        binding: &PromotedBinding,
+        compute: bool,
+        title_heap: &crate::descriptor::Heap,
+    ) -> Result<Option<(u64, bool)>, &'static str> {
+        let slot = usize::from(binding.table_slot);
+        let Some(&Root::Table(table_addr)) = self.roots_ref(compute).get(slot) else {
+            return Err("promoted_root_not_table");
+        };
+        if table_addr == 0 {
+            return Ok(None);
+        }
+        let handle = promoted_record_address(
+            table_addr,
+            binding.table_dword,
+            title_heap.start,
+            title_heap.past_end(),
+        )
+        .ok_or("promoted_record_out_of_range")?;
+        use crate::tablefill::{self, TableSource};
+        let source = self.promoted_source(compute, slot, table_addr)?;
+        let (index, class) = promoted_declaration(binding);
+        if !tablefill::declares(source, index, class) {
+            return Err("promoted_record_undeclared");
+        }
+        Ok(Some((handle, matches!(source, TableSource::Filled(_)))))
+    }
+
+    #[inline]
+    fn promoted_source(
+        &self,
+        compute: bool,
+        slot: usize,
+        table_addr: u64,
+    ) -> Result<crate::tablefill::TableSource, &'static str> {
+        self.tables.roots[usize::from(compute)]
+            .get(slot)
+            .filter(|root| root.table == table_addr)
+            .map(|root| root.described)
+            .ok_or("promoted_table_missing")
+    }
+
+    /// The plan's range covers exactly one root. Its aligned entries can be
+    /// sparse or reordered, so check the highest address and each declared class.
+    #[inline]
+    fn validate_promoted_epoch(
+        &self,
+        entries: &[PromotedBinding],
+        range: crate::native_desc::PromotedTableRange,
+        table_addr: u64,
+        compute: bool,
+        title_heap: &crate::descriptor::Heap,
+    ) -> Result<(), &'static str> {
+        if table_addr == 0 {
+            return Ok(());
+        }
+        let last = range
+            .slot_count
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(8))
+            .and_then(|offset| range.first_dword.checked_add(offset))
+            .ok_or("promoted_record_out_of_range")?;
+        promoted_record_address(table_addr, last, title_heap.start, title_heap.past_end())
+            .ok_or("promoted_record_out_of_range")?;
+        let source = self.promoted_source(compute, usize::from(range.table_slot), table_addr)?;
+        if !crate::tablefill::declares_all(source, entries.iter().map(promoted_declaration)) {
+            return Err("promoted_record_undeclared");
+        }
+        Ok(())
+    }
+
     #[inline]
     fn read_promoted_raw(
         &self,
         binding: &PromotedBinding,
         compute: bool,
         title_heap: &crate::descriptor::Heap,
-    ) -> Option<[u32; 8]> {
-        let slot = usize::from(binding.table_slot);
-        let &Root::Table(table_addr) = self.roots_ref(compute).get(slot)? else {
-            return None;
+    ) -> Result<Option<[u32; 8]>, &'static str> {
+        let Some((handle, transient)) = self.promoted_record(binding, compute, title_heap)? else {
+            return Ok(None);
         };
-        if table_addr == 0 {
-            return None;
+        // Only transient fills are owned by this thread and immutable after fill.
+        if transient && super::bind_opt_enabled() {
+            // SAFETY: promoted_record_address verified a complete aligned 32-byte record.
+            return Ok(Some(unsafe {
+                (handle as *const [u32; 8]).read_unaligned()
+            }));
         }
-        let handle = table_addr.checked_add(4 * u64::from(binding.table_dword))?;
-        title_heap.index(handle)?;
-        // A transient table (`TableSource::Filled`) is filled whole by this thread right
-        // before bind and never written afterwards (`tablefill.rs`), so one plain unaligned
-        // load suffices without seqlock stripe checks (matching `draw/tables/build.rs`).
-        if super::bind_opt_enabled()
-            && self.tables.roots[usize::from(compute)]
-                .get(slot)
-                .is_some_and(|r| {
-                    r.table == table_addr
-                        && matches!(r.described, crate::tablefill::TableSource::Filled(_))
-                })
-        {
-            // SAFETY: `title_heap.index(handle)` verified the 32-byte slot lies inside `title_heap`.
-            return Some(unsafe { (handle as *const [u32; 8]).read_unaligned() });
+        Ok(Some(crate::descriptor::read_record::<8>(handle)))
+    }
+
+    fn reject_promoted_epoch(&mut self, key: (usize, u64, u64)) {
+        if let Some(old) = self.promoted_table_epochs.remove(&key) {
+            // The fallback lookup hashes title words, which can be identical
+            // even after the host descriptor behind them was replaced.
+            self.promoted_tables.remove(&old.cache_key);
         }
-        Some(crate::descriptor::read_record::<8>(handle))
+        crate::native_desc::note_table_epoch_miss();
+    }
+
+    fn begin_promoted_bind(&mut self, epoch: PromotedCacheEpoch) {
+        if self.promoted_cbv_epoch != epoch {
+            // The same record bytes can name a different backing after a
+            // stage change or retirement. Drop positive and negative results
+            // together. Dynamic runs and kept resources remain list-owned.
+            self.promoted_tables.clear();
+            self.promoted_table_epochs.clear();
+            self.promoted_cbvs.clear();
+            self.promoted_cbv_fast_len = 0;
+            self.promoted_cbv_fast_cursor = 0;
+            self.promoted_cbv_epoch = epoch;
+        }
+    }
+
+    #[inline]
+    fn remember_promoted_cbv(&mut self, key: (u64, u32, u32, bool), value: (u64, u32)) {
+        let slot = usize::from(self.promoted_cbv_fast_cursor) & 3;
+        self.promoted_cbv_fast[slot] = (key, value);
+        self.promoted_cbv_fast_cursor = self.promoted_cbv_fast_cursor.wrapping_add(1);
+        self.promoted_cbv_fast_len = (self.promoted_cbv_fast_len + 1).min(4);
+    }
+
+    #[inline]
+    fn cached_promoted_cbv(&mut self, key: (u64, u32, u32, bool)) -> Option<(u64, u32)> {
+        // The four inline slots and map share the same epoch and exact key.
+        let fast_len = usize::from(self.promoted_cbv_fast_len);
+        for &(k, val) in &self.promoted_cbv_fast[..fast_len] {
+            if k == key {
+                return Some(val);
+            }
+        }
+        let cached = *self.promoted_cbvs.get(&key)?;
+        self.remember_promoted_cbv(key, cached);
+        Some(cached)
     }
 
     /// Resolves a promoted `space2` CBV (`is_raw_srv = false`) or Direct Iron
@@ -1257,48 +1554,17 @@ impl State {
         addr: u64,
         size: u32,
         min_bytes: u32,
-        cur_cbv_epoch: (u64, u64, u64, u64),
+        cacheable: &mut bool,
         allow_card_copy: bool,
         is_raw_srv: bool,
     ) -> Result<(u64, u32), &'static str> {
-        if addr == 0 || size == 0 {
+        let Some(key) = promoted_cbv_key(addr, size, min_bytes, is_raw_srv) else {
             if is_raw_srv {
                 super::tables::note_raw_srv_zero_null();
             }
             return super::tables::promoted_zero_cbv_va(min_bytes).ok_or("root_zero_cbv");
-        }
-        if self.promoted_cbv_epoch != cur_cbv_epoch {
-            self.promoted_cbvs.clear();
-            self.promoted_cbv_fast_len = 0;
-            self.promoted_cbv_fast_cursor = 0;
-            self.promoted_cbv_epoch = cur_cbv_epoch;
-        }
-        // When `size >= min_bytes`, a `RawCbvSrv` zero-copy bind depends only on `(addr, size)`
-        // (not per-shader `min_bytes`), allowing shaders with different static CBV bounds sharing
-        // the same frame/view constant buffer to hit the per-list cache without re-refreshing.
-        let key_min = if is_raw_srv && size >= min_bytes {
-            0
-        } else {
-            min_bytes
         };
-        let key = (addr, size, key_min, is_raw_srv);
-        // Inline 4-slot zero-hash fast probe before `FastMap::get` (identical epoch invalidation).
-        let fast_len = usize::from(self.promoted_cbv_fast_len);
-        for &(k, val) in &self.promoted_cbv_fast[..fast_len] {
-            if k == key {
-                if is_raw_srv {
-                    super::tables::note_raw_srv_cache_hit();
-                }
-                return Ok(val);
-            }
-        }
-        if let Some(&cached) = self.promoted_cbvs.get(&key) {
-            let slot = usize::from(self.promoted_cbv_fast_cursor) & 3;
-            self.promoted_cbv_fast[slot] = (key, cached);
-            self.promoted_cbv_fast_cursor = self.promoted_cbv_fast_cursor.wrapping_add(1);
-            if self.promoted_cbv_fast_len < 4 {
-                self.promoted_cbv_fast_len += 1;
-            }
+        if let Some(cached) = self.cached_promoted_cbv(key) {
             if is_raw_srv {
                 super::tables::note_raw_srv_cache_hit();
             }
@@ -1323,40 +1589,39 @@ impl State {
                 allow_card_copy,
             )
         };
-        match fetched {
-            super::tables::PromotedCbvFetch::Ready(res, gpu_va, size_bytes) => {
+        self.finish_promoted_cbv(key, fetched, cacheable)
+    }
+
+    fn finish_promoted_cbv(
+        &mut self,
+        key: (u64, u32, u32, bool),
+        fetched: super::tables::PromotedCbvFetch,
+        cacheable: &mut bool,
+    ) -> Result<(u64, u32), &'static str> {
+        use super::tables::PromotedCbvFetch;
+        let value = match fetched {
+            PromotedCbvFetch::Ready(res, gpu_va, size_bytes) => {
                 self.alive.push(KeptAlive(res));
-                self.promoted_cbvs.insert(key, (gpu_va, size_bytes));
-                let slot = usize::from(self.promoted_cbv_fast_cursor) & 3;
-                self.promoted_cbv_fast[slot] = (key, (gpu_va, size_bytes));
-                self.promoted_cbv_fast_cursor = self.promoted_cbv_fast_cursor.wrapping_add(1);
-                if self.promoted_cbv_fast_len < 4 {
-                    self.promoted_cbv_fast_len += 1;
-                }
-                Ok((gpu_va, size_bytes))
+                (gpu_va, size_bytes)
             }
-            super::tables::PromotedCbvFetch::ReadyStatic(gpu_va, size_bytes) => {
-                self.promoted_cbvs.insert(key, (gpu_va, size_bytes));
-                let slot = usize::from(self.promoted_cbv_fast_cursor) & 3;
-                self.promoted_cbv_fast[slot] = (key, (gpu_va, size_bytes));
-                self.promoted_cbv_fast_cursor = self.promoted_cbv_fast_cursor.wrapping_add(1);
-                if self.promoted_cbv_fast_len < 4 {
-                    self.promoted_cbv_fast_len += 1;
-                }
-                Ok((gpu_va, size_bytes))
+            PromotedCbvFetch::ReadyStatic(gpu_va, size_bytes) => (gpu_va, size_bytes),
+            PromotedCbvFetch::Snapshot(res, gpu_va, size_bytes) => {
+                self.alive.push(KeptAlive(res));
+                *cacheable = false;
+                return Ok((gpu_va, size_bytes));
             }
-            super::tables::PromotedCbvFetch::DeferredCardCopy => Err(MEGA_CARD_COPY_DEFERRED),
-            super::tables::PromotedCbvFetch::Unavailable => {
-                if is_raw_srv {
+            PromotedCbvFetch::DeferredCardCopy => return Err(MEGA_CARD_COPY_DEFERRED),
+            PromotedCbvFetch::Unavailable => {
+                if key.3 {
                     super::tables::note_raw_srv_fallback();
+                    return Err("root_raw_cbv_srv_source");
                 }
-                Err(if is_raw_srv {
-                    "root_raw_cbv_srv_source"
-                } else {
-                    "root_cbv_source"
-                })
+                return Err("root_cbv_source");
             }
-        }
+        };
+        self.promoted_cbvs.insert(key, value);
+        self.remember_promoted_cbv(key, value);
+        Ok(value)
     }
 
     /// Resolves and stages one stage's Tier-2 compact `space2` descriptor table.
@@ -1375,12 +1640,12 @@ impl State {
         title_heap_ptr: usize,
         title_heap: &crate::descriptor::Heap,
         host_heap: &crate::descriptor::host::HostHeap,
-        cur_cbv_epoch: (u64, u64, u64, u64),
         refresh_epoch: (u64, u64),
         tex_turns: u64,
         moved: u64,
         staged_runs: &mut Vec<(usize, u32, u32)>,
         staged_inserts: &mut Vec<((usize, u64, u128), CachedPromotedTable)>,
+        staged_epoch_inserts: &mut Vec<((usize, u64, u64), PromotedEpochHit)>,
         staged_resolved: &mut Vec<ResolvedCompactEntry>,
         staged_slots_added: &mut u32,
         allow_card_copy: bool,
@@ -1389,10 +1654,147 @@ impl State {
         if entry_count > MAX_COMPACT_TABLE_ENTRIES {
             return Err("table_too_large");
         }
+        let cur_readable_epoch = (
+            list.id(),
+            refresh_epoch.0,
+            refresh_epoch.1,
+            tex_turns,
+            self.cuts,
+            code.writes,
+        );
+
+        // Stage 43B O(1) block-epoch fast-check for single-table `PromotedTableRange`:
+        // skips per-entry `read_promoted_raw` and 128-bit record hashing when none of the
+        // covering 64-slot blocks mutated, while still enforcing exact `readable_epoch` /
+        // `MegaIndirect` deferral / `replay_promoted_tex_reads` texture transitions.
+        let native_map = if crate::native_desc::enabled() {
+            host_heap.native_map()
+        } else {
+            None
+        };
+        let promoted_bounds = native_map.and_then(|map| {
+            let range = plan.source_range?;
+            let &Root::Table(table_addr) =
+                self.roots_ref(compute).get(usize::from(range.table_slot))?
+            else {
+                return None;
+            };
+            let (first_slot, count) =
+                crate::native_desc::ContiguousTableResolver::resolve_title_slot_bounds(
+                    map,
+                    table_addr,
+                    range.first_dword / 8,
+                    range.slot_count,
+                )?;
+            Some((table_addr, first_slot, count, range))
+        });
+
+        if let (Some(map), Some((table_addr, _, _, range))) = (native_map, promoted_bounds) {
+            let epoch_key = (title_heap_ptr, plan.sig_hash, table_addr);
+            if let Some(hit) = self.promoted_table_epochs.get(&epoch_key) {
+                if hit.list_id == list.id()
+                    && hit.refresh_epoch == refresh_epoch
+                    && hit.moved == moved
+                    && hit.cuts == self.cuts
+                    && hit.stamp.all_blocks_unchanged(map)
+                {
+                    let hit_cache_key = hit.cache_key;
+                    let strict = crate::native_desc::strict_mode();
+                    if strict {
+                        let mut verify_raw: [Option<[u32; 8]>; MAX_COMPACT_TABLE_ENTRIES] =
+                            [None; MAX_COMPACT_TABLE_ENTRIES];
+                        for (dst, binding) in
+                            verify_raw[..entry_count].iter_mut().zip(&plan.entries)
+                        {
+                            *dst = self.read_promoted_raw(binding, compute, title_heap)?;
+                        }
+                        let live_fp = raw_table_fingerprint(
+                            list.id(),
+                            refresh_epoch,
+                            moved,
+                            self.cuts,
+                            &verify_raw[..entry_count],
+                        );
+                        if live_fp != hit_cache_key.2 {
+                            crate::native_desc::report_strict_violation(
+                                true,
+                                "native_desc::tables::stage_promoted_table",
+                                format!(
+                                    "promoted table block epochs unchanged (table={table_addr:#x}) but live raw fingerprint differed"
+                                ),
+                            );
+                        }
+                    } else {
+                        // The epoch key covers the bytes, not a change of layout at the same address.
+                        self.validate_promoted_epoch(
+                            &plan.entries,
+                            range,
+                            table_addr,
+                            compute,
+                            title_heap,
+                        )?;
+                    }
+                    if let Some(entry) = self.promoted_tables.get_mut(&hit_cache_key) {
+                        crate::native_desc::note_table_epoch_hit(if strict {
+                            0
+                        } else {
+                            entry_count as u64
+                        });
+                        return match entry {
+                            CachedPromotedTable::Fallback(why) => Err(*why),
+                            CachedPromotedTable::Ready {
+                                gpu_handle,
+                                first_slot,
+                                readable_epoch,
+                                tex_reads,
+                                ..
+                            } => {
+                                #[cfg(feature = "diagnostics")]
+                                if crate::shows::stale_any() {
+                                    let slots: Vec<u32> =
+                                        (*first_slot..*first_slot + entry_count as u32).collect();
+                                    crate::shows::listed(
+                                        &slots,
+                                        |slot| host_heap.cpu(slot).ptr,
+                                        || super::report::program_of(self.pipeline, code),
+                                    );
+                                }
+                                let _ = first_slot;
+                                if !tex_reads.is_empty()
+                                    && *readable_epoch != Some(cur_readable_epoch)
+                                {
+                                    if should_defer_promoted_tex_replay(
+                                        allow_card_copy,
+                                        true,
+                                        false,
+                                    ) {
+                                        return Err(MEGA_CARD_COPY_DEFERRED);
+                                    }
+                                    let reusable = replay_promoted_tex_reads(list, tex_reads);
+                                    *readable_epoch = reusable.then_some(cur_readable_epoch);
+                                }
+                                Ok(*gpu_handle)
+                            }
+                        };
+                    }
+                }
+                self.reject_promoted_epoch(epoch_key);
+            }
+        }
+
+        // Capture 64-slot block epochs strictly BEFORE reading raw 32-byte records.
+        let fresh_promoted_stamp = native_map.zip(promoted_bounds).and_then(
+            |(map, (table_addr, first_slot, count, _))| {
+                let stamp =
+                    crate::native_desc::NativeTableEpochStamp::capture(map, first_slot, count)?;
+                Some((table_addr, stamp))
+            },
+        );
+
         let mut raw_words: [Option<[u32; 8]>; MAX_COMPACT_TABLE_ENTRIES] =
             [None; MAX_COMPACT_TABLE_ENTRIES];
         for (dst, binding) in raw_words[..entry_count].iter_mut().zip(&plan.entries) {
-            *dst = self.read_promoted_raw(binding, compute, title_heap);
+            *dst = self.read_promoted_raw(binding, compute, title_heap)?;
         }
         let fp = raw_table_fingerprint(
             list.id(),
@@ -1402,14 +1804,6 @@ impl State {
             &raw_words[..entry_count],
         );
         let cache_key = (title_heap_ptr, plan.sig_hash, fp);
-        let cur_readable_epoch = (
-            list.id(),
-            refresh_epoch.0,
-            refresh_epoch.1,
-            tex_turns,
-            self.cuts,
-            code.writes,
-        );
 
         // Fast path 1: already committed in `self.promoted_tables`.
         if let Some(entry) = self.promoted_tables.get_mut(&cache_key) {
@@ -1420,6 +1814,7 @@ impl State {
                     first_slot,
                     readable_epoch,
                     tex_reads,
+                    ..
                 } => {
                     #[cfg(feature = "diagnostics")]
                     if crate::shows::stale_any() {
@@ -1433,8 +1828,24 @@ impl State {
                     }
                     let _ = first_slot;
                     if !tex_reads.is_empty() && *readable_epoch != Some(cur_readable_epoch) {
+                        if should_defer_promoted_tex_replay(allow_card_copy, true, false) {
+                            return Err(MEGA_CARD_COPY_DEFERRED);
+                        }
                         let reusable = replay_promoted_tex_reads(list, tex_reads);
                         *readable_epoch = reusable.then_some(cur_readable_epoch);
+                    }
+                    if let Some((table_addr, stamp)) = fresh_promoted_stamp {
+                        staged_epoch_inserts.push((
+                            (title_heap_ptr, plan.sig_hash, table_addr),
+                            PromotedEpochHit {
+                                stamp,
+                                list_id: list.id(),
+                                refresh_epoch,
+                                moved,
+                                cuts: self.cuts,
+                                cache_key,
+                            },
+                        ));
                     }
                     Ok(*gpu_handle)
                 }
@@ -1452,6 +1863,9 @@ impl State {
                     ..
                 } => {
                     if !tex_reads.is_empty() && *readable_epoch != Some(cur_readable_epoch) {
+                        if should_defer_promoted_tex_replay(allow_card_copy, true, false) {
+                            return Err(MEGA_CARD_COPY_DEFERRED);
+                        }
                         let reusable = replay_promoted_tex_reads(list, tex_reads);
                         *readable_epoch = reusable.then_some(cur_readable_epoch);
                     }
@@ -1464,6 +1878,7 @@ impl State {
         let stage_writes = code.writes;
         staged_resolved.clear();
         let mut table_tex_reads = Vec::new();
+        let mut cacheable = true;
         for (raw, binding) in raw_words[..entry_count].iter().zip(&plan.entries) {
             let decoded = raw.and_then(crate::descriptor::view_from_words);
             let Some(view) = decoded else {
@@ -1497,7 +1912,7 @@ impl State {
                         addr,
                         size,
                         binding.cbv_bytes,
-                        cur_cbv_epoch,
+                        &mut cacheable,
                         allow_card_copy,
                         false,
                     ) {
@@ -1541,6 +1956,12 @@ impl State {
             }
         }
 
+        // Cold path miss needing texture state transitions (`make_readable`) must flush
+        // pending `MegaIndirect` draws before mutating `list` (never mid-batch).
+        if should_defer_promoted_tex_replay(allow_card_copy, !table_tex_reads.is_empty(), false) {
+            return Err(MEGA_CARD_COPY_DEFERRED);
+        }
+
         let need = entry_count as u32;
         if host_heap.dynamic_free() < PROMOTED_RING_HEADROOM.saturating_add(need)
             || self
@@ -1581,7 +2002,41 @@ impl State {
                 || super::report::program_of(self.pipeline, code),
             );
         }
-        let gpu_handle = host_heap.gpu_handle(first_slot);
+        let gpu_handle = if let Some(map) = native_map
+            && let Some(resolved) =
+                crate::native_desc::ContiguousTableResolver::resolve_host_table_handle(
+                    map, first_slot, need,
+                ) {
+            if crate::native_desc::strict_mode() {
+                let expected = host_heap.gpu_handle(first_slot);
+                if resolved.gpu.ptr != expected.ptr {
+                    crate::native_desc::report_strict_violation(
+                        true,
+                        "native_desc::tables::resolve_host_table_handle",
+                        format!(
+                            "host GPU handle mismatch for slot {first_slot} (inc={}B): resolved={:#x} expected={:#x}",
+                            resolved.host_inc, resolved.gpu.ptr, expected.ptr
+                        ),
+                    );
+                }
+            }
+            resolved.gpu
+        } else {
+            host_heap.gpu_handle(first_slot)
+        };
+        if cacheable && let Some((table_addr, stamp)) = fresh_promoted_stamp {
+            staged_epoch_inserts.push((
+                (title_heap_ptr, plan.sig_hash, table_addr),
+                PromotedEpochHit {
+                    stamp,
+                    list_id: list.id(),
+                    refresh_epoch,
+                    moved,
+                    cuts: self.cuts,
+                    cache_key,
+                },
+            ));
+        }
         staged_inserts.push((
             cache_key,
             CachedPromotedTable::Ready {
@@ -1589,6 +2044,7 @@ impl State {
                 first_slot,
                 readable_epoch: None,
                 tex_reads: table_tex_reads,
+                cacheable,
             },
         ));
         *staged_slots_added = staged_slots_added.saturating_add(need);
@@ -1613,7 +2069,14 @@ impl State {
         let mut staged_stages = [StagedPromotedStage::default(); MAX_PROMOTED_STAGES];
         let title_heap_ptr = self.heaps[0];
         let refresh_epoch = list.refresh_epoch_key();
-        let cur_cbv_epoch = (list.id(), refresh_epoch.0, refresh_epoch.1, self.cuts);
+        self.begin_promoted_bind(PromotedCacheEpoch {
+            list: list.id(),
+            refresh: refresh_epoch,
+            cuts: self.cuts,
+            stage: crate::native_desc::stage_change_epoch(),
+            ended: crate::native_desc::views_ended_epoch(),
+            opened: crate::bufobj::lock_epoch(),
+        });
 
         // Fast path for Root-Only promoted pipelines (100% of Direct Iron graphics pipelines
         // and pure Tier-1 compute pipelines): skip host-heap lookup, texture-turn/move queries,
@@ -1636,7 +2099,7 @@ impl State {
                 for &(binding, param) in &stage.promoted_cbvs {
                     let is_raw_srv = binding.kind == PromotedKind::RawCbvSrv;
                     let (gpu_va, _) = match self
-                        .read_promoted_raw(&binding, compute, title_heap)
+                        .read_promoted_raw(&binding, compute, title_heap)?
                         .and_then(crate::descriptor::view_from_words)
                     {
                         None => {
@@ -1651,7 +2114,7 @@ impl State {
                             addr,
                             size,
                             binding.cbv_bytes,
-                            cur_cbv_epoch,
+                            &mut true,
                             allow_card_copy,
                             is_raw_srv,
                         )?,
@@ -1673,6 +2136,8 @@ impl State {
         staged_runs.clear();
         let mut staged_inserts = std::mem::take(&mut self.scratch.promoted_inserts);
         staged_inserts.clear();
+        let mut staged_epoch_inserts = std::mem::take(&mut self.scratch.promoted_epoch_inserts);
+        staged_epoch_inserts.clear();
         let mut staged_resolved = std::mem::take(&mut self.scratch.promoted_resolved);
         staged_resolved.clear();
         let mut staged_slots_added = 0u32;
@@ -1690,7 +2155,6 @@ impl State {
 
         // Phase 1: Validate and stage all promoted Tier-1 CBVs and Tier-2 compact tables.
         for (stage_idx, stage) in pipeline.stages.iter().enumerate() {
-            let code = stage.translated();
             let staged = &mut staged_stages[stage_idx];
             if !stage.promoted_cbvs.is_empty() || stage.promoted_table.is_some() {
                 if let Some((title_heap, host_heap)) = heap_pair {
@@ -1700,10 +2164,14 @@ impl State {
                     }
                     for &(binding, param) in &stage.promoted_cbvs {
                         let is_raw_srv = binding.kind == PromotedKind::RawCbvSrv;
-                        let resolved = match self
-                            .read_promoted_raw(&binding, compute, title_heap)
-                            .and_then(crate::descriptor::view_from_words)
-                        {
+                        let raw = match self.read_promoted_raw(&binding, compute, title_heap) {
+                            Ok(raw) => raw,
+                            Err(why) => {
+                                fallback_reason = Some(why);
+                                break;
+                            }
+                        };
+                        let resolved = match raw.and_then(crate::descriptor::view_from_words) {
                             None => {
                                 if is_raw_srv {
                                     super::tables::note_raw_srv_zero_null();
@@ -1716,7 +2184,7 @@ impl State {
                                 addr,
                                 size,
                                 binding.cbv_bytes,
-                                cur_cbv_epoch,
+                                &mut true,
                                 allow_card_copy,
                                 is_raw_srv,
                             ),
@@ -1744,18 +2212,18 @@ impl State {
                     {
                         match self.stage_promoted_table(
                             list,
-                            code,
+                            stage.translated(),
                             plan,
                             compute,
                             title_heap_ptr,
                             title_heap,
                             host_heap,
-                            cur_cbv_epoch,
                             refresh_epoch,
                             tex_turns,
                             moved,
                             &mut staged_runs,
                             &mut staged_inserts,
+                            &mut staged_epoch_inserts,
                             &mut staged_resolved,
                             &mut staged_slots_added,
                             allow_card_copy,
@@ -1778,9 +2246,11 @@ impl State {
                 crate::descriptor::release_dynamic(heap, first, n);
             }
             staged_inserts.clear();
+            staged_epoch_inserts.clear();
             staged_resolved.clear();
             self.scratch.promoted_runs = staged_runs;
             self.scratch.promoted_inserts = staged_inserts;
+            self.scratch.promoted_epoch_inserts = staged_epoch_inserts;
             self.scratch.promoted_resolved = staged_resolved;
             return Err(why);
         }
@@ -1809,39 +2279,38 @@ impl State {
                     writes,
                 ));
             }
-            self.promoted_tables.insert(k, entry);
+            // A GPU copy is a point-in-time snapshot. Keep its slots alive
+            // and replay reads, but never reuse it in a subsequent bind.
+            if !matches!(
+                entry,
+                CachedPromotedTable::Ready {
+                    cacheable: false,
+                    ..
+                }
+            ) {
+                self.promoted_tables.insert(k, entry);
+            }
+        }
+        for (ek, hit) in staged_epoch_inserts.drain(..) {
+            self.promoted_table_epochs.insert(ek, hit);
         }
         staged_resolved.clear();
         self.scratch.promoted_runs = staged_runs;
         self.scratch.promoted_inserts = staged_inserts;
+        self.scratch.promoted_epoch_inserts = staged_epoch_inserts;
         self.scratch.promoted_resolved = staged_resolved;
         Ok(staged_stages)
     }
 
-    /// Atomic zero-allocation bind for pipelines using Compiler 3.0 promoted `space2` bindings.
-    ///
-    /// Phase 1 validates and stages all Tier-1 Root CBVs and Tier-2 compact
-    /// tables on the stack BEFORE touching host root/PSO state or baseline `stage_tables`.
-    /// On ANY failure, uncommitted dynamic runs are released and the paired
-    /// baseline fallback pipeline is bound cleanly via [`State::bind_stage`].
-    fn bind_promoted(&mut self, list: &HostList, pipeline: &HostPipeline, compute: bool) -> bool {
+    /// Try every promoted stage. The caller rebinds the complete paired PSO on error.
+    fn bind_promoted(
+        &mut self,
+        list: &HostList,
+        pipeline: &HostPipeline,
+        compute: bool,
+    ) -> Result<(), &'static str> {
         let stage_count = pipeline.stages.len();
-        let staged_stages = match self.stage_and_commit_promoted(list, pipeline, compute, true) {
-            Ok(staged) => staged,
-            Err(why) => {
-                note_space2_fallback(&pipeline.name, why);
-                let Some(baseline) = pipeline.baseline_fallback() else {
-                    return false;
-                };
-                self.bind_host_objects(list, baseline, compute);
-                for stage in &baseline.stages {
-                    if !self.bind_stage(list, stage, compute) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-        };
+        let staged_stages = self.stage_and_commit_promoted(list, pipeline, compute, true)?;
 
         // Phase 3: Emit host PSO/root signature & bind each stage back-to-back so
         // `self.scratch.table_dwords` is reused across stages with zero heap allocations.
@@ -1850,7 +2319,7 @@ impl State {
             let code = stage.translated();
             let Some((lists, listed)) = self.prepare_stage_preamble(list, stage, code, compute)
             else {
-                return false;
+                return Err("promoted_stage_preamble");
             };
             let cbvs = &staged.cbvs[..usize::from(staged.cbv_len)];
             if !self.finish_stage_bind(
@@ -1862,10 +2331,10 @@ impl State {
                 listed,
                 Some((cbvs, staged.table)),
             ) {
-                return false;
+                return Err("promoted_stage_bind");
             }
         }
-        true
+        Ok(())
     }
 
     /// Cold-path metadata capture for the 1-frame `F10` forensic GPU Pass X-Ray.
@@ -1994,8 +2463,7 @@ impl State {
                 given_n += 1;
             }
             if !list.coalesce.push_descriptor_heaps(list, &given[..given_n]) {
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { list.d3d_list().SetDescriptorHeaps(&given[..given_n]) };
+                list.direct_set_descriptor_heaps(&given[..given_n]);
             }
             self.host_heaps = self.heaps;
             // New heaps unset the root signatures.
@@ -2006,34 +2474,49 @@ impl State {
                 .coalesce
                 .push_root_signature(list, compute, &pipeline.root)
             {
-                let cmd = list.d3d_list();
-                // SAFETY: an open list and a live root signature.
-                unsafe {
-                    match compute {
-                        true => cmd.SetComputeRootSignature(&pipeline.root),
-                        false => cmd.SetGraphicsRootSignature(&pipeline.root),
-                    }
-                }
+                list.direct_set_root_signature(compute, &pipeline.root);
             }
         });
         // By host object: a title pipeline released and another made at
-        // its address is another host pipeline.
+        // its address is another host pipeline. Wrapper PSOs sharing one COM
+        // `ID3D12PipelineState*` (e.g. dynamic depth-bias cascade variants) elide
+        // `SetPipelineState` and update only `RSSetDepthBias`.
         let pso = pipeline.pso.as_raw() as usize;
-        if self.host_pipeline == pso {
-            return;
-        }
-        if !list.coalesce.push_pipeline_state(list, &pipeline.pso) {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { list.d3d_list().SetPipelineState(&pipeline.pso) };
-        }
-        self.host_pipeline = pso;
-        if self.first_in_list(list.id(), pso) {
-            let name_key = std::sync::Arc::as_ptr(&pipeline.name) as *const () as usize;
-            if !super::bind_opt_enabled() || self.kept_pipeline_names.insert(name_key) {
-                list.used_pipeline_arc(&pipeline.name);
+        let next_bias = if compute {
+            None
+        } else {
+            pipeline.dynamic_depth_bias
+        };
+        let (emit_pso, emit_bias) = plan_pipeline_and_depth_bias_bind(
+            &mut self.host_pipeline,
+            &mut self.host_depth_bias,
+            pso,
+            next_bias,
+        );
+        if emit_pso {
+            if !list
+                .coalesce
+                .push_pipeline_state_shared(list, &pipeline.shared_pso)
+            {
+                list.direct_set_pipeline_state_guarded(
+                    &pipeline.pso,
+                    Some(&pipeline.shared_pso.bound_once),
+                );
             }
-            // The title may release the pipeline before it submits the list.
-            list.keep_pair(&pipeline.pso, &pipeline.root);
+            if self.first_in_list(list.id(), pso) {
+                let name_key = std::sync::Arc::as_ptr(&pipeline.name) as *const () as usize;
+                if !super::bind_opt_enabled() || self.kept_pipeline_names.insert(name_key) {
+                    list.used_pipeline_arc(&pipeline.name);
+                }
+                // The title may release the pipeline before it submits the list.
+                list.keep_pair(&pipeline.pso, &pipeline.root);
+            }
+        }
+        if let Some((bias, clamp, slope)) = emit_bias
+            && !compute
+            && !list.coalesce.push_depth_bias(list, bias, clamp, slope)
+        {
+            list.direct_set_depth_bias(bias, clamp, slope);
         }
     }
 
@@ -2483,6 +2966,7 @@ impl State {
                     );
                     return false;
                 };
+                list.mark_reads_rt();
                 unsafe { self.on_list.set(list, compute, param, Arg::Uav, target) };
             }
             WriteSlot::Counters => {
@@ -2592,6 +3076,38 @@ impl State {
         true
     }
 
+    /// While earlier draws are pending, require the companion's fed heap-view
+    /// path for promoted constants. A speculative check never refreshes or
+    /// copies bytes. The normal baseline table binder still performs the read.
+    fn mega_constants_in_place(&self, primary: &HostPipeline) -> bool {
+        if self.heaps[0] == 0 {
+            return false;
+        }
+        let heap = crate::descriptor::heap(self.heaps[0] as This);
+        let Some(host) = heap.host() else {
+            return false;
+        };
+        primary.stages.iter().all(|stage| {
+            let roots = stage.promoted_cbvs.iter().map(|(b, _)| b);
+            let compact = stage.promoted_table.iter().flat_map(|t| &t.entries);
+            roots.chain(compact).all(|binding| {
+                if !matches!(binding.kind, PromotedKind::Cbv | PromotedKind::RawCbvSrv) {
+                    return true;
+                }
+                match self.read_promoted_raw(binding, false, heap) {
+                    Ok(None) => true,
+                    Ok(Some(raw)) => {
+                        mega_in_place_constant(crate::descriptor::view_from_words(raw), |at, n| {
+                            crate::heapfeed::copy_holding(at, u64::from(n)).is_some_and(|c| c.fed())
+                                && host.heap_view(at, n).is_some()
+                        })
+                    }
+                    Err(_) => false,
+                }
+            })
+        })
+    }
+
     /// Attempts to capture a graphics/mesh draw into Phase 4's [`MegaDrawCollector`]
     /// without emitting `SetPipelineState` / `SetGraphicsRoot*` / `Draw*` onto `list`.
     ///
@@ -2621,20 +3137,41 @@ impl State {
             return None;
         }
 
-        let candidate = self.quad_pipeline(host);
-        let initial_plan = MegaLayoutPlan::from_pipeline(candidate, kind)?;
+        let primary = self.quad_pipeline(host);
+        let (candidate, initial_plan) = mega_capture_plan(
+            primary,
+            source_mode,
+            || {
+                if !primary.prefer_direct_mega_baseline
+                    || self.quad.mask.is_some()
+                    || crate::diag_snapshot::is_recording()
+                    || !crate::omnissiah_mega_indirect::direct_pair_enabled()
+                {
+                    return None;
+                }
+                if !self.mega_collector.is_empty() && !self.mega_constants_in_place(primary) {
+                    DirectPairEvent::CopyGuard.note();
+                    return None;
+                }
+                primary.baseline_fallback()
+            },
+            |p| MegaLayoutPlan::from_pipeline(p, kind),
+        )?;
+        let selected_pair = !std::ptr::eq(candidate, primary);
+        if selected_pair {
+            DirectPairEvent::Selected.note();
+        }
 
         let (pipeline, plan, staged_promoted): (
             &'static HostPipeline,
             MegaLayoutPlan,
             Option<[StagedPromotedStage; MAX_PROMOTED_STAGES]>,
-        ) = if candidate.has_promoted {
+        ) = if let Some(baseline) = candidate.baseline_fallback() {
             match self.stage_and_commit_promoted(list, candidate, false, false) {
                 Ok(staged) => (candidate, initial_plan, Some(staged)),
                 Err(MEGA_CARD_COPY_DEFERRED) => return None,
                 Err(why) => {
                     note_space2_fallback(&candidate.name, why);
-                    let baseline = candidate.baseline_fallback()?;
                     let base_plan = MegaLayoutPlan::from_pipeline(baseline, kind)?;
                     (baseline, base_plan, None)
                 }
@@ -2809,6 +3346,7 @@ impl State {
             kind,
             source_mode,
             stencil_ref,
+            dynamic_depth_bias: depth_bias_bits(pipeline.dynamic_depth_bias),
             invariant_count: invariant_count as u8,
             invariants,
             vb_ib_hash,
@@ -2823,6 +3361,11 @@ impl State {
             prefix_words,
             tail,
         );
+        if selected_pair {
+            DirectPairEvent::Admitted.note();
+        } else if candidate.has_promoted && staged_promoted.is_none() {
+            candidate.note_promotion(PromotionEvent::MegaFallbackQueued);
+        }
         list.set_pending_indirect(true);
         if reached_cap {
             self.flush_pending_with(list, FlushReason::CapacityLimit);
@@ -3036,6 +3579,9 @@ fn cbv_address(
             title as usize,
             bytes as usize,
         );
+        // A GPU-owned range has no reliable CPU copy. On allocation
+        // failure bind the null CBV instead of leaving a previous root VA.
+        return shadow::null_page();
     }
     let (upload, fill) = list.scratch(bytes)?;
     list.defer_fill(
@@ -3146,7 +3692,20 @@ impl MegaEmitSink for State {
         }
     }
 
+    fn set_bucket_depth_bias(&mut self, list: &HostList, bias: f32, clamp: f32, slope: f32) {
+        let bits = (bias.to_bits(), clamp.to_bits(), slope.to_bits());
+        if self.host_depth_bias != Some(bits) {
+            if !list.coalesce.push_depth_bias(list, bias, clamp, slope) {
+                list.direct_set_depth_bias(bias, clamp, slope);
+            }
+            self.host_depth_bias = Some(bits);
+        }
+    }
+
     fn bind_bucket_state(&mut self, list: &HostList, spec: &BucketBindSpec<'_>) {
+        if spec.pipeline.has_promoted {
+            spec.pipeline.note_promotion(PromotionEvent::MegaBucket);
+        }
         if spec.rebind_pipeline {
             if cardzones::draws_by_pipeline() {
                 cardzones::mark(list, spec.pipeline.pso.as_raw() as u64, || {
@@ -3176,7 +3735,10 @@ impl MegaEmitSink for State {
             if spec.bind_vb && !spec.vb_views.is_empty() {
                 if !list.coalesce.push_vertex_buffers(list, 0, spec.vb_views) {
                     // SAFETY: open graphics list with live host VB views.
-                    unsafe { list.d3d_list().IASetVertexBuffers(0, Some(spec.vb_views)) };
+                    unsafe {
+                        list.d3d_list_direct()
+                            .IASetVertexBuffers(0, Some(spec.vb_views))
+                    };
                 }
                 self.vertex_key = None;
             }
@@ -3184,8 +3746,7 @@ impl MegaEmitSink for State {
                 && let Some(ib) = spec.ib_view
             {
                 if !list.coalesce.push_index_buffer(list, Some(ib)) {
-                    // SAFETY: open graphics list with live host IB view.
-                    unsafe { list.d3d_list().IASetIndexBuffer(Some(&ib)) };
+                    list.direct_set_index_buffer(Some(&ib));
                 }
                 self.index_key = None;
             }
@@ -3229,7 +3790,7 @@ impl MegaEmitSink for State {
                 {
                     // SAFETY: open list with bound graphics state.
                     unsafe {
-                        list.d3d_list()
+                        list.d3d_list_direct()
                             .DrawInstanced(*vtx, *inst, *start_vtx, *start_inst);
                     }
                 }
@@ -3257,7 +3818,7 @@ impl MegaEmitSink for State {
                 ) {
                     // SAFETY: open list with bound graphics state.
                     unsafe {
-                        list.d3d_list().DrawIndexedInstanced(
+                        list.d3d_list_direct().DrawIndexedInstanced(
                             *idx,
                             *inst,
                             *start_idx,
@@ -3275,9 +3836,9 @@ impl MegaEmitSink for State {
             }
             MegaDrawTail::DirectMesh { x, y, z } => {
                 if !list.coalesce.push_dispatch_mesh(list, *x, *y, *z) {
-                    // SAFETY: open list with bound mesh graphics state; `d3d_list_v7()`
+                    // SAFETY: open list with bound mesh graphics state; `d3d_list_v7_direct()`
                     // materializes any captured stream and inherits `List6::DispatchMesh`.
-                    unsafe { list.d3d_list_v7().DispatchMesh(*x, *y, *z) };
+                    unsafe { list.d3d_list_v7_direct().DispatchMesh(*x, *y, *z) };
                 }
                 if crate::diag_snapshot::is_recording() {
                     crate::cardzones::set_current_forensic_meta(list, |m| {
@@ -3309,6 +3870,438 @@ impl MegaEmitSink for State {
 #[cfg(test)]
 mod fg_hazard_tests {
     use super::classify_stage_fg_hazards;
+
+    #[test]
+    fn d47_direct_mega_selects_the_whole_pair_before_packing_or_keeps_primary() {
+        use super::*;
+        use MegaSourceMode::{DirectCpu, GpuIndirect};
+        let kind = MegaDrawKind::DrawIndexed;
+        let primary = MegaLayoutPlan::from_parts(kind, &[1, 3], &[], &[(2, 3)]).unwrap();
+        let baseline = MegaLayoutPlan::from_parts(kind, &[], &[5], &[(0, 2)]).unwrap();
+        let select = |mode, paired: bool, primary_ok: bool, base_ok: bool| {
+            mega_capture_plan(
+                &1,
+                mode,
+                || paired.then_some(&2),
+                |&id| match id {
+                    1 if primary_ok => Some(primary),
+                    2 if base_ok => Some(baseline),
+                    _ => None,
+                },
+            )
+        };
+        assert_eq!(select(DirectCpu, true, true, true), Some((&2, baseline)));
+        assert_eq!(select(DirectCpu, true, false, true), Some((&2, baseline)));
+        assert_eq!(select(DirectCpu, false, true, true), Some((&1, primary)));
+        assert_eq!(select(DirectCpu, true, true, false), Some((&1, primary)));
+        assert_eq!(select(DirectCpu, true, false, false), None);
+        assert_eq!(select(GpuIndirect, true, true, true), Some((&1, primary)));
+        assert_eq!(select(GpuIndirect, true, false, true), None);
+    }
+
+    #[test]
+    fn d47_direct_mega_pending_constants_need_a_proven_in_place_read() {
+        use super::*;
+        let accepts =
+            |view| mega_in_place_constant(view, |addr, size| (addr, size) == (0x1000, 96));
+        assert!(accepts(Some(View::Constant(0x1000, 96))));
+        assert!(accepts(Some(View::Constant(0, 96))));
+        assert!(accepts(Some(View::Constant(0x1000, 0))));
+        assert!(!accepts(Some(View::Constant(0x1000, 256))));
+        assert!(!accepts(Some(View::Constant(0x2000, 96))));
+        assert!(!accepts(None));
+    }
+
+    #[test]
+    fn d47_space2_warning_budget_skips_duplicate_and_saturated_keys() {
+        let warnings = super::Space2Warnings::new();
+        assert!(warnings.first("a", "texture"));
+        assert!(!warnings.first("a", "texture"));
+        assert!(warnings.first("a", "root"));
+        for i in 2..24 {
+            assert!(warnings.first(&i.to_string(), "texture"));
+        }
+        for _ in 0..128 {
+            assert!(!warnings.first("later", "texture"));
+        }
+        assert_eq!(warnings.keys.load(super::Relaxed), 24);
+    }
+
+    #[test]
+    fn d47_space2_warning_budget_is_shared_across_recorders() {
+        let warnings = super::Space2Warnings::new();
+        let start = std::sync::Barrier::new(4);
+        let emitted = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for i in 0..32 {
+                        if warnings.first(&i.to_string(), "texture") {
+                            emitted.fetch_add(1, super::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(emitted.load(super::Relaxed), 24);
+        assert_eq!(warnings.keys.load(super::Relaxed), 24);
+    }
+
+    #[test]
+    fn d47_space2_both_heap_profiles_check_the_full_extent_without_wrapping() {
+        use super::promoted_record_address as checked;
+        for slots in [1_000_000u64, 2_097_152] {
+            let end = 64 + slots * 32;
+            assert_eq!(checked(64, (slots as u32 - 1) * 8, 64, end), Some(end - 32));
+            assert_eq!(checked(64, slots as u32 * 8, 64, end), None);
+            assert_eq!(checked(32, 8, 64, end), None);
+            assert_eq!(checked(64, 4, 64, end), None);
+            assert_eq!(checked(u64::MAX - 31, 8, 64, end), None);
+        }
+    }
+
+    #[test]
+    fn d47_space2_reads_only_whole_title_records() {
+        use super::*;
+        let records = [[7u32; 8]; 33];
+        let mut heap = crate::descriptor::small_view_heap_for_tests();
+        heap.start = records.as_ptr() as u64;
+        let binding = PromotedBinding {
+            table_slot: 0,
+            table_dword: 0,
+            kind: PromotedKind::Srv,
+            register: 0,
+            dxil_shape: 2,
+            comp_ty: 0x409,
+            cbv_bytes: 0,
+        };
+        let mut state = State::default();
+        let last = heap.start + 31 * 32;
+        state.graphics = vec![Root::Table(last)];
+        let layout = [0u32, 0, 1 | (1 << 24), 0, 0, 0, 0];
+        state.tables.roots[0].push(super::super::tables::RootTable {
+            table: last,
+            described: crate::tablefill::TableSource::Filled(layout.as_ptr() as u64),
+            ..Default::default()
+        });
+        assert_eq!(
+            state.read_promoted_raw(&binding, false, &heap),
+            Ok(Some([7; 8]))
+        );
+        state.graphics[0] = Root::Table(last + 4);
+        assert!(state.read_promoted_raw(&binding, false, &heap).is_err());
+        state.graphics[0] = Root::Table(0);
+        assert!(matches!(
+            state.read_promoted_raw(&binding, false, &heap),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn d47_space2_requires_declared_slot_and_kind_inside_the_heap() {
+        use super::*;
+        use crate::tablefill::TableSource;
+        let records = [[7u32; 8]; 33];
+        let mut heap = crate::descriptor::small_view_heap_for_tests();
+        heap.start = records.as_ptr() as u64;
+        // Three slots, only SRV 0 and CBV 2 are declared. Slot 3 is in the next table.
+        let layout = [0u32, 0, 3 | (1 << 24), 1 << 24, 0, 0, 0, 2 << 16];
+        let mut state = State::default();
+        state.graphics = vec![Root::Table(heap.start)];
+        state.tables.roots[0].push(super::super::tables::RootTable {
+            table: heap.start,
+            described: TableSource::Filled(layout.as_ptr() as u64),
+            ..Default::default()
+        });
+        let srv = PromotedBinding {
+            table_slot: 0,
+            table_dword: 0,
+            kind: PromotedKind::Srv,
+            register: 0,
+            dxil_shape: 2,
+            comp_ty: 0x409,
+            cbv_bytes: 0,
+        };
+        for table_dword in [24, 8, 16] {
+            let bad = PromotedBinding { table_dword, ..srv };
+            assert!(
+                state.read_promoted_raw(&bad, false, &heap).is_err(),
+                "{table_dword}"
+            );
+        }
+        for kind in [PromotedKind::Cbv, PromotedKind::RawCbvSrv] {
+            let valid = PromotedBinding {
+                kind,
+                table_dword: 16,
+                ..srv
+            };
+            assert_eq!(
+                state.read_promoted_raw(&valid, false, &heap),
+                Ok(Some([7; 8]))
+            );
+        }
+        // The byte address and epoch can survive a layout change.
+        let shorter = [0u32, 0, 1 | (1 << 24), 0, 0, 0, 0];
+        state.tables.roots[0][0].described = TableSource::Filled(shorter.as_ptr() as u64);
+        let old_cbv = PromotedBinding {
+            kind: PromotedKind::Cbv,
+            table_dword: 16,
+            ..srv
+        };
+        assert!(state.promoted_record(&old_cbv, false, &heap).is_err());
+        state.tables.roots[0][0].table = heap.start + 32;
+        assert!(state.read_promoted_raw(&srv, false, &heap).is_err());
+        state.tables.roots[0][0].table = heap.start;
+        state.tables.roots[0][0].described = TableSource::Unknown;
+        assert!(state.read_promoted_raw(&srv, false, &heap).is_err());
+    }
+
+    #[test]
+    fn d47_space2_epoch_hit_checks_the_whole_bound_table_and_exact_slots() {
+        use super::*;
+        use crate::native_desc::ContiguousTableResolver;
+        use crate::tablefill::TableSource;
+        let mut heap = crate::descriptor::small_view_heap_for_tests();
+        heap.start = 0x1000;
+        let mut state = State::default();
+        let mut layout = [0u32, 0, 4 | (1 << 24), 1 << 24, 0, 0, 1 << 16, 3 << 16];
+        state.graphics = vec![Root::Table(heap.start)];
+        state.tables.roots[0].push(super::super::tables::RootTable {
+            table: heap.start,
+            described: TableSource::Filled(layout.as_ptr() as u64),
+            ..Default::default()
+        });
+        let srv = PromotedBinding {
+            table_slot: 0,
+            table_dword: 8,
+            kind: PromotedKind::Srv,
+            register: 0,
+            dxil_shape: 2,
+            comp_ty: 0x409,
+            cbv_bytes: 0,
+        };
+        let cbv = PromotedBinding {
+            table_dword: 24,
+            kind: PromotedKind::Cbv,
+            ..srv
+        };
+        let check = |state: &State, table, entries: [PromotedBinding; 2]| {
+            let range = ContiguousTableResolver::analyze_promoted_entries(&entries).unwrap();
+            crate::tablefill::LAYOUT_LOOKUPS.set(0);
+            let batch = state.validate_promoted_epoch(&entries, range, table, false, &heap);
+            if batch.is_ok() {
+                assert_eq!(crate::tablefill::LAYOUT_LOOKUPS.get(), 1);
+            }
+            let single = entries
+                .iter()
+                .try_for_each(|entry| state.promoted_record(entry, false, &heap).map(|_| ()));
+            assert_eq!(batch, single);
+            batch
+        };
+        assert_eq!(check(&state, heap.start, [cbv, srv]), Ok(()));
+        let hole = PromotedBinding {
+            table_dword: 16,
+            ..srv
+        };
+        assert_eq!(
+            check(&state, heap.start, [cbv, hole]),
+            Err("promoted_record_undeclared")
+        );
+        layout[3] = 1 << 8;
+        state.tables.roots[0][0].described = TableSource::Filled(layout.as_ptr() as u64);
+        assert_eq!(
+            check(&state, heap.start, [cbv, srv]),
+            Err("promoted_record_undeclared")
+        );
+        let uav = PromotedBinding {
+            kind: PromotedKind::Uav,
+            ..cbv
+        };
+        assert_eq!(check(&state, heap.start, [uav, srv]), Ok(()));
+        state.tables.roots[0][0].table += 32;
+        assert_eq!(
+            check(&state, heap.start, [uav, srv]),
+            Err("promoted_table_missing")
+        );
+        for table in [
+            heap.start - 32,
+            heap.start + 4,
+            heap.past_end() - 3 * 32,
+            u64::MAX - 31,
+        ] {
+            state.graphics[0] = Root::Table(table);
+            state.tables.roots[0][0].table = table;
+            assert_eq!(
+                check(&state, table, [uav, srv]),
+                Err("promoted_record_out_of_range")
+            );
+        }
+    }
+
+    #[test]
+    fn d47_cbv_only_sufficient_views_share_a_resolution() {
+        use super::promoted_cbv_key as key;
+        for raw in [false, true] {
+            assert_eq!(key(0, 192, 16, raw), None);
+            assert_eq!(key(0x4000, 0, 16, raw), None);
+            let full = key(0x4000, 192, 192, raw).unwrap();
+            assert_eq!(key(0x4000, 192, 16, raw), Some(full));
+            assert_ne!(key(0x4010, 192, 16, raw), Some(full));
+            assert_ne!(key(0x4000, 176, 16, raw), Some(full));
+            assert_ne!(key(0x4000, 192, 16, !raw), Some(full));
+            // Both short views would pad to the same scalar CBV size.
+            let short = key(0x4000, 192, 208, raw).unwrap();
+            assert_ne!(short, full);
+            assert_ne!(key(0x4000, 192, 224, raw), Some(short));
+            assert_eq!(key(0x4000, 65536, 65536, raw), key(0x4000, 65536, 16, raw));
+        }
+    }
+
+    #[test]
+    fn d47_cbv_scalar_alias_survives_fast_slot_eviction_only_within_epoch() {
+        use super::*;
+        use crate::draw::tables::PromotedCbvFetch;
+        let mut state = State::default();
+        let key = promoted_cbv_key(0x4000, 192, 16, false).unwrap();
+        let alias = promoted_cbv_key(0x4000, 192, 192, false).unwrap();
+        let ready = PromotedCbvFetch::ReadyStatic(0x8000, 256);
+        assert_eq!(
+            state.finish_promoted_cbv(key, ready, &mut true),
+            Ok((0x8000, 256))
+        );
+        assert_eq!(state.cached_promoted_cbv(alias), Some((0x8000, 256)));
+        for i in 1..=4 {
+            state.remember_promoted_cbv((i, 192, 0, false), (i * 256, 256));
+        }
+        assert!(!state.promoted_cbv_fast.iter().any(|&(k, _)| k == alias));
+        assert_eq!(state.cached_promoted_cbv(alias), Some((0x8000, 256)));
+        assert!(state.promoted_cbv_fast.iter().any(|&(k, _)| k == alias));
+        state.begin_promoted_bind(PromotedCacheEpoch {
+            cuts: 1,
+            ..Default::default()
+        });
+        assert_eq!(state.cached_promoted_cbv(alias), None);
+    }
+
+    #[test]
+    fn d47_promoted_snapshot_never_reuses_a_previous_gpu_copy() {
+        use super::*;
+        use crate::draw::tables::PromotedCbvFetch;
+        let mut state = State::default();
+        let key = promoted_cbv_key(0x1234, 128, 64, false).unwrap();
+        let alias = promoted_cbv_key(0x1234, 128, 128, false).unwrap();
+        for va in [0x5000, 0x5100] {
+            let mut cacheable = true;
+            let copy = PromotedCbvFetch::Ready(crate::host::fake_resource::stand_in(va), va, 256)
+                .into_snapshot();
+            assert_eq!(
+                state.finish_promoted_cbv(key, copy, &mut cacheable),
+                Ok((va, 256))
+            );
+            assert!(
+                !cacheable,
+                "the dependent compact table must stay bind-local"
+            );
+            assert!(!state.promoted_cbvs.contains_key(&key));
+            assert_eq!(state.cached_promoted_cbv(alias), None);
+            assert_eq!(state.promoted_cbv_fast_len, 0);
+        }
+        assert_eq!(state.alive.len(), 2);
+        let mut cacheable = true;
+        assert_eq!(
+            state.finish_promoted_cbv(
+                key,
+                PromotedCbvFetch::ReadyStatic(0x6000, 256),
+                &mut cacheable
+            ),
+            Ok((0x6000, 256))
+        );
+        assert!(cacheable);
+        assert_eq!(state.promoted_cbvs.get(&key), Some(&(0x6000, 256)));
+        assert_eq!(state.promoted_cbv_fast_len, 1);
+    }
+
+    #[test]
+    fn d47_block_miss_evicts_the_fingerprint_even_when_raw_bytes_match() {
+        use super::*;
+        let mut state = State::default();
+        let epoch_key = (7, 8, 9);
+        let cache_key = (7, 8, 42);
+        state.promoted_tables.insert(
+            cache_key,
+            CachedPromotedTable::Ready {
+                gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0x8000 },
+                first_slot: 3,
+                readable_epoch: None,
+                tex_reads: Vec::new(),
+                cacheable: true,
+            },
+        );
+        state.promoted_table_epochs.insert(
+            epoch_key,
+            PromotedEpochHit {
+                stamp: Default::default(),
+                list_id: 0,
+                refresh_epoch: (0, 0),
+                moved: 0,
+                cuts: 0,
+                cache_key,
+            },
+        );
+        state.reject_promoted_epoch(epoch_key);
+        assert!(!state.promoted_tables.contains_key(&cache_key));
+        assert!(!state.promoted_table_epochs.contains_key(&epoch_key));
+    }
+
+    #[test]
+    fn d47_identical_words_cannot_resurrect_a_retired_promoted_table() {
+        use super::*;
+        let mut state = State::default();
+        let key = (1, 2, 3);
+        let cbv = promoted_cbv_key(0x1234, 128, 64, false).unwrap();
+        let epoch = PromotedCacheEpoch::default();
+        for changed in [
+            PromotedCacheEpoch { list: 1, ..epoch },
+            PromotedCacheEpoch {
+                refresh: (1, 0),
+                ..epoch
+            },
+            PromotedCacheEpoch {
+                refresh: (0, 1),
+                ..epoch
+            },
+            PromotedCacheEpoch { cuts: 1, ..epoch },
+            PromotedCacheEpoch { stage: 1, ..epoch },
+            PromotedCacheEpoch { ended: 1, ..epoch },
+            PromotedCacheEpoch { opened: 1, ..epoch },
+        ] {
+            state.begin_promoted_bind(epoch);
+            state
+                .promoted_tables
+                .insert(key, CachedPromotedTable::Fallback("retired"));
+            state.promoted_table_epochs.insert(
+                (1, 2, 4),
+                PromotedEpochHit {
+                    stamp: Default::default(),
+                    list_id: 0,
+                    refresh_epoch: (0, 0),
+                    moved: 0,
+                    cuts: 0,
+                    cache_key: key,
+                },
+            );
+            state.promoted_cbvs.insert(cbv, (0x5000, 256));
+            state.remember_promoted_cbv(cbv, (0x5000, 256));
+            state.begin_promoted_bind(epoch);
+            assert!(state.promoted_tables.contains_key(&key));
+            state.begin_promoted_bind(changed);
+            assert!(!state.promoted_tables.contains_key(&key));
+            assert!(!state.promoted_table_epochs.contains_key(&(1, 2, 4)));
+            assert!(!state.promoted_cbvs.contains_key(&cbv));
+            assert_eq!(state.promoted_cbv_fast_len, 0);
+        }
+    }
 
     #[test]
     fn slot_strides_readonly_and_enumerated_uav_writes_avoid_opaque_write_fence() {
@@ -3371,5 +4364,74 @@ mod fg_hazard_tests {
         // Defensive: zero sentinel never false-hits uninitialized `[0; 4]` slots.
         assert!(st.first_in_list(3, 0));
         assert!(!st.first_in_list(3, 0));
+    }
+
+    #[test]
+    fn promoted_table_tex_replay_defers_mid_mega_indirect_batch_until_epoch_ready() {
+        use super::should_defer_promoted_tex_replay;
+        // Mid-MegaIndirect (`allow_card_copy = false`): stale or unbuilt texture tables MUST defer!
+        assert!(should_defer_promoted_tex_replay(false, true, false));
+        // Already-ready cached texture tables stream cleanly inside MegaIndirect with zero flush.
+        assert!(!should_defer_promoted_tex_replay(false, true, true));
+        // CBV-only promoted tables have no texture transitions and never need texture deferral.
+        assert!(!should_defer_promoted_tex_replay(false, false, false));
+        // Direct bind (`allow_card_copy = true`) always executes transitions immediately.
+        assert!(!should_defer_promoted_tex_replay(true, true, false));
+    }
+
+    #[test]
+    fn dynamic_depth_bias_bind_planner_resets_on_pso_switch_and_elides_shared_com_pso() {
+        use super::plan_pipeline_and_depth_bias_bind;
+
+        let mut host_pso = 0usize;
+        let mut host_bias = None;
+
+        // 1. First bind of shared shadow COM PSO A with cascade-0 bias emits BOTH SetPipelineState + RSSetDepthBias.
+        let b0 = Some((-100.0f32, 0.0f32, 1.5f32));
+        assert_eq!(
+            plan_pipeline_and_depth_bias_bind(&mut host_pso, &mut host_bias, 0xAAA, b0),
+            (true, b0)
+        );
+        assert_eq!(host_pso, 0xAAA);
+
+        // 2. Identical draw repeats -> elides BOTH SetPipelineState and RSSetDepthBias.
+        assert_eq!(
+            plan_pipeline_and_depth_bias_bind(&mut host_pso, &mut host_bias, 0xAAA, b0),
+            (false, None)
+        );
+
+        // 3. Switching to cascade-1 wrapper sharing COM PSO A elides SetPipelineState and emits ONLY RSSetDepthBias!
+        let b1 = Some((-250.0f32, 0.01f32, 3.0f32));
+        assert_eq!(
+            plan_pipeline_and_depth_bias_bind(&mut host_pso, &mut host_bias, 0xAAA, b1),
+            (false, b1)
+        );
+
+        // 4. Switching to normal geometry COM PSO B (no dynamic bias) emits SetPipelineState only (D3D12 resets bias).
+        assert_eq!(
+            plan_pipeline_and_depth_bias_bind(&mut host_pso, &mut host_bias, 0xBBB, None),
+            (true, None)
+        );
+        assert_eq!(host_bias, None);
+
+        // 5. Returning to COM PSO A with cascade-1 bias MUST re-emit BOTH SetPipelineState and RSSetDepthBias.
+        assert_eq!(
+            plan_pipeline_and_depth_bias_bind(&mut host_pso, &mut host_bias, 0xAAA, b1),
+            (true, b1)
+        );
+
+        // 6. Switching to a DIFFERENT biased COM PSO C with the SAME numeric bias b1 MUST still re-emit RSSetDepthBias
+        //    because SetPipelineState(C) resets dynamic depth bias to (0,0,0)!
+        assert_eq!(
+            plan_pipeline_and_depth_bias_bind(&mut host_pso, &mut host_bias, 0xCCC, b1),
+            (true, b1)
+        );
+
+        // 7. External invalidation (`host_pso = 0`, even without clearing `host_bias`) forces full re-emit.
+        host_pso = 0;
+        assert_eq!(
+            plan_pipeline_and_depth_bias_bind(&mut host_pso, &mut host_bias, 0xCCC, b1),
+            (true, b1)
+        );
     }
 }

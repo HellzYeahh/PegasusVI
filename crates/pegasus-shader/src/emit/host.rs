@@ -324,66 +324,162 @@ impl Host {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
-        // Compiler 3.0 direct `space2` promoted CBVs and compact SRV/UAV tables.
-        let mut promoted_ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::new();
-        let mut promoted_tables: Vec<(D3D12_SHADER_VISIBILITY, usize, usize)> = Vec::new();
-        for &(s, vis) in stages {
-            if s.promoted.is_empty() {
-                continue;
-            }
-            let first_range = promoted_ranges.len();
-            let mut table_offset = 0u32;
-            for b in &s.promoted {
+        // Compiler 3.0–6.0 direct `space2` promoted CBVs and compact SRV/UAV tables with
+        // strict 64-DW root-signature budget arbitration (demoting excess CBVs into each
+        // stage's 1-DW `DATA_VOLATILE | DESCRIPTORS_VOLATILE` descriptor table).
+        const MAX_ROOT_DWORDS: u32 = 64;
+        let baseline_dw: u32 = params
+            .iter()
+            .map(|p| match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    // SAFETY: union arm matches `ParameterType`.
+                    unsafe { p.Anonymous.Constants.Num32BitValues }
+                }
+                D3D12_ROOT_PARAMETER_TYPE_CBV
+                | D3D12_ROOT_PARAMETER_TYPE_SRV
+                | D3D12_ROOT_PARAMETER_TYPE_UAV => 2,
+                _ => 1,
+            })
+            .fold(0u32, u32::saturating_add);
+
+        let mut per_stage_cbvs: Vec<Vec<super::PromotedBinding>> = Vec::with_capacity(stages.len());
+        let mut per_stage_raw: Vec<Vec<super::PromotedBinding>> = Vec::with_capacity(stages.len());
+        let mut per_stage_views: Vec<Vec<super::PromotedBinding>> =
+            Vec::with_capacity(stages.len());
+        let mut raw_dw = 0u32;
+        for &(s, _) in stages {
+            let mut cbvs = Vec::new();
+            let mut raws = Vec::new();
+            let mut views = Vec::new();
+            for &b in &s.promoted {
                 match b.kind {
-                    super::PromotedKind::Cbv => {
-                        params.push(D3D12_ROOT_PARAMETER1 {
-                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
-                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                    ShaderRegister: b.register,
-                                    RegisterSpace: super::PROMOTED_SPACE,
-                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-                                },
-                            },
-                            ShaderVisibility: vis,
-                        });
-                    }
+                    super::PromotedKind::Cbv => cbvs.push(b),
                     super::PromotedKind::RawCbvSrv => {
-                        params.push(D3D12_ROOT_PARAMETER1 {
-                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
-                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                    ShaderRegister: b.register,
-                                    RegisterSpace: super::PROMOTED_SPACE,
-                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-                                },
-                            },
-                            ShaderVisibility: vis,
-                        });
+                        raws.push(b);
+                        raw_dw = raw_dw.saturating_add(2);
                     }
-                    super::PromotedKind::Srv | super::PromotedKind::Uav => {
-                        let range_type = match b.kind {
-                            super::PromotedKind::Srv => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                            super::PromotedKind::Uav => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                            super::PromotedKind::Cbv | super::PromotedKind::RawCbvSrv => {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_CBV
-                            }
-                        };
-                        promoted_ranges.push(D3D12_DESCRIPTOR_RANGE1 {
-                            RangeType: range_type,
-                            NumDescriptors: 1,
-                            BaseShaderRegister: b.register,
-                            RegisterSpace: super::PROMOTED_SPACE,
-                            OffsetInDescriptorsFromTableStart: table_offset,
-                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
-                        });
-                        table_offset += 1;
+                    super::PromotedKind::Srv | super::PromotedKind::Uav => views.push(b),
+                }
+            }
+            cbvs.sort_by_key(|b| b.register);
+            raws.sort_by_key(|b| b.register);
+            views.sort_by_key(|b| (b.kind, b.register));
+            per_stage_cbvs.push(cbvs);
+            per_stage_raw.push(raws);
+            per_stage_views.push(views);
+        }
+
+        // Arbitrate Tier-1 Root CBVs vs Tier-2 PromotedTable CBVs within 64 DW.
+        let total_cbvs: usize = per_stage_cbvs.iter().map(Vec::len).sum();
+        let mut keep_root_mask = if total_cbvs <= 16 {
+            let mut best: Option<((u32, u32, u32), u32)> = None;
+            for mask in 0..(1u32 << total_cbvs) {
+                let mut extra = raw_dw;
+                let mut kept = 0u32;
+                let mut prio = 0u32;
+                let mut bit = 0usize;
+                for (cbvs, views) in per_stage_cbvs.iter().zip(&per_stage_views) {
+                    let mut r_s = 0u32;
+                    let mut d_s = 0u32;
+                    for _ in cbvs {
+                        if ((mask >> bit) & 1) != 0 {
+                            r_s += 1;
+                            prio |= 1u32 << (total_cbvs - 1 - bit);
+                        } else {
+                            d_s += 1;
+                        }
+                        bit += 1;
+                    }
+                    let has_tbl = !views.is_empty() || d_s > 0;
+                    extra = extra.saturating_add(2 * r_s + u32::from(has_tbl));
+                    kept += r_s;
+                }
+                let total = baseline_dw.saturating_add(extra);
+                if total <= MAX_ROOT_DWORDS {
+                    let score = (kept, u32::MAX - total, prio);
+                    if best.is_none_or(|(bs, _)| score > bs) {
+                        best = Some((score, mask));
                     }
                 }
             }
-            let range_count = promoted_ranges.len() - first_range;
-            if range_count > 0 {
+            best.map_or(0, |(_, m)| m)
+        } else {
+            0
+        };
+
+        let mut promoted_ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::new();
+        let mut promoted_tables: Vec<(D3D12_SHADER_VISIBILITY, usize, usize)> = Vec::new();
+        for (stage_idx, &(_, vis)) in stages.iter().enumerate() {
+            for &b in &per_stage_raw[stage_idx] {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: b.register,
+                            RegisterSpace: super::PROMOTED_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: vis,
+                });
+            }
+            let mut demoted_cbvs = Vec::new();
+            for &b in &per_stage_cbvs[stage_idx] {
+                let keep_root = (keep_root_mask & 1) != 0;
+                keep_root_mask >>= 1;
+                if keep_root {
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: b.register,
+                                RegisterSpace: super::PROMOTED_SPACE,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            },
+                        },
+                        ShaderVisibility: vis,
+                    });
+                } else {
+                    demoted_cbvs.push(b);
+                }
+            }
+            let mut table_entries = per_stage_views[stage_idx].clone();
+            table_entries.extend(demoted_cbvs);
+            if !table_entries.is_empty() {
+                let first_range = promoted_ranges.len();
+                let mut idx = 0usize;
+                while idx < table_entries.len() {
+                    let head = table_entries[idx];
+                    let mut run_len = 1u32;
+                    while idx + (run_len as usize) < table_entries.len() {
+                        let next = table_entries[idx + (run_len as usize)];
+                        if next.kind == head.kind
+                            && next.register == head.register.saturating_add(run_len)
+                        {
+                            run_len += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let range_type = match head.kind {
+                        super::PromotedKind::Cbv => D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                        super::PromotedKind::Srv | super::PromotedKind::RawCbvSrv => {
+                            D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                        }
+                        super::PromotedKind::Uav => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    };
+                    promoted_ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: range_type,
+                        NumDescriptors: run_len,
+                        BaseShaderRegister: head.register,
+                        RegisterSpace: super::PROMOTED_SPACE,
+                        OffsetInDescriptorsFromTableStart: idx as u32,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+                    });
+                    idx += run_len as usize;
+                }
+                let range_count = promoted_ranges.len() - first_range;
                 promoted_tables.push((vis, first_range, range_count));
             }
         }
@@ -688,6 +784,7 @@ fn stub(pixel: bool, mut outputs: Vec<SigElement>) -> HostShader {
         slot_views: Vec::default(),
         promoted: Vec::default(),
         writes_resource_heap: false,
+        uses_heap_rtas: false,
         #[cfg(test)]
         lds_allocated_bytes: 0,
     }
@@ -813,6 +910,106 @@ mod tests {
                 assert_eq!(p.ShaderVisibility, D3D12_SHADER_VISIBILITY_ALL);
                 // SAFETY: all three view types use the descriptor variant.
                 assert_eq!(unsafe { p.Anonymous.Descriptor.ShaderRegister }, slot);
+            }
+        });
+    }
+
+    #[test]
+    fn host_root_desc_arbitrates_all_stage_promoted_cbvs_within_64_dwords_and_sets_volatile_flags()
+    {
+        let cbv = |slot: u8, dw: u32, reg: u32| super::super::PromotedBinding {
+            table_slot: slot,
+            table_dword: dw,
+            kind: super::super::PromotedKind::Cbv,
+            register: reg,
+            dxil_shape: 13,
+            comp_ty: 256,
+            cbv_bytes: 256,
+        };
+        let srv = |slot: u8, dw: u32, reg: u32| super::super::PromotedBinding {
+            table_slot: slot,
+            table_dword: dw,
+            kind: super::super::PromotedKind::Srv,
+            register: reg,
+            dxil_shape: 2,
+            comp_ty: 0x409,
+            cbv_bytes: 0,
+        };
+        let mut ps = stub_ps();
+        let mut vs = stub_vs(&ps).unwrap();
+        // Push user_data to 28 DW each (= 56 DW baseline).
+        for idx in 0..28 {
+            vs.user_data.push(super::super::UserData {
+                index: idx,
+                slot: 0,
+                root: crate::native::RootType::Constants,
+                dword: idx,
+            });
+            ps.user_data.push(super::super::UserData {
+                index: idx,
+                slot: 1,
+                root: crate::native::RootType::Constants,
+                dword: idx,
+            });
+        }
+        // VS: 2 CBVs + 2 consecutive SRVs; PS: 2 CBVs + 1 SRV.
+        // Without demotion: 56 + (4+1) + (4+1) = 66 DW > 64 DW.
+        vs.promoted = vec![cbv(0, 0, 0), cbv(0, 8, 1), srv(0, 16, 0), srv(0, 24, 1)];
+        ps.promoted = vec![cbv(1, 0, 0), cbv(1, 8, 1), srv(1, 16, 0)];
+        let stages = [
+            (&vs, D3D12_SHADER_VISIBILITY_VERTEX),
+            (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+        ];
+        Host::with_root_desc(&stages, |desc| {
+            // SAFETY: desc arrays stay live for this callback.
+            let params = unsafe {
+                let layout = desc.Anonymous.Desc_1_1;
+                std::slice::from_raw_parts(layout.pParameters, layout.NumParameters as usize)
+            };
+            let total_dw: u32 = params
+                .iter()
+                .map(|p| match p.ParameterType {
+                    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                        // SAFETY: union arm matches ParameterType.
+                        unsafe { p.Anonymous.Constants.Num32BitValues }
+                    }
+                    D3D12_ROOT_PARAMETER_TYPE_CBV
+                    | D3D12_ROOT_PARAMETER_TYPE_SRV
+                    | D3D12_ROOT_PARAMETER_TYPE_UAV => 2,
+                    _ => 1,
+                })
+                .sum();
+            assert_eq!(
+                total_dw, 64,
+                "all-stage promoted root sig must cap at 64 DW"
+            );
+
+            let tables: Vec<_> = params
+                .iter()
+                .filter(|p| p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+                .collect();
+            assert_eq!(
+                tables.len(),
+                2,
+                "both VS and PS emit compact promoted tables"
+            );
+            for t in tables {
+                // SAFETY: verified DescriptorTable parameter type above.
+                let dt = unsafe { t.Anonymous.DescriptorTable };
+                let ranges = unsafe {
+                    std::slice::from_raw_parts(
+                        dt.pDescriptorRanges,
+                        dt.NumDescriptorRanges as usize,
+                    )
+                };
+                for r in ranges {
+                    assert_eq!(r.RegisterSpace, super::super::PROMOTED_SPACE);
+                    assert_eq!(
+                        r.Flags,
+                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                    );
+                }
             }
         });
     }

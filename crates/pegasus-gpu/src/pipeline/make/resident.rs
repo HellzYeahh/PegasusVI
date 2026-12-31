@@ -11,10 +11,12 @@
 //! the run once the system's commit headroom drops under 4 GiB, so PCs
 //! with 16-32 GiB cannot run out of commit.
 
-use std::collections::HashSet;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use super::super::host::HostPipeline;
 
 /// Commit headroom under which startup warns when everything is kept: the
 /// resident run reached about 65 GiB of private commit.
@@ -157,31 +159,32 @@ pub(super) fn recheck() {
     let avail_phys = crate::host::available_physical_ram();
     let was_paused = PAUSED.load(Ordering::Relaxed);
     let next_paused = should_pause_retention(commit.spare(), avail_phys, floor, was_paused);
-    if next_paused == was_paused {
-        return;
-    }
-    PAUSED.store(next_paused, Ordering::Relaxed);
-    if next_paused {
-        if !PAUSE_SAID.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
+    if next_paused != was_paused {
+        PAUSED.store(next_paused, Ordering::Relaxed);
+        if next_paused {
+            if !PAUSE_SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    used_mib = commit.committed >> 20,
+                    limit_mib = commit.ceiling >> 20,
+                    spare_mib = commit.spare() >> 20,
+                    avail_phys_mib = avail_phys.unwrap_or(0) >> 20,
+                    floor_mib = floor >> 20,
+                    "pipelines: commit headroom under retention floor; pausing drawn pipeline and quad mask variant retention until headroom recovers"
+                );
+            }
+        } else {
+            PAUSE_SAID.store(false, Ordering::Relaxed);
+            tracing::info!(
                 used_mib = commit.committed >> 20,
                 limit_mib = commit.ceiling >> 20,
                 spare_mib = commit.spare() >> 20,
                 avail_phys_mib = avail_phys.unwrap_or(0) >> 20,
-                floor_mib = floor >> 20,
-                "pipelines: commit headroom under retention floor; pausing drawn pipeline and quad mask variant retention until headroom recovers"
+                "pipelines: commit headroom recovered; resuming drawn pipeline and quad mask variant retention"
             );
         }
-    } else {
-        PAUSE_SAID.store(false, Ordering::Relaxed);
-        tracing::info!(
-            used_mib = commit.committed >> 20,
-            limit_mib = commit.ceiling >> 20,
-            spare_mib = commit.spare() >> 20,
-            avail_phys_mib = avail_phys.unwrap_or(0) >> 20,
-            "pipelines: commit headroom recovered; resuming drawn pipeline and quad mask variant retention"
-        );
     }
+    // Trim the commit-budgeted graphics/mesh PSO LRU whenever commit headroom tightens.
+    lru_trim_to(live_lru_capacity(Some(commit.spare()), next_paused));
 }
 
 pub(super) fn paused() -> bool {
@@ -252,6 +255,377 @@ impl Watch {
         }
         if drawn_retention() {
             recheck();
+        } else {
+            lru_trim_to(live_lru_capacity(Some(commit.spare()), paused()));
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Commit-Budgeted Resident Graphics/Mesh PSO LRU
+// -----------------------------------------------------------------------------
+
+const LRU_HARD_MAX: usize = 16_384;
+
+/// Pure multi-hardware capacity curve for the commit-budgeted resident graphics/mesh PSO LRU:
+/// - `0` when commit retention is paused or commit headroom `< 1 GiB` (immediately evicts LRU).
+/// - `4,096..8,192` hot PSOs on `32+ GiB` RAM / `> 16 GiB` VRAM rigs with `>= 6..10 GiB` spare.
+/// - Gracefully scales down to `512..2,048` on `16 GiB` RAM rigs and `512..1,024` on `8 GB`
+///   (`AnvilSim 8 GB`) GPUs so commit and VRAM budgets stay safely bounded everywhere.
+pub(super) fn lru_capacity_for(
+    commit_spare: u64,
+    total_phys: Option<u64>,
+    vram_budget: Option<u64>,
+    is_paused: bool,
+    env_override: Option<usize>,
+) -> usize {
+    if is_paused || commit_spare < DRAWN_FLOOR {
+        return 0;
+    }
+    if let Some(cap) = env_override {
+        return cap.min(LRU_HARD_MAX);
+    }
+    let commit_tier = if commit_spare >= (10 << 30) {
+        8_192
+    } else if commit_spare >= (6 << 30) {
+        4_096
+    } else if commit_spare >= (4 << 30) {
+        2_048
+    } else if commit_spare >= (2 << 30) {
+        1_024
+    } else {
+        512
+    };
+    let ram_cap = match total_phys {
+        Some(ram) if ram <= (16 << 30) => {
+            if commit_spare < (4 << 30) {
+                1_024
+            } else {
+                2_048
+            }
+        }
+        Some(ram) if ram <= (24 << 30) => 4_096,
+        _ => 8_192,
+    };
+    let vram_cap = match vram_budget {
+        Some(vram) if vram <= (8 << 30) => {
+            if commit_spare < (4 << 30) {
+                512
+            } else {
+                1_024
+            }
+        }
+        Some(vram) if vram <= (12 << 30) => 2_048,
+        Some(vram) if vram <= (16 << 30) => 4_096,
+        _ => 8_192,
+    };
+    commit_tier.min(ram_cap).min(vram_cap)
+}
+
+fn lru_env_override() -> Option<usize> {
+    static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        pegasus_core::env::var("PEGASUS_PSO_LRU_CAP")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+    })
+}
+
+fn live_lru_capacity(commit_spare: Option<u64>, is_paused: bool) -> usize {
+    if super::settings::preload_run() || keep_all_graphics() {
+        return 0;
+    }
+    let Some(spare) = commit_spare.or_else(|| Commit::read().map(|c| c.spare())) else {
+        return 0;
+    };
+    let total_phys = crate::host::total_physical_ram();
+    let vram_budget = crate::host::host_if_made()
+        .and_then(|h| h.video_memory().map(|[budget, ..]| budget))
+        .map(|b| b.min(crate::cardmem::effective_vram_bytes()));
+    lru_capacity_for(
+        spare,
+        total_phys,
+        vram_budget,
+        is_paused,
+        lru_env_override(),
+    )
+}
+
+/// Generic O(1)-amortized monotonic-stamp LRU cache returning evicted values so COM drops
+/// always execute outside the cache mutex.
+pub(super) struct PsoLruCache<V> {
+    entries: HashMap<String, (u64, V)>,
+    order: VecDeque<(u64, String)>,
+    clock: u64,
+}
+
+impl<V> Default for PsoLruCache<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            clock: 0,
+        }
+    }
+}
+
+impl<V> PsoLruCache<V> {
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn insert(&mut self, key: String, value: V, cap: usize) -> Vec<V> {
+        if cap == 0 {
+            let mut evicted = self.trim_to(0);
+            evicted.push(value);
+            return evicted;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        let mut evicted = Vec::new();
+        if let Some((_, old)) = self.entries.insert(key.clone(), (stamp, value)) {
+            evicted.push(old);
+        }
+        self.order.push_back((stamp, key));
+        if self.order.len() > self.entries.len().saturating_mul(4).max(1024) {
+            self.compact_order();
+        }
+        evicted.extend(self.trim_to(cap));
+        evicted
+    }
+
+    pub(super) fn take(&mut self, key: &str) -> Option<V> {
+        self.entries.remove(key).map(|(_, v)| v)
+    }
+
+    pub(super) fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub(super) fn trim_to(&mut self, cap: usize) -> Vec<V> {
+        if cap == 0 {
+            self.order.clear();
+            return self.entries.drain().map(|(_, (_, v))| v).collect();
+        }
+        let mut evicted = Vec::new();
+        while self.entries.len() > cap {
+            let Some((stamp, key)) = self.order.pop_front() else {
+                break;
+            };
+            let is_live = self
+                .entries
+                .get(&key)
+                .is_some_and(|(cur_stamp, _)| *cur_stamp == stamp);
+            if is_live && let Some((_, val)) = self.entries.remove(&key) {
+                evicted.push(val);
+            }
+        }
+        evicted
+    }
+
+    fn compact_order(&mut self) {
+        self.order.retain(|(stamp, key)| {
+            self.entries
+                .get(key)
+                .is_some_and(|(cur_stamp, _)| *cur_stamp == *stamp)
+        });
+    }
+}
+
+pub(super) struct CachedHostPso {
+    pub(super) pipeline: HostPipeline,
+    pub(super) blob_bytes: u64,
+}
+
+static RESIDENT_LRU: LazyLock<Mutex<PsoLruCache<CachedHostPso>>> = LazyLock::new(Mutex::default);
+static LRU_RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
+static LRU_PROMOTIONS: AtomicU64 = AtomicU64::new(0);
+static LRU_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn lru_entry_bytes(entry: &CachedHostPso) -> u64 {
+    if entry.blob_bytes != 0 {
+        entry.blob_bytes
+    } else {
+        entry
+            .pipeline
+            .stages
+            .iter()
+            .map(|s| s.translated().host.dxil.len() as u64)
+            .sum::<u64>()
+            .max(64 << 10)
+    }
+}
+
+/// Live estimated driver-code/blob bytes currently held inside `RESIDENT_LRU`.
+#[inline]
+pub(super) fn lru_resident_bytes() -> u64 {
+    LRU_RESIDENT_BYTES.load(Ordering::Relaxed)
+}
+
+/// Snapshot of `(live_entries, live_bytes, promotions, evictions)` for telemetry.
+#[inline]
+pub(super) fn lru_stats() -> (usize, u64, u64, u64) {
+    let len = RESIDENT_LRU.lock().unwrap_or_else(|e| e.into_inner()).len();
+    (
+        len,
+        LRU_RESIDENT_BYTES.load(Ordering::Relaxed),
+        LRU_PROMOTIONS.load(Ordering::Relaxed),
+        LRU_EVICTIONS.load(Ordering::Relaxed),
+    )
+}
+
+/// Stores a compiled, unasked graphics/mesh `HostPipeline` in the commit-budgeted LRU
+/// (if capacity allows) instead of immediately releasing it; drops any evicted COM PSOs
+/// strictly outside the LRU mutex. Returns `true` if kept in the LRU, `false` if dropped.
+pub(super) fn lru_try_store(key: &str, pipeline: HostPipeline, blob_bytes: u64) -> bool {
+    // Never cache an unpaired promoted PSO; only self-contained PSOs may promote directly.
+    if pipeline.has_promoted && pipeline.baseline_fallback().is_none() {
+        return false;
+    }
+    let cap = live_lru_capacity(None, paused());
+    if cap == 0 {
+        return false;
+    }
+    let entry = CachedHostPso {
+        pipeline,
+        blob_bytes,
+    };
+    let added_bytes = lru_entry_bytes(&entry);
+    let evicted = {
+        let mut cache = RESIDENT_LRU.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(key.to_owned(), entry, cap)
+    };
+    let evicted_bytes: u64 = evicted.iter().map(lru_entry_bytes).sum();
+    if added_bytes >= evicted_bytes {
+        LRU_RESIDENT_BYTES.fetch_add(added_bytes - evicted_bytes, Ordering::Relaxed);
+    } else {
+        let delta = evicted_bytes - added_bytes;
+        let _ = LRU_RESIDENT_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(delta))
+        });
+    }
+    if !evicted.is_empty() {
+        LRU_EVICTIONS.fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        drop(evicted);
+    }
+    true
+}
+
+/// Promotes a warm graphics/mesh `HostPipeline` out of the commit-budgeted LRU on first
+/// draw demand with zero driver compilation call.
+pub(super) fn lru_take(key: &str) -> Option<CachedHostPso> {
+    let hit = RESIDENT_LRU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(key);
+    if let Some(ref taken) = hit {
+        let removed_bytes = lru_entry_bytes(taken);
+        let _ = LRU_RESIDENT_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(removed_bytes))
+        });
+        LRU_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
+    }
+    hit
+}
+
+/// Returns `true` if `key` currently holds a warm compiled graphics/mesh PSO in the LRU
+/// (so background predictive warming never wastes a recompile on an already-warm PSO).
+pub(super) fn lru_contains(key: &str) -> bool {
+    RESIDENT_LRU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
+}
+
+fn lru_trim_to(cap: usize) {
+    let evicted = {
+        let mut cache = RESIDENT_LRU.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() <= cap {
+            return;
+        }
+        cache.trim_to(cap)
+    };
+    if !evicted.is_empty() {
+        let evicted_bytes: u64 = evicted.iter().map(lru_entry_bytes).sum();
+        let _ = LRU_RESIDENT_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(evicted_bytes))
+        });
+        LRU_EVICTIONS.fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        tracing::debug!(
+            evicted = evicted.len(),
+            cap,
+            "pipelines: trimmed commit-budgeted resident PSO LRU"
+        );
+        drop(evicted);
+    }
+}
+
+#[cfg(test)]
+mod lru_tests {
+    use super::*;
+
+    #[test]
+    fn lru_capacity_scales_across_32gb_16gb_and_anvilsim_8gb_rigs() {
+        const GIB: u64 = 1 << 30;
+        // 32 GiB RAM + 32 GiB VRAM (RTX 5090): 8,192 at >=10 GiB spare, 4,096 at 6 GiB spare.
+        assert_eq!(
+            lru_capacity_for(12 * GIB, Some(32 * GIB), Some(32 * GIB), false, None),
+            8_192
+        );
+        assert_eq!(
+            lru_capacity_for(6 * GIB, Some(32 * GIB), Some(32 * GIB), false, None),
+            4_096
+        );
+        // 16 GiB RAM rig caps cleanly at 2,048 (and 1,024 under 4 GiB spare).
+        assert_eq!(
+            lru_capacity_for(8 * GIB, Some(16 * GIB), Some(16 * GIB), false, None),
+            2_048
+        );
+        assert_eq!(
+            lru_capacity_for(3 * GIB, Some(16 * GIB), Some(16 * GIB), false, None),
+            1_024
+        );
+        // AnvilSim 8 GB (7,372 MB budget) caps strictly at 1,024 (512 under 4 GiB spare).
+        assert_eq!(
+            lru_capacity_for(8 * GIB, Some(32 * GIB), Some(7_372 << 20), false, None),
+            1_024
+        );
+        assert_eq!(
+            lru_capacity_for(3 * GIB, Some(32 * GIB), Some(7_372 << 20), false, None),
+            512
+        );
+        // Low commit (< 1 GiB) or paused ALWAYS drops to 0.
+        assert_eq!(
+            lru_capacity_for(512 << 20, Some(32 * GIB), Some(32 * GIB), false, None),
+            0
+        );
+        assert_eq!(
+            lru_capacity_for(12 * GIB, Some(32 * GIB), Some(32 * GIB), true, Some(4_096)),
+            0
+        );
+        // Env override respected when headroom allows.
+        assert_eq!(
+            lru_capacity_for(8 * GIB, Some(16 * GIB), Some(8 * GIB), false, Some(3_000)),
+            3_000
+        );
+    }
+
+    #[test]
+    fn pso_lru_cache_evicts_oldest_and_promotes_on_take() {
+        let mut lru = PsoLruCache::default();
+        assert!(lru.insert("a".into(), 1, 2).is_empty());
+        assert!(lru.insert("b".into(), 2, 2).is_empty());
+        // Refresh "a" so "b" becomes the oldest entry.
+        assert_eq!(lru.insert("a".into(), 10, 2), vec![1]);
+        // Inserting "c" evicts "b", keeping "a" and "c".
+        assert_eq!(lru.insert("c".into(), 3, 2), vec![2]);
+        assert_eq!(lru.len(), 2);
+        assert_eq!(lru.take("a"), Some(10));
+        assert_eq!(lru.take("b"), None);
+        assert_eq!(lru.len(), 1);
+        // Trimming to 0 evicts everything.
+        assert_eq!(lru.trim_to(0), vec![3]);
+        assert_eq!(lru.len(), 0);
     }
 }

@@ -33,9 +33,10 @@ pub mod pgsp;
 pub mod prepare;
 pub(crate) mod samplers;
 pub(crate) mod seh_guard;
+pub(crate) mod ui_prune;
 
 pub use created::recipes;
-pub use make::keep_pso_resident;
+pub use make::{compile_host_flags, gameplay_active, keep_pso_resident};
 pub use manifest::static_shader_abi_hex;
 
 const fn pipeline_interfaces() -> [Iid; 4] {
@@ -220,6 +221,48 @@ fn get_or_translate_timed(
     let slot = if ran_here { 0 } else { 1 };
     TRANSLATION_NS[slot].fetch_add(elapsed_ns, Ordering::Relaxed);
     stored.as_ref()
+}
+
+fn get_or_translate_baseline_timed<T>(
+    cell: &OnceLock<Option<T>>,
+    producer: impl FnOnce() -> Option<T>,
+) -> Option<&T> {
+    // Failed attempts must leave the cell open for the companion retry.
+    // Serialize cold producers for the same cell without adding locks to
+    // every Shader. Hot lookups return from the OnceLock before this path.
+    static GATES: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
+    let address = std::ptr::from_ref(cell).addr();
+    let gate = &GATES[((address >> 5) ^ (address >> 13)) & (GATES.len() - 1)];
+    let start = Instant::now();
+    let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    let ran_here = cell.get().is_none();
+    if ran_here && let Some(ready) = producer() {
+        let _ = cell.set(Some(ready));
+    }
+    let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    TRANSLATION_NS[usize::from(!ran_here)].fetch_add(elapsed_ns, Ordering::Relaxed);
+    cell.get()?.as_ref()
+}
+
+#[test]
+fn d47_space2_failed_baseline_translation_does_not_poison_retries() {
+    let cell = OnceLock::new();
+    assert_eq!(get_or_translate_baseline_timed(&cell, || None), None);
+    assert!(cell.get().is_none());
+    let producers = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let got = get_or_translate_baseline_timed(&cell, || {
+                    producers.fetch_add(1, Ordering::Relaxed);
+                    Some(42)
+                });
+                assert_eq!(got, Some(&42));
+            });
+        }
+    });
+    assert_eq!(producers.load(Ordering::Relaxed), 1);
+    assert_eq!(cell.get(), Some(&Some(42)));
 }
 
 fn maybe_save_shader_artifacts(
@@ -449,7 +492,7 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn translate_baseline_cold(&self) -> Option<&Translated> {
-        get_or_translate_timed(&self.baseline, || {
+        get_or_translate_baseline_timed(&self.baseline, || {
             let span = pegasus_tracy::zone!(
                 "pipeline::translate_shader_baseline",
                 "{} {}",
@@ -576,6 +619,13 @@ impl Shader {
 
     #[inline(always)]
     fn mesh_baseline_translated(&self) -> Option<&Translated> {
+        // A promoted mesh front can require a companion even when its pixel
+        // stage has no promoted bindings. Reuse that exact mesh-paired ABI.
+        if let Some(Some(primary)) = self.mesh_pixel.get()
+            && primary.host.promoted.is_empty()
+        {
+            return Some(primary);
+        }
         if let Some(cached) = self.mesh_baseline.get() {
             return cached.as_ref();
         }
@@ -585,7 +635,7 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn translate_mesh_baseline_cold(&self) -> Option<&Translated> {
-        get_or_translate_timed(&self.mesh_baseline, || {
+        get_or_translate_baseline_timed(&self.mesh_baseline, || {
             let span =
                 pegasus_tracy::zone!("pipeline::translate_mesh_ps_baseline", "{}", self.hash);
             let mut outcome = translate_container(&self.console_code, false, false, true);
@@ -680,8 +730,8 @@ pub(crate) fn lookup_console_container(short_hash: &str, check_disk: bool) -> Op
 }
 
 /// Synthesizes a minimal quad-mask pixel stage for depth-only pipelines.
-pub(crate) fn quad_mask_stage(front: &Shader) -> Option<Arc<Shader>> {
-    let front_dxil = &front.translated()?.host.dxil;
+fn quad_mask_stage(front: &Shader, selected: &Translated) -> Option<Arc<Shader>> {
+    let front_dxil = &selected.host.dxil;
     let host_ps = match pegasus_shader::emit::quad_mask_ps(front_dxil) {
         Ok(ps) => ps,
         Err(err) => {
@@ -909,6 +959,7 @@ pub(crate) fn bound(ptr: This) {
     if pso.bound_once.swap(true, Ordering::Relaxed) {
         return;
     }
+    make::promote_bound(&pso.primary_pending);
     let frame = crate::frame::frame_index();
     for sh in &pso.shaders {
         tracing::trace!(
@@ -936,6 +987,9 @@ pub(crate) fn masked_pipeline<'a>(ptr: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let pso = pipeline(ptr);
+    if ui_prune::should_skip_ui_quad_variant(&pso.shaders) {
+        ui_prune::audit_ui_quad_variant_bound(pso.primary_pending.run_key());
+    }
     let pending = pso
         .quad_pending
         .get_or_init(|| make::shared(make::Pending::quad_of(&pso.primary_pending)));
@@ -1356,6 +1410,7 @@ pub(crate) fn set_up_cache_env() {
 
 #[inline]
 pub fn save_pipeline_cache() {
+    make::shutdown();
     blobs::settle_writes();
     blobs::write_catalogs();
 }

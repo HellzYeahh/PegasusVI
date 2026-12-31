@@ -30,6 +30,33 @@ pub(super) enum ConstSource {
     /// At this byte of one of the host's buffers, 256-aligned with room for
     /// the view; the list makes a raw view of it at a slot of its own.
     Buffer(ID3D12Resource, u64),
+    /// An ordered copy which is valid only at this bind.
+    Snapshot(ID3D12Resource, u64),
+}
+
+impl ConstSource {
+    pub(super) fn is_snapshot(&self) -> bool {
+        matches!(self, Self::Snapshot(..))
+    }
+}
+
+/// Only an ordered GPU copy depends on the current position in the stream.
+/// Both immutable piece scratch and a live in-place view can be reused.
+enum CardSource {
+    InPlace(ID3D12Resource, u64),
+    Piece(ID3D12Resource, u64),
+    Snapshot(ID3D12Resource, u64),
+}
+
+impl CardSource {
+    fn into_buffer(self) -> ConstSource {
+        match self {
+            Self::InPlace(buffer, offset) | Self::Piece(buffer, offset) => {
+                ConstSource::Buffer(buffer, offset)
+            }
+            Self::Snapshot(buffer, offset) => ConstSource::Snapshot(buffer, offset),
+        }
+    }
 }
 
 /// For a constant view of `size` bytes at `address` that lies inside a
@@ -38,7 +65,7 @@ pub(super) enum ConstSource {
 /// was declared to write it, its bytes are read into the list's scratch
 /// memory now and the view reads them there. None when a program writes
 /// the piece or there is no scratch memory; the card copy is used then.
-fn from_piece(list: &HostList, address: u64, size: u32) -> Option<ConstSource> {
+fn from_piece(list: &HostList, address: u64, size: u32) -> Option<CardSource> {
     let bytes_n = u64::from(size);
     let Some(source) =
         crate::pieces::readable_unwritten(address, bytes_n, crate::pieces::PieceReader::Constants)
@@ -53,7 +80,7 @@ fn from_piece(list: &HostList, address: u64, size: u32) -> Option<ConstSource> {
     // SAFETY: `size` bytes of the list's scratch memory, held until its reset.
     let dest = unsafe { std::slice::from_raw_parts_mut(dest, size as usize) };
     crate::host::read_title(source as *const u8, dest)
-        .then(|| ConstSource::Buffer(buffer.to_owned(), offset))
+        .then(|| CardSource::Piece(buffer.to_owned(), offset))
 }
 
 /// The card copy `copy` of a constant view of `size` bytes at `address`,
@@ -68,7 +95,7 @@ fn from_card(
     address: u64,
     size: u32,
     tally: usize,
-) -> Option<ConstSource> {
+) -> Option<CardSource> {
     let bytes_n = u64::from(size);
     copy.refresh(
         list,
@@ -96,13 +123,13 @@ fn from_card(
         "the card buffer ends before the view's room"
     } else if let Some(offset) = copy.offset_in(address).filter(|at| at.is_multiple_of(256)) {
         TALLY[tally].fetch_add(1, Relaxed);
-        return Some(ConstSource::Buffer(copy.buffer.clone(), offset));
+        return Some(CardSource::InPlace(copy.buffer.clone(), offset));
     } else {
         "its offset in the card buffer is off 256 bytes"
     };
     name_first_copies(copy, address, size, why);
     let (buffer, at) = list.card_constant_slot(copy, address, bytes_n)?;
-    Some(ConstSource::Buffer(buffer, at))
+    Some(CardSource::Snapshot(buffer, at))
 }
 
 /// Logs the first card copies made in each 64 KiB of title memory (32 at
@@ -132,7 +159,7 @@ fn name_first_copies(copy: &Shadow, address: u64, size: u32, why: &str) {
 /// 3. the card copy, for memory the GPU owns or inside a piece;
 /// 4. the list's scratch memory, filled from title memory at submission.
 ///
-/// None only without scratch memory.
+/// None if the required scratch or GPU destination is unavailable.
 pub(super) fn table_constants(
     list: &HostList,
     host: &HostHeap,
@@ -164,8 +191,7 @@ pub(super) fn table_constants(
             );
             return Some(ConstSource::HeapView(sixteens));
         }
-        // No heap view: the card buffer in place when aligned with room,
-        // as a root view; else filled from title memory below.
+        // Without a heap view, prefer the card buffer in place when aligned.
         if fed.room(address) >= bytes_n.next_multiple_of(256)
             && let Some(offset) = fed.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
@@ -179,22 +205,27 @@ pub(super) fn table_constants(
         }
         #[cfg(feature = "diagnostics")]
         ds::add(ds::CONSTANTS_NOT_VIEWED, 1);
+        // Promotion can fall back here. GPU-written fed bytes still require
+        // an ordered copy when neither in-place path fits.
+        if crate::heapfeed::touches_card_only(from, to)
+            || (crate::host::sending_ahead() && crate::host::flights_write(from, to))
+        {
+            return from_card(list, fed, address, size, 3).map(CardSource::into_buffer);
+        }
     }
     if crate::host::sending_ahead()
         && crate::host::flights_write(from, to)
         && let Some(copy) = memo.find_ref(address, bytes_n, Seeker::Constants)
         && !copy.writes_stay()
         && crate::host::flights_write_only(copy, from, to)
-        && let Some(source) = from_card(list, copy, address, size, 0)
     {
-        return Some(source);
+        return from_card(list, copy, address, size, 0).map(CardSource::into_buffer);
     }
     if (crate::regions::owned(from, size as usize) || crate::pieces::holds(address, bytes_n))
         && let Some(copy) = memo.find_ref(address, bytes_n, Seeker::Constants)
         && copy.owned()
-        && let Some(source) = from_card(list, copy, address, size, 3)
     {
-        return Some(source);
+        return from_card(list, copy, address, size, 3).map(CardSource::into_buffer);
     }
     if crate::regions::touches_owned(from, size as usize) {
         crate::regions::refused(crate::regions::FellBack::Constants, from, size as usize);
@@ -302,8 +333,10 @@ fn promoted_zero_cbv(min_bytes: u32) -> Option<(ID3D12Resource, u64, u32)> {
 pub(in crate::draw) enum PromotedCbvFetch {
     /// Ready CBV/RawCbvSrv source `(resource, gpu_va, size_bytes)` requiring `KeptAlive`.
     Ready(ID3D12Resource, u64, u32),
-    /// Ready process-lifetime `'static` backing `(gpu_va, size_bytes)` (`heapfeed` or zero CBV):
-    /// zero COM `AddRef`/`Release`, zero `GetGPUVirtualAddress()` call, zero `KeptAlive` push.
+    /// Ordered GPU copy, valid only for the bind that issued it.
+    Snapshot(ID3D12Resource, u64, u32),
+    /// Backing already held through the recording and all its submissions (global,
+    /// pinned constant epoch or list scratch). Only cache this VA within this list.
     ReadyStatic(u64, u32),
     /// Requires a GPU-side `card_constants` copy/barrier, which is disallowed mid-`MegaIndirect`
     /// capture so pending buffered draws flush first in exact program order.
@@ -312,15 +345,212 @@ pub(in crate::draw) enum PromotedCbvFetch {
     Unavailable,
 }
 
+impl PromotedCbvFetch {
+    fn aligned<const ALIGN: u64>(buffer: ID3D12Resource, offset: u64, size: u32) -> Self {
+        // SAFETY: live D3D12 buffer resource.
+        let base_va = unsafe { buffer.GetGPUVirtualAddress() };
+        let Some(va) = base_va.checked_add(offset) else {
+            return Self::Unavailable;
+        };
+        if va == 0 || !va.is_multiple_of(ALIGN) {
+            return Self::Unavailable;
+        }
+        Self::Ready(buffer, va, size)
+    }
+
+    fn from_card(source: Option<CardSource>, size: u32, raw: bool) -> Self {
+        let (buffer, offset, snapshot, counter) = match source {
+            Some(CardSource::InPlace(b, at)) => (b, at, false, &S2_RAW_SRV_SHADOW_ZERO_COPY),
+            Some(CardSource::Piece(b, at)) => (b, at, false, &S2_RAW_SRV_SCRATCH),
+            Some(CardSource::Snapshot(b, at)) => (b, at, true, &S2_RAW_SRV_CARD_COPY),
+            // A failed GPU copy cannot be recovered by reading stale title memory.
+            None => return Self::Unavailable,
+        };
+        let fetch = if raw {
+            counter.fetch_add(1, Relaxed);
+            Self::aligned::<4>(buffer, offset, size)
+        } else {
+            Self::aligned::<256>(buffer, offset, size)
+        };
+        if snapshot {
+            fetch.into_snapshot()
+        } else {
+            fetch
+        }
+    }
+
+    pub(in crate::draw) fn into_snapshot(self) -> Self {
+        match self {
+            Self::Ready(res, va, size) => Self::Snapshot(res, va, size),
+            other => other,
+        }
+    }
+}
+
+/// Resolution decision for a `space2` promoted CBV whose range lies inside `heapfeed`.
+///
+/// Ranges covered by `heapfeed` MUST NEVER fall through to deferred CPU `list.defer_fill`
+/// (which corrupts GPU-written `cards_own` ranges and races recycled transient pages).
+/// Instead:
+/// - 256B-aligned ranges with `size >= min_bytes` bind zero-copy (`ReadyStatic`).
+/// - CPU-authored (`!cards_own`) misaligned or short ranges snapshot live title bytes
+///   synchronously at draw-recording time into zero-padded 256B scratch (`ImmediateCpuScratch`).
+/// - GPU-written (`cards_own`) misaligned ranges with `size >= min_bytes` copy on the GPU
+///   in command-list order (`CardCopy`), respecting `allow_card_copy`.
+/// - GPU-written (`cards_own`) short ranges (`size < min_bytes`) or oversized views fall
+///   back cleanly to baseline (`Unavailable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeapfeedCbvDecision {
+    /// Zero-copy `'static` GPU VA bind directly inside the fed heap.
+    ReadyStatic { gpu_va: u64, size_bytes: u32 },
+    /// Synchronous draw-time CPU snapshot into zero-padded 256B-aligned list scratch
+    /// (safe for `!cards_own` material/transient CBs; immune to `defer_fill` recycle races).
+    ImmediateCpuScratch { padded_bytes: u32 },
+    /// GPU-side `CopyBufferRegion` into a 256B-aligned card constant slot (safe for
+    /// GPU-written `cards_own` ranges in command-list order).
+    CardCopy { size_bytes: u32 },
+    /// Cannot satisfy promoted CBV invariants; fall back cleanly to baseline `t252`.
+    Unavailable,
+}
+
+#[inline]
+fn classify_heapfeed_cbv(
+    size: u32,
+    min_bytes: u32,
+    gpu_va: u64,
+    room: u64,
+    is_cards_own: impl FnOnce() -> bool,
+) -> HeapfeedCbvDecision {
+    let required = size.max(min_bytes);
+    if required == 0 || required > pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES {
+        return HeapfeedCbvDecision::Unavailable;
+    }
+    let padded = required.next_multiple_of(256);
+    if size >= min_bytes && gpu_va != 0 && gpu_va.is_multiple_of(256) && room >= padded as u64 {
+        return HeapfeedCbvDecision::ReadyStatic {
+            gpu_va,
+            size_bytes: padded,
+        };
+    }
+    // Ownership only decides between CPU scratch, an ordered copy and fallback.
+    if !is_cards_own() {
+        return HeapfeedCbvDecision::ImmediateCpuScratch {
+            padded_bytes: padded,
+        };
+    }
+    if size >= min_bytes && room >= size as u64 {
+        HeapfeedCbvDecision::CardCopy { size_bytes: padded }
+    } else {
+        HeapfeedCbvDecision::Unavailable
+    }
+}
+
+/// The cached address already includes the offset. Reject a missing base,
+/// wrapping addition or a misaligned view before publishing the root address.
+#[inline]
+fn valid_scratch_va<const ALIGN: u64>(offset: u64, va: u64) -> bool {
+    va > offset && va.is_multiple_of(ALIGN) && offset.is_multiple_of(ALIGN)
+}
+
+/// Scratch and oversized uploads are held through all submissions of this
+/// recording, just like the pinned ring. Do not take another COM reference.
+#[inline]
+fn promoted_scratch<const ALIGN: u64>(list: &HostList, padded: u32) -> Option<(u64, *mut u8)> {
+    let (_, offset, va, cpu) = if ALIGN == 16 {
+        list.scratch_raw_view(u64::from(padded))?
+    } else {
+        list.scratch_view(u64::from(padded))?
+    };
+    valid_scratch_va::<ALIGN>(offset, va).then_some((va, cpu))
+}
+
+/// SAFETY: `fill_at` must hold `padded >= size` exclusive writable bytes for this recording.
+#[inline]
+unsafe fn defer_padded(list: &HostList, fill_at: *mut u8, address: u64, size: u32, padded: u32) {
+    if padded > size {
+        // SAFETY: the tail lies entirely within this allocation.
+        unsafe { std::ptr::write_bytes(fill_at.add(size as usize), 0, (padded - size) as usize) };
+    }
+    list.defer_fill(
+        fill_at,
+        address as *const u8,
+        size as usize,
+        crate::host::StepSource::TableFill,
+    );
+}
+
+/// CPU-authored, non-heapfeed views keep submission-time fill ordering on both paths.
+#[inline]
+fn deferred_constants<const ALIGN: u64>(
+    list: &HostList,
+    address: u64,
+    size: u32,
+    padded: u32,
+) -> PromotedCbvFetch {
+    let (va, cpu) = if let Some(slice) =
+        crate::native_book::const_heap::alloc_for_list(list, padded as usize, ALIGN as usize)
+    {
+        (slice.gpu_va, slice.cpu_ptr)
+    } else if let Some(scratch) = promoted_scratch::<ALIGN>(list, padded) {
+        scratch
+    } else {
+        return PromotedCbvFetch::Unavailable;
+    };
+    // SAFETY: both allocations reserve padded bytes exclusively until list reset.
+    unsafe { defer_padded(list, cpu, address, size, padded) };
+    if ALIGN == 16 {
+        S2_RAW_SRV_SCRATCH.fetch_add(1, Relaxed);
+    }
+    PromotedCbvFetch::ReadyStatic(va, padded)
+}
+
+/// Live heapfeed bytes must be read synchronously, even on a spill.
+#[inline]
+fn immediate_constants<const ALIGN: u64>(
+    list: &HostList,
+    address: u64,
+    size: u32,
+    padded: u32,
+) -> PromotedCbvFetch {
+    let va = if let Some((va, _)) = crate::native_book::const_heap::stage_copy_zero_padded_for_list(
+        list,
+        address,
+        size,
+        padded,
+        ALIGN as usize,
+    ) {
+        va
+    } else if let Some((va, cpu)) = promoted_scratch::<ALIGN>(list, padded) {
+        // SAFETY: this scratch reservation owns the whole padded range.
+        let dest = unsafe { std::slice::from_raw_parts_mut(cpu, padded as usize) };
+        let (payload, tail) = dest.split_at_mut(size as usize);
+        if !crate::host::read_title(address as *const u8, payload) {
+            return PromotedCbvFetch::Unavailable;
+        }
+        tail.fill(0);
+        va
+    } else {
+        return PromotedCbvFetch::Unavailable;
+    };
+    if ALIGN == 16 {
+        S2_RAW_SRV_SCRATCH.fetch_add(1, Relaxed);
+    }
+    PromotedCbvFetch::ReadyStatic(va, padded)
+}
+
 /// Resolves a promoted `space2` constant buffer view `(address, size)` into a
 /// live `(resource, gpu_va, size_bytes)` triple satisfying D3D12's 256-byte
 /// alignment, `<= 65536` size, and backing-room invariants.
 ///
-/// Null/empty views bind [`promoted_zero_cbv`]. Short CPU-authored views
-/// (`0 < size < min_bytes`, common on conditional uber-shader branches) are
-/// staged into 256B-aligned list scratch with zero-padded tails so unrelated
-/// memory is never exposed. When `allow_card_copy` is `false` and the view
-/// requires a GPU-side `card_constants` copy/barrier, returns
+/// Null/empty views bind [`promoted_zero_cbv`]. Ranges inside `heapfeed` are
+/// checked FIRST and handled without ever using deferred `list.defer_fill`:
+/// aligned `size >= min_bytes` views bind zero-copy (`ReadyStatic`), CPU-authored
+/// (`!cards_own`) misaligned/short views snapshot synchronously at record time into
+/// zero-padded 256B scratch, and GPU-written (`cards_own`) misaligned views copy on
+/// the GPU via `card_constant_slot`. Non-`heapfeed` short CPU-authored views
+/// (`0 < size < min_bytes`) stage into 256B-aligned list scratch with zero-padded
+/// tails so unrelated memory is never exposed. When `allow_card_copy` is `false`
+/// and a GPU-side `card_constants` copy/barrier is needed, returns
 /// [`PromotedCbvFetch::DeferredCardCopy`] without mutating `list`.
 pub(in crate::draw) fn promoted_cbv_source(
     list: &HostList,
@@ -341,69 +571,75 @@ pub(in crate::draw) fn promoted_cbv_source(
     {
         return PromotedCbvFetch::Unavailable;
     }
-    let aligned_va = |buffer: ID3D12Resource, offset: u64, sz: u32| -> PromotedCbvFetch {
-        // SAFETY: live D3D12 buffer resource.
-        let base_va = unsafe { buffer.GetGPUVirtualAddress() };
-        let Some(gpu_va) = base_va.checked_add(offset) else {
-            return PromotedCbvFetch::Unavailable;
-        };
-        if gpu_va == 0 || !gpu_va.is_multiple_of(256) {
-            return PromotedCbvFetch::Unavailable;
-        }
-        PromotedCbvFetch::Ready(buffer, gpu_va, sz)
-    };
+    let aligned_va = PromotedCbvFetch::aligned::<256>;
 
     let bytes_n = u64::from(size);
     let (from, to) = (address as usize, address as usize + size as usize);
 
-    // Short view (`size < min_bytes`): zero-pad `[size..padded]` in 256B-aligned
-    // scratch whenever the source is CPU-readable (not GPU-written).
+    // 1. Fed graphics heap MUST be checked before both the `size < min_bytes` scratch path
+    //    and Step 4 (`defer_fill`): ranges inside `heapfeed` must NEVER fall through to
+    //    deferred CPU `list.defer_fill` (which corrupts GPU-written `cards_own` ranges and
+    //    races recycled transient pages).
+    if let Some(fed) = crate::heapfeed::copy_holding(address, bytes_n).filter(|c| c.fed()) {
+        return match classify_heapfeed_cbv(
+            size,
+            min_bytes,
+            fed.gpu(address),
+            fed.room(address),
+            || {
+                crate::heapfeed::touches_card_only(from, to)
+                    || (crate::host::sending_ahead() && crate::host::flights_write(from, to))
+            },
+        ) {
+            HeapfeedCbvDecision::ReadyStatic { gpu_va, size_bytes } => {
+                fed.refresh(
+                    list,
+                    address,
+                    bytes_n,
+                    Ask::sized(askwhy::Who::TableCbv, bytes_n),
+                );
+                PromotedCbvFetch::ReadyStatic(gpu_va, size_bytes)
+            }
+            HeapfeedCbvDecision::ImmediateCpuScratch { padded_bytes } => {
+                immediate_constants::<256>(list, address, size, padded_bytes)
+            }
+            HeapfeedCbvDecision::CardCopy { size_bytes } => {
+                if !allow_card_copy {
+                    return PromotedCbvFetch::DeferredCardCopy;
+                }
+                fed.refresh(
+                    list,
+                    address,
+                    bytes_n,
+                    Ask::sized(askwhy::Who::TableCbv, bytes_n),
+                );
+                match list.card_constant_slot(fed, address, bytes_n) {
+                    Some((buffer, offset)) => {
+                        aligned_va(buffer, offset, size_bytes).into_snapshot()
+                    }
+                    None => PromotedCbvFetch::Unavailable,
+                }
+            }
+            HeapfeedCbvDecision::Unavailable => PromotedCbvFetch::Unavailable,
+        };
+    }
+
+    // Short non-heapfeed view (`size < min_bytes`): zero-pad `[size..padded]` in 256B-aligned
+    // scratch whenever the source is CPU-readable (not GPU-written). Uses `list.defer_fill`
+    // so `pieces::readable`, `Step::TitleCopy` ordering, `fillclose`, and flight-write
+    // hazards match `list.scratch_view` semantics with zero COM AddRef/Release churn.
     if size < min_bytes {
         let gpu_written = (crate::host::sending_ahead() && crate::host::flights_write(from, to))
             || crate::regions::owned(from, size as usize);
         if gpu_written {
             return PromotedCbvFetch::Unavailable;
         }
-        let padded = min_bytes.next_multiple_of(256);
-        let Some((buffer, offset, _, fill_at)) = list.scratch_view(u64::from(padded)) else {
-            return PromotedCbvFetch::Unavailable;
-        };
-        if !offset.is_multiple_of(256) {
-            return PromotedCbvFetch::Unavailable;
-        }
-        // SAFETY: `fill_at` owns `padded` bytes in mapped list upload scratch; zero the tail past `size`.
-        unsafe {
-            std::ptr::write_bytes(fill_at.add(size as usize), 0, (padded - size) as usize);
-        }
-        list.defer_fill(
-            fill_at,
-            address as *const u8,
-            size as usize,
-            crate::host::StepSource::TableFill,
-        );
-        return aligned_va(buffer.to_owned(), offset, padded);
+        return deferred_constants::<256>(list, address, size, min_bytes.next_multiple_of(256));
     }
 
     let size_bytes = size.next_multiple_of(256);
     if size_bytes == 0 || size_bytes > pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES {
         return PromotedCbvFetch::Unavailable;
-    }
-    let room_n = u64::from(size_bytes);
-
-    // 1. Fed graphics heap in place when 256B-aligned with sufficient room (`'static` lifetime).
-    if let Some(fed) = crate::heapfeed::copy_holding(address, bytes_n).filter(|c| c.fed())
-        && fed.room(address) >= room_n
-    {
-        let gpu_va = fed.gpu(address);
-        if gpu_va != 0 && gpu_va.is_multiple_of(256) {
-            fed.refresh(
-                list,
-                address,
-                bytes_n,
-                Ask::sized(askwhy::Who::TableCbv, bytes_n),
-            );
-            return PromotedCbvFetch::ReadyStatic(gpu_va, size_bytes);
-        }
     }
 
     // 2. Flights-written GPU memory via card copy.
@@ -416,9 +652,11 @@ pub(in crate::draw) fn promoted_cbv_source(
         if !allow_card_copy {
             return PromotedCbvFetch::DeferredCardCopy;
         }
-        if let Some(ConstSource::Buffer(buffer, offset)) = from_card(list, copy, address, size, 0) {
-            return aligned_va(buffer, offset, size_bytes);
-        }
+        return PromotedCbvFetch::from_card(
+            from_card(list, copy, address, size, 0),
+            size_bytes,
+            false,
+        );
     }
 
     // 3. GPU-owned region or piece via card copy.
@@ -429,30 +667,18 @@ pub(in crate::draw) fn promoted_cbv_source(
         if !allow_card_copy {
             return PromotedCbvFetch::DeferredCardCopy;
         }
-        if let Some(ConstSource::Buffer(buffer, offset)) = from_card(list, copy, address, size, 3) {
-            return aligned_va(buffer, offset, size_bytes);
-        }
+        return PromotedCbvFetch::from_card(
+            from_card(list, copy, address, size, 3),
+            size_bytes,
+            false,
+        );
     }
 
     if crate::regions::touches_owned(from, size as usize) {
         crate::regions::refused(crate::regions::FellBack::Constants, from, size as usize);
     }
 
-    // 4. CPU-authored title memory via 256B-aligned list scratch view.
-    let Some((buffer, offset, _, fill_at)) = list.scratch_view(room_n) else {
-        return PromotedCbvFetch::Unavailable;
-    };
-    if !offset.is_multiple_of(256) {
-        return PromotedCbvFetch::Unavailable;
-    }
-    let (title_bytes, span) = (address as *const u8, size as usize);
-    list.defer_fill(
-        fill_at,
-        title_bytes,
-        span,
-        crate::host::StepSource::TableFill,
-    );
-    aligned_va(buffer.to_owned(), offset, size_bytes)
+    deferred_constants::<256>(list, address, size, size_bytes)
 }
 
 /// Direct Iron (`PromotedKind::RawCbvSrv`) zero-copy/scratch/fallback telemetry counters.
@@ -484,6 +710,7 @@ pub(crate) const IRON_BIND_IDENTITY: &str = "IronBind";
 
 /// Periodic Direct Iron (`space2` graphics `RawCbvSrv`) telemetry line.
 pub(crate) fn report_space2_raw_srv_line(frames: f64) {
+    crate::pipeline::host::report_promotion_counts();
     let zc_fed = S2_RAW_SRV_ZERO_COPY.swap(0, Relaxed);
     let zc_sh = S2_RAW_SRV_SHADOW_ZERO_COPY.swap(0, Relaxed);
     let cache = S2_RAW_SRV_CACHE_HIT.swap(0, Relaxed);
@@ -535,69 +762,50 @@ pub(in crate::draw) fn promoted_raw_cbv_srv_source(
     if min_bytes > pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES {
         return PromotedCbvFetch::Unavailable;
     }
-    let aligned_srv_va = |buffer: ID3D12Resource, offset: u64, sz: u32| -> PromotedCbvFetch {
-        // SAFETY: live D3D12 buffer resource.
-        let base_va = unsafe { buffer.GetGPUVirtualAddress() };
-        let Some(gpu_va) = base_va.checked_add(offset) else {
-            return PromotedCbvFetch::Unavailable;
-        };
-        if gpu_va == 0 || !gpu_va.is_multiple_of(4) {
-            return PromotedCbvFetch::Unavailable;
-        }
-        PromotedCbvFetch::Ready(buffer, gpu_va, sz)
-    };
+    let aligned_srv_va = PromotedCbvFetch::aligned::<4>;
 
     let bytes_n = u64::from(size);
     let (from, to) = (address as usize, address as usize + size as usize);
+    let needed_n = u64::from(min_bytes).max(bytes_n);
 
-    // Short view (`size < min_bytes`): zero-pad `[size..padded]` in 16B-aligned
+    // 1. Zero-Copy Fed Graphics Heap fast path MUST run before `size < min_bytes` and
+    //    Step 4 (`defer_fill`): ranges inside `heapfeed` must never fall through to deferred
+    //    CPU `list.defer_fill`. `fed.refresh` moves no bytes on `list`, safe mid-`MegaIndirect`.
+    if let Some(fed) = crate::heapfeed::copy_holding(address, bytes_n).filter(|c| c.fed()) {
+        if size >= min_bytes && fed.room(address) >= needed_n {
+            let gpu_va = fed.gpu(address);
+            if gpu_va != 0 && gpu_va.is_multiple_of(4) {
+                fed.refresh(
+                    list,
+                    address,
+                    bytes_n,
+                    Ask::sized(askwhy::Who::TableCbv, bytes_n),
+                );
+                S2_RAW_SRV_ZERO_COPY.fetch_add(1, Relaxed);
+                return PromotedCbvFetch::ReadyStatic(gpu_va, size);
+            }
+        }
+        // Short CPU-authored (`!cards_own`) view inside `heapfeed`: snapshot live bytes
+        // synchronously at draw-record time into zero-padded 16B scratch (immune to both
+        // `cards_own` corruption and `defer_fill` transient-page recycling races).
+        let is_cards_own = crate::heapfeed::touches_card_only(from, to)
+            || (crate::host::sending_ahead() && crate::host::flights_write(from, to));
+        if size < min_bytes && !is_cards_own {
+            return immediate_constants::<16>(list, address, size, min_bytes.next_multiple_of(16));
+        }
+        return PromotedCbvFetch::Unavailable;
+    }
+
+    // Short non-heapfeed view (`size < min_bytes`): zero-pad `[size..padded]` in 16B-aligned
     // scratch whenever the source is CPU-readable so out-of-bounds reads return 0.0.
+    // Uses `list.defer_fill` to preserve `pieces::readable`, `Step::TitleCopy`, and `fillclose` ordering.
     if size < min_bytes {
         let gpu_written = (crate::host::sending_ahead() && crate::host::flights_write(from, to))
             || crate::regions::owned(from, size as usize);
         if gpu_written {
             return PromotedCbvFetch::Unavailable;
         }
-        let padded = min_bytes.next_multiple_of(16);
-        let Some((buffer, offset, _, fill_at)) = list.scratch_view(u64::from(padded)) else {
-            return PromotedCbvFetch::Unavailable;
-        };
-        if !offset.is_multiple_of(4) {
-            return PromotedCbvFetch::Unavailable;
-        }
-        // SAFETY: `fill_at` owns `padded` bytes in mapped list upload scratch; zero the tail past `size`.
-        unsafe {
-            std::ptr::write_bytes(fill_at.add(size as usize), 0, (padded - size) as usize);
-        }
-        list.defer_fill(
-            fill_at,
-            address as *const u8,
-            size as usize,
-            crate::host::StepSource::TableFill,
-        );
-        S2_RAW_SRV_SCRATCH.fetch_add(1, Relaxed);
-        return aligned_srv_va(buffer.to_owned(), offset, padded);
-    }
-
-    let needed_n = u64::from(min_bytes).max(bytes_n);
-
-    // 1. Zero-Copy Fed Graphics Heap fast path: 4B-aligned `'static` GPU VA with zero COM
-    //    `AddRef`/`Release`, zero `GetGPUVirtualAddress()`, zero scratch/defer_fill/card_copy.
-    //    `fed.refresh` moves no bytes on `list`, so it is safe even mid-`MegaIndirect` capture.
-    if let Some(fed) = crate::heapfeed::copy_holding(address, bytes_n).filter(|c| c.fed())
-        && fed.room(address) >= needed_n
-    {
-        let gpu_va = fed.gpu(address);
-        if gpu_va != 0 && gpu_va.is_multiple_of(4) {
-            fed.refresh(
-                list,
-                address,
-                bytes_n,
-                Ask::sized(askwhy::Who::TableCbv, bytes_n),
-            );
-            S2_RAW_SRV_ZERO_COPY.fetch_add(1, Relaxed);
-            return PromotedCbvFetch::ReadyStatic(gpu_va, size);
-        }
+        return deferred_constants::<16>(list, address, size, min_bytes.next_multiple_of(16));
     }
 
     // 2. Flights-written GPU memory: zero-copy direct Shadow bind when 4B-aligned with room,
@@ -624,10 +832,7 @@ pub(in crate::draw) fn promoted_raw_cbv_srv_source(
             S2_RAW_SRV_SHADOW_ZERO_COPY.fetch_add(1, Relaxed);
             return aligned_srv_va(copy.buffer.clone(), offset, size);
         }
-        if let Some(ConstSource::Buffer(buffer, offset)) = from_card(list, copy, address, size, 0) {
-            S2_RAW_SRV_CARD_COPY.fetch_add(1, Relaxed);
-            return aligned_srv_va(buffer, offset, size);
-        }
+        return PromotedCbvFetch::from_card(from_card(list, copy, address, size, 0), size, true);
     }
 
     // 3. GPU-owned region or piece: zero-copy direct Shadow bind when 4B-aligned with room.
@@ -651,38 +856,17 @@ pub(in crate::draw) fn promoted_raw_cbv_srv_source(
             S2_RAW_SRV_SHADOW_ZERO_COPY.fetch_add(1, Relaxed);
             return aligned_srv_va(copy.buffer.clone(), offset, size);
         }
-        if let Some(ConstSource::Buffer(buffer, offset)) = from_card(list, copy, address, size, 3) {
-            S2_RAW_SRV_CARD_COPY.fetch_add(1, Relaxed);
-            return aligned_srv_va(buffer, offset, size);
-        }
+        return PromotedCbvFetch::from_card(from_card(list, copy, address, size, 3), size, true);
     }
 
     if crate::regions::touches_owned(from, size as usize) {
         crate::regions::refused(crate::regions::FellBack::Constants, from, size as usize);
     }
 
-    // 4. Fallback for non-fed CPU-authored title memory: 16B-aligned scratch + `defer_fill`.
-    let padded = size.next_multiple_of(16);
-    let Some((buffer, offset, _, fill_at)) = list.scratch_view(u64::from(padded)) else {
+    let Some(padded) = size.checked_next_multiple_of(16) else {
         return PromotedCbvFetch::Unavailable;
     };
-    if !offset.is_multiple_of(4) {
-        return PromotedCbvFetch::Unavailable;
-    }
-    if padded > size {
-        // SAFETY: `fill_at` owns `padded` bytes in mapped list upload scratch; zero tail padding.
-        unsafe {
-            std::ptr::write_bytes(fill_at.add(size as usize), 0, (padded - size) as usize);
-        }
-    }
-    list.defer_fill(
-        fill_at,
-        address as *const u8,
-        size as usize,
-        crate::host::StepSource::TableFill,
-    );
-    S2_RAW_SRV_SCRATCH.fetch_add(1, Relaxed);
-    aligned_srv_va(buffer.to_owned(), offset, padded)
+    deferred_constants::<16>(list, address, size, padded)
 }
 
 /// The word for a table entry whose record carries fed-heap bytes
@@ -703,4 +887,201 @@ pub(super) fn bytes_word(
     let fed = crate::heapfeed::copy_holding(at, bytes)?;
     fed.refresh(list, at, bytes, Ask::sized(askwhy::Who::TableSrv, bytes));
     Some(place | pegasus_shader::emit::BYTES_IN_HEAP)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HeapfeedCbvDecision, classify_heapfeed_cbv};
+
+    #[test]
+    fn d47_scratch_requires_a_live_aligned_cached_address() {
+        use super::valid_scratch_va;
+
+        assert!(valid_scratch_va::<256>(256, 0x1100));
+        assert!(valid_scratch_va::<16>(16, 0x1010));
+        assert!(!valid_scratch_va::<256>(16, 0x1010));
+        assert!(!valid_scratch_va::<16>(0, 0x1004));
+        assert!(!valid_scratch_va::<256>(0, 0));
+        assert!(!valid_scratch_va::<256>(256, 256));
+        assert!(!valid_scratch_va::<16>(32, 16));
+    }
+
+    #[test]
+    fn d47_deferred_padding_clears_only_the_reused_tail() {
+        for (size, padded) in [(17, 256), (19, 32), (256, 256)] {
+            let source = [7u8; 256];
+            let mut dest = [0xabu8; 257];
+            let (list, _journal) = crate::host::pix_test_support::mock_host_list();
+            // SAFETY: independent writable scratch, kept through the recording.
+            unsafe {
+                super::defer_padded(
+                    &list,
+                    dest.as_mut_ptr(),
+                    source.as_ptr() as u64,
+                    size,
+                    padded,
+                );
+            }
+            assert!(dest[..size as usize].iter().all(|&v| v == 0xab));
+            assert!(dest[size as usize..padded as usize].iter().all(|&v| v == 0));
+            assert!(dest[padded as usize..].iter().all(|&v| v == 0xab));
+        }
+    }
+
+    #[test]
+    fn d47_ordered_copy_cannot_stand_after_a_gpu_write_with_unchanged_descriptors() {
+        use super::super::TableList;
+        use super::CardSource;
+        use crate::host::fake_resource::stand_in;
+
+        let mut tl = TableList {
+            made: true,
+            ..Default::default()
+        };
+        let (home, epochs) = (tl.home, tl.epochs);
+        let snapshot = CardSource::Snapshot(stand_in(0x4000), 0x100).into_buffer();
+        tl.has_snapshot |= snapshot.is_snapshot();
+        // A later reusable slot must not hide the first slot's dependency.
+        let piece = CardSource::Piece(stand_in(0x5000), 0).into_buffer();
+        tl.has_snapshot |= piece.is_snapshot();
+        // An intervening GPU write changes neither home nor descriptor epochs.
+        assert!(tl.made);
+        assert!(!tl.stands_clean(&home, &epochs));
+        assert!(!tl.reusable());
+        tl.prior = true;
+        assert_eq!(tl.take_carry(), (false, false));
+
+        // A fresh table with only immutable or live locations can stand again.
+        tl.made = true;
+        tl.has_snapshot |= piece.is_snapshot();
+        tl.has_snapshot |= CardSource::InPlace(stand_in(0x6000), 0)
+            .into_buffer()
+            .is_snapshot();
+        assert!(tl.stands_clean(&home, &epochs));
+        assert_eq!(tl.take_carry(), (true, false));
+    }
+
+    #[test]
+    fn d47_immutable_piece_scratch_is_reusable_but_card_copies_are_not() {
+        use super::{CardSource, PromotedCbvFetch};
+        use crate::host::fake_resource::stand_in;
+        for raw in [false, true] {
+            let immutable = CardSource::Piece(stand_in(0x4000), 0x100);
+            let ordered = CardSource::Snapshot(stand_in(0x5000), 0x100);
+            assert!(matches!(
+                PromotedCbvFetch::from_card(Some(immutable), 256, raw),
+                PromotedCbvFetch::Ready(_, 0x4100, 256)
+            ));
+            assert!(matches!(
+                PromotedCbvFetch::from_card(Some(ordered), 256, raw),
+                PromotedCbvFetch::Snapshot(_, 0x5100, 256)
+            ));
+            assert!(matches!(
+                PromotedCbvFetch::from_card(None, 65536, raw),
+                PromotedCbvFetch::Unavailable
+            ));
+        }
+    }
+
+    #[test]
+    fn d47_cbv_only_queries_ownership_for_copy_decisions() {
+        use HeapfeedCbvDecision::*;
+        let direct = |size, min, room| {
+            classify_heapfeed_cbv(size, min, 0x4000, room, || {
+                panic!("unexpected ownership query")
+            })
+        };
+        assert_eq!(
+            direct(192, 192, 256),
+            ReadyStatic {
+                gpu_va: 0x4000,
+                size_bytes: 256
+            }
+        );
+        assert_eq!(
+            direct(65536, 16, 65536),
+            ReadyStatic {
+                gpu_va: 0x4000,
+                size_bytes: 65536
+            }
+        );
+        assert_eq!(direct(65552, 16, 131072), Unavailable);
+        for (va, room, min, expected) in [
+            (0x4000, 255, 128, CardCopy { size_bytes: 256 }),
+            (0x4010, 256, 128, CardCopy { size_bytes: 256 }),
+            (0, 256, 128, CardCopy { size_bytes: 256 }),
+            (0x4000, 256, 256, Unavailable),
+            (0x4000, 191, 128, Unavailable),
+        ] {
+            let mut queries = 0;
+            let result = classify_heapfeed_cbv(192, min, va, room, || {
+                queries += 1;
+                true
+            });
+            assert_eq!((result, queries), (expected, 1));
+        }
+    }
+
+    #[test]
+    fn heapfeed_cbv_routes_aligned_cpu_scratch_and_cards_own_soundly() {
+        // 256B-aligned `heapfeed` CBV with `size >= min_bytes` and enough room binds zero-copy
+        // regardless of `cards_own`.
+        assert_eq!(
+            classify_heapfeed_cbv(192, 128, 0x1_0000_0400, 512, || false),
+            HeapfeedCbvDecision::ReadyStatic {
+                gpu_va: 0x1_0000_0400,
+                size_bytes: 256,
+            }
+        );
+        assert_eq!(
+            classify_heapfeed_cbv(192, 128, 0x1_0000_0400, 512, || true),
+            HeapfeedCbvDecision::ReadyStatic {
+                gpu_va: 0x1_0000_0400,
+                size_bytes: 256,
+            }
+        );
+
+        // 16B-aligned (non-256B) CPU-authored (`!cards_own`) `heapfeed` CBV snapshots synchronously
+        // into 256B-aligned scratch (no `defer_fill` race, no baseline PSO compile storm).
+        assert_eq!(
+            classify_heapfeed_cbv(256, 256, 0x1_0000_0410, 1024, || false),
+            HeapfeedCbvDecision::ImmediateCpuScratch { padded_bytes: 256 }
+        );
+
+        // Short CPU-authored (`!cards_own`) `heapfeed` CBV snapshots synchronously with zero-padded tail.
+        assert_eq!(
+            classify_heapfeed_cbv(128, 256, 0x1_0000_0400, 4096, || false),
+            HeapfeedCbvDecision::ImmediateCpuScratch { padded_bytes: 256 }
+        );
+
+        // 16B-aligned GPU-written (`cards_own`) `heapfeed` CBV with `size >= min_bytes` MUST NOT
+        // read title CPU memory — routes to GPU-side `CardCopy`.
+        assert_eq!(
+            classify_heapfeed_cbv(256, 256, 0x1_0000_0410, 1024, || true),
+            HeapfeedCbvDecision::CardCopy { size_bytes: 256 }
+        );
+
+        // Short GPU-written (`cards_own`) `heapfeed` CBV (`size < min_bytes`) MUST return
+        // `Unavailable` (never CPU-read GPU bytes, never expose uninitialized tail).
+        assert_eq!(
+            classify_heapfeed_cbv(128, 256, 0x1_0000_0400, 4096, || true),
+            HeapfeedCbvDecision::Unavailable
+        );
+
+        // Oversized (> 64 KiB) or tight-room `cards_own` MUST return `Unavailable`.
+        assert_eq!(
+            classify_heapfeed_cbv(300, 256, 0x1_0000_0400, 200, || true),
+            HeapfeedCbvDecision::Unavailable
+        );
+        assert_eq!(
+            classify_heapfeed_cbv(
+                pegasus_shader::emit::MAX_PROMOTED_CBV_BYTES + 16,
+                256,
+                0x1_0000_0400,
+                131_072,
+                || false
+            ),
+            HeapfeedCbvDecision::Unavailable
+        );
+    }
 }

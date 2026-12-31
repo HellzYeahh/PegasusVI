@@ -17,7 +17,8 @@ use super::crossing::{QueueReach, across};
 use super::line::{Late, QUEUE_ORDER, RELAY_FETCH, line};
 use super::submit_rules::{furthest, must_wait, send_waits_for};
 use super::{
-    COPIES_UNSIGNALLED, COPY_COUNTS, COPY_SIGNAL_COUNT, COPY_WAITS, Host, end_on_gpu_failure,
+    COPIES_UNSIGNALLED, COPY_COUNTS, COPY_SIGNAL_COUNT, COPY_SIGNAL_LOCK, COPY_SIGNALLED_SEQ,
+    COPY_WAITS, COPY_WORK_SEQ, Host, end_on_gpu_failure,
 };
 use crate::queues::{self as q, COMPUTE, MAIN};
 use crate::{cardzones, pieces};
@@ -314,9 +315,16 @@ impl Host {
         // Bindless compute reach and offloaded AS writes are not enumerated
         // by the upload records. Guard pending users in either direction of
         // a mapping change, and publish this send to later compute work.
+        //
+        // `UpdateTileMappings` submits an out-of-band WDDM paging-engine page-table
+        // update on `MAIN`: a GPU-only `q_main.Wait(&rt_fence)` is insufficient while
+        // `ASYNC_RT` still has in-flight work touching reserved RT buffers (`positions' pool`
+        // or `block of title structure memory`, triggering D3D12 ERROR id=1047 and live
+        // WDDM cross-queue page-table races). Drain `ASYNC_RT` to idle first (lock-free
+        // no-op when `ASYNC_RT` has already completed).
         self.graphics_send(q::SEND_TILES, |_| false);
         if crate::pegasus_async::is_active() {
-            crate::pegasus_async::direct_wait_pending(&self.queues[MAIN], MAIN);
+            crate::pegasus_async::wait_idle();
         }
         crate::submitzones::host(|| put(&self.queues[MAIN]));
         if geometry {
@@ -363,22 +371,87 @@ impl Host {
         pieces::copy_queue_waited();
     }
 
+    /// Waits on the CPU until all queued reserved-buffer tile mappings have completed
+    /// on `MAIN` (0 ns fast path when `tiles_fence` is already up to date).
+    #[allow(dead_code)]
+    pub(super) fn wait_for_tiles_cpu(&self) {
+        let sent = self.tiles_sent.load(Relaxed);
+        if sent == 0 {
+            return;
+        }
+        // SAFETY: plain read of live fence's completed value.
+        if unsafe { self.tiles_fence.GetCompletedValue() } >= sent {
+            return;
+        }
+        // SAFETY: wait on live `tiles_fence` using a temporary auto-reset Win32 event.
+        unsafe {
+            let ev = windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            );
+            if !ev.is_null() {
+                match self
+                    .tiles_fence
+                    .SetEventOnCompletion(sent, windows::Win32::Foundation::HANDLE(ev))
+                {
+                    Ok(()) => {
+                        windows_sys::Win32::System::Threading::WaitForSingleObject(
+                            ev,
+                            windows_sys::Win32::System::Threading::INFINITE,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target_fence = sent,
+                            error = %err,
+                            "host: tiles_fence.SetEventOnCompletion failed; falling back to spin wait"
+                        );
+                        while self.tiles_fence.GetCompletedValue() < sent {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                windows_sys::Win32::Foundation::CloseHandle(ev);
+            } else {
+                while self.tiles_fence.GetCompletedValue() < sent {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
     /// Signals the copy fence once behind the copy queue's work sent since
     /// its last signal, if there is any, so that the copy engine can run
-    /// it while the submission is still being prepared. Under the
-    /// submission lock, as the copy sends are.
+    /// it while the submission is still being prepared. Safe to invoke from
+    /// both submission threads and non-submission retirement callers via leaf
+    /// lock [`COPY_SIGNAL_LOCK`] (zero lock on fast path when no copies owe a signal).
     pub(super) fn signal_copy_work(&self) {
-        if !COPIES_UNSIGNALLED.swap(false, Relaxed) {
+        if !COPIES_UNSIGNALLED.load(Acquire)
+            && COPY_SIGNALLED_SEQ.load(Acquire) == COPY_WORK_SEQ.load(Acquire)
+        {
+            return;
+        }
+        let _guard = COPY_SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let target_seq = COPY_WORK_SEQ.load(Acquire);
+        let had_flag = COPIES_UNSIGNALLED.load(Acquire);
+        if !had_flag && COPY_SIGNALLED_SEQ.load(Acquire) == target_seq {
             return;
         }
         let next = self.copy_sent.load(Acquire) + 1;
-        // SAFETY: the copy queue and the fence it signals.
+        // SAFETY: `COPY_SIGNAL_LOCK` strictly serializes `copy_queue.Signal` calls
+        // on the free-threaded D3D12 copy queue and fence so values queue monotonically.
         if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, next) } {
             end_on_gpu_failure(format_args!(
                 "the copy queue's fence could not be signalled ({e})"
             ));
         }
         self.copy_sent.store(next, Release);
+        COPY_SIGNALLED_SEQ.store(target_seq, Release);
+        if COPY_WORK_SEQ.load(Acquire) == target_seq {
+            COPIES_UNSIGNALLED.store(false, Release);
+        }
         COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Relaxed);
     }
 

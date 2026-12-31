@@ -15,11 +15,12 @@ pub(crate) const MASK_TILES_X: usize = 16;
 pub(crate) const MASK_TILES_Y: usize = 16;
 pub(crate) const MASK_TILE_COUNT: usize = MASK_TILES_X * MASK_TILES_Y;
 
-/// Offsets inside the combined `TileStats` structured buffer (per ring slot).
+/// Offsets inside the `MAIN`-queue `TileStats` structured buffer (per ring slot).
+/// Post-upscale tiles live in a disjoint `PostReadbackSlot` ring so `Pegasus PRESENT`
+/// and `Pegasus MAIN` never share UAV/readback buffers across queues.
 pub(crate) const PRE_TILE_OFFSET: usize = 0;
-pub(crate) const POST_TILE_OFFSET: usize = COLOR_TILE_COUNT;
-pub(crate) const MASK_TILE_OFFSET: usize = COLOR_TILE_COUNT * 2;
-pub(crate) const TOTAL_TILE_SLOTS: usize = COLOR_TILE_COUNT * 2 + MASK_TILE_COUNT;
+pub(crate) const MASK_TILE_OFFSET: usize = COLOR_TILE_COUNT;
+pub(crate) const TOTAL_TILE_SLOTS: usize = COLOR_TILE_COUNT + MASK_TILE_COUNT;
 
 /// Rolling CPU forensic ring depth (120 frames).
 pub(crate) const FRAME_RING_CAP: usize = 120;
@@ -30,9 +31,12 @@ pub(crate) const FRAME_RING_CAP: usize = 120;
 const MIN_3D_SCENE_DRAWS: u32 = 500;
 
 /// Minimum world-space camera translation per frame (`m/frame`, ~45-54 km/h at 50-60 FPS)
-/// classified as fast driving so single-frame 1-2 tile highway light-pass-by / specular-glint
-/// flashes are cleanly filtered without hiding real multi-tile strobes or static-camera flickers.
+/// classified as fast driving for the lamp and specular glint filters.
 pub(crate) const FAST_DRIVE_SPEED_M_PER_FRAME: f32 = 0.25;
+
+/// Moving lamps can briefly affect 3–9 tiles on the 32x18 pre-upscale grid.
+/// Keep larger events eligible on the first reversal.
+const MAX_PASSING_LAMP_TILES: u32 = 9;
 
 /// Single-frame world-space translation threshold (`m/frame`) treated as a camera teleport/cut.
 const TELEPORT_POS_DELTA_M: f32 = 25.0;
@@ -336,6 +340,11 @@ impl AnomalyEvent {
         }
         j.key_u64("cluster_tiles", u64::from(self.cluster_tiles));
         j.key_f64("delta_metric", f64::from(self.delta_metric));
+        if self.kind == AnomalyKind::LightFlicker {
+            j.key_u64("sustained_frames", u64::from(self.sustained_frames));
+            j.key_f64("pre_delta", f64::from(self.pre_delta));
+            j.key_f64("post_delta", f64::from(self.post_delta));
+        }
         j.key_f64("cam_delta_deg", f64::from(self.camera_delta_deg));
         j.key_f64("cam_speed_m_per_f", f64::from(self.cam_speed_m_per_f));
         if let Some(sm) = self.shadow_mask_delta {
@@ -602,15 +611,74 @@ impl SessionSummary {
     }
 }
 
+// One bit per affected tile, accumulated in the existing pre-upscale scan.
+type FlickerTiles = [u64; COLOR_TILE_COUNT.div_ceil(64)];
+
+#[derive(Default)]
+struct FlickerStreak<T> {
+    frame: u64,
+    region: T,
+    count: u32,
+}
+
+const FLICKER_WINDOW: usize = 3;
+
+#[derive(Default)]
+struct FlickerHistory {
+    pre_only: [FlickerStreak<FlickerTiles>; FLICKER_WINDOW],
+    post: FlickerStreak<(u32, u32)>,
+}
+
+impl FlickerHistory {
+    fn observe_pre(&mut self, frame: u64, region: FlickerTiles) -> u32 {
+        // Read before replacing the oldest slot. A strobe every third frame
+        // can share this window with two unrelated flashes.
+        let count = self
+            .pre_only
+            .iter()
+            .filter(|prev| {
+                (1..=FLICKER_WINDOW as u64).contains(&frame.saturating_sub(prev.frame))
+                    && prev
+                        .region
+                        .iter()
+                        .zip(&region)
+                        .any(|(old, new)| old & new != 0)
+            })
+            .max_by_key(|prev| prev.frame)
+            .map_or(1, |prev| prev.count.saturating_add(1));
+        self.pre_only[frame as usize % FLICKER_WINDOW] = FlickerStreak {
+            frame,
+            region,
+            count,
+        };
+        count
+    }
+
+    fn observe_post(&mut self, frame: u64, region: (u32, u32)) -> u32 {
+        let count = if (1..=FLICKER_WINDOW as u64).contains(&frame.saturating_sub(self.post.frame))
+            && region.0.abs_diff(self.post.region.0) <= 1
+            && region.1.abs_diff(self.post.region.1) <= 1
+        {
+            self.post.count.saturating_add(1)
+        } else {
+            1
+        };
+        self.post = FlickerStreak {
+            frame,
+            region,
+            count,
+        };
+        count
+    }
+}
+
 /// Stateful anomaly detection engine consuming CPU `FrameRecord`s and lagged GPU readbacks.
 pub(crate) struct DetectorEngine {
     pub(crate) ring: FrameRing,
     pub(crate) summary: SessionSummary,
     gpu_hist: Vec<GpuFrameReadback>,
     last_null_views: u32,
-    /// Tracks recent single/dual-tile post-upscale flicker candidate `(frame_seq, tile_xy, streak)`
-    /// so genuine sustained multi-frame flickers fire while 1-frame DLSS-RR specular glints are rejected.
-    last_post_flicker: Option<(u64, (u32, u32), u32)>,
+    flicker: FlickerHistory,
 }
 
 impl DetectorEngine {
@@ -620,7 +688,7 @@ impl DetectorEngine {
             summary: SessionSummary::default(),
             gpu_hist: Vec::with_capacity(4),
             last_null_views: 0,
-            last_post_flicker: None,
+            flicker: FlickerHistory::default(),
         }
     }
 
@@ -894,7 +962,7 @@ impl DetectorEngine {
                     &cur,
                     max_pan_deg,
                     max_speed_m_per_f,
-                    &mut self.last_post_flicker,
+                    &mut self.flicker,
                     &self.ring,
                 )
             {
@@ -1069,6 +1137,7 @@ fn scan_flicker_grid(
     g1: &[TileStats],
     g2: &[TileStats],
     is_linear_hdr: bool,
+    mut affected: Option<&mut FlickerTiles>,
 ) -> Option<(u32, (u32, u32), f32, &'static str)> {
     if g0.len() != COLOR_TILE_COUNT || g1.len() != COLOR_TILE_COUNT || g2.len() != COLOR_TILE_COUNT
     {
@@ -1100,20 +1169,21 @@ fn scan_flicker_grid(
         let up_d = (l1 - l0).min(l1 - l2);
         // V-shape drop (L[t-1] drops DOWN then snaps back).
         let dn_d = (l0 - l1).min(l2 - l1);
-        if up_d > thresh {
-            hits += 1;
-            if up_d > best_delta {
-                best_delta = up_d;
-                best_xy = ((idx % COLOR_TILES_X) as u32, (idx / COLOR_TILES_X) as u32);
-                best_polarity = "spike_lambda";
-            }
+        let (delta, polarity) = if up_d > thresh {
+            (up_d, "spike_lambda")
         } else if dn_d > thresh {
-            hits += 1;
-            if dn_d > best_delta {
-                best_delta = dn_d;
-                best_xy = ((idx % COLOR_TILES_X) as u32, (idx / COLOR_TILES_X) as u32);
-                best_polarity = "drop_v";
-            }
+            (dn_d, "drop_v")
+        } else {
+            continue;
+        };
+        if let Some(bits) = affected.as_mut() {
+            bits[idx / 64] |= 1u64 << (idx % 64);
+        }
+        hits += 1;
+        if delta > best_delta {
+            best_delta = delta;
+            best_xy = ((idx % COLOR_TILES_X) as u32, (idx / COLOR_TILES_X) as u32);
+            best_polarity = polarity;
         }
     }
     (hits > 0).then_some((hits, best_xy, best_delta, best_polarity))
@@ -1125,15 +1195,16 @@ fn detect_light_flicker(
     f2: &GpuFrameReadback,
     max_pan_deg: f32,
     max_speed_m_per_f: f32,
-    last_post_flicker: &mut Option<(u64, (u32, u32), u32)>,
+    history: &mut FlickerHistory,
     ring: &FrameRing,
 ) -> Option<AnomalyEvent> {
+    let mut pre_tiles = FlickerTiles::default();
     let pre_hit = match (&f0.pre_tiles, &f1.pre_tiles, &f2.pre_tiles) {
-        (Some(a), Some(b), Some(c)) => scan_flicker_grid(a, b, c, true),
+        (Some(a), Some(b), Some(c)) => scan_flicker_grid(a, b, c, true, Some(&mut pre_tiles)),
         _ => None,
     };
     let post_hit = match (&f0.post_tiles, &f1.post_tiles, &f2.post_tiles) {
-        (Some(a), Some(b), Some(c)) => scan_flicker_grid(a, b, c, false),
+        (Some(a), Some(b), Some(c)) => scan_flicker_grid(a, b, c, false, None),
         _ => None,
     };
 
@@ -1157,30 +1228,10 @@ fn detect_light_flicker(
     let pre_delta = pre_hit.map_or(0.0, |p| p.2);
     let post_delta = post_hit.map_or(0.0, |q| q.2);
 
-    // Track multi-frame sustained post-upscale flicker streaks on the same/adjacent tile
-    // so genuine persistent post-upscale strobes fire while 1-frame single/dual-tile
-    // DLSS-RR specular glints during driving are cleanly rejected.
-    let mut sustained_frames = 1u32;
-    if let Some((_, xy, _, _)) = post_hit {
-        if let Some((prev_seq, prev_xy, prev_streak)) = *last_post_flicker
-            && f1.frame_seq.saturating_sub(prev_seq) <= 3
-            && xy.0.abs_diff(prev_xy.0) <= 1
-            && xy.1.abs_diff(prev_xy.1) <= 1
-        {
-            sustained_frames = prev_streak.saturating_add(1);
-        }
-        *last_post_flicker = Some((f1.frame_seq, xy, sustained_frames));
-    }
-
-    // Sentinel v2 + Detour 42A FP gate:
-    // - Both pre+post (`both`): genuine scene-space + display strobe -> always accept on
-    //   static/slow camera; during fast driving (`max_speed_m_per_f >= 0.25 m/f`), filter
-    //   single-frame 1-2 tile highway light-pass-by / specular-glint flashes while keeping
-    //   100% sensitivity to multi-tile (`>= 3`), shadow-correlated, or sustained strobes.
-    // - Pre-upscale-only: require coherent cluster >= 3 tiles or shadow correlation.
-    // - Post-upscale-only: require coherent cluster >= 3 tiles OR shadow correlation OR
-    //   sustained multi-frame persistence (>= 2 frames), eliminating single-tile DLSS-RR
-    //   specular glint spam while keeping 100% sensitivity to real flicker!
+    // Keep the two histories independent. A passing lamp seen only before
+    // upscaling must never corroborate a later display-space glint.
+    let mut sustained_frames =
+        post_hit.map_or(1, |(_, xy, _, _)| history.observe_post(f1.frame_seq, xy));
     let fast_driving = max_speed_m_per_f >= FAST_DRIVE_SPEED_M_PER_FRAME;
     let (stage, (cluster, xy, delta, polarity)) = match (pre_hit, post_hit) {
         (Some(p), Some(q)) => {
@@ -1190,7 +1241,18 @@ fn detect_light_flicker(
             }
             ("both", if p.2 >= q.2 { p } else { q })
         }
-        (Some(p), None) if p.0 >= 3 || shadow_correlated => ("pre_upscale", p),
+        (Some(p), None) if p.0 >= 3 || shadow_correlated => {
+            // The grid scan counts hits across the frame, not connected components.
+            // A moving lamp can span several tiles for just one frame.
+            if fast_driving && !shadow_correlated && p.0 <= MAX_PASSING_LAMP_TILES {
+                // The brightest tile can move from one end of a strobe to the other.
+                sustained_frames = history.observe_pre(f1.frame_seq, pre_tiles);
+                if sustained_frames < 2 {
+                    return None;
+                }
+            }
+            ("pre_upscale", p)
+        }
         (Some(_), None) => return None,
         (None, Some(q)) if q.0 >= 3 || shadow_correlated || sustained_frames >= 2 => {
             ("post_upscale", q)
@@ -1205,8 +1267,11 @@ fn detect_light_flicker(
         qpc_ns: f1.qpc_ns,
         stage,
         summary: format!(
-            "3-frame {polarity} strobe in {stage} at tile ({},{}) cluster={cluster} dL={delta:.3}",
-            xy.0, xy.1
+            "3-frame {polarity} strobe in {stage} at tile ({},{}) cluster={cluster} dL={delta:.3} pre_tiles={} post_tiles={}",
+            xy.0,
+            xy.1,
+            pre_hit.map_or(0, |p| p.0),
+            post_hit.map_or(0, |q| q.0)
         ),
         tile_xy: Some(xy),
         tile_bbox: None,
@@ -1380,4 +1445,272 @@ fn detect_shadow_mask_drop(
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAMP: usize = 7 * COLOR_TILES_X + 12;
+
+    // Feed both rings so the detector looks up motion on the actual readback frame.
+    fn sample(
+        engine: &mut DetectorEngine,
+        seq: u64,
+        speed: f32,
+        pre: std::ops::Range<usize>,
+        post: Option<std::ops::Range<usize>>,
+        shadow: f32,
+    ) -> Vec<AnomalyEvent> {
+        let frame = prepare_frame(engine, seq, speed, pre, post, shadow);
+        engine.evaluate_gpu_frame(frame)
+    }
+
+    fn prepare_frame(
+        engine: &mut DetectorEngine,
+        seq: u64,
+        speed: f32,
+        pre: std::ops::Range<usize>,
+        post: Option<std::ops::Range<usize>>,
+        shadow: f32,
+    ) -> GpuFrameReadback {
+        let tiles = |bright: std::ops::Range<usize>| {
+            let mut grid = vec![
+                TileStats {
+                    mean_luma: 0.2,
+                    ..Default::default()
+                };
+                COLOR_TILE_COUNT
+            ];
+            for tile in &mut grid[bright] {
+                tile.mean_luma = 0.6;
+            }
+            grid
+        };
+        let _ = engine.ingest_cpu_frame(FrameRecord {
+            frame_seq: seq,
+            draws_total: 8400,
+            cam_speed_m_per_f: speed,
+            ..Default::default()
+        });
+        GpuFrameReadback {
+            frame_seq: seq,
+            qpc_ns: seq * 16_000_000,
+            cam_yaw_deg: 0.0,
+            cam_pitch_deg: 0.0,
+            reset_marker: false,
+            shadow_unpacks: 0,
+            shadow_restores: 0,
+            pre_tiles: Some(tiles(pre)),
+            post_tiles: post.map(tiles),
+            mask_tiles: Some(vec![
+                TileStats {
+                    mean_luma: shadow,
+                    ..Default::default()
+                };
+                MASK_TILE_COUNT
+            ]),
+        }
+    }
+
+    #[test]
+    fn fast_drive_pre_only_lamps_do_not_emit_or_promote_distant_or_stale_hits() {
+        for has_post in [true, false] {
+            let mut engine = DetectorEngine::new();
+            for seq in 1..=10 {
+                let pre = match seq {
+                    2 => LAMP..LAMP + 3,
+                    4 => 8..12,
+                    9 => 8..17,
+                    _ => 0..0,
+                };
+                let events = sample(&mut engine, seq, 0.65, pre, has_post.then_some(0..0), 0.7);
+                assert!(
+                    events.is_empty(),
+                    "frame {seq}, post present {has_post}: {events:?}"
+                );
+            }
+            assert_eq!(engine.summary.total_anomalies, 0);
+            assert_eq!(engine.summary.frames_watched, 10);
+        }
+    }
+
+    #[test]
+    fn fast_drive_repeated_pre_only_strobe_fires_on_second_reversal() {
+        let mut engine = DetectorEngine::new();
+        for seq in 1..=4 {
+            let pre = if seq % 2 == 0 { LAMP..LAMP + 4 } else { 0..0 };
+            let events = sample(&mut engine, seq, 0.25, pre, Some(0..0), 0.7);
+            if seq < 4 {
+                assert!(events.is_empty(), "{events:?}");
+            } else {
+                assert_eq!(events.len(), 1);
+                let ev = &events[0];
+                assert_eq!(ev.kind, AnomalyKind::LightFlicker);
+                assert_eq!(
+                    (ev.stage, ev.frame_seq, ev.sustained_frames),
+                    ("pre_upscale", 3, 2)
+                );
+                assert_eq!(ev.cluster_tiles, 4);
+                assert!(ev.pre_delta > 0.0 && ev.post_delta == 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_pre_strobe_survives_alternating_peaks_across_the_same_tiles() {
+        let mut engine = DetectorEngine::new();
+        for seq in 1..=9 {
+            let peak = match seq {
+                2 | 8 => Some(LAMP),
+                5 => Some(LAMP + 2),
+                _ => None,
+            };
+            let pre = if peak.is_some() { LAMP..LAMP + 3 } else { 0..0 };
+            let mut frame = prepare_frame(&mut engine, seq, 0.65, pre, Some(0..0), 0.7);
+            if let Some(idx) = peak {
+                frame.pre_tiles.as_mut().unwrap()[idx].mean_luma = 0.9;
+            }
+            let events = engine.evaluate_gpu_frame(frame);
+            if seq == 6 || seq == 9 {
+                assert_eq!(events.len(), 1, "lost recurring flash at frame {seq}");
+                let ev = &events[0];
+                assert_eq!(ev.kind, AnomalyKind::LightFlicker);
+                assert_eq!(
+                    (ev.stage, ev.frame_seq, ev.cluster_tiles),
+                    ("pre_upscale", seq - 1, 3)
+                );
+                assert_eq!(ev.sustained_frames, if seq == 6 { 2 } else { 3 });
+                assert_eq!(ev.tile_xy, Some(if seq == 6 { (14, 7) } else { (12, 7) }));
+            } else {
+                assert!(events.is_empty(), "unexpected alert at frame {seq}");
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_disjoint_rows_do_not_confirm_but_a_shared_tile_does() {
+        let mut engine = DetectorEngine::new();
+        for seq in 1..=9 {
+            let pre = match seq {
+                2 => 29..32,
+                5 => 61..64,
+                8 => 59..62,
+                _ => 0..0,
+            };
+            let events = sample(&mut engine, seq, 0.65, pre, None, 0.7);
+            if seq < 9 {
+                assert!(events.is_empty(), "unrelated row promoted at frame {seq}");
+            } else {
+                assert_eq!(events.len(), 1);
+                assert_eq!((events[0].frame_seq, events[0].sustained_frames), (8, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_pre_strobes_keep_independent_three_frame_histories() {
+        let mut engine = DetectorEngine::new();
+        let other = LAMP + 4 * COLOR_TILES_X;
+        for seq in 1..=10 {
+            let pre = match seq {
+                2 | 5 | 8 => LAMP..LAMP + 3,
+                3 | 6 | 9 => other..other + 3,
+                _ => 0..0,
+            };
+            let events = sample(&mut engine, seq, 0.65, pre, Some(0..0), 0.7);
+            let expected = match seq {
+                6 => (5, (12, 7), 2),
+                7 => (6, (12, 11), 2),
+                9 => (8, (12, 7), 3),
+                10 => (9, (12, 11), 3),
+                _ => {
+                    assert!(events.is_empty(), "premature alert at {seq}");
+                    continue;
+                }
+            };
+            assert_eq!(events.len(), 1, "lost interleaved strobe at {seq}");
+            let ev = &events[0];
+            assert_eq!(
+                (ev.kind, ev.stage),
+                (AnomalyKind::LightFlicker, "pre_upscale")
+            );
+            assert_eq!(
+                (ev.frame_seq, ev.tile_xy.unwrap(), ev.sustained_frames),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn global_shadow_stationary_and_display_strobes_still_fire_immediately() {
+        for (speed, pre_count, post_count, shadow, stage) in [
+            (0.65, COLOR_TILE_COUNT, 0, 0.7, "pre_upscale"),
+            (0.65, 10, 0, 0.7, "pre_upscale"),
+            (0.65, 1, 0, 0.6, "pre_upscale"),
+            (0.0, 3, 0, 0.7, "pre_upscale"),
+            (0.24, 3, 0, 0.7, "pre_upscale"),
+            (0.65, 0, 3, 0.7, "post_upscale"),
+            (0.65, 3, 3, 0.7, "both"),
+        ] {
+            let mut engine = DetectorEngine::new();
+            sample(&mut engine, 1, speed, 0..0, Some(0..0), 0.7);
+            sample(
+                &mut engine,
+                2,
+                speed,
+                0..pre_count,
+                Some(0..post_count),
+                shadow,
+            );
+            let events = sample(&mut engine, 3, speed, 0..0, Some(0..0), 0.7);
+            assert_eq!(events.len(), 1, "{stage} at {speed}: {events:?}");
+            let ev = &events[0];
+            assert_eq!(ev.kind, AnomalyKind::LightFlicker);
+            assert_eq!((ev.stage, ev.frame_seq, ev.sustained_frames), (stage, 2, 1));
+        }
+    }
+
+    #[test]
+    fn pre_only_candidate_cannot_confirm_a_post_glint() {
+        let mut engine = DetectorEngine::new();
+        for seq in 1..=5 {
+            let pre = if seq == 2 { LAMP..LAMP + 4 } else { 0..0 };
+            let post = if seq == 4 { LAMP..LAMP + 1 } else { 0..0 };
+            let events = sample(&mut engine, seq, 0.65, pre, Some(post), 0.7);
+            assert!(events.is_empty(), "{events:?}");
+        }
+    }
+
+    #[test]
+    fn both_reports_distinguish_post_persistence_from_a_larger_pre_cluster() {
+        // Either case can produce a one-tile peak on the stronger (post) grid.
+        for (pre_count, repeated, expected_streak) in [(1, true, 2), (3, false, 1)] {
+            let mut engine = DetectorEngine::new();
+            for seq in 1..=6 {
+                let pre = if seq == 5 {
+                    LAMP..LAMP + pre_count
+                } else {
+                    0..0
+                };
+                let post = if seq == 5 || (seq == 2 && repeated) {
+                    LAMP..LAMP + 1
+                } else {
+                    0..0
+                };
+                let events = sample(&mut engine, seq, 0.35, pre, Some(post), 0.7);
+                if seq < 6 {
+                    assert!(events.is_empty());
+                    continue;
+                }
+                assert_eq!(events.len(), 1);
+                let ev = &events[0];
+                assert_eq!((ev.stage, ev.frame_seq, ev.cluster_tiles), ("both", 5, 1));
+                assert_eq!(ev.sustained_frames, expected_streak);
+                let json = ev.to_jsonl();
+                assert!(json.contains(&format!(r#""sustained_frames":{expected_streak}"#)));
+                assert!(json.contains(&format!("pre_tiles={pre_count} post_tiles=1")));
+            }
+        }
+    }
 }

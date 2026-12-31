@@ -7849,7 +7849,7 @@ impl Module {
     }
 
     /// Rewrites all operand uses according to `repl` and strips replaced instructions from blocks.
-    pub(super) fn apply_replacements(&mut self, repl: &[Option<V>]) {
+    pub(in crate::emit) fn apply_replacements(&mut self, repl: &[Option<V>]) {
         let resolve = |mut v: V| -> V {
             let mut hops = 0;
             while let V::Inst(id) = v

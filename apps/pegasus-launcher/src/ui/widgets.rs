@@ -784,6 +784,40 @@ impl<'a> DrawCtx<'a> {
         self.draw_text(label, r, &self.text.body_center, fg);
     }
 
+    /// Compact 50%-scale companion CTA under `Play` (`Full Native Prepare`).
+    /// Luminous Forge Gold when native textures/geometry still need setup;
+    /// unclickable grayish-blue (zero gold) once full native preparation is complete
+    /// or while the launcher is busy.
+    pub fn draw_native_prepare_button(
+        &mut self,
+        r: D2D_RECT_F,
+        label: &str,
+        action: ActionId,
+        enabled: bool,
+    ) {
+        let (enabled, fx) = self.control(r, action, enabled, false);
+        if !enabled {
+            self.fill_rounded(r, theme::BUTTON_RADIUS, theme::SLATE_BLUE_BG);
+            self.stroke_rounded(r, theme::BUTTON_RADIUS, theme::SLATE_BLUE_BORDER, 1.0);
+            self.draw_text(label, r, &self.text.caption_center, theme::SLATE_BLUE_TEXT);
+        } else {
+            let c0 = mix(
+                mix(theme::GOLD, theme::GOLD_BRIGHT, fx.hover),
+                theme::GOLD_DIM,
+                0.7 * fx.press,
+            );
+            let c1 = mix(
+                mix(theme::GOLD_BRIGHT, theme::rgb(0xFF, 0xDB, 0x8A), fx.hover),
+                theme::GOLD,
+                fx.press,
+            );
+            self.fill_linear_gradient_rounded(r, theme::BUTTON_RADIUS, c0, c1, false);
+            self.button_shine(r, 0.50);
+            self.stroke_rounded(r, theme::BUTTON_RADIUS, theme::GOLD_BRIGHT, 1.0);
+            self.draw_text(label, r, &self.text.caption_center, theme::GOLD_TEXT_DARK);
+        }
+    }
+
     /// Obsidian & Gold smooth progress bar (`fraction` in `0.0..=1.0`).
     pub fn draw_progress_bar(&self, r: D2D_RECT_F, fraction: f32) {
         let h = r.bottom - r.top;

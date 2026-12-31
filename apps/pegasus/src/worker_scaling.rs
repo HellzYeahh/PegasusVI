@@ -654,21 +654,34 @@ fn wide_workers_opt_enabled() -> bool {
     }
 }
 
-/// Computes the default recording worker count from the active domain's physical core count:
-/// - `<= 8` physical cores (e.g. Ryzen 7 7800X3D or 8C X3D CCD): stays at `8` (A/B-proven
-///   optimal without oversubscribing physical cores).
-/// - `9..=11` physical cores: scales to `10` when `wide_enabled` is true.
-/// - `>= 12` physical cores (12C–24C CPUs): scales up to `12` when `wide_enabled` is true.
+/// Computes the default recording worker count from the active domain's physical
+/// core and logical CPU counts without oversubscribing small or non-HT domains:
+/// - `<= 6` active logical CPUs (e.g. `6C/6T` uniform non-HT): stays at `STOCK_WORKERS` (`5`).
+/// - `7` active logical CPUs: `6`; `8..=10` active logical CPUs (e.g. `4C/8T`, `8C/8T`, or
+///   unlocked `Core Ultra 5 225F` `6P+4E` `10C/10T` non-HT): `7` (leaves 1–3 CPUs clear for
+///   `title-main`, `pegasus-submit`, and `Pool 0/1` without oversubscribing non-HT cores).
+/// - `11..=15` active logical CPUs (`6C/12T`, `245K` `14C/14T`), or `<= 8` physical cores
+///   with SMT (`8C/16T` `7800X3D`, `7950X3D` CCD0, `14900K` `8P/16T`): `8`.
+/// - Wide CPUs (`wide_enabled`): `>= 12` physical AND `>= 20` logical (`12C/24T`, `265K`
+///   `20C/20T`, `285K` `24C/24T`, `16C/32T`) -> `12`; `>= 10` physical AND `>= 16` logical
+///   (`10C/20T`) -> `10`.
 fn default_workers_for_host(
     active_physical_cores: usize,
+    active_logical_cpus: usize,
     wide_enabled: bool,
     max_supported: usize,
 ) -> usize {
-    let target = if !wide_enabled {
+    let target = if active_logical_cpus <= 6 {
+        STOCK_WORKERS
+    } else if active_logical_cpus == 7 {
+        6
+    } else if active_logical_cpus <= 10 {
+        7
+    } else if !wide_enabled {
         LEGACY_MAX_SLOT_MASK_WORKERS
-    } else if active_physical_cores >= 12 {
+    } else if active_physical_cores >= 12 && active_logical_cpus >= 20 {
         WIDE_MAX_WORKERS
-    } else if active_physical_cores >= 10 {
+    } else if active_physical_cores >= 10 && active_logical_cpus >= 16 {
         10
     } else {
         LEGACY_MAX_SLOT_MASK_WORKERS
@@ -695,6 +708,7 @@ fn verify_wide_sites(spec: &Subrender, img: TitleImage) -> bool {
 fn resolve_requested_workers(
     max_supported: usize,
     active_physical_cores: usize,
+    active_logical_cpus: usize,
     wide_enabled: bool,
 ) -> Option<usize> {
     if let Ok(raw) = pegasus_core::env::var("PEGASUS_SUBRENDER_WORKERS") {
@@ -716,14 +730,23 @@ fn resolve_requested_workers(
         match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => return None,
             "0" | "false" | "no" | "off" => {
-                let target =
-                    default_workers_for_host(active_physical_cores, wide_enabled, max_supported);
+                let target = default_workers_for_host(
+                    active_physical_cores,
+                    active_logical_cpus,
+                    wide_enabled,
+                    max_supported,
+                );
                 return (target > STOCK_WORKERS).then_some(target);
             }
             _ => {}
         }
     }
-    let target = default_workers_for_host(active_physical_cores, wide_enabled, max_supported);
+    let target = default_workers_for_host(
+        active_physical_cores,
+        active_logical_cpus,
+        wide_enabled,
+        max_supported,
+    );
     (target > STOCK_WORKERS).then_some(target)
 }
 
@@ -750,7 +773,10 @@ fn expand_recording_workers_inner(build_hash: &str, img: TitleImage) -> usize {
     let cap =
         (STOCK_WORKERS + table_spec.added.len().min(pegasus_loader::MAX_ADDED)).min(max_limit);
     let active_phys = pegasus_hle::modules::placement::active_domain_physical_cores();
-    let Some(mut worker_count) = resolve_requested_workers(cap, active_phys, wide_enabled) else {
+    let active_logical = pegasus_hle::modules::placement::active_domain_logical_cpus();
+    let Some(mut worker_count) =
+        resolve_requested_workers(cap, active_phys, active_logical, wide_enabled)
+    else {
         return STOCK_WORKERS;
     };
     if worker_count > LEGACY_MAX_SLOT_MASK_WORKERS && !verify_wide_sites(table_spec, img) {
@@ -821,6 +847,7 @@ fn expand_recording_workers_inner(build_hash: &str, img: TitleImage) -> usize {
                 workers = worker_count,
                 wide_mode = worker_count > LEGACY_MAX_SLOT_MASK_WORKERS,
                 active_physical_cores = active_phys,
+                active_logical_cpus = active_logical,
                 extra_indices = ?extra_indices,
                 replayed_setters = setter_cnt,
                 "worker_scaling: expanded subrender workers (async compute disabled)"
@@ -1207,15 +1234,34 @@ mod tests {
     }
 
     #[test]
-    fn default_worker_scaling_keeps_8c_optimal_and_unlocks_10_to_12_on_wide_cpus() {
-        assert_eq!(default_workers_for_host(6, true, 12), 8);
-        assert_eq!(default_workers_for_host(8, true, 12), 8);
-        assert_eq!(default_workers_for_host(10, true, 12), 10);
-        assert_eq!(default_workers_for_host(12, true, 12), 12);
-        assert_eq!(default_workers_for_host(16, true, 12), 12);
-        assert_eq!(default_workers_for_host(24, true, 12), 12);
-        // Kill-switch PEGASUS_OPT_WIDE_WORKERS=0 caps defaults at 8 even on 16C+.
-        assert_eq!(default_workers_for_host(16, false, 12), 8);
+    fn default_worker_scaling_avoids_oversubscription_and_scales_cleanly_across_topologies() {
+        // Small / non-HT uniform CPUs (4C/4T, 6C/6T): stay at stock 5 workers.
+        assert_eq!(default_workers_for_host(4, 4, true, 12), 5);
+        assert_eq!(default_workers_for_host(6, 6, true, 12), 5);
+        // 7-9T / 8C non-HT: cap cleanly below logical CPUs.
+        assert_eq!(default_workers_for_host(7, 7, true, 12), 6);
+        assert_eq!(default_workers_for_host(4, 8, true, 12), 7);
+        assert_eq!(default_workers_for_host(8, 8, true, 12), 7);
+        // Core Ultra 5 225F (6P+4E unlocked = 10C/10T non-HT): 7 workers (leaves 3 cores
+        // for TitleMain, PegasusSubmit, and Pool 0/1 instead of oversubscribing to 10!).
+        assert_eq!(default_workers_for_host(10, 10, true, 12), 7);
+        // 6C/12T and Core Ultra 5 245K (14C/14T): 8 workers.
+        assert_eq!(default_workers_for_host(6, 12, true, 12), 8);
+        assert_eq!(default_workers_for_host(14, 14, true, 12), 8);
+        // 8C/16T (Ryzen 7 7800X3D, Ryzen 9 7950X3D CCD0, i9-14900K 8P/16T): optimal 8 workers.
+        assert_eq!(default_workers_for_host(8, 16, true, 12), 8);
+        // 10C/20T wide: 10 workers.
+        assert_eq!(default_workers_for_host(10, 20, true, 12), 10);
+        // Core Ultra 7 265K (20C/20T), Core Ultra 9 285K (24C/24T), 12C/24T, 16C/32T: 12 workers.
+        assert_eq!(default_workers_for_host(20, 20, true, 12), 12);
+        assert_eq!(default_workers_for_host(24, 24, true, 12), 12);
+        assert_eq!(default_workers_for_host(12, 24, true, 12), 12);
+        assert_eq!(default_workers_for_host(16, 32, true, 12), 12);
+        // Kill-switch PEGASUS_OPT_WIDE_WORKERS=0 caps defaults at 8 on wide CPUs while
+        // preserving small-CPU protection.
+        assert_eq!(default_workers_for_host(16, 32, false, 12), 8);
+        assert_eq!(default_workers_for_host(6, 6, false, 12), 5);
+        assert_eq!(default_workers_for_host(10, 10, false, 12), 7);
     }
 
     #[test]

@@ -372,6 +372,7 @@ struct CatalogScanOutcome {
     entries: OverrideTable,
     refused: u64,
     retired_ignored: u64,
+    uncompiled_hlsl: u64,
 }
 
 fn scan_catalog(root: &Path) -> Result<OverrideTable, String> {
@@ -383,6 +384,14 @@ fn scan_catalog(root: &Path) -> Result<OverrideTable, String> {
             retired_skipped = outcome.retired_ignored,
             "ignored retired v2.8.0 shader-replace files; using native compiled shaders"
         );
+    }
+    if outcome.entries.is_empty() && outcome.uncompiled_hlsl > 0 {
+        return Err(format!(
+            "shader-replace directory {} contains {} uncompiled .hlsl/.hlsli source file(s) and 0 compiled .dxil bundles; \
+             stage compiled DXIL binaries from target/shader-replace/ (or set PEGASUS_SHADER_REPLACE=0 to disable overrides)",
+            root.display(),
+            outcome.uncompiled_hlsl
+        ));
     }
     Ok(outcome.entries)
 }
@@ -406,6 +415,7 @@ fn scan_catalog_dir(root: &Path) -> Result<CatalogScanOutcome, String> {
     let mut view_files = Vec::new();
     let mut iface_files = Vec::new();
     let mut retired_ignored = 0u64;
+    let mut uncompiled_hlsl = 0u64;
 
     for path in files {
         let name = basename_utf8(&path);
@@ -416,6 +426,10 @@ fn scan_catalog_dir(root: &Path) -> Result<CatalogScanOutcome, String> {
         match path.extension().and_then(ffi::OsStr::to_str) {
             Some("views") => view_files.push(path),
             Some("interface") => iface_files.push(path),
+            Some(ext) if ext.eq_ignore_ascii_case("hlsl") || ext.eq_ignore_ascii_case("hlsli") => {
+                uncompiled_hlsl += 1;
+                dxil_files.push(path);
+            }
             _ => dxil_files.push(path),
         }
     }
@@ -559,6 +573,7 @@ fn scan_catalog_dir(root: &Path) -> Result<CatalogScanOutcome, String> {
         entries,
         refused,
         retired_ignored,
+        uncompiled_hlsl,
     })
 }
 
@@ -1061,7 +1076,22 @@ fn verify_and_install(
     binary: &VerifiedDxil,
     rtas_decls: &[RtasBindingSpec],
 ) -> Result<(), String> {
-    let merged = merge_rtas_views(shader, rtas_decls)?;
+    let mut merged = merge_rtas_views(shader, rtas_decls)?;
+    // Host-owned descriptor metadata tables (`SLOT_STRIDES` / `SLOT_SHIFTS` in
+    // `ROOT_CBV_SPACE`) are always bindable globally by `draw/bind.rs` even when
+    // the translated shader did not need `SLOT_STRIDES` directly.
+    for b in &binary.reflected {
+        if b.kind == 4
+            && b.space == ROOT_CBV_SPACE
+            && !b.rtas
+            && b.first_reg == b.last_reg
+            && let Ok(slot) = u8::try_from(b.first_reg)
+            && (slot == SLOT_STRIDES || slot == SLOT_SHIFTS)
+            && !merged.root_srvs.contains(&slot)
+        {
+            merged.root_srvs.push(slot);
+        }
+    }
     for b in &binary.reflected {
         let bad_span = b.last_reg < b.first_reg || (b.last_reg - b.first_reg) >= 256;
         if bad_span || (b.first_reg..=b.last_reg).any(|r| !binding_allowed(&merged, b, r)) {
@@ -1422,6 +1452,7 @@ pub fn without_translation(
         stage: console_prog.stage,
         dxil: Vec::new(),
         writes_resource_heap: false,
+        uses_heap_rtas: entry.heap_rtas,
         promoted: Vec::new(),
         slot_views: Vec::new(),
         constant_reads: Vec::new(),
@@ -1935,8 +1966,6 @@ mod shader_replace_unit_tests {
                 std::fs::write(heap_2m.join(format!("{hex}.{stg}.dxil")), bytes).unwrap();
                 if sidecars {
                     std::fs::write(root.join(format!("{hex}.{stg}.views")), "0 1 0\n").unwrap();
-                    std::fs::write(root.join(format!("{hex}.{stg}.interface")), "strides\n")
-                        .unwrap();
                 }
             }
         }
@@ -2003,7 +2032,7 @@ mod shader_replace_unit_tests {
                 .values()
                 .filter(|e| e.standalone.is_some())
                 .count(),
-            5
+            0
         );
         for retired_key in [
             (ShaderKeyHash(0x0273_7aba_304c_298a), "compute"),
@@ -2350,5 +2379,140 @@ mod shader_replace_unit_tests {
             pos_adapt > pos_else,
             "adapt_exp must stay sunk inside !use_lut else branch"
         );
+    }
+
+    #[test]
+    fn verify_and_install_allows_host_owned_slot_strides_without_interface_sidecar() {
+        let mut base = HostShader {
+            stage: pegasus_shader::HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43],
+            user_data: vec![
+                UserData {
+                    index: 4,
+                    slot: 0,
+                    root: RootType::Table,
+                    dword: 0,
+                },
+                UserData {
+                    index: 5,
+                    slot: 1,
+                    root: RootType::Table,
+                    dword: 0,
+                },
+                UserData {
+                    index: 7,
+                    slot: 0,
+                    root: RootType::Other(USER_GROUP_BASE),
+                    dword: 0,
+                },
+                UserData {
+                    index: 8,
+                    slot: 1,
+                    root: RootType::Other(rt_sites::USER_RTAS),
+                    dword: 24,
+                },
+            ],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS, rt_sites::SLOT_RTAS],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted: Vec::new(),
+            writes_resource_heap: false,
+            uses_heap_rtas: true,
+        };
+        let bin = VerifiedDxil {
+            source_path: PathBuf::from("002e93a6cc2aa355.compute.dxil"),
+            container_bytes: vec![1, 2, 3, 4],
+            digest_repaired: false,
+            reflected: vec![
+                ReflectedBinding {
+                    kind: 2,
+                    space: USER_DATA_SPACE,
+                    first_reg: 0,
+                    last_reg: 0,
+                    rtas: false,
+                },
+                ReflectedBinding {
+                    kind: 4,
+                    space: ROOT_CBV_SPACE,
+                    first_reg: u32::from(rt_sites::SLOT_RTAS),
+                    last_reg: u32::from(rt_sites::SLOT_RTAS),
+                    rtas: true,
+                },
+                ReflectedBinding {
+                    kind: 4,
+                    space: ROOT_CBV_SPACE,
+                    first_reg: u32::from(SLOT_TABLES),
+                    last_reg: u32::from(SLOT_TABLES),
+                    rtas: false,
+                },
+                ReflectedBinding {
+                    kind: 4,
+                    space: ROOT_CBV_SPACE,
+                    first_reg: u32::from(SLOT_SHIFTS),
+                    last_reg: u32::from(SLOT_SHIFTS),
+                    rtas: false,
+                },
+                ReflectedBinding {
+                    kind: 4,
+                    space: ROOT_CBV_SPACE,
+                    first_reg: u32::from(SLOT_STRIDES),
+                    last_reg: u32::from(SLOT_STRIDES),
+                    rtas: false,
+                },
+            ],
+        };
+        let decls = [RtasBindingSpec {
+            slot_idx: 0,
+            root_param: 1,
+            dword_off: 24,
+            wants_positions: false,
+        }];
+        verify_and_install(&mut base, &bin, &decls)
+            .expect("replacement using host SLOT_STRIDES must install on translated interface");
+        assert!(base.root_srvs.contains(&SLOT_STRIDES));
+        assert!(base.uses_heap_rtas);
+    }
+
+    #[test]
+    fn scan_catalog_fails_fast_when_only_uncompiled_hlsl_staged() {
+        let unique = format!(
+            "pegasus_shader_replace_hlsl_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // Empty dir remains valid (zero overrides, zero uncompiled HLSL).
+        assert!(
+            scan_catalog(&dir)
+                .expect("empty shader-replace dir should succeed")
+                .is_empty()
+        );
+        // Raw HLSL source staged instead of compiled DXIL must fail loudly instead of silently returning 0 bundles.
+        std::fs::write(
+            dir.join("002e93a6cc2aa355.compute.hlsl"),
+            b"[numthreads(8,8,1)] void main() {}",
+        )
+        .expect("write hlsl");
+        let err = match scan_catalog(&dir) {
+            Err(e) => e,
+            Ok(_) => panic!("raw .hlsl-only dir must fail fast"),
+        };
+        assert!(
+            err.contains("uncompiled .hlsl/.hlsli"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

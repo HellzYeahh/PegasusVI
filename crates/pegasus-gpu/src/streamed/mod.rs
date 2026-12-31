@@ -177,64 +177,13 @@ pub fn placed(windows: PagerWindows, spans: &[(usize, usize)]) {
             crate::finals::make(FinalKind::StreamedChunk, start, stop, from, "a placement");
         }
     }
-    give_up(&loaded_pages);
+    crate::uma_reclaim::enqueue_loaded_texture_discards(loaded_pages);
     crate::pieces::reclaim_placed(&kept);
 }
 
-/// How one run of pages went back to the system.
-enum Returned {
-    /// `DiscardVirtualMemory` took it: on Windows the pages leave the
-    /// working set at once.
-    Discarded,
-    /// That was refused and `VirtualAlloc` with `MEM_RESET` took it.
-    ResetTook,
-    /// Both refused; the pages stay as they were.
-    Untouched,
-}
-
-/// Gives the content of the run `[from, to)` (title memory, committed) back
-/// to the system, the range staying committed. Under Wine both calls come
-/// down to `madvise(MADV_DONTNEED)`: the memory is let go at once and a
-/// later read finds zeros.
-fn return_run(from: usize, to: usize) -> Returned {
-    use windows_sys::Win32::System::Memory as memory;
-    let bytes = to - from;
-    // SAFETY: committed pages of a chunk the title has just placed, holding
-    // only loaded textures' bytes, which the card has and which nothing
-    // reads here again (see `placed`).
-    if unsafe { memory::DiscardVirtualMemory(from as *mut _, bytes) } == 0 {
-        return Returned::Discarded;
-    }
-    // SAFETY: as above; a reset ignores the protection given.
-    let reset = unsafe {
-        memory::VirtualAlloc(
-            from as *const _,
-            bytes,
-            memory::MEM_RESET,
-            memory::PAGE_NOACCESS,
-        )
-    };
-    if reset.is_null() {
-        Returned::Untouched
-    } else {
-        Returned::ResetTook
-    }
-}
-
-/// Gives back the pages `runs` (sorted, apart), counting what each call
-/// did (`crate::mips::given_up`).
+#[cfg(test)]
 fn give_up(runs: &[(usize, usize)]) {
-    if runs.is_empty() {
-        return;
-    }
-    let _zone = pegasus_tracy::zone!("streamed: loaded textures' pages returned");
-    let mut bytes = [0u64; 3];
-    for &(from, to) in runs {
-        let how = return_run(from, to) as usize;
-        bytes[how] += (to - from) as u64;
-    }
-    let [discarded, reset, kept] = bytes;
-    crate::mips::given_up(discarded, reset, kept);
+    crate::uma_reclaim::discard_loaded_texture_runs_sync(runs);
 }
 
 /// The title has written the vertices of a vertex-buffer editor copy whose
@@ -271,6 +220,7 @@ pub fn released(windows: PagerWindows, from: usize, bytes: usize, path: ChunkRel
     // Textures the title placed there leave `crate::texevents` first,
     // while the windows kept are still the earlier ones.
     crate::texevents::released(start, span);
+    crate::uma_reclaim::invalidate_blas_range(from, span);
     TOLD.keep(windows);
     #[cfg(feature = "diagnostics")]
     heardof::RETURNS.fetch_add(1, Relaxed);

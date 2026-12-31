@@ -944,3 +944,231 @@ fn twin_plane_uav_used_tracks_stencil_only_vs_depth_plane_requests() {
 
     assert_eq!(resource_release(stencil), 0);
 }
+
+fn texture_alias(address: u64, width: u64) -> This {
+    let d = ResourceDescV1::from_desc(desc(words(3, width, 64, 1, 1, 28, 1, 0, 1)));
+    let mut made = std::ptr::null();
+    assert_eq!(at_address(std::ptr::null(), address, &d, &mut made), S_OK);
+    made
+}
+
+#[test]
+fn native_texture_refused_or_probe_creation_never_displaces_live_target() {
+    let address = title_memory(0x1_0000);
+    let target = texture_alias(address, 64);
+    let d = ResourceDescV1::from_desc(desc(words(3, 64, 64, 1, 1, 28, 1, 0, 1)));
+    let create =
+        |iid, out| create_at_address(std::ptr::null(), address, &d, 0, std::ptr::null(), iid, out);
+    let mut rejected = target;
+    assert_eq!(create(&[0x55; 16], &mut rejected), object::E_NOINTERFACE);
+    assert!(rejected.is_null());
+    let after_refusal = object_at(address);
+    assert_eq!(
+        create(&RESOURCE_IIDS[0], std::ptr::null_mut()),
+        object::S_FALSE
+    );
+    let after_probe = object_at(address);
+    assert_eq!(resource_release(target), 0);
+    assert_eq!(after_refusal, Some(ObjectThere::HostTarget));
+    assert_eq!(after_probe, Some(ObjectThere::HostTarget));
+    assert_eq!(object_at(address), None);
+}
+
+#[test]
+fn native_texture_final_release_drains_inspection_and_unpublishes_once() {
+    use crate::native_book::{global_book, register_title_texture};
+    let address = title_memory(0x1_0000);
+    let ptr = texture_alias(address, 64);
+    let key = ptr as usize;
+    let h = register_title_texture(key, address, "reader");
+    assert!(h.is_valid());
+    assert_eq!(object::add_ref(ptr), 2);
+    assert_eq!(resource_release(ptr), 1);
+
+    std::thread::scope(|scope| {
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
+        // Start the last release while the inspection owns the live read guard.
+        // Do not acquire another COM reference to keep the reader alive.
+        let releaser = with_title_texture(ptr, |(va, _, _), claim| {
+            let releaser = scope.spawn(move || {
+                ready.send(()).unwrap();
+                resource_release(key as This)
+            });
+            started.recv().unwrap();
+            assert_eq!(va, address);
+            assert_eq!(*claim, h);
+            assert!(!releaser.is_finished());
+            assert_eq!(global_book().lookup_span(address, 1).unwrap().handle, h);
+            releaser
+        })
+        .unwrap();
+        assert_eq!(releaser.join().unwrap(), 0);
+    });
+    assert!(with_live_texture(key, || ()).is_none());
+    assert!(global_book().lookup_span(address, 1).is_none());
+    assert_eq!(object_at(address), None);
+}
+
+#[test]
+fn native_texture_shared_registration_lasts_until_both_aliases_leave() {
+    use crate::native_book::{global_book, register_title_texture};
+    let address = title_memory(0x1_0000);
+    for reverse in [false, true] {
+        let a = texture_alias(address, 64);
+        let b = texture_alias(address, 64);
+        let h = register_title_texture(a as usize, 0, "first");
+        assert!(h.is_valid());
+        assert_eq!(h, register_title_texture(a as usize, address, "repeat"));
+        assert_eq!(h, register_title_texture(b as usize, 0, "second"));
+        let (first, last) = if reverse { (b, a) } else { (a, b) };
+        assert_eq!(resource_release(first), 0);
+        assert_eq!(
+            global_book().lookup_span(address, 1).map(|r| r.handle),
+            Some(h)
+        );
+        assert_eq!(resource_release(last), 0);
+        assert!(global_book().lookup_span(address, 1).is_none());
+    }
+}
+
+#[test]
+fn native_texture_unregistered_and_superseded_aliases_cannot_retire_replacement() {
+    use crate::native_book::{global_book, register_title_texture};
+    let address = title_memory(0x8_0000);
+    let unregistered = texture_alias(address, 64);
+    let a = texture_alias(address, 64);
+    let b = texture_alias(address, 1024);
+    let old = register_title_texture(a as usize, 0, "small");
+    let new = register_title_texture(b as usize, 0, "large");
+    assert!(old.is_valid() && new.is_valid() && old != new);
+    for obsolete in [a, unregistered] {
+        assert_eq!(resource_release(obsolete), 0);
+        assert_eq!(
+            global_book().lookup_span(address, 1).map(|r| r.handle),
+            Some(new)
+        );
+    }
+    assert_eq!(resource_release(b), 0);
+    assert!(global_book().lookup_span(address, 1).is_none());
+}
+
+#[test]
+fn native_texture_rebinding_moves_ownership_to_the_hinted_va() {
+    use crate::native_book::{global_book, register_title_texture};
+    let address = title_memory(0x2_0000);
+    let hint = address + 0x1_0000;
+    let a = texture_alias(address, 64);
+    let old = register_title_texture(a as usize, 0, "original");
+    let new = register_title_texture(a as usize, hint, "placed");
+    assert!(old.is_valid() && new.is_valid() && old != new);
+    assert!(global_book().lookup_span(address, 1).is_none());
+    assert_eq!(global_book().lookup_span(hint, 1).unwrap().handle, new);
+    assert_eq!(resource_release(a), 0);
+    assert!(global_book().lookup_span(hint, 1).is_none());
+}
+
+#[test]
+fn native_texture_and_address_owners_release_independently() {
+    use crate::native_book::{
+        NativeEntryDesc, global_book, register_title_texture, retire_by_va_current,
+    };
+    let address = title_memory(0x1_0000);
+    for texture_first in [false, true] {
+        let a = texture_alias(address, 64);
+        let b = texture_alias(address, 64);
+        let h = register_title_texture(a as usize, 0, "texture");
+        assert_eq!(h, register_title_texture(b as usize, 0, "alias"));
+        let book = global_book();
+        let r = book.lookup_span(address, 1).unwrap();
+        assert_eq!(
+            h,
+            book.register(NativeEntryDesc::new(
+                address, r.size, r.purpose, r.backing, true, 0, 0, "address",
+            ))
+        );
+        assert_eq!(resource_release(b), 0);
+        if texture_first {
+            assert_eq!(resource_release(a), 0);
+            assert_eq!(book.lookup_span(address, 1).unwrap().handle, h);
+            retire_by_va_current(address);
+        } else {
+            retire_by_va_current(address);
+            assert_eq!(book.lookup_span(address, 1).unwrap().handle, h);
+            assert_eq!(resource_release(a), 0);
+        }
+        assert!(book.lookup_span(address, 1).is_none());
+    }
+}
+
+fn inspect_title_texture(ptr: This) -> Option<(u64, u64, u32)> {
+    with_title_texture(ptr, |info, _| info)
+}
+
+#[test]
+fn native_texture_inspection_requires_a_live_table_entry() {
+    // A well-formed, unlisted header makes the stale-pointer regression safe to exercise.
+    let detached = Resource {
+        object: Object::new(&RESOURCE_FUNCTIONS),
+        backing: Backing::Address(title_memory(0x1_0000) as *mut u8),
+        host: HostSide::waiting(0, std::ptr::null(), &[]),
+        desc: desc(words(3, 64, 64, 1, 1, 28, 1, 0, 1)),
+        heap: DEFAULT_HEAP,
+        heap_flags: 0,
+        gpu_only_taken: false,
+        native_texture: std::sync::Mutex::new(crate::native_book::NativeHandle::INVALID),
+    };
+    assert!(inspect_title_texture((&raw const detached).cast()).is_none());
+}
+
+#[test]
+fn inspect_title_texture_rejects_handle_backing_and_uses_exact_footprint() {
+    // 1. VA-backed 64x64 RGBA16F (format 10, 8 bytes/texel) texture:
+    //    `width * height * depth` would be 4096, whereas `footprint(&desc)?.size` is >= 64 KiB.
+    let tex_words = words(3, 64, 64, 1, 1, 10, 1, 0, 1);
+    let tex_desc = desc(tex_words);
+    let expected_bytes = footprint(&tex_desc)
+        .expect("valid 64x64 RGBA16F footprint")
+        .size;
+    assert!(
+        expected_bytes > 64 * 64,
+        "footprint ({expected_bytes}) must reflect real pixel/alignment layout, not W*H*D"
+    );
+
+    let committed = committed_of(tex_words);
+    let (va, bytes, flags) =
+        inspect_title_texture(committed).expect("VA-backed texture must inspect");
+    assert_ne!(va, 0);
+    assert_eq!(bytes, expected_bytes);
+    assert_eq!(flags, 1);
+
+    // 2. Linear buffer (dimension=1) must return None.
+    let buf = committed_of(words(1, 4096, 1, 1, 1, 0, 1, 1, 0));
+    assert!(inspect_title_texture(buf).is_none());
+
+    // 3. Handle-backed mip-streamed texture (`Backing::Handle(_)`) MUST return None so
+    //    synthetic `LoadedHandle` IDs are NEVER registered as VAs in `NativeResourceBook`!
+    // SAFETY: Clone header from `committed` with `Backing::Handle(0xDEAD_BEEF)` on stack
+    // solely for read-only inspection (never released through COM).
+    let handle_backed = Resource {
+        object: Object::new(&RESOURCE_FUNCTIONS),
+        backing: Backing::Handle(0xDEAD_BEEF),
+        host: HostSide::waiting(0, std::ptr::null(), &[]),
+        desc: tex_desc,
+        heap: DEFAULT_HEAP,
+        heap_flags: 0,
+        gpu_only_taken: false,
+        native_texture: std::sync::Mutex::new(crate::native_book::NativeHandle::INVALID),
+    };
+    let handle_ptr = (&raw const handle_backed).cast::<object::Object>();
+    assert!(is_resource(handle_ptr));
+    enter_texture(&handle_backed);
+    assert!(
+        inspect_title_texture(handle_ptr).is_none(),
+        "Backing::Handle(_) MUST return None from inspect_title_texture"
+    );
+    // This stack fixture bypasses COM Release, so unpublish it explicitly.
+    leave(&handle_backed);
+
+    assert_eq!(resource_release(buf), 0);
+    assert_eq!(resource_release(committed), 0);
+}

@@ -144,7 +144,7 @@ fn locked_or_poisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// mapped. Its own resource rather than a slice of a shared heap, so that
 /// once retired its address holds no memory at all.
 struct Shelf {
-    gpu: ID3D12Resource,
+    gpu: Arc<crate::native_book::book::Binding<ID3D12Resource>>,
     cpu: usize,
     bytes: u64,
 }
@@ -215,8 +215,22 @@ impl Shelf {
         );
         TALLY.bump(SHELVES_MADE);
         TALLY.bump_by(SHELF_BYTES, bytes);
+        // Publish the exact mapped resource before exposing its address.
+        // Sharing a shelf holds the same allocation, never an extra COM ref.
+        let handle = crate::native_book::register_texture_readback(
+            cpu as u64,
+            bytes,
+            "copyback::buffers::Shelf",
+        );
+        // SAFETY: this mapped allocation is a live linear D3D12 buffer.
+        let gpu_va = unsafe { resource.GetGPUVirtualAddress() };
         Some(Shelf {
-            gpu: resource,
+            gpu: Arc::new(crate::native_book::book::Binding::new(
+                crate::native_book::book::Kind::Shelf,
+                gpu_va,
+                resource,
+                handle,
+            )),
             cpu: cpu as usize,
             bytes,
         })
@@ -237,6 +251,7 @@ impl Shelf {
     fn retire(self) {
         TALLY.bump(SHELVES_RETIRED);
         TALLY.bump_by(SHELF_BYTES_RETIRED, self.bytes);
+        crate::native_book::global_book().release_shelf(self.gpu.handle());
         crate::host::retire(self.gpu);
     }
 }
@@ -605,7 +620,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, fills: &[Fill]) {
         // retired shelf is dropped only after this submission finishes).
         unsafe {
             let into = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: borrowed(&mirror.shelf.gpu),
+                pResource: borrowed(mirror.shelf.gpu.get(true)),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: mirror.layout,
@@ -735,8 +750,9 @@ fn item_shelf(
     let rows_bytes = padded_bytes(&layout, row_count);
     let shelf = Shelf::open(rows_bytes.max(u64::from(at_least))).ok_or(NoMirror::NoBuffer)?;
     let address = shelf.cpu;
+    let shelf_bytes = shelf.bytes;
     TALLY.bump(MADE_FOR + ReadbackCase::Item as usize);
-    TALLY.bump_by(MADE_BYTES_FOR + ReadbackCase::Item as usize, shelf.bytes);
+    TALLY.bump_by(MADE_BYTES_FOR + ReadbackCase::Item as usize, shelf_bytes);
     TALLY.bump(ITEM_SHELVES);
     {
         let mut book = books_mut();
@@ -780,9 +796,10 @@ pub fn item_copy(title_list: usize, destination: usize) -> bool {
         list_object,
         texture_object,
         copy.subresource,
-        &copy.into,
+        copy.into.get(false),
         copy.layout,
     ) {
+        copy.into.get(true);
         TALLY.bump(ITEM_COPIES);
         TALLY.bump(COPIES_FOR + ReadbackCase::Item as usize);
         let moved = u64::from(copy.layout.Footprint.RowPitch) * u64::from(copy.row_count);
@@ -799,7 +816,7 @@ pub fn item_copy(title_list: usize, destination: usize) -> bool {
 
 /// What an item's copy needs, copied out of its [`ItemShelf`].
 struct ItemCopy {
-    into: ID3D12Resource,
+    into: Arc<crate::native_book::book::Binding<ID3D12Resource>>,
     texture: usize,
     subresource: u32,
     layout: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,

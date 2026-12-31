@@ -176,9 +176,14 @@ pub(super) fn depth_bounds(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
             d.SampleDesc,
         );
-    match d.GS.pShaderBytecode.is_null() {
+    let stream = match d.GS.pShaderBytecode.is_null() {
         true => stream,
         false => stream.with(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
+    };
+    if d.Flags != D3D12_PIPELINE_STATE_FLAG_NONE {
+        stream.with(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, d.Flags)
+    } else {
+        stream
     }
 }
 
@@ -189,6 +194,7 @@ pub(super) fn depth_bounds(
 /// mesh shader but its debug layer wants to agree with the shader's
 /// output (message 1323); the translation only makes mesh shaders that
 /// output triangles (`mesh_prologue` refuses the others).
+#[cfg(test)]
 pub(super) fn mesh(
     root: &ID3D12RootSignature,
     ms: D3D12_SHADER_BYTECODE,
@@ -196,6 +202,20 @@ pub(super) fn mesh(
     g: &TitleGraphics,
     sample_mask: u32,
     depth_bounds: bool,
+) -> Stream {
+    mesh_with_bias(root, ms, ps, g, sample_mask, depth_bounds, false)
+}
+
+/// As [`mesh`], optionally zeroing baked rasterizer depth bias and attaching
+/// `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS` via `FLAGS` subobject.
+pub(super) fn mesh_with_bias(
+    root: &ID3D12RootSignature,
+    ms: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    g: &TitleGraphics,
+    sample_mask: u32,
+    depth_bounds: bool,
+    dynamic_depth_bias: bool,
 ) -> Stream {
     let front = Stream::new()
         .with(
@@ -209,7 +229,10 @@ pub(super) fn mesh(
             host_blend(&g.blend, &g.targets),
         )
         .with(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask)
-        .with(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer);
+        .with(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+            g.rasterizer_for_host(dynamic_depth_bias),
+        );
     let with_depth = if depth_bounds {
         front.with(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
@@ -219,7 +242,7 @@ pub(super) fn mesh(
         front.with(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth)
     };
     let depth_format: DXGI_FORMAT = g.depth_format;
-    with_depth
+    let stream = with_depth
         .with(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
             g.targets,
@@ -232,5 +255,13 @@ pub(super) fn mesh(
         .with(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
             D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        );
+    if dynamic_depth_bias {
+        stream.with(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS,
+            D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS,
         )
+    } else {
+        stream
+    }
 }

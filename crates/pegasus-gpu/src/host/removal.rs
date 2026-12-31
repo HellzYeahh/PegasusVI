@@ -179,6 +179,7 @@ pub(crate) fn log_removal_context() {
         return;
     }
     crate::sentinel::flush_crash_blackbox("D3D12 device removal");
+    let _ = crate::hyperion_pieces::flush_recorded_pieces();
     pegasus_core::inquisitor::flush_reports();
     pegasus_core::inquisitor::shutdown();
     let context = removal_context();

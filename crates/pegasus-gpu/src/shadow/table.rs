@@ -13,6 +13,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::bufobj::{BufferObject, LockClose};
+use crate::native_book::{
+    NativeHandle,
+    book::{Binding, Kind},
+};
 
 use super::lookup::{evict_windows_meeting, kept};
 use super::uploads::{Upload, owned_upload};
@@ -52,10 +56,43 @@ pub(super) struct Registration {
     /// The first address past the buffer.
     pub(super) end: u64,
     pub(super) copy: Option<Arc<Shadow>>,
+    native_handle: NativeHandle,
+    native: Option<Binding<Arc<Shadow>>>,
     role: Class,
 }
 
 impl Registration {
+    /// Only ever pin the table's winning copy. A racing allocation which
+    /// lost the store, a loose window or a pieces suballocation never binds.
+    pub(super) fn bind_copy(&mut self, used: bool) {
+        self.native = None;
+        if !self.native_handle.is_valid() {
+            return;
+        }
+        let Some(copy) = &self.copy else { return };
+        let (base, len) = copy.span();
+        if copy.pieces_buffer() || copy.fed() || base.checked_add(len) != Some(self.end) {
+            return;
+        }
+        let owner = Binding::new(
+            Kind::Buffer,
+            copy.gpu(base),
+            Arc::clone(copy),
+            self.native_handle,
+        );
+        if owner.handle().is_valid() {
+            owner.get(used);
+            self.native = Some(owner);
+        }
+    }
+
+    pub(super) fn for_use<'a>(&'a self, copy: &'a Arc<Shadow>) -> &'a Arc<Shadow> {
+        match &self.native {
+            Some(pin) if Arc::ptr_eq(pin.get(false), copy) => pin.get(true),
+            _ => copy,
+        }
+    }
+
     pub(super) fn in_gpu_heap(&self) -> bool {
         matches!(self.role, Class::GpuHeap { .. })
     }
@@ -87,6 +124,7 @@ impl Registration {
     /// from this slot with the lock let go.
     pub(super) fn shape(&self) -> Sighting {
         Sighting {
+            native_handle: self.native_handle,
             end: self.end,
             gpu_heap: self.in_gpu_heap(),
             object: self
@@ -98,7 +136,10 @@ impl Registration {
     /// Whether the slot still has `shape`. A queued upload does not count:
     /// a close may set it at any time and the store reads it afresh.
     pub(super) fn has_shape(&self, shape: &Sighting) -> bool {
-        if self.end != shape.end || self.in_gpu_heap() != shape.gpu_heap {
+        if self.native_handle != shape.native_handle
+            || self.end != shape.end
+            || self.in_gpu_heap() != shape.gpu_heap
+        {
             return false;
         }
         match (self.object(), &shape.object) {
@@ -112,6 +153,7 @@ impl Registration {
 
 /// A slot as a lookup saw it ([`Registration::shape`]).
 pub(super) struct Sighting {
+    native_handle: NativeHandle,
     end: u64,
     gpu_heap: bool,
     object: Option<(Arc<BufferObject>, bool)>,
@@ -329,6 +371,42 @@ pub(super) fn buffers() -> RwLockReadGuard<'static, Ledger> {
     TABLE.read().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The API resource is normally registered before the RAGE creation seam.
+/// Only a unique registration at this exact start can own it. Some title
+/// buffer descriptions pad the final element out to a 16-byte boundary.
+pub(crate) fn link_native_buffer(handle: NativeHandle, start: u64, bytes: u64, padded: bool) {
+    let Some(end) = start.checked_add(bytes) else {
+        return;
+    };
+    let limit = if padded {
+        bytes
+            .checked_next_multiple_of(16)
+            .and_then(|n| start.checked_add(n))
+    } else {
+        None
+    };
+    let mut table = buffers_mut();
+    let mut matching = table
+        .starting_at_mut(start)
+        .filter(|(_, slot)| slot.end == end || Some(slot.end) == limit);
+    let Some((_, slot)) = matching.next() else {
+        return;
+    };
+    if matching.next().is_some() || slot.native_handle == handle {
+        return;
+    }
+    // The allocating thread can be delayed after registration. It must
+    // never overwrite the winner's generation on the same table entry.
+    if !crate::native_book::global_book()
+        .lookup_handle(handle)
+        .is_some_and(|r| !r.retiring && r.title_va == start && r.size == bytes)
+    {
+        return;
+    }
+    slot.native_handle = handle;
+    slot.bind_copy(false);
+}
+
 /// The table for a change. The count moves with the lock held and before
 /// the caller touches anything, so an answer remembered from before the
 /// change can never be used after it.
@@ -428,6 +506,8 @@ pub(super) fn insert(resource: usize, start: u64, len: u64, how: RegisteredAs) {
         let fresh = Registration {
             end,
             copy: None,
+            native_handle: NativeHandle::INVALID,
+            native: None,
             role: class,
         };
         // Re-registering the same key: the old range, if longer, changes
@@ -1652,8 +1732,104 @@ mod wide_slot_tests {
         Registration {
             end,
             copy: None,
+            native_handle: NativeHandle::INVALID,
+            native: None,
             role: Class::Plain,
         }
+    }
+
+    #[test]
+    fn physical_buffer_links_an_existing_copy_and_uses_it_without_reallocating() {
+        use crate::native_book::{RageBufferCreateInfo, global_book, register_rage_buffer};
+
+        let base = 0x71a0_1000_0000;
+        let bytes = 2 << 20;
+        let key = (base, 0x47);
+        let gpu = 0x8800_0000;
+        let copy = Arc::new(Shadow::new(
+            crate::host::fake_resource::stand_in(gpu),
+            std::ptr::null_mut(),
+            gpu,
+            base,
+            bytes,
+        ));
+        let mut slot = plain_reg(base + bytes);
+        slot.copy = Some(Arc::clone(&copy));
+        buffers_mut().insert_slot(key, slot);
+        let h = register_rage_buffer(RageBufferCreateInfo {
+            title_va: base,
+            bytes,
+            mem_flags: 0,
+            bind_flags: 1,
+            is_ring: false,
+            is_taken_ring: false,
+            is_object_ring: false,
+            is_readback: false,
+            source_tag: "physical_buffer",
+        });
+        let view = global_book().lookup_handle(h).unwrap();
+        let answer = crate::shadow::find(base + 32, 64).unwrap();
+        unregister(key.1, key.0);
+        crate::native_book::retire_by_va_current(base);
+        assert!(Arc::ptr_eq(&answer, &copy));
+        assert_eq!(view.gpu_va, gpu);
+    }
+
+    #[test]
+    fn physical_buffer_lazy_link_rejects_late_store_and_ambiguous_registration() {
+        use crate::native_book::{HeapBacking, NativeEntryDesc, ResourcePurpose, global_book};
+
+        let base = 0x71b0_1000_0000;
+        let bytes = 2 << 20;
+        let gpu = 0x9900_0000;
+        let key = (base, 0x48);
+        let desc = |len| {
+            NativeEntryDesc::new(
+                base,
+                len,
+                ResourcePurpose::Upload,
+                HeapBacking::UploadStagingFallback,
+                false,
+                0,
+                1,
+                "padded",
+            )
+        };
+        let book = global_book();
+        let old = book.register(desc(bytes - 3));
+        let other = (base, 0x49);
+        {
+            let mut table = buffers_mut();
+            table.insert_slot(key, plain_reg(base + bytes));
+            table.insert_slot(other, plain_reg(base + bytes));
+        }
+        link_native_buffer(old, base, bytes - 3, true);
+        assert!(!buffers().slot(key).unwrap().native_handle.is_valid());
+        unregister(other.1, base);
+        link_native_buffer(old, base, bytes - 3, true);
+        let before = buffers().slot(key).unwrap().shape();
+        assert_eq!(book.lookup_handle(old).unwrap().gpu_va, 0);
+        let next = book.register(desc(bytes));
+        link_native_buffer(next, base, bytes, false);
+        link_native_buffer(old, base, bytes - 3, true);
+        {
+            let mut table = buffers_mut();
+            let slot = table.slot_mut(key).unwrap();
+            assert!(!slot.has_shape(&before));
+            slot.copy = Some(Arc::new(Shadow::new(
+                crate::host::fake_resource::stand_in(gpu),
+                std::ptr::null_mut(),
+                gpu,
+                base,
+                bytes,
+            )));
+            slot.bind_copy(true);
+        }
+        assert_eq!(book.lookup_span(base + 4, 16).unwrap().gpu_va, gpu);
+        assert!(book.lookup_handle(old).is_none());
+        unregister(key.1, base);
+        assert_eq!(book.lookup_handle(next).unwrap().gpu_va, 0);
+        crate::native_book::retire_by_va_current(base);
     }
 
     #[test]

@@ -155,6 +155,8 @@ pub enum SettingTarget {
     RtaoEnabled,
     /// Standalone RTAO quality tier (`performance`, `balanced`, `quality`; `pegasus_gpu::rt_rtao`).
     RtaoQuality,
+    /// Opt-in Project Solarius multi-bounce RT diffuse GI (`off`, `high`, `overdrive`; `pegasus_gpu::rt_solarius`).
+    SolariusGi,
     /// HDR10 tone-mapper selection (`game`, `neutral`, `filmic`; `pegasus_gpu::hdr`).
     HdrToneMapper,
 }
@@ -189,7 +191,8 @@ impl SettingTarget {
             | Self::Aniso16
             | Self::RtDistantFull
             | Self::GiProbeLatch
-            | Self::RtaoEnabled => Some("off"),
+            | Self::RtaoEnabled
+            | Self::SolariusGi => Some("off"),
             Self::TextureBias => Some("stock"),
             Self::RtaoQuality => Some("balanced"),
             Self::HdrToneMapper => Some("game"),
@@ -604,6 +607,9 @@ const RTAO_QUALITY_CHOICES: &[OptionChoice] = &[
     opt("balanced", 1.0),
     opt("quality", 2.0),
 ];
+
+const SOLARIUS_GI_CHOICES: &[OptionChoice] =
+    &[opt("off", 0.0), opt("high", 1.0), opt("overdrive", 2.0)];
 
 const HDR_TONEMAPPER_CHOICES: &[OptionChoice] =
     &[opt("game", 0.0), opt("neutral", 1.0), opt("filmic", 2.0)];
@@ -2516,6 +2522,16 @@ pub const SETTINGS: &[OptionSpec] = &[
         Some("PEGASUS_RTAO_QUALITY"),
     ),
     make_opt(
+        MenuTab::Graphics,
+        "solarius_gi",
+        "Solarius RT Overdrive",
+        "Opt-in multi-bounce ray-traced diffuse lighting (2-4 bounces) with temporal resolve & DLSS-RR. Off by default; needs RT.",
+        SettingTarget::SolariusGi,
+        SOLARIUS_GI_CHOICES,
+        ApplyTiming::Now,
+        Some("PEGASUS_SOLARIUS_GI"),
+    ),
+    make_opt(
         MenuTab::Display,
         "hdr_tonemapper",
         "HDR Tone Mapper",
@@ -3099,6 +3115,12 @@ mod tests {
                 "PEGASUS_RTAO_QUALITY",
             ),
             (
+                "solarius_gi",
+                SettingTarget::SolariusGi,
+                "off",
+                "PEGASUS_SOLARIUS_GI",
+            ),
+            (
                 "hdr_tonemapper",
                 SettingTarget::HdrToneMapper,
                 "game",
@@ -3111,5 +3133,23 @@ mod tests {
             assert!(!spec.target.writes_title_block(), "{key}");
             assert_eq!(spec.env, Some(env), "{key}");
         }
+    }
+
+    #[test]
+    fn solarius_gi_catalog_metadata_is_player_facing_and_opsec_clean() {
+        let spec = find_setting("solarius_gi");
+        assert_eq!(spec.page, MenuTab::Graphics);
+        assert_eq!(spec.label, "Solarius RT Overdrive");
+        let lower = format!("{} {}", spec.label, spec.about).to_ascii_lowercase();
+        for forbidden in ["0x", "34fb51b8", "a53a7977", "rage", "rpp", "dxr", "tlas"] {
+            assert!(
+                !lower.contains(forbidden),
+                "unexpected technical/internal token {forbidden:?} in solarius_gi copy: {lower:?}"
+            );
+        }
+        assert_eq!(
+            spec.choices.iter().map(|c| c.text).collect::<Vec<_>>(),
+            vec!["off", "high", "overdrive"]
+        );
     }
 }

@@ -13,7 +13,7 @@
 //! cannot record that barrier, each run is a list and a call of its own.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, Release};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
@@ -27,8 +27,8 @@ use windows::core::Interface as _;
 use super::copy_stream::{self, CopyFacts};
 use super::send_lists::Ahead;
 use super::{
-    COPIES_UNSIGNALLED, COPY_CLASSES, COPY_COUNTS, COPY_LIST_COUNT, Host, SendKind, Small,
-    UploadCopy, UploadCopyRef, copy_runs, end_on_gpu_failure, keep_copy, keep_small, retire,
+    COPIES_UNSIGNALLED, COPY_CLASSES, COPY_COUNTS, COPY_LIST_COUNT, COPY_WORK_SEQ, Host, SendKind,
+    Small, UploadCopy, UploadCopyRef, copy_runs, end_on_gpu_failure, keep_copy, keep_small, retire,
     retire_for_reaper,
 };
 use crate::agility12::CommandList12;
@@ -110,7 +110,8 @@ impl Tally {
             COPY_COUNTS[slot].fetch_add(value, Relaxed);
         }
         COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Relaxed);
-        COPIES_UNSIGNALLED.store(true, Relaxed);
+        COPY_WORK_SEQ.fetch_add(1, Release);
+        COPIES_UNSIGNALLED.store(true, Release);
     }
 }
 
@@ -327,11 +328,50 @@ impl Host {
         mut ahead: Ahead<'_>,
         pre_wait_rt: Option<&mut Option<u64>>,
     ) -> Vec<UploadCopy> {
-        let pieces::Uploads { shared, dedicated } = batch;
-        if shared.is_empty() && dedicated.is_empty() {
+        // Consume verified worker results or the original snapshot immediately.
+        // Ordinary upload retirement keeps each selected source alive.
+        let pieces::Uploads {
+            mut shared,
+            mut dedicated,
+            shared_seqs,
+            dedicated_seqs,
+            mut direct_dma,
+        } = batch;
+        if shared.is_empty() && dedicated.is_empty() && direct_dma.is_empty() {
             return dedicated;
         }
         crate::sparse::send(self);
+
+        if !direct_dma.is_empty() {
+            let mut extra_shared: Vec<(u64, UploadCopy)> = Vec::new();
+            let mut extra_dedicated: Vec<(u64, UploadCopy)> = Vec::new();
+            for item in &mut direct_dma {
+                let (source, offset) = item.source();
+                let copy = UploadCopy {
+                    dest: item.dest.clone(),
+                    dest_at: item.dest_offset,
+                    source,
+                    offset,
+                    bytes: u64::from(item.raw_size),
+                    class: SendKind::Pieces,
+                };
+                if item.is_shared {
+                    extra_shared.push((item.seq, copy));
+                } else {
+                    extra_dedicated.push((item.seq, copy));
+                }
+            }
+
+            if !extra_shared.is_empty() {
+                shared = pieces::merge_ordered_uploads(shared, &shared_seqs, extra_shared);
+            }
+            if !extra_dedicated.is_empty() {
+                dedicated =
+                    pieces::merge_ordered_uploads(dedicated, &dedicated_seqs, extra_dedicated);
+            }
+            pieces::dma_routed(&direct_dma, submission);
+        }
+
         if !dedicated.is_empty() {
             self.copies_wait_for_tiles();
         }
@@ -739,6 +779,7 @@ fn shared_uploads_ride_main_with_overlaps_and_no_remap() {
         let batch = pieces::Uploads {
             shared: vec![upload(dst, first, 512), upload(dst, last, 640)],
             dedicated: vec![upload(&own, 128, 0)],
+            ..Default::default()
         };
         let left = host.route_pieces(u64::MAX, batch, Some(&mut ahead), None);
         assert_eq!(left.len(), 1);

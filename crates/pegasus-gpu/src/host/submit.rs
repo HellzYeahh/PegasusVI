@@ -10,9 +10,13 @@
 //! exactly where the submission always released it.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::collections::{BTreeSet, VecDeque};
+use std::ops::Range;
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
+};
+use std::sync::{Arc, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
@@ -36,7 +40,7 @@ use super::submit_rules::{
 };
 use super::write_back::{declared_writes, hand_back, read_backs};
 use super::{
-    COPY_BACK, ClearKeepingRoom, FINISHED, FastMap, Host, HostList, SUBMISSION_US, bury,
+    COPY_BACK, ClearKeepingRoom, FINISHED, FastMap, FastSet, Host, HostList, SUBMISSION_US, bury,
     end_on_gpu_failure, enter_submit_guard, last_notes, note_submit_phase, submitter_stood,
     submitter_working,
 };
@@ -62,6 +66,48 @@ type Lists = Vec<Option<ID3D12CommandList>>;
 /// The runs of one submission, in the order the title submitted them.
 type Runs<'r> = &'r [&'r HostList];
 
+/// Visit plain refreshes for watch planning. Return whether any plain or
+/// exact refresh exists, even if the visitor needs no kernel coverage.
+fn scan_watch_steps(steps: &[Step], mut visit: impl FnMut(&Arc<Shadow>, usize, usize)) -> bool {
+    let mut has_refresh = false;
+    for step in steps {
+        match step {
+            Step::Refresh(copy, at, len, _) => {
+                has_refresh = true;
+                visit(copy, *at, at.saturating_add(*len));
+            }
+            Step::Exact(..) => has_refresh = true,
+            _ => {}
+        }
+    }
+    has_refresh
+}
+
+#[test]
+fn d47_watch_flight_scan_includes_exact_and_unwatched_refreshes() {
+    use super::StepSource;
+    use super::fake_resource::key_copy;
+    use crate::askwhy::{Ask, Who};
+
+    let copy = key_copy(0x50_0000, 0x1_0000);
+    let ask = Ask::sizeless(Who::Fill);
+    let steps = [
+        Step::UploadFill(0, 0, 8, StepSource::RootFill),
+        Step::Exact(copy.clone(), 0x50_0010, 8, ask),
+        Step::Refresh(copy.clone(), 0x50_0020, 16, ask),
+        Step::TitleCopy(0, 0, 8, StepSource::RootFill),
+    ];
+    assert!(!scan_watch_steps(&steps[..1], |_, _, _| unreachable!()));
+    assert!(scan_watch_steps(&steps[..2], |_, _, _| unreachable!()));
+    assert!(copy.unwatched());
+    let mut plain = Vec::new();
+    assert!(scan_watch_steps(&steps[2..], |owner, start, end| {
+        assert!(Arc::ptr_eq(owner, &copy));
+        plain.push((start, end));
+    }));
+    assert_eq!(plain, [(0x50_0020, 0x50_0030)]);
+}
+
 /// What sending a submission ahead gives: the fence value behind each
 /// group, the value behind the whole, the highest async-RT compute fence
 /// launched up to this submission, and when it was sent (or the slot the
@@ -78,9 +124,10 @@ thread_local! {
     /// for the room it has grown.
     static KEPT_BATCH: RefCell<Batch> = RefCell::new(Batch::default());
     /// Scratch of the write-watch asking: per host copy (by pointer) the
-    /// span asked for, and the spans as one list for the watch.
-    static ASKING: RefCell<(FastMap<usize, (usize, usize)>, Vec<(usize, usize)>)> =
-        RefCell::new((FastMap::default(), Vec::new()));
+    /// span asked for, copies with in-flight shader writes (where live `finals`
+    /// must remain journaled for `stale_why`), and the clipped spans for the watch.
+    static ASKING: RefCell<(FastMap<usize, (usize, usize)>, FastSet<usize>, Vec<(usize, usize)>)> =
+        RefCell::new((FastMap::default(), FastSet::default(), Vec::new()));
 }
 
 /// The command lists of one submission and how its calls are cut.
@@ -586,23 +633,36 @@ impl Host {
     ) -> Duration {
         let key = |copy: &Arc<Shadow>| Arc::as_ptr(copy) as usize;
         ASKING.with(|scratch| {
-            let (per_copy, asked_spans) = &mut *scratch.borrow_mut();
+            let (per_copy, pending_writes, asked_spans) = &mut *scratch.borrow_mut();
             per_copy.clear_keeping_room();
+            pending_writes.clear_keeping_room();
             asked_spans.clear_keeping_room();
+            let mut has_refresh = false;
             for run in runs {
-                for step in &run.deferred().copies {
-                    if let Step::Refresh(copy, at, len, _) = step
-                        && !copy.unwatched()
-                        && !copy.clwb_covered()
-                    {
-                        widen(per_copy, key(copy), *at, *at + *len);
+                has_refresh |= scan_watch_steps(&run.deferred().copies, |copy, at, end| {
+                    if copy.unwatched() || copy.clwb_covered() {
+                        return;
                     }
-                }
+                    if crate::direct_native::watch_exempt(at, end) {
+                        crate::direct_native::note_watch_query_elided();
+                        crate::native_book::note_watch_bypassed();
+                        return;
+                    }
+                    let copy_key = key(copy);
+                    if copy.writes_pending() {
+                        pending_writes.insert(copy_key);
+                    } else if copy.skip_partial_prefetch(at, end) {
+                        return;
+                    }
+                    widen(per_copy, copy_key, at, end);
+                });
             }
             CARD_PLAN.with(|planned| {
                 let mut cover = |copy: &Arc<Shadow>, start: usize, end: usize| {
                     if !copy.unwatched() && !copy.clwb_covered() {
-                        widen(per_copy, key(copy), start, end);
+                        let copy_key = key(copy);
+                        pending_writes.insert(copy_key);
+                        widen(per_copy, copy_key, start, end);
                     }
                 };
                 for step in planned.borrow().values() {
@@ -618,7 +678,10 @@ impl Host {
                     }
                 }
             });
-            asked_spans.extend(per_copy.values().copied());
+            for (&copy_key, &(lo, hi)) in per_copy.iter() {
+                let clip_finals = !pending_writes.contains(&copy_key);
+                crate::direct_native::clip_watch_ask_span(lo, hi, clip_finals, asked_spans);
+            }
             crate::watch::ask_once(asked_spans);
             let mut paused = Duration::ZERO;
             // A card-side step whose source the title wrote under the
@@ -638,7 +701,7 @@ impl Host {
             // The title wrote memory a flight's shaders may write too, and
             // this submission refreshes it: the flights land first, and
             // their copy-back is seen by the other copies.
-            if under_flights && stale_under_flights(runs) {
+            if under_flights && has_refresh && stale_under_flights(runs) {
                 let from = Instant::now();
                 self.settle(held, WHY_STALE);
                 paused += from.elapsed();
@@ -994,6 +1057,9 @@ impl Host {
                         pending_open.merged_streams += 1;
                         run.finish_close_discard();
                         crate::pegasus_coalesce::note_merged_stream_list();
+                        if crate::direct_native::enabled() {
+                            crate::direct_native::note_merged_micro_list();
+                        }
                     } else {
                         pending_open.flush(bundle);
                         if bundle.deferred_closes.iter().any(|c| c.matches(run)) {
@@ -1007,7 +1073,12 @@ impl Host {
                         // Frame generation takes the colour without the
                         // interface this list copied (`crate::hudless`).
                         crate::hudless::submitted(run.hudless_taken());
-                        if coalesce_on && run.coalesce.is_deferred_open() && !closes_at_write {
+                        let deferred =
+                            coalesce_on && run.coalesce.is_deferred_open() && !closes_at_write;
+                        if run.direct_submission(deferred) {
+                            crate::direct_native::RecordingEvent::Submitted.note();
+                        }
+                        if deferred {
                             let is_stream = run.coalesce.is_stream_capturing();
                             pending_open.list = Some(run);
                             pending_open.native_prefix = !is_stream;
@@ -1021,9 +1092,9 @@ impl Host {
                                 pending_open.merged_cmds = run.coalesce.stream_cmd_count();
                                 pending_open.merged_streams = 1;
                             } else {
-                                let early_cmds = run.coalesce.early_materialized_cmds();
-                                pending_open.merged_cmds = early_cmds;
-                                pending_open.merged_streams = usize::from(early_cmds > 0);
+                                let direct_cmds = run.effective_materialized_cmds();
+                                pending_open.merged_cmds = direct_cmds;
+                                pending_open.merged_streams = usize::from(direct_cmds > 0);
                             }
                         } else {
                             if run.coalesce.is_stream_capturing() {
@@ -1276,7 +1347,7 @@ impl Host {
         bundle.cuts.within(bundle.lists.len());
         let ends = std::mem::take(&mut bundle.cuts.ends);
         let copy_wait = self.take_copy_wait(host_queue);
-        let (ops, marks, whole, max_rt_fence) = crate::pegasus_async::plan_submission(
+        let (mut ops, marks, whole, max_rt_fence) = crate::pegasus_async::plan_submission(
             bundle.lists.len(),
             &ends,
             bundle.pre_wait_rt.take(),
@@ -1285,6 +1356,16 @@ impl Host {
             &mut held[host_queue],
             bundle.hazard_waits,
         );
+        // Group-ahead coalescing (`PEGASUS_GROUP_AHEAD=1`, default ON): non-blockingly peek
+        // ahead across adjacent micro-groups in this graphics-only submission and fuse them
+        // into one `ExecuteCommandLists` whenever no cross-queue fence/RT barrier lies between.
+        if group_ahead_enabled() {
+            let coalesced;
+            (ops, coalesced) = coalesce_group_ahead_submit_ops(ops, true);
+            if coalesced > 0 {
+                STAT_GROUP_AHEAD_COALESCED.fetch_add(coalesced as u64, Relaxed);
+            }
+        }
         // This core's write-combined stores are flushed before the thread
         // takes over.
         let flush_wc = crate::bar_memory::direct_feed().is_active();
@@ -1292,25 +1373,102 @@ impl Host {
             crate::bar_memory::flush_wc();
         }
         let slot = cardzones::times().then(|| Arc::new(cardzones::SendingSlot::new()));
-        self.signalled[host_queue].store(whole, Release);
-        if sends_later {
-            self.sends_at.store(whole, Release);
-        }
         debug_assert_eq!(bundle.lists.len(), bundle.list_allocators.len());
-        let packet = crate::pegasus_submit::SubmitPacket {
-            queue: host_queue,
-            lists: std::mem::take(&mut bundle.lists),
-            list_allocators: std::mem::take(&mut bundle.list_allocators),
-            deferred_closes: std::mem::take(&mut bundle.deferred_closes),
-            ops,
-            final_fence: whole,
-            copy_wait,
-            deferred_sends: sends_later,
-            flush_wc,
-            sent_slot: slot.clone(),
+        let mut all_lists = std::mem::take(&mut bundle.lists);
+        let mut all_allocs = std::mem::take(&mut bundle.list_allocators);
+        let mut all_closes = std::mem::take(&mut bundle.deferred_closes);
+
+        // Early-submit (`PEGASUS_EARLY_SUBMIT=1`, default ON): flush finished independent
+        // command-list groups immediately from render hand-on instead of holding earlier
+        // groups behind later ones, strictly preserving fence/signal and DeferredClose order.
+        let min_first_split_list = if all_closes.is_empty() {
+            0
+        } else {
+            // Find the lowest `list_end` covering all `deferred_closes` (which carry 0-based
+            // indices relative to packet 0's `lists` slice).
+            let mut end = 0;
+            while end < all_lists.len()
+                && crate::pegasus_coalesce::DeferredClose::slice_end_before(&all_closes, 0, end)
+                    < all_closes.len()
+            {
+                end += 1;
+            }
+            end
         };
-        if let Err(refused) = crate::pegasus_submit::enqueue(packet) {
-            self.execute_async_packet(refused, false);
+        let group_splits = if early_submit_enabled() {
+            plan_early_submit_splits(&ops, all_lists.len(), min_first_split_list)
+        } else {
+            Vec::new()
+        };
+
+        if group_splits.len() <= 1 {
+            self.signalled[host_queue].store(whole, Release);
+            if sends_later {
+                self.sends_at.store(whole, Release);
+            }
+            let packet = crate::pegasus_submit::SubmitPacket {
+                queue: host_queue,
+                lists: all_lists,
+                list_allocators: all_allocs,
+                deferred_closes: all_closes,
+                ops,
+                final_fence: whole,
+                copy_wait,
+                deferred_sends: sends_later,
+                flush_wc,
+                sent_slot: slot.clone(),
+            };
+            if let Err(refused) = crate::pegasus_submit::enqueue(packet) {
+                self.execute_async_packet(refused, false);
+            }
+        } else {
+            let num_packets = group_splits.len();
+            STAT_EARLY_SUBMIT_FLUSHES.fetch_add((num_packets - 1) as u64, Relaxed);
+            let mut ops_iter = ops.into_iter();
+            let mut list_cursor = 0usize;
+            for (pkt_idx, split) in group_splits.into_iter().enumerate() {
+                let is_first = pkt_idx == 0;
+                let is_last = pkt_idx + 1 == num_packets;
+                let take_lists = split.list_end.saturating_sub(list_cursor);
+                let pkt_lists: Vec<_> = all_lists.drain(..take_lists).collect();
+                let pkt_allocs: Vec<_> = all_allocs.drain(..take_lists).collect();
+                let pkt_closes = if is_first {
+                    std::mem::take(&mut all_closes)
+                } else {
+                    Vec::new()
+                };
+                let mut pkt_ops = Vec::with_capacity(split.op_count);
+                for _ in 0..split.op_count {
+                    if let Some(mut op) = ops_iter.next() {
+                        if let crate::pegasus_async::SubmitOp::MainExec(ref mut r) = op {
+                            r.start -= list_cursor;
+                            r.end -= list_cursor;
+                        }
+                        pkt_ops.push(op);
+                    }
+                }
+                list_cursor = split.list_end;
+                let pkt_fence = if is_last { whole } else { split.final_fence };
+                self.signalled[host_queue].store(pkt_fence, Release);
+                if is_last && sends_later {
+                    self.sends_at.store(whole, Release);
+                }
+                let packet = crate::pegasus_submit::SubmitPacket {
+                    queue: host_queue,
+                    lists: pkt_lists,
+                    list_allocators: pkt_allocs,
+                    deferred_closes: pkt_closes,
+                    ops: pkt_ops,
+                    final_fence: pkt_fence,
+                    copy_wait: if is_first { copy_wait } else { None },
+                    deferred_sends: is_last && sends_later,
+                    flush_wc: is_first && flush_wc,
+                    sent_slot: if is_first { slot.clone() } else { None },
+                };
+                if let Err(refused) = crate::pegasus_submit::enqueue(packet) {
+                    self.execute_async_packet(refused, false);
+                }
+            }
         }
         drop(queue_order);
         (
@@ -1354,7 +1512,7 @@ impl Host {
                     cardzones::behind(host_queue, cardzones::WAIT_COPY);
                 }
             }
-            let (ops, marks, whole, max_rt_fence) = crate::pegasus_async::plan_submission(
+            let (mut ops, marks, whole, max_rt_fence) = crate::pegasus_async::plan_submission(
                 bundle.lists.len(),
                 &bundle.cuts.ends,
                 bundle.pre_wait_rt.take(),
@@ -1363,6 +1521,15 @@ impl Host {
                 &mut held[host_queue],
                 bundle.hazard_waits,
             );
+            if group_ahead_enabled() {
+                let no_cross_compute =
+                    host_queue == MAIN && self.signalled[COMPUTE].load(Acquire) == 0;
+                let coalesced;
+                (ops, coalesced) = coalesce_group_ahead_submit_ops(ops, no_cross_compute);
+                if coalesced > 0 {
+                    STAT_GROUP_AHEAD_COALESCED.fetch_add(coalesced as u64, Relaxed);
+                }
+            }
             if !bundle.deferred_closes.is_empty() {
                 crate::pegasus_coalesce::DeferredClose::finish_all(std::mem::take(
                     &mut bundle.deferred_closes,
@@ -1540,6 +1707,7 @@ impl Host {
         // is released and before the caller learns the submission ended.
         drop(held);
         bury(number);
+        self.tick_native_book_fences();
         submitter_working(opened.was_working);
         drop(queue_order);
         drop(back);
@@ -1726,6 +1894,315 @@ impl Host {
     }
 }
 
+/// Maximum combined command-list count for coalescing adjacent micro-groups into
+/// a single `ExecuteCommandLists` call (`PEGASUS_GROUP_AHEAD=1`).
+const GROUP_AHEAD_MAX_LISTS: usize = 6;
+
+static STAT_EARLY_SUBMIT_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static STAT_GROUP_AHEAD_COALESCED: AtomicU64 = AtomicU64::new(0);
+
+fn parse_submit_toggle_env(raw: Option<&str>) -> bool {
+    let Some(token) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !(token == "0"
+        || token.eq_ignore_ascii_case("off")
+        || token.eq_ignore_ascii_case("false")
+        || token.eq_ignore_ascii_case("no"))
+}
+
+/// Whether immediate per-group flush from render hand-on is enabled
+/// (`PEGASUS_EARLY_SUBMIT=1` default ON, `=0` opt-out).
+#[inline]
+pub(crate) fn early_submit_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_EARLY_SUBMIT");
+        let active = parse_submit_toggle_env(raw.as_deref().and_then(|v| v.to_str()));
+        tracing::info!(
+            active,
+            "submit: immediate per-group hand-on flush (PEGASUS_EARLY_SUBMIT)"
+        );
+        active
+    })
+}
+
+/// Whether non-blocking lookahead coalescing of adjacent micro-groups into a
+/// single `ExecuteCommandLists` call is enabled (`PEGASUS_GROUP_AHEAD=1` default ON, `=0` opt-out).
+#[inline]
+pub(crate) fn group_ahead_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = pegasus_core::env::var_os("PEGASUS_GROUP_AHEAD");
+        let active = parse_submit_toggle_env(raw.as_deref().and_then(|v| v.to_str()));
+        tracing::info!(
+            active,
+            max_lists = GROUP_AHEAD_MAX_LISTS,
+            "submit: non-blocking group-ahead micro-group coalescing (PEGASUS_GROUP_AHEAD)"
+        );
+        active
+    })
+}
+
+/// Generic operation kind for pure-Rust `group-ahead` coalescing and `early-submit`
+/// packet-split planning (instantiated with `SubmitOp` in production and lightweight
+/// tokens in unit tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupOp<Rt> {
+    MainExec(Range<usize>),
+    MainSignal { value: u64, is_cut: bool },
+    MainWaitRt(u64),
+    LaunchRt(Rt),
+}
+
+/// Non-blocking lookahead coalescer over a ready queue of submission operations.
+///
+/// Peeks non-blockingly at subsequent ready micro-groups and fuses contiguous
+/// `MainExec` ranges (`<= GROUP_AHEAD_MAX_LISTS`) into a single `ExecuteCommandLists`
+/// call whenever no conflicting cross-queue barrier (`LaunchRt`, `MainWaitRt`, or
+/// active cross-queue compute sync) lies between them. Strictly preserves monotonic
+/// D3D12 fence signalling (`max(signal_a, signal_b)` and ORed `is_cut`).
+fn coalesce_group_ahead_generic<Rt>(
+    ops: Vec<GroupOp<Rt>>,
+    allow_coalesce_across_same_queue_signal: bool,
+) -> (Vec<GroupOp<Rt>>, usize) {
+    let mut queue = VecDeque::from(ops);
+    let mut out = Vec::with_capacity(queue.len());
+    let mut coalesced = 0usize;
+
+    while let Some(op) = queue.pop_front() {
+        match op {
+            GroupOp::MainExec(mut range) => {
+                let mut deferred_signal: Option<(u64, bool)> = None;
+                while range.len() < GROUP_AHEAD_MAX_LISTS {
+                    match queue.front() {
+                        Some(GroupOp::MainExec(next_r))
+                            if next_r.start == range.end
+                                && range.len() + next_r.len() <= GROUP_AHEAD_MAX_LISTS =>
+                        {
+                            let Some(GroupOp::MainExec(next_r)) = queue.pop_front() else {
+                                break;
+                            };
+                            range.end = next_r.end;
+                            coalesced += 1;
+                        }
+                        Some(GroupOp::MainSignal { .. })
+                            if allow_coalesce_across_same_queue_signal =>
+                        {
+                            // Peek one past the same-queue signal: only coalesce if the very
+                            // next op is a contiguous `MainExec` (NOT `LaunchRt` / `MainWaitRt`).
+                            let can_bridge = matches!(
+                                queue.get(1),
+                                Some(GroupOp::MainExec(next_r))
+                                    if next_r.start == range.end
+                                        && range.len() + next_r.len() <= GROUP_AHEAD_MAX_LISTS
+                            );
+                            if !can_bridge {
+                                break;
+                            }
+                            let Some(GroupOp::MainSignal { value, is_cut }) = queue.pop_front()
+                            else {
+                                break;
+                            };
+                            let Some(GroupOp::MainExec(next_r)) = queue.pop_front() else {
+                                break;
+                            };
+                            range.end = next_r.end;
+                            deferred_signal = Some(match deferred_signal {
+                                Some((prev_v, prev_cut)) => (prev_v.max(value), prev_cut || is_cut),
+                                None => (value, is_cut),
+                            });
+                            coalesced += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                out.push(GroupOp::MainExec(range));
+                if let Some((mut sig_val, mut sig_cut)) = deferred_signal {
+                    // Collapse any immediately trailing same-queue `MainSignal` (monotonic >=)
+                    // into one single fence signal covering all coalesced micro-groups.
+                    while let Some(&GroupOp::MainSignal { value, is_cut }) = queue.front() {
+                        if value < sig_val {
+                            break;
+                        }
+                        let _ = queue.pop_front();
+                        sig_val = value;
+                        sig_cut |= is_cut;
+                    }
+                    out.push(GroupOp::MainSignal {
+                        value: sig_val,
+                        is_cut: sig_cut,
+                    });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    (out, coalesced)
+}
+
+fn coalesce_group_ahead_submit_ops(
+    ops: Vec<crate::pegasus_async::SubmitOp>,
+    allow_coalesce_across_same_queue_signal: bool,
+) -> (Vec<crate::pegasus_async::SubmitOp>, usize) {
+    use crate::pegasus_async::SubmitOp;
+    let generic: Vec<GroupOp<crate::pegasus_async::AsyncRtBatch>> = ops
+        .into_iter()
+        .map(|op| match op {
+            SubmitOp::MainExec(r) => GroupOp::MainExec(r),
+            SubmitOp::MainSignal { value, is_cut } => GroupOp::MainSignal { value, is_cut },
+            SubmitOp::MainWaitRt(v) => GroupOp::MainWaitRt(v),
+            SubmitOp::LaunchRt(b) => GroupOp::LaunchRt(b),
+        })
+        .collect();
+    let (coalesced_ops, count) =
+        coalesce_group_ahead_generic(generic, allow_coalesce_across_same_queue_signal);
+    let rebuilt = coalesced_ops
+        .into_iter()
+        .map(|op| match op {
+            GroupOp::MainExec(r) => SubmitOp::MainExec(r),
+            GroupOp::MainSignal { value, is_cut } => SubmitOp::MainSignal { value, is_cut },
+            GroupOp::MainWaitRt(v) => SubmitOp::MainWaitRt(v),
+            GroupOp::LaunchRt(b) => SubmitOp::LaunchRt(b),
+        })
+        .collect();
+    (rebuilt, count)
+}
+
+/// Planned independent packet boundary for immediate `early-submit` flushing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EarlySubmitSplit {
+    op_count: usize,
+    list_end: usize,
+    final_fence: u64,
+}
+
+/// Partitions a planned `SubmitOp` stream into independent group packets at
+/// `MainSignal` (plus any immediately coupled `LaunchRt`) boundaries so finished
+/// groups flush immediately to `pegasus-submit` while keeping exact `list_end`
+/// monotonicity, `final_fence` progression, and 0-based `DeferredClose` validity
+/// (`list_end >= min_first_split_list` on packet 0).
+fn plan_early_submit_splits_generic<Rt>(
+    ops: &[GroupOp<Rt>],
+    total_lists: usize,
+    min_first_split_list: usize,
+) -> Vec<EarlySubmitSplit> {
+    if ops.is_empty() {
+        return Vec::new();
+    }
+    let mut splits = Vec::new();
+    let mut cur_ops = 0usize;
+    let mut cur_list_end = 0usize;
+    let mut last_signal = 0u64;
+    let mut i = 0usize;
+
+    while i < ops.len() {
+        cur_ops += 1;
+        match &ops[i] {
+            GroupOp::MainExec(r) => {
+                cur_list_end = cur_list_end.max(r.end);
+                i += 1;
+            }
+            GroupOp::MainSignal { value, .. } => {
+                last_signal = *value;
+                i += 1;
+                // Keep any immediately following `LaunchRt` coupled to this producer signal
+                // so async RT launches in the same early packet instead of waiting behind
+                // subsequent graphics groups.
+                while i < ops.len() && matches!(ops[i], GroupOp::LaunchRt(_)) {
+                    cur_ops += 1;
+                    i += 1;
+                }
+                let past_deferred_closes =
+                    !splits.is_empty() || cur_list_end >= min_first_split_list;
+                if i < ops.len() && past_deferred_closes {
+                    splits.push(EarlySubmitSplit {
+                        op_count: cur_ops,
+                        list_end: cur_list_end,
+                        final_fence: last_signal,
+                    });
+                    cur_ops = 0;
+                }
+            }
+            GroupOp::MainWaitRt(_) | GroupOp::LaunchRt(_) => {
+                i += 1;
+            }
+        }
+    }
+
+    if cur_ops > 0 {
+        splits.push(EarlySubmitSplit {
+            op_count: cur_ops,
+            list_end: total_lists.max(cur_list_end),
+            final_fence: last_signal,
+        });
+    }
+    splits
+}
+
+fn plan_early_submit_splits(
+    ops: &[crate::pegasus_async::SubmitOp],
+    total_lists: usize,
+    min_first_split_list: usize,
+) -> Vec<EarlySubmitSplit> {
+    use crate::pegasus_async::SubmitOp;
+    let shadow: Vec<GroupOp<()>> = ops
+        .iter()
+        .map(|op| match op {
+            SubmitOp::MainExec(r) => GroupOp::MainExec(r.clone()),
+            SubmitOp::MainSignal { value, is_cut } => GroupOp::MainSignal {
+                value: *value,
+                is_cut: *is_cut,
+            },
+            SubmitOp::MainWaitRt(v) => GroupOp::MainWaitRt(*v),
+            SubmitOp::LaunchRt(_) => GroupOp::LaunchRt(()),
+        })
+        .collect();
+    plan_early_submit_splits_generic(&shadow, total_lists, min_first_split_list)
+}
+
+/// Non-blocking ready-group coalescer for submit-side micro-group fusion.
+///
+/// Models peeking non-blockingly at ready groups already waiting in the submit
+/// queue and coalescing adjacent micro-groups into a single `ExecuteCommandLists`
+/// batch whenever no conflicting cross-queue barrier (`has_cross_queue_barrier`,
+/// `copy_wait`) sits between them and total list count stays within
+/// [`GROUP_AHEAD_MAX_LISTS`]. Never blocks when no next group is ready.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadySubmitGroup {
+    lists: Range<usize>,
+    signal_fence: u64,
+    is_cut: bool,
+    has_cross_queue_barrier_before: bool,
+    has_cross_queue_barrier_after: bool,
+    has_copy_wait: bool,
+}
+
+#[cfg(test)]
+fn pop_coalesced_nonblocking(queue: &mut VecDeque<ReadySubmitGroup>) -> Option<ReadySubmitGroup> {
+    let mut head = queue.pop_front()?;
+    while !head.has_cross_queue_barrier_after && head.lists.len() < GROUP_AHEAD_MAX_LISTS {
+        let can_coalesce = queue.front().is_some_and(|next| {
+            !next.has_cross_queue_barrier_before
+                && !next.has_copy_wait
+                && next.lists.start == head.lists.end
+                && next.signal_fence >= head.signal_fence
+                && head.lists.len() + next.lists.len() <= GROUP_AHEAD_MAX_LISTS
+        });
+        if !can_coalesce {
+            break;
+        }
+        let next = queue.pop_front()?;
+        head.lists.end = next.lists.end;
+        head.signal_fence = next.signal_fence;
+        head.is_cut |= next.is_cut;
+        head.has_cross_queue_barrier_after = next.has_cross_queue_barrier_after;
+    }
+    Some(head)
+}
+
 /// Pure decision predicate for splitting a leading graphics prelude/sync prefix
 /// into its own initial submission group when async compute is active.
 #[inline]
@@ -1773,5 +2250,196 @@ mod prelude_split_tests {
         let marks = [10u64, 11u64];
         assert_eq!(mark_of(&marks, cuts.groups()[0], 12), 11);
         assert_eq!(mark_of(&marks, cuts.groups()[1], 12), 12);
+    }
+
+    #[test]
+    fn early_submit_and_group_ahead_env_toggles_default_on_and_honor_opt_out() {
+        for on in [None, Some(""), Some("1"), Some("true"), Some("ON")] {
+            assert!(parse_submit_toggle_env(on), "{on:?} should default ON");
+        }
+        for off in [Some("0"), Some("off"), Some("FALSE"), Some(" no ")] {
+            assert!(!parse_submit_toggle_env(off), "{off:?} should opt out");
+        }
+    }
+
+    #[test]
+    fn group_ahead_coalesces_adjacent_micro_groups_and_preserves_monotonic_signals() {
+        let ops: Vec<GroupOp<u32>> = vec![
+            GroupOp::MainExec(0..2),
+            GroupOp::MainSignal {
+                value: 10,
+                is_cut: true,
+            },
+            GroupOp::MainExec(2..3),
+            GroupOp::MainSignal {
+                value: 11,
+                is_cut: true,
+            },
+            GroupOp::MainExec(3..5),
+            GroupOp::MainSignal {
+                value: 12,
+                is_cut: false,
+            },
+        ];
+
+        // With no cross-queue barriers and total 5 <= GROUP_AHEAD_MAX_LISTS (6),
+        // all three micro-groups coalesce into ONE ExecuteCommandLists + ONE monotonic Signal(12, is_cut=true).
+        let (out, coalesced) = coalesce_group_ahead_generic(ops.clone(), true);
+        assert_eq!(coalesced, 2);
+        assert_eq!(
+            out,
+            vec![
+                GroupOp::MainExec(0..5),
+                GroupOp::MainSignal {
+                    value: 12,
+                    is_cut: true,
+                },
+            ]
+        );
+
+        // When cross-queue compute sync is active (`allow_coalesce_across_same_queue_signal = false`),
+        // micro-groups separated by signals are NEVER fused across signal boundaries.
+        let (out_cross, coalesced_cross) = coalesce_group_ahead_generic(ops, false);
+        assert_eq!(coalesced_cross, 0);
+        assert_eq!(out_cross.len(), 6);
+    }
+
+    #[test]
+    fn group_ahead_never_coalesces_across_rt_barriers_or_past_max_list_cap() {
+        let ops: Vec<GroupOp<u32>> = vec![
+            GroupOp::MainExec(0..1),
+            GroupOp::MainSignal {
+                value: 10,
+                is_cut: false,
+            },
+            GroupOp::LaunchRt(1),
+            GroupOp::MainExec(1..2),
+            GroupOp::MainWaitRt(1),
+            GroupOp::MainExec(2..4),
+            GroupOp::MainSignal {
+                value: 11,
+                is_cut: true,
+            },
+            GroupOp::MainExec(4..9), // 2 + 5 = 7 > GROUP_AHEAD_MAX_LISTS (6): must NOT fuse!
+            GroupOp::MainSignal {
+                value: 12,
+                is_cut: false,
+            },
+        ];
+
+        let (out, coalesced) = coalesce_group_ahead_generic(ops.clone(), true);
+        assert_eq!(coalesced, 0);
+        assert_eq!(out, ops);
+    }
+
+    #[test]
+    fn early_submit_splits_independent_groups_and_respects_deferred_close_floor() {
+        let ops: Vec<GroupOp<u32>> = vec![
+            GroupOp::MainExec(0..3),
+            GroupOp::MainSignal {
+                value: 20,
+                is_cut: false,
+            },
+            GroupOp::LaunchRt(1),
+            GroupOp::MainWaitRt(1),
+            GroupOp::MainExec(3..7),
+            GroupOp::MainSignal {
+                value: 21,
+                is_cut: true,
+            },
+            GroupOp::MainExec(7..10),
+            GroupOp::MainSignal {
+                value: 22,
+                is_cut: false,
+            },
+        ];
+
+        // Zero DeferredCloses -> splits into 3 independent packets, coupling LaunchRt with Group 0!
+        let splits = plan_early_submit_splits_generic(&ops, 10, 0);
+        assert_eq!(
+            splits,
+            vec![
+                EarlySubmitSplit {
+                    op_count: 3, // MainExec(0..3), MainSignal(20), LaunchRt(1)
+                    list_end: 3,
+                    final_fence: 20,
+                },
+                EarlySubmitSplit {
+                    op_count: 3, // MainWaitRt(1), MainExec(3..7), MainSignal(21)
+                    list_end: 7,
+                    final_fence: 21,
+                },
+                EarlySubmitSplit {
+                    op_count: 2, // MainExec(7..10), MainSignal(22)
+                    list_end: 10,
+                    final_fence: 22,
+                },
+            ]
+        );
+
+        // If a DeferredClose resides at list index 5 (min_first_split_list = 6), packet 0
+        // absorbs groups 0 and 1 (list_end = 7 >= 6) so DeferredClose 0-based indices stay exact,
+        // while group 2 (7..10) still flushes cleanly as packet 1!
+        let splits_with_dc = plan_early_submit_splits_generic(&ops, 10, 6);
+        assert_eq!(
+            splits_with_dc,
+            vec![
+                EarlySubmitSplit {
+                    op_count: 6,
+                    list_end: 7,
+                    final_fence: 21,
+                },
+                EarlySubmitSplit {
+                    op_count: 2,
+                    list_end: 10,
+                    final_fence: 22,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn nonblocking_ready_group_peek_coalesces_safe_neighbors_and_stops_on_barriers() {
+        let mut q = VecDeque::from([
+            ReadySubmitGroup {
+                lists: 0..2,
+                signal_fence: 100,
+                is_cut: true,
+                has_cross_queue_barrier_before: false,
+                has_cross_queue_barrier_after: false,
+                has_copy_wait: true,
+            },
+            ReadySubmitGroup {
+                lists: 2..4,
+                signal_fence: 101,
+                is_cut: false,
+                has_cross_queue_barrier_before: false,
+                has_cross_queue_barrier_after: true, // e.g. LaunchRt after this group
+                has_copy_wait: false,
+            },
+            ReadySubmitGroup {
+                lists: 4..6,
+                signal_fence: 102,
+                is_cut: false,
+                has_cross_queue_barrier_before: true, // e.g. MainWaitRt before this group
+                has_cross_queue_barrier_after: false,
+                has_copy_wait: false,
+            },
+        ]);
+
+        // Group 0 + Group 1 coalesce non-blockingly into 0..4 (signal 101, cut=true),
+        // stopping strictly at Group 1's trailing cross-queue barrier!
+        let first = pop_coalesced_nonblocking(&mut q).unwrap();
+        assert_eq!(first.lists, 0..4);
+        assert_eq!(first.signal_fence, 101);
+        assert!(first.is_cut);
+        assert!(first.has_copy_wait);
+        assert!(first.has_cross_queue_barrier_after);
+
+        // Group 2 remains intact as its own batch, and empty queue returns None immediately (non-blocking).
+        let second = pop_coalesced_nonblocking(&mut q).unwrap();
+        assert_eq!(second.lists, 4..6);
+        assert_eq!(second.signal_fence, 102);
+        assert_eq!(pop_coalesced_nonblocking(&mut q), None);
     }
 }

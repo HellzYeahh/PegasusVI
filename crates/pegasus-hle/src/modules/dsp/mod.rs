@@ -276,6 +276,9 @@ impl DspWorkerPool {
     }
 
     fn worker_loop(&self) {
+        // Elevate DSP convolution workers with MMCSS "Pro Audio" + TIME_CRITICAL + MXCSR FTZ/DAZ
+        // once for the lifetime of the thread so reverb never starves behind render/pacer threads.
+        let _audio_rt = crate::audio_rt::AudioRtGuard::enter("pegasus-dsp-worker", None);
         loop {
             let stream = {
                 let mut q = self.ready_streams.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,7 +290,6 @@ impl DspWorkerPool {
             let Some(core) = stream else {
                 continue;
             };
-            let _ftz = crate::audio_rt::MxcsrGuard::enter();
             loop {
                 let (job, mut convolver) = {
                     let mut st = core.state.lock().unwrap_or_else(|e| e.into_inner());

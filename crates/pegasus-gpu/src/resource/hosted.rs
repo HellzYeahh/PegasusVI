@@ -48,7 +48,7 @@ const LOCKED: u8 = 16;
 pub(super) struct HostSide {
     /// The copy (and twin), once made; removed only when the title
     /// releases the resource.
-    pub(super) made: Mutex<Option<Made>>,
+    pub(super) made: Mutex<Option<crate::native_book::book::Binding<Made>>>,
     /// The layout the title created the texture in (a
     /// `D3D12_BARRIER_LAYOUT`; a legacy state is turned into its layout),
     /// and the clear value it gave.
@@ -102,7 +102,8 @@ impl HostSide {
     /// The copy, if it was made; asking does not make it.
     fn copy(&self) -> Option<Arc<HostTexture>> {
         let side = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        side.as_ref().map(|(copy, _)| Arc::clone(copy))
+        side.as_ref()
+            .map(|binding| Arc::clone(&binding.get(false).0))
     }
 }
 
@@ -319,12 +320,18 @@ pub(super) fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.notes.has(EVENTED) || r.host.notes.has(LOCKED) {
             crate::texevents::object_made(this, &fresh.0);
         }
-        *side = Some(fresh);
+        let handle = *r.native_texture.lock().unwrap_or_else(|e| e.into_inner());
+        *side = Some(crate::native_book::book::Binding::new(
+            crate::native_book::book::Kind::Texture,
+            0,
+            fresh,
+            handle,
+        ));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
     }
-    side.clone()
+    side.as_ref().map(|binding| binding.get(make).clone())
 }
 
 /// The host copy of title texture `this` (`r`) and its twin, made in the
@@ -464,7 +471,8 @@ pub(super) fn fed_if_made(this: This) -> Option<bool> {
         .made
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    side.as_ref().map(|(copy, _)| copy.event_fed())
+    side.as_ref()
+        .map(|binding| binding.get(false).0.event_fed())
 }
 
 /// The copy of `this` if made, looked at under its side's lock only

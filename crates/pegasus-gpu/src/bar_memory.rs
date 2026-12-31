@@ -374,6 +374,18 @@ impl DirectBarFeed {
         self.cards_own.update(ranges);
     }
 
+    /// Lock-free check for whether `[from, to)` overlaps any GPU-owned
+    /// `cards_own` range (frame heaps 4 and 5). Valid on both ReBAR and
+    /// non-ReBAR adapters because `heapfeed::cards_own` publishes unconditionally.
+    #[inline]
+    pub(crate) fn touches_cards_own(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        self.cards_own
+            .with_ranges(|skip| skip.iter().any(|&(a, b)| from < b && to > a))
+    }
+
     /// Copies `[address, address + len)` from title memory directly into the
     /// mapped BAR buffer, excluding `cards_own` ranges. Strictly write-only to
     /// BAR memory, lock-free across all concurrent RAGE workers.

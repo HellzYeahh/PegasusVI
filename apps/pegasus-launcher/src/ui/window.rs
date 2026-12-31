@@ -98,6 +98,8 @@ enum WorkerEvent {
         status: Box<HyperionPackStatus>,
     },
     HyperionStatusReady(Box<HyperionPackStatus>),
+    LearningDone(bool, Result<(), String>),
+    GeometryReady(Box<hyperion::HyperionPiecesStatus>, PgtxCodec),
     DirectStorageProgress {
         status: String,
         progress: f32,
@@ -924,6 +926,13 @@ impl WindowApp {
                 }
                 self.invalidate();
             }
+            ActionId::SetSolariusGi(mode) => {
+                self.persist_quick_setting(
+                    QuickEdit::SolariusGi(mode),
+                    &format!("Solarius GI {}", mode.label()),
+                );
+                self.invalidate();
+            }
             ActionId::ToggleVisualSentinel => {
                 let on = !self.state.quick_settings.visual_sentinel;
                 self.persist_quick_setting(
@@ -1187,6 +1196,7 @@ impl WindowApp {
             ActionId::OpenCacheFolder => {
                 let _ = runtime::open_in_explorer(&self.state.shaders.cache_dir);
             }
+            ActionId::HyperionSetLearning(enabled) => self.spawn_learning(enabled),
             ActionId::HyperionStartBake => {
                 self.spawn_hyperion_bake(true);
             }
@@ -1312,7 +1322,10 @@ impl WindowApp {
                         "Hyperion pack format set to {} (est. {} remaining).",
                         codec.as_str(),
                         DiskSpaceEstimate::format_bytes(
-                            self.state.hyperion.status.disk.estimated_required_bytes
+                            self.state
+                                .hyperion
+                                .status
+                                .effective_required_bytes(self.state.hyperion.bake_mode)
                         )
                     ),
                 );
@@ -1328,10 +1341,30 @@ impl WindowApp {
                         scope.as_str(),
                         self.state.hyperion.status.total_archives,
                         DiskSpaceEstimate::format_bytes(
-                            self.state.hyperion.status.disk.estimated_required_bytes
+                            self.state
+                                .hyperion
+                                .status
+                                .effective_required_bytes(self.state.hyperion.bake_mode)
                         )
                     ),
                 );
+                self.invalidate();
+            }
+            ActionId::HyperionSetBakeMode(mode) => {
+                if let Some(prompt) = self.state.hyperion.native_bake_prompt.as_mut() {
+                    prompt.set_bake_mode(mode);
+                } else {
+                    self.state.hyperion.bake_mode = mode;
+                    let needed = self.state.hyperion.status.effective_required_bytes(mode);
+                    self.state.set_toast(
+                        ToastTone::Info,
+                        format!(
+                            "Hyperion bake mode: {} (est. {} remaining).",
+                            mode.label(),
+                            DiskSpaceEstimate::format_bytes(needed)
+                        ),
+                    );
+                }
                 self.invalidate();
             }
             ActionId::HyperionInstallDirectStorage => {
@@ -1618,8 +1651,25 @@ impl WindowApp {
         }
     }
 
+    fn spawn_learning(&mut self, enabled: bool) {
+        let root = self.state.runtime_root.clone();
+        let tx = self.tx.clone();
+        let hwnd = self.hwnd.0 as usize;
+        self.state.busy_label = Some("Updating geometry learning…".into());
+        self.spawn_background("launcher-learning", move || {
+            let result = hyperion::set_learning(&root, enabled).map_err(|e| e.to_string());
+            preparation::notify(hwnd, &tx, WorkerEvent::LearningDone(enabled, result));
+        });
+    }
+
     fn spawn_hyperion_bake(&mut self, resume: bool) {
         if self.state.hyperion.is_busy() {
+            return;
+        }
+        if self.state.hyperion.bake_mode.include_pieces()
+            && self.state.hyperion.status.can_offer_learning()
+        {
+            self.spawn_learning(true);
             return;
         }
         let Some(game_dir) = self.state.config.game_dir.clone() else {
@@ -1655,9 +1705,20 @@ impl WindowApp {
             "Building optional PC texture packs · Browse any tab or pause anytime.",
         );
 
+        let include_pieces = self.state.hyperion.bake_mode.include_pieces();
+        let pieces_dir = self.state.hyperion.status.pieces.pieces_dir.clone();
+
         self.spawn_background("launcher-hyperion-bake", move || {
-            let mut handle = match BakeSessionHandle::spawn(
-                &root, &game_dir, &packs_dir, codec, scope, level, resume,
+            let mut handle = match BakeSessionHandle::spawn_with_pieces(
+                &root,
+                &game_dir,
+                &packs_dir,
+                codec,
+                scope,
+                level,
+                resume,
+                include_pieces,
+                Some(&pieces_dir),
             ) {
                 Ok(h) => h,
                 Err(e) => {
@@ -1749,32 +1810,50 @@ impl WindowApp {
         self.state
             .set_toast(ToastTone::Info, "Verifying optional PC texture packs…");
 
-        self.spawn_background("launcher-hyperion-verify", move || {
-            let mut handle =
-                match BakeSessionHandle::spawn_verify(&root, &game_dir, &packs_dir, scope) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        let status = hyperion::scan_pack_status(
-                            &root,
-                            Some(&game_dir),
-                            packs_override.as_deref(),
-                            codec,
-                            scope,
-                        );
-                        preparation::notify(
-                            hwnd,
-                            &tx,
-                            WorkerEvent::HyperionVerifyDone {
-                                frame: None,
-                                status: Box::new(status),
-                                error: Some(e.to_string()),
-                            },
-                        );
-                        return;
-                    }
-                };
+        let include_pieces = self.state.hyperion.bake_mode.include_pieces()
+            || self.state.hyperion.status.pieces.pack_count > 0;
+        let pieces_dir = self.state.hyperion.status.pieces.pieces_dir.clone();
 
-            let mut terminal_frame: Option<BakeProgressFrame> = None;
+        self.spawn_background("launcher-hyperion-verify", move || {
+            let mut handle = match BakeSessionHandle::spawn_verify_with_pieces(
+                &root,
+                &game_dir,
+                &packs_dir,
+                scope,
+                include_pieces,
+                Some(&pieces_dir),
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    let status = hyperion::scan_pack_status(
+                        &root,
+                        Some(&game_dir),
+                        packs_override.as_deref(),
+                        codec,
+                        scope,
+                    );
+                    preparation::notify(
+                        hwnd,
+                        &tx,
+                        WorkerEvent::HyperionVerifyDone {
+                            frame: None,
+                            status: Box::new(status),
+                            error: Some(e.to_string()),
+                        },
+                    );
+                    return;
+                }
+            };
+
+            let mut checked_frame: Option<BakeProgressFrame> = None;
+            let mut pieces_frame: Option<BakeProgressFrame> = None;
+            let mut error_frame: Option<BakeProgressFrame> = None;
+            let mut record_frame = |frame: &BakeProgressFrame| match frame.event {
+                BakeEventKind::Checked => checked_frame = Some(frame.clone()),
+                BakeEventKind::PiecesVerified => pieces_frame = Some(frame.clone()),
+                BakeEventKind::Error => error_frame = Some(frame.clone()),
+                _ => {}
+            };
             while handle.is_running() {
                 if let Ok(BakeControl::Cancel) = ctrl_rx.try_recv() {
                     drop(handle);
@@ -1797,20 +1876,40 @@ impl WindowApp {
                     return;
                 }
                 for frame in handle.drain_progress() {
-                    if frame.is_terminal() {
-                        terminal_frame = Some(frame.clone());
-                    }
+                    record_frame(&frame);
                     preparation::notify(hwnd, &tx, WorkerEvent::HyperionProgress(frame));
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
             for frame in handle.drain_progress() {
-                if frame.is_terminal() {
-                    terminal_frame = Some(frame.clone());
-                }
+                record_frame(&frame);
                 preparation::notify(hwnd, &tx, WorkerEvent::HyperionProgress(frame));
             }
-            let _ = handle.wait();
+            let wait_res = handle.wait();
+            let terminal_frame = if let Some(err_f) = error_frame {
+                Some(err_f)
+            } else if let Some(mut checked) = checked_frame {
+                if let Some(ref pf) = pieces_frame {
+                    checked.merge_pieces_verify(pf);
+                }
+                Some(checked)
+            } else {
+                pieces_frame
+            };
+            let verify_error = match wait_res {
+                Ok(Some(0)) => None,
+                Ok(_) if terminal_frame.is_some() => None,
+                Ok(Some(code)) => Some(format!(
+                    "Pack verification exited unexpectedly with code {code}."
+                )),
+                Ok(None) => {
+                    Some("Pack verification exited unexpectedly without a status code.".into())
+                }
+                Err(err) if terminal_frame.is_none() => {
+                    Some(format!("Pack verification failed to complete: {err}"))
+                }
+                Err(_) => None,
+            };
             let status = hyperion::scan_pack_status(
                 &root,
                 Some(&game_dir),
@@ -1824,7 +1923,7 @@ impl WindowApp {
                 WorkerEvent::HyperionVerifyDone {
                     frame: terminal_frame,
                     status: Box::new(status),
-                    error: None,
+                    error: verify_error,
                 },
             );
         });
@@ -1835,6 +1934,7 @@ impl WindowApp {
         let root = self.state.runtime_root.clone();
         let game_dir = self.state.config.game_dir.clone();
         let packs_dir = self.state.hyperion.status.packs_dir.clone();
+        let pieces_dir = self.state.hyperion.status.pieces.pieces_dir.clone();
         let packs_override = self
             .state
             .config
@@ -1845,10 +1945,12 @@ impl WindowApp {
         let tx = self.tx.clone();
         let hwnd = self.hwnd.0 as usize;
 
-        self.state.busy_label = Some("Clearing texture packs…".to_owned());
-        self.state.hyperion.status_line = "Clearing baked .pgtx texture packs…".to_owned();
+        self.state.busy_label = Some("Clearing Hyperion packs…".to_owned());
+        self.state.hyperion.status_line =
+            "Clearing baked .pgtx texture & .pgpc geometry packs…".to_owned();
         self.spawn_background("launcher-hyperion-clean", move || {
-            let result = hyperion::clear_packs(&root, &packs_dir).map_err(|e| e.to_string());
+            let result = hyperion::clear_packs_with_pieces(&root, &packs_dir, &pieces_dir)
+                .map_err(|e| e.to_string());
             let status = hyperion::scan_pack_status(
                 &root,
                 game_dir.as_deref(),
@@ -2250,7 +2352,9 @@ impl WindowApp {
             // Background startup results must never dismiss a picker or own a UI job.
             if !matches!(
                 ev,
-                WorkerEvent::RebarReady(..) | WorkerEvent::GraphicsReady(_)
+                WorkerEvent::RebarReady(..)
+                    | WorkerEvent::GraphicsReady(_)
+                    | WorkerEvent::GeometryReady(..)
             ) {
                 self.dismiss_picker();
             }
@@ -2273,6 +2377,30 @@ impl WindowApp {
                     self.state.invalidate_preparation();
                     self.refresh_settings();
                     self.state.refresh_diagnostics();
+                    let pieces = &self.state.hyperion.status.pieces;
+                    if pieces.learning_enabled
+                        || pieces.pack_count > 0
+                        || pieces.staged_capture_files > 0
+                        || pieces.pieces_dir.is_dir()
+                    {
+                        let root = self.state.runtime_root.clone();
+                        let game_dir = self.state.config.game_dir.clone();
+                        let codec = self.state.hyperion.selected_codec;
+                        let tx = self.tx.clone();
+                        let hwnd = self.hwnd.0 as usize;
+                        self.spawn_background("launcher-geometry-scan", move || {
+                            let status = hyperion::scan_pieces_status_for_game(
+                                &root,
+                                game_dir.as_deref(),
+                                codec,
+                            );
+                            preparation::notify(
+                                hwnd,
+                                &tx,
+                                WorkerEvent::GeometryReady(Box::new(status), codec),
+                            );
+                        });
+                    }
                     self.state.set_toast(
                         ToastTone::Info,
                         "Game closed. Settings & dossiers refreshed.",
@@ -2321,9 +2449,7 @@ impl WindowApp {
                     }
                 }
                 WorkerEvent::HyperionProgress(frame) => {
-                    self.state.hyperion.paused = frame.paused;
-                    self.state.hyperion.status_line = frame.status_line();
-                    self.state.hyperion.last_frame = Some(frame);
+                    self.state.hyperion.record_progress(frame);
                 }
                 WorkerEvent::HyperionBakeDone {
                     exit_code,
@@ -2333,7 +2459,7 @@ impl WindowApp {
                     self.hyperion_ctrl_tx = None;
                     self.state.hyperion.running = false;
                     self.state.hyperion.paused = false;
-                    self.state.hyperion.status = *status;
+                    self.state.hyperion.apply_completion_scan(*status);
                     let last_ev = self.state.hyperion.last_frame.as_ref().map(|f| f.event);
                     if let Some(err) = error {
                         self.state.hyperion.status_line = format!("Texture pack error · {err}");
@@ -2360,24 +2486,18 @@ impl WindowApp {
                             ToastTone::Info,
                             "Texture pack build cancelled — completed packs stay saved and ready.",
                         );
-                    } else if exit_code == Some(0) || last_ev == Some(BakeEventKind::Complete) {
-                        if let Some(ref f) = self.state.hyperion.last_frame {
-                            self.state.hyperion.status_line = f.status_line();
+                    } else if exit_code == Some(0)
+                        || (exit_code.is_none() && last_ev == Some(BakeEventKind::Complete))
+                    {
+                        let hs = &self.state.hyperion.status;
+                        let line = hs.native_summary();
+                        let tone = if hs.pieces.failed() || hs.badge != hyperion::PackBadge::Ready {
+                            ToastTone::Warning
                         } else {
-                            self.state.hyperion.status_line =
-                                self.state.hyperion.status.badge.summary().to_owned();
-                        }
-                        self.state.set_toast(
-                            ToastTone::Success,
-                            format!(
-                                "Texture packs ready ({}/{} packs · {}).",
-                                self.state.hyperion.status.ready_archives,
-                                self.state.hyperion.status.total_archives,
-                                DiskSpaceEstimate::format_bytes(
-                                    self.state.hyperion.status.disk.existing_pack_bytes
-                                )
-                            ),
-                        );
+                            ToastTone::Success
+                        };
+                        self.state.hyperion.status_line = line.clone();
+                        self.state.set_toast(tone, line);
                     } else {
                         self.state.hyperion.status_line = format!(
                             "Texture pack baker exited unexpectedly (code {:?})",
@@ -2396,25 +2516,43 @@ impl WindowApp {
                 } => {
                     self.hyperion_ctrl_tx = None;
                     self.state.hyperion.verifying = false;
-                    self.state.hyperion.status = *status;
+                    if let Some(ref verified) = frame {
+                        self.state.hyperion.observe_verification(verified);
+                    }
+                    self.state.hyperion.apply_completion_scan(*status);
                     if let Some(err) = error {
                         self.state.hyperion.status_line = format!("Verify stopped · {err}");
                         self.state.set_toast(ToastTone::Warning, err);
                     } else if let Some(f) = frame {
-                        let line = f.status_line();
-                        self.state.hyperion.status_line = line.clone();
                         let tone = match f.event {
-                            BakeEventKind::Checked if f.check_ready == Some(true) => {
+                            BakeEventKind::Checked
+                                if f.check_ready == Some(true)
+                                    && f.pieces_healthy != Some(false)
+                                    && f.pieces_corrupt.unwrap_or(0) == 0 =>
+                            {
+                                ToastTone::Success
+                            }
+                            BakeEventKind::PiecesVerified
+                                if f.pieces_healthy == Some(true)
+                                    && f.pieces_corrupt.unwrap_or(0) == 0 =>
+                            {
                                 ToastTone::Success
                             }
                             BakeEventKind::Error => ToastTone::Error,
                             _ => ToastTone::Warning,
                         };
+                        let hs = &self.state.hyperion.status;
+                        let line = if tone == ToastTone::Success && hs.textures_ready() {
+                            format!("Verified · {}", hs.native_summary())
+                        } else {
+                            f.status_line()
+                        };
+                        self.state.hyperion.status_line = line.clone();
                         self.state.hyperion.last_frame = Some(f);
                         self.state.set_toast(tone, line);
                     } else {
                         self.state.hyperion.status_line =
-                            self.state.hyperion.status.badge.summary().to_owned();
+                            self.state.hyperion.status.native_summary();
                         self.state.set_toast(
                             ToastTone::Info,
                             format!(
@@ -2427,12 +2565,12 @@ impl WindowApp {
                 }
                 WorkerEvent::HyperionClearDone { result, status } => {
                     self.state.busy_label = None;
-                    self.state.hyperion.status = *status;
+                    self.state.hyperion.apply_scan(*status);
                     self.state.hyperion.last_frame = None;
                     match result {
                         Ok((removed, freed)) => {
                             self.state.hyperion.status_line =
-                                self.state.hyperion.status.badge.summary().to_owned();
+                                self.state.hyperion.status.native_summary();
                             self.state.set_toast(
                                 ToastTone::Success,
                                 format!(
@@ -2448,11 +2586,51 @@ impl WindowApp {
                         }
                     }
                 }
+                WorkerEvent::LearningDone(enabled, result) => {
+                    self.state.busy_label = None;
+                    if let Err(err) = result {
+                        self.state.set_toast(ToastTone::Error, err);
+                        continue;
+                    }
+                    let job = &mut self.state.hyperion;
+                    let idle_summary = job.status_line == job.status.native_summary();
+                    job.status.pieces.learning_enabled = enabled;
+                    job.status.pieces.version = hyperion::next_scan_version();
+                    if !enabled {
+                        job.bake_mode = hyperion::HyperionBakeMode::TexturesOnly;
+                    }
+                    let summary = job.status.native_summary();
+                    if idle_summary {
+                        job.status_line = summary.clone();
+                    }
+                    let message = if !enabled {
+                        "Learning off. Existing geometry packs stay available.".to_owned()
+                    } else if job.status.textures_ready() {
+                        summary
+                    } else {
+                        "Geometry learning on. Play to record eligible static geometry.".to_owned()
+                    };
+                    self.state.set_toast(ToastTone::Info, message);
+                }
+                WorkerEvent::GeometryReady(status, codec) => {
+                    if !self.state.hyperion.is_busy()
+                        && codec == self.state.hyperion.selected_codec
+                        && status.version > self.state.hyperion.status.pieces.version
+                    {
+                        let idle_summary = self.state.hyperion.status_line
+                            == self.state.hyperion.status.native_summary();
+                        self.state.hyperion.status.pieces = *status;
+                        if idle_summary {
+                            self.state.hyperion.status_line =
+                                self.state.hyperion.status.native_summary();
+                        }
+                    }
+                }
                 WorkerEvent::HyperionStatusReady(status) => {
-                    self.state.hyperion.status = *status;
+                    self.state.hyperion.apply_scan(*status);
                     if !self.state.hyperion.is_busy() {
                         self.state.hyperion.status_line =
-                            self.state.hyperion.status.badge.summary().to_owned();
+                            self.state.hyperion.status.native_summary();
                         self.state.set_toast(
                             ToastTone::Info,
                             format!(
@@ -2475,7 +2653,7 @@ impl WindowApp {
                     self.state.hyperion.installing_ds = false;
                     self.state.health = *health;
                     self.state.health.refresh_rebar(&self.state.hardware);
-                    self.state.hyperion.status = *status;
+                    self.state.hyperion.apply_scan(*status);
                     match result {
                         Ok(rep) => {
                             self.state.hyperion.ds_progress = 1.0;

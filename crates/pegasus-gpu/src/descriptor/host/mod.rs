@@ -228,7 +228,15 @@ struct HeapView {
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     place: HeapPlace,
-    sampler: bool,
+    pub(in super::super) sampler: bool,
+    /// Stable identifier of the owning title [`super::Heap`] (`0` if standalone).
+    title_heap_id: usize,
+    /// Paired CPU-only (`D3D12_DESCRIPTOR_HEAP_FLAG_NONE`) shadow descriptor heap
+    /// holding `count` title slots so hardware `CopyDescriptorsSimple` transfers
+    /// remain 100% D3D12-legal on all hardware (NVIDIA, AMD, Intel Arc, Debug Layer).
+    shadow: Option<(ID3D12DescriptorHeap, usize)>,
+    /// Stage `43B` multi-vendor lock-free native heap mapping (`None` if disabled).
+    pub(crate) native_map: Option<std::sync::Arc<crate::native_desc::NativeHeapMapping>>,
     /// Title slots this heap mirrors: the title's own count, cut to the
     /// host's title region when the host caps heap sizes.
     count: u32,
@@ -247,6 +255,14 @@ pub(crate) struct HostHeap {
     /// made from reads nothing (`crate::nullviews`; 0 when it reads).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<AtomicU8>,
+}
+
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        if self.title_heap_id != 0 {
+            crate::native_desc::unregister_heap(self.title_heap_id);
+        }
+    }
 }
 
 /// Reason codes for a buffer view's host slot reading nothing, in the

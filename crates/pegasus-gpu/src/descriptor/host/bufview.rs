@@ -241,6 +241,14 @@ impl ShiftTable {
                 .collect(),
         }
     }
+
+    /// Returns the cached raw-view byte shift (`0..=12`) for host slot `index`.
+    #[inline]
+    pub(super) fn shift_of(&self, index: u32) -> Option<u32> {
+        self.cached
+            .get(index as usize)
+            .map(|byte| u32::from(byte.load(std::sync::atomic::Ordering::Relaxed)))
+    }
 }
 
 /// Diagnostics: shifts stored to a table, then those that were left as the

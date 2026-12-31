@@ -20,8 +20,15 @@ struct Sizes {
 
 impl HostHeap {
     /// A sampler heap, or a view heap, for a title heap of `count` slots.
-    pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
+    pub(crate) fn new(
+        sampler: bool,
+        count: u32,
+        title_heap_id: usize,
+        title_base: u64,
+        title_stride: u32,
+    ) -> Option<Self> {
         let host = host()?;
+        let _ = crate::native_desc::capture_device_profile(&host.device);
         let heap_type = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         } else {
@@ -161,10 +168,69 @@ impl HostHeap {
             1
         };
         let first_null = if sampler { kind::NOT_NULL } else { kind::PLAIN };
+        // Paired CPU-only (`FLAG_NONE`) shadow heap for D3D12-legal hardware
+        // `CopyDescriptorsSimple` transfers on all vendors (32 B NV/AMD, 64 B Intel Arc).
+        let shadow = if crate::native_desc::enabled() && sizes.title > 0 {
+            let shadow_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: heap_type,
+                NumDescriptors: sizes.title,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: valid CPU-only descriptor heap description on live host device.
+            match unsafe {
+                host.device
+                    .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&shadow_desc)
+            } {
+                Ok(shadow_heap) => {
+                    // SAFETY: live CPU-only descriptor heap.
+                    let shadow_cpu =
+                        unsafe { shadow_heap.GetCPUDescriptorHandleForHeapStart().ptr };
+                    Some((shadow_heap, shadow_cpu))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        count = sizes.title,
+                        sampler,
+                        "native_desc: CPU shadow descriptor heap unavailable; direct copy fast path disabled for this heap"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let native_map = if crate::native_desc::enabled() && title_heap_id != 0 {
+            let kind = if sampler {
+                crate::native_desc::NativeHeapKind::Sampler
+            } else {
+                crate::native_desc::NativeHeapKind::CbvSrvUav
+            };
+            crate::native_desc::register_heap(crate::native_desc::NativeHeapDesc {
+                heap_id: title_heap_id,
+                kind,
+                title_base,
+                title_stride,
+                title_count: count,
+                host_cpu_start: cpu,
+                host_gpu_start: gpu,
+                shadow_cpu_start: shadow.as_ref().map_or(0, |(_, ptr)| *ptr),
+                host_inc: step,
+                host_title_limit: sizes.title,
+                host_total_slots: sizes.total,
+                null_slot: if sampler { u32::MAX } else { ring_base - 1 },
+            })
+        } else {
+            None
+        };
         let host_heap = HostHeap {
             heap,
             place: HeapPlace { cpu, gpu, step },
             sampler,
+            title_heap_id,
+            shadow,
+            native_map,
             count: sizes.title,
             records: Records {
                 stripes: (0..STRIPES).map(|_| Stripe(Mutex::new(()))).collect(),
@@ -255,6 +321,21 @@ impl HostHeap {
             // SAFETY: the block's slots onto slots inside our heap.
             unsafe { device.CopyDescriptorsSimple(copied, self.cpu(covered), origin, heap_type) };
             covered += copied;
+        }
+        // Defense-in-depth for `D3D12_DEBUG=1`: null-fill the paired CPU-only
+        // shadow heap (`0..self.count`) using the same null staging block so no
+        // shadow slot ever holds uninitialized descriptor memory.
+        if self.shadow.is_some() {
+            let mut shadow_covered = 0;
+            while shadow_covered < self.count {
+                let copied = (self.count - shadow_covered).min(BLOCK);
+                if let Some(dst) = self.shadow_cpu(shadow_covered) {
+                    // SAFETY: the CPU-only staging block's null descriptors onto
+                    // slots inside our CPU-only shadow heap (`0..self.count`).
+                    unsafe { device.CopyDescriptorsSimple(copied, dst, origin, heap_type) };
+                }
+                shadow_covered += copied;
+            }
         }
         Ok(())
     }

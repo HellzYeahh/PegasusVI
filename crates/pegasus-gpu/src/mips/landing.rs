@@ -692,7 +692,7 @@ fn arrive(layer: &mut Layer, hold: &BufferClaim, ok: bool) -> Option<(Pending, N
         _ => {
             // Nothing to detile; the change goes on without these bytes.
             change.outstanding -= 1;
-            changes::settle(&mut layer.store, owner, held);
+            let _ = changes::settle(&mut layer.store, &mut layer.given_up, owner, held);
             None
         }
     }

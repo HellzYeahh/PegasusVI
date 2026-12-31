@@ -183,6 +183,7 @@ pub(crate) mod flags {
     /// DXIL `ForceEarlyDepthStencil` entry flag (metadata-only, no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 0x0008;
     pub const STENCIL_REF: u64 = 1 << 11;
+    pub const TILED_RESOURCES: u64 = 1 << 12;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const USE_64_UAVS: u64 = 1 << 15;
     pub const UAVS_AT_EVERY_STAGE: u64 = 1 << 16;
@@ -323,6 +324,12 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    /// Decoded static sampler descriptors populated by `lower.rs` for `C61_LEAST_TEXEL` / `DG_POINTS`.
+    pub(crate) static_sampler_descs: Vec<super::StaticSampler>,
+    /// Net-new static samplers synthesized by compiler passes (`C61_LEAST_TEXEL`), appended as `s<slot>`.
+    pub(crate) added_samplers: Vec<(usize, super::StaticSampler)>,
+    /// Retail shader hash (`by_hash::current_hash()`, `0` for synthetic unit tests).
+    pub(crate) prog_hash: u64,
     main: V,
     pub entry: usize,
 }
@@ -381,6 +388,13 @@ impl Shader {
         m.opt_c4_mask = super::c4_opt();
         m.opt_c41_mask = super::c41_opt();
         m.opt_c5_mask = super::c5_opt();
+        m.opt_c6_mask = super::c6_opt();
+        m.opt_c61_mask = super::c61_opt();
+        m.opt_driver_guards = super::driver_guards();
+        m.opt_dg_numbers_full = super::dg_numbers_full();
+        m.opt_tuning_mask = super::tuning_opt();
+        m.opt_corrections_mask = super::corrections_opt();
+        m.opt_min_filter_supported = super::host_min_filter();
         m.opt_native_16bit = super::host_native_16bit();
         m.opt_view_heap_limit = view_heap_limit();
         m.opt_wide_raw_loads = super::host_float_bits() != 0;
@@ -438,6 +452,9 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            static_sampler_descs: Vec::new(),
+            added_samplers: Vec::new(),
+            prog_hash: 0,
             main,
             entry,
         }
@@ -482,14 +499,9 @@ impl Shader {
         })
     }
 
-    /// Exact allocated LDS global byte size (`0` if `lds()` was never referenced).
-    #[cfg(test)]
-    pub fn lds_allocated_bytes(&self) -> u32 {
-        if self.lds.is_some() {
-            self.lds_dwords.saturating_mul(4)
-        } else {
-            0
-        }
+    /// Computes an `i32 addrspace(3)*` pointer to element `idx` of `lds`.
+    pub(crate) fn lds_ptr(&mut self, block: usize, lds: V, idx: V) -> V {
+        self.m.element(block, lds, idx)
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
@@ -599,6 +611,13 @@ impl Shader {
             16,
             flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1,
         )
+    }
+
+    /// Dynamic descriptor-heap TLAS (`ResourceDescriptorHeap[index]`, shape 16)
+    /// for inline DXR 1.1 ray queries.
+    pub fn heap_rtas_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
+        self.add_flags(flags::RESOURCE_HEAP | flags::RAYTRACING_TIER_1_1);
+        self.heap_handle(block, index, false, nonuniform, (16, 0))
     }
 
     fn bind_root_srv(&mut self, slot: u8, shape: u32, features: u64) -> V {
@@ -887,8 +906,21 @@ impl Shader {
     /// The finished DXIL container together with the exact post-optimization
     /// live `root_srvs` slot list (pruning dead `SLOT_SHIFTS`/`SLOT_TABLES`/
     /// `SLOT_STRIDES` entries eliminated during bitcode optimization).
-    pub fn finish_with_root_srvs(mut self) -> (Vec<u8>, Vec<u8>) {
+    pub fn finish_with_root_srvs(self) -> (Vec<u8>, Vec<u8>) {
+        let (dxil, srvs, _, _) = self.finish_with_lowering_state();
+        (dxil, srvs)
+    }
+
+    /// Full finishing entry point returning `(dxil, live_root_srvs, added_samplers, lds_allocated_bytes)`.
+    pub(crate) fn finish_with_lowering_state(
+        mut self,
+    ) -> (Vec<u8>, Vec<u8>, Vec<(usize, super::StaticSampler)>, u32) {
         let ud_size = self.fix_user_data_size();
+        // Retail Rockstar shader bugfixes run before IR optimization so dead code,
+        // expanded LDS globals, and fixed masks fold cleanly through all passes.
+        if self.m.opt_corrections_mask != 0 {
+            super::tunings::corrections::apply_pre_opt(&mut self);
+        }
         // Compiler 4.1 joined mesh/pixel output signature trimming runs before IR optimization
         // so dead vertex/primitive attribute computation is eliminated by DCE.
         if self.mesh.is_some()
@@ -903,6 +935,21 @@ impl Shader {
             );
         }
         let mut usage = self.optimise_module();
+        // Post-ALL-optimization NVIDIA / cross-vendor driver correctness guards:
+        // run after every IR optimizer pass so fast-math, GVN, and DCE can never undo them.
+        if self.m.opt_driver_guards != 0 && self.apply_driver_guards() {
+            let u = self.m.usage();
+            if u.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
+            if u.int64 {
+                self.flags |= flags::INT64;
+            }
+            if u.native_16bit {
+                self.flags |= flags::NATIVE_16BIT;
+            }
+            usage = Some(u);
+        }
         // Post-ALL-optimization AMD RDNA 2 / AMD safety passes: run after every IR optimizer
         // pass (and even when `PEGASUS_SHADER_OPT=0`) so DCE/GVN can never undo them!
         if self.m.opt_amd_rdna2_safe {
@@ -945,6 +992,12 @@ impl Shader {
             }
         }
         let final_root_srvs: Vec<u8> = self.root_srvs.iter().map(|r| r.0).collect();
+        let lds_bytes = if self.lds.is_some() {
+            self.lds_dwords.saturating_mul(4)
+        } else {
+            0
+        };
+        let added_samplers = std::mem::take(&mut self.added_samplers);
         #[cfg(test)]
         LAST_OP_STATS.with(|cell| {
             if let Some(entry) = cell.borrow_mut().as_mut() {
@@ -978,7 +1031,12 @@ impl Shader {
         // Normalize multi-latch loops to single latches for downstream SPIR-V/DXIL backends.
         self.m.single_latches(); // required by dxil-spirv structurizer
         let dxil = program_part(kind, &self.m.write());
-        (self.container(kind, &bindings, &dxil), final_root_srvs)
+        (
+            self.container(kind, &bindings, &dxil),
+            final_root_srvs,
+            added_samplers,
+            lds_bytes,
+        )
     }
 
     /// Only remove flags whose last use vanished. Root SRV pruning can reuse
@@ -989,6 +1047,23 @@ impl Shader {
             return None;
         }
         self.m.optimise(passes);
+        // Compiler 6.1 Pass 7 (`least_texel`): replace 4-texel min-only depth gathers with
+        // a single minimum-reduction `sampleLevel(..., 0.0)` read when supported.
+        if self.m.opt_c61_mask & super::C61_LEAST_TEXEL != 0
+            && self.c61_least_texel()
+            && passes & super::bitcode::opt::DEAD != 0
+        {
+            let reached = self.m.reached();
+            self.m.drop_dead(&reached);
+        }
+        // Per-shader bit-exact algorithmic tunings (each occupancy-guarded `<= 144` VGPRs).
+        if self.m.opt_tuning_mask != 0 {
+            let tuning_rep = super::tunings::apply_tunings(self);
+            if tuning_rep.any() && passes & super::bitcode::opt::DEAD != 0 {
+                let reached = self.m.reached();
+                self.m.drop_dead(&reached);
+            }
+        }
         // Compiler 4.1 Wave32 multi-wave mesh shader folding (`[32*N, 1, 1]` -> `[32, 1, 1]`):
         // strictly skipped on Wave64 hosts (e.g. AMD RDNA 2/3/4) and sub-32 wave hosts
         // (Intel Arc `WaveLaneCountMin < 32`) because SM 6.6 `ms_6_6` cannot pin `WaveSize(32)`.
@@ -1008,6 +1083,17 @@ impl Shader {
                 let reached = self.m.reached();
                 self.m.drop_dead(&reached);
             }
+        }
+        // Deferred mesh-shader `C61_LATE_LINES` sinking runs strictly AFTER `c41_fold_mesh_wave32`
+        // so loop-invariant setup math is never sunk into blocks before Wave32 mesh folding.
+        if self.mesh.is_some()
+            && self.m.opt_c61_mask & super::C61_LATE_LINES != 0
+            && !self.m.opt_vgpr_diet_off
+            && passes & super::bitcode::opt::DEAD != 0
+            && self.m.c61_late_lines()
+        {
+            let reached = self.m.reached();
+            self.m.drop_dead(&reached);
         }
         let usage = self.m.usage();
         let mut sync_flag = |bits: u64, live: bool, can_add: bool| {
@@ -1356,6 +1442,7 @@ fn feature_bits(shader_flags: u64) -> u64 {
         (DOUBLES, 0),
         (UAVS_AT_EVERY_STAGE, 2),
         (USE_64_UAVS, 3),
+        (TILED_RESOURCES, 8),
         (STENCIL_REF, 9),
         (TYPED_UAV_LOADS, 11),
         (ROVS, 12),
@@ -1722,6 +1809,7 @@ mod tests {
 
     #[test]
     fn op_cache_and_uncached_emission_write_the_same_bytes() {
+        let _host_guard = crate::emit::EmitHostTestGuard::lock();
         let fast_bytes = synthesize_compute_dxil(true);
         let ref_bytes = synthesize_compute_dxil(false);
         assert_eq!(fast_bytes, ref_bytes);

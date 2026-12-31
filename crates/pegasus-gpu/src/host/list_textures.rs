@@ -506,6 +506,7 @@ impl HostList {
             });
             return false;
         }
+        self.coalesce.note_mixed_work();
         self.mark_non_pure_barrier();
         self.keep_twin(twin);
         if !into_twin {

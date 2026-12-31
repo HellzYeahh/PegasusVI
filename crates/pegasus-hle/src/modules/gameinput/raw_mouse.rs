@@ -25,13 +25,36 @@ pub fn parse_raw_mouse_thread_enabled(value: Option<&str>) -> bool {
 }
 
 /// Returns whether the dedicated `HWND_MESSAGE` raw-mouse thread is enabled by config.
+#[inline]
 pub fn is_enabled() -> bool {
-    parse_raw_mouse_thread_enabled(pegasus_core::env::var(RAW_MOUSE_THREAD_ENV).ok().as_deref())
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            parse_raw_mouse_thread_enabled(
+                pegasus_core::env::var(RAW_MOUSE_THREAD_ENV).ok().as_deref(),
+            )
+        })
+    }
+    #[cfg(test)]
+    {
+        parse_raw_mouse_thread_enabled(pegasus_core::env::var(RAW_MOUSE_THREAD_ENV).ok().as_deref())
+    }
 }
 
-/// Returns whether hidden-window mode (`PEGASUS_HIDDEN_WINDOW=1`) is active.
+/// Returns whether hidden-window mode (`PEGASUS_HIDDEN_WINDOW=1`) is active (cached in
+/// `OnceLock` so 1000–8000 Hz `WM_INPUT` raw-mouse packets never hit the process PEB lock).
+#[inline]
 pub fn is_hidden_window() -> bool {
-    pegasus_core::switch::on("PEGASUS_HIDDEN_WINDOW")
+    #[cfg(not(test))]
+    {
+        static HIDDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HIDDEN.get_or_init(|| pegasus_core::switch::on("PEGASUS_HIDDEN_WINDOW"))
+    }
+    #[cfg(test)]
+    {
+        pegasus_core::switch::on("PEGASUS_HIDDEN_WINDOW")
+    }
 }
 
 /// Pure gating inputs evaluated for every incoming `RIM_TYPEMOUSE` raw packet.
@@ -466,11 +489,11 @@ mod win {
         };
         if let Some(h) = handle {
             let _ = h.join();
-            let (accepted, dropped) = super::packet_counts();
+            let (accepted, unfocused_ignored) = super::packet_counts();
             let (dx, dy, wheel) = super::drain_accumulated_deltas();
             tracing::info!(
                 accepted,
-                dropped,
+                unfocused_ignored,
                 net_dx = dx,
                 net_dy = dy,
                 net_wheel = wheel,

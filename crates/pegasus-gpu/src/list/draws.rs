@@ -32,6 +32,10 @@ pub(super) extern "system" fn ignored(_: This) {}
 pub(super) extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _span = pegasus_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
+    if !this.is_null() {
+        // SAFETY: one of our live `TitleList` instances.
+        unsafe { TitleList::at(this) }.diet.set_pipeline(pipeline);
+    }
     with_state_no_blas_flush(this, |_, draw| draw.set_pipeline(pipeline));
 }
 
@@ -84,6 +88,12 @@ fn table(this: This, compute: bool, slot: u32, handle: u64) {
 }
 
 pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+    if slot == 0 && !this.is_null() {
+        // SAFETY: one of our live `TitleList` instances.
+        unsafe { TitleList::at(this) }
+            .diet
+            .set_compute_table0(handle);
+    }
     table(this, true, slot, handle);
 }
 
@@ -239,7 +249,33 @@ pub(super) extern "system" fn targets(
     };
     // SAFETY: the title passes a handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+    if !this.is_null() {
+        let mut rtv_res = [0usize; 8];
+        let n = chosen.len().min(8);
+        for (dst, &h) in rtv_res.iter_mut().zip(chosen.iter().take(n)) {
+            *dst = crate::descriptor::rtv_record(h).map_or(0, |r| r.resource as usize);
+        }
+        // SAFETY: one of our live `TitleList` instances.
+        unsafe { TitleList::at(this) }.diet.set_rtvs(&rtv_res[..n]);
+    }
     with_state_no_blas_flush(this, |host, draw| draw.set_targets(host, chosen, depth));
+}
+
+#[inline]
+fn record_wide_clear_draw(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: one of our live `TitleList` instances.
+    let diet = &unsafe { TitleList::at(this) }.diet;
+    let (rtvs, n) = diet.bound_rtvs();
+    let hp = crate::pipeline::host_pipeline(diet.bound_pipeline());
+    let hash = hp
+        .and_then(|p| p.stages.last())
+        .map(|s| s.shader.hash.as_str());
+    let label = hp.map(|p| p.name.as_ref());
+    let has_uav_write = hp.is_some_and(|p| p.has_uav_write);
+    super::wide_clear::note_draw(&rtvs[..n], hash, label, has_uav_write);
 }
 
 pub(super) extern "system" fn draw(
@@ -251,6 +287,7 @@ pub(super) extern "system" fn draw(
 ) {
     let _span = pegasus_tracy::zone_fine!("list: draw");
     note_draw();
+    record_wide_clear_draw(this);
     with_state_for_draw(this, |host, draw| {
         draw.draw(host, vertices, instances, first_vertex, first_instance)
     });
@@ -266,6 +303,7 @@ pub(super) extern "system" fn draw_indexed(
 ) {
     let _span = pegasus_tracy::zone_fine!("list: draw");
     note_draw();
+    record_wide_clear_draw(this);
     with_state_for_draw(this, |host, draw| {
         draw.draw_indexed(
             host,
@@ -286,7 +324,46 @@ pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
 /// A dispatch of `groups`; with `threads` they count threads, not groups.
 fn run_groups(this: This, [x, y, z]: [u32; 3], threads: bool) {
     note_dispatch();
-    with_state_for_draw(this, |host, draw| draw.dispatch(host, x, y, z, threads));
+    let (shader_hash, pipeline_label, has_uav_write, compute_table0) = if !this.is_null() {
+        // SAFETY: one of our live `TitleList` instances.
+        let diet = &unsafe { TitleList::at(this) }.diet;
+        let hp = crate::pipeline::host_pipeline(diet.bound_pipeline());
+        let hash = hp
+            .and_then(|p| p.stages.first())
+            .map(|s| s.shader.hash.as_str());
+        let label = hp.map(|p| p.name.as_ref());
+        let uav = hp.is_some_and(|p| p.has_uav_write);
+        (hash, label, uav, diet.bound_compute_table0())
+    } else {
+        (None, None, false, 0)
+    };
+    if super::wide_clear::should_skip_compute(shader_hash, pipeline_label) {
+        return;
+    }
+    let mut intercepted = false;
+    with_state_for_draw(this, |host, draw| {
+        if super::depth_copy::try_intercept_dispatch(
+            host,
+            shader_hash,
+            pipeline_label,
+            compute_table0,
+            [x, y, z],
+            threads,
+            || {
+                if host.has_pending_indirect() {
+                    draw.flush_pending_indirect(host);
+                }
+                host.bump_indirect_fence_epoch();
+            },
+        ) {
+            intercepted = true;
+            return;
+        }
+        draw.dispatch(host, x, y, z, threads);
+    });
+    if !intercepted {
+        super::wide_clear::note_compute_uav_write(compute_table0, has_uav_write);
+    }
 }
 
 /// `COMPUTE_DISPATCH_INITIATOR.USE_THREAD_DIMENSIONS` among `DispatchX`'s
@@ -314,6 +391,7 @@ pub(crate) const DISPATCH_MESH_INDIRECT_KIND: u32 = 10;
 pub(crate) const DISPATCH_MESH_INDIRECT_STRIDE: u32 = 12;
 
 /// Pure routing decision for `DispatchMeshX(x, flags, indirect_args, payload)`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MeshDispatchXRoute {
     Direct([u32; 3]),
@@ -325,6 +403,7 @@ pub(crate) enum MeshDispatchXRoute {
     },
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl MeshDispatchXRoute {
     #[inline]
     pub(crate) const fn classify(x: u32, indirect_args: u64) -> Self {
@@ -346,14 +425,22 @@ impl MeshDispatchXRoute {
 pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     let _span = pegasus_tracy::zone_fine!("list: mesh dispatch");
     note_draw();
+    if super::indirect_mesh::is_enabled() && (x == 0 || y == 0 || z == 0) {
+        super::indirect_mesh::note_zero_skipped();
+        return;
+    }
+    record_wide_clear_draw(this);
     with_state_for_draw(this, |host, draw| draw.dispatch_mesh(host, x, y, z));
 }
 
-/// `DispatchMeshX(x, flags, indirect arguments, payload)`.
+/// `DispatchMeshX(x, flags, indirect_args, payload)` (Scarlett `d3d12_xs.h`).
 ///
-/// When `indirect_args == 0`, issues a direct `(x, 1, 1)` mesh dispatch.
-/// When `indirect_args != 0`, routes the GPU-resident 12-byte
-/// `D3D12_DISPATCH_MESH_ARGUMENTS` (`{x, y, z}`) through `ExecuteIndirect`.
+/// - Direct (`indirect_args == 0`): skips empty `x == 0` when enabled, otherwise emits
+///   direct `DispatchMesh(x, 1, 1)`.
+/// - Indirect (`indirect_args != 0`): never probes GPU amplification `payload` as a CPU
+///   batch header, preserves `count_va = None` when `MegaDrawCollector`/`PendingIndirect`/
+///   `single_mesh_candidate` are active, and attaches `indirect_args` as `pCountBuffer`
+///   on the non-accelerated fallback path.
 pub(super) extern "system" fn dispatch_mesh_x(
     this: This,
     x: u32,
@@ -363,19 +450,41 @@ pub(super) extern "system" fn dispatch_mesh_x(
 ) {
     let _span = pegasus_tracy::zone_fine!("list: mesh dispatch");
     note_draw();
-    match MeshDispatchXRoute::classify(x, indirect_args) {
-        MeshDispatchXRoute::Direct([gx, gy, gz]) => {
+    let opt_on = super::indirect_mesh::is_enabled();
+    let accel_on = super::indirect_mesh::accelerators_active();
+    match super::indirect_mesh::decide_dispatch_mesh_x(
+        opt_on,
+        x,
+        indirect_args,
+        false,
+        None,
+        accel_on,
+    ) {
+        super::indirect_mesh::DispatchMeshXDecision::SkipEmpty => {
+            super::indirect_mesh::note_zero_skipped();
+        }
+        super::indirect_mesh::DispatchMeshXDecision::Direct([gx, gy, gz]) => {
+            if indirect_args != 0 {
+                super::indirect_mesh::note_direct_promoted();
+            }
+            record_wide_clear_draw(this);
             with_state_for_draw(this, |host, draw| draw.dispatch_mesh(host, gx, gy, gz));
         }
-        MeshDispatchXRoute::Indirect {
+        super::indirect_mesh::DispatchMeshXDecision::Indirect {
             kind,
             stride,
             max_count,
             args_va,
+            count_va,
         } => {
+            if count_va.is_some() {
+                super::indirect_mesh::note_arena_self_counted();
+            }
+            record_wide_clear_draw(this);
             let mut executed = false;
             with_state_for_draw(this, |host, draw| {
-                executed = draw.execute_indirect(host, (kind, stride, max_count), args_va, None);
+                executed =
+                    draw.execute_indirect(host, (kind, stride, max_count), args_va, count_va);
                 draw.queried(host, executed);
             });
             if !executed {
@@ -426,13 +535,82 @@ pub(super) extern "system" fn execute_indirect(
                 SINGLE_PASS_DISPATCH => DISPATCH,
                 other => other,
             };
-            with_state_for_draw(this, |host, draw| {
-                executed =
-                    draw.execute_indirect(host, (argument, stride, max_count), args_at, count_at);
-                if argument != DISPATCH {
-                    draw.queried(host, executed);
+            if argument == DISPATCH && !this.is_null() {
+                // SAFETY: one of our live `TitleList` instances.
+                let diet = &unsafe { TitleList::at(this) }.diet;
+                let hp = crate::pipeline::host_pipeline(diet.bound_pipeline());
+                let hash = hp
+                    .and_then(|p| p.stages.first())
+                    .map(|s| s.shader.hash.as_str());
+                let label = hp.map(|p| p.name.as_ref());
+                if super::wide_clear::should_skip_compute(hash, label) {
+                    return;
                 }
-            });
+            }
+            if argument == DISPATCH_MESH_INDIRECT_KIND {
+                let accel_on = super::indirect_mesh::accelerators_active();
+                match super::indirect_mesh::decide_arena_execute_indirect(
+                    super::indirect_mesh::is_enabled(),
+                    (argument, stride, max_count),
+                    args_at,
+                    count_at,
+                    false,
+                    None,
+                    accel_on,
+                ) {
+                    super::indirect_mesh::ArenaIndirectMeshDecision::SkipEmpty => {
+                        super::indirect_mesh::note_zero_skipped();
+                        return;
+                    }
+                    super::indirect_mesh::ArenaIndirectMeshDecision::Direct([gx, gy, gz]) => {
+                        super::indirect_mesh::note_direct_promoted();
+                        record_wide_clear_draw(this);
+                        with_state_for_draw(this, |host, draw| {
+                            draw.dispatch_mesh(host, gx, gy, gz);
+                            draw.queried(host, true);
+                        });
+                        return;
+                    }
+                    super::indirect_mesh::ArenaIndirectMeshDecision::ExecuteIndirect {
+                        count_at: effective_count,
+                    } => {
+                        if count_at.is_none() && effective_count.is_some() {
+                            super::indirect_mesh::note_arena_self_counted();
+                        }
+                        record_wide_clear_draw(this);
+                        with_state_for_draw(this, |host, draw| {
+                            executed = draw.execute_indirect(
+                                host,
+                                (argument, stride, max_count),
+                                args_at,
+                                effective_count,
+                            );
+                            draw.queried(host, executed);
+                        });
+                    }
+                }
+            } else {
+                if argument != DISPATCH {
+                    record_wide_clear_draw(this);
+                } else if !this.is_null() {
+                    // SAFETY: one of our live `TitleList` instances.
+                    let diet = &unsafe { TitleList::at(this) }.diet;
+                    let has_uav = crate::pipeline::host_pipeline(diet.bound_pipeline())
+                        .is_some_and(|p| p.has_uav_write);
+                    super::wide_clear::note_compute_uav_write(diet.bound_compute_table0(), has_uav);
+                }
+                with_state_for_draw(this, |host, draw| {
+                    executed = draw.execute_indirect(
+                        host,
+                        (argument, stride, max_count),
+                        args_at,
+                        count_at,
+                    );
+                    if argument != DISPATCH {
+                        draw.queried(host, executed);
+                    }
+                });
+            }
         }
         _ => {
             #[cfg(feature = "diagnostics")]

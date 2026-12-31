@@ -582,7 +582,7 @@ mod tests {
             pfx.lens_flare_fn_verify_rva as i64
         );
 
-        // Visual/RT hooks: live sampler rebuild, full-rate distant RT shadows, GI probe latch.
+        // Operation Crown Phase 3: live sampler rebuild, full-rate distant RT shadows, GI probe latch.
         let smp = cat.sampler_rebuild.expect("sampler_rebuild");
         assert_eq!(smp.rebuild_verify_bytes.len(), 16);
         let smp_tbl_disp =

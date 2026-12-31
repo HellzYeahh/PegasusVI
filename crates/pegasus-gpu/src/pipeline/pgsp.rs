@@ -34,8 +34,8 @@ use crate::descriptor::host::{PORTABLE_VIEWS, UNCAPPED_VIEWS, title_end};
 
 /// Eight-byte file signature identifying a `PGSP01` shader pack.
 pub const PGSP_MAGIC: [u8; 8] = *b"PGSP01\0\0";
-/// Current wire format version.
-pub const PGSP_VERSION: u32 = 1;
+/// Current wire format version (`2` = Compiler 6.0 / `PSH6` schema bump rejecting v3.7.0 v1 packs).
+pub const PGSP_VERSION: u32 = 2;
 /// Alignment in bytes for headers, section directories, TOCs, and payloads.
 pub const PGSP_ALIGN: usize = 64;
 /// Fixed header size in bytes (two cache lines).
@@ -1331,6 +1331,7 @@ mod tests {
                 cbv_bytes: 256,
             }],
             writes_resource_heap: false,
+            uses_heap_rtas: false,
         }
     }
 
@@ -1649,5 +1650,41 @@ mod tests {
             AbiProfile::classify(UNCAPPED_VIEWS - 1, true, 0),
             AbiProfile::AmdW32_2M
         );
+    }
+
+    #[test]
+    fn pgsp_schema_v2_rejects_stale_v370_v1_pack_bytes_even_with_valid_footer() {
+        assert_eq!(PGSP_VERSION, 2);
+        let mut builder = PgspBuilder::new([0x42; 32]);
+        let key = sample_section_key(AbiProfile::NvW32_1M, 0x99);
+        let sec = builder.add_section(key).unwrap();
+        builder.push_entry(
+            sec,
+            PackEntryInput {
+                source_blake3: *blake3::hash(b"stale-v370-shader").as_bytes(),
+                variant: ShaderVariant::Promoted,
+                hw_stage: hw_stage_wire_byte(HwStage::Ps),
+                rule_hash: [0u8; 32],
+                diag_sensitive: false,
+                has_bvh_auto: false,
+                has_lds_fix: false,
+                psh4_wire: crate::shader_cache::encode_wire_bytes(&sample_host_shader(
+                    HwStage::Ps,
+                    9,
+                )),
+            },
+        );
+        let (mut bytes, _) = builder.finish_to_vec().unwrap();
+        // Downgrade wire version header field (`bytes[8..12]`) to stale v3.7.0 version `1`
+        // and recompute the trailing BLAKE3 footer so ONLY the schema version differs.
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let body_len = bytes.len() - FOOTER_BYTES;
+        let recomputed_footer = *blake3::hash(&bytes[..body_len]).as_bytes();
+        bytes[body_len..].copy_from_slice(&recomputed_footer);
+
+        let err = PgspPack::from_bytes(bytes)
+            .err()
+            .expect("stale v3.7.0 PGSP_VERSION=1 packfile must be rejected cleanly");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

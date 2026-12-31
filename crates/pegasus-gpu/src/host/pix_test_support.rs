@@ -9,9 +9,13 @@ use std::mem::offset_of;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, ID3D12GraphicsCommandList,
-    ID3D12GraphicsCommandList_Vtbl, ID3D12GraphicsCommandList7, ID3D12GraphicsCommandList7_Vtbl,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW, D3D12_RESOURCE_BARRIER, D3D12_VIEWPORT,
+    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList_Vtbl,
+    ID3D12GraphicsCommandList7, ID3D12GraphicsCommandList7_Vtbl, ID3D12PipelineState,
+    ID3D12RootSignature,
 };
 use windows::core::Interface as _;
 
@@ -25,16 +29,30 @@ pub(crate) enum FakePixCall {
     End,
     Close,
     Dispatch(u32, u32, u32),
+    Barrier(u32),
     ResourceBarrier {
         count: u32,
         first_type: i32,
         uav_is_global: bool,
     },
+    CopyTextureRegion([u32; 3]),
     CopyBufferRegion {
         dst_offset: u64,
         src_offset: u64,
         bytes: u64,
     },
+    SetDescriptorHeaps(u32, [usize; 2]),
+    SetGraphicsRootSignature(usize),
+    SetComputeRootSignature(usize),
+    SetPipelineState(usize),
+    IASetPrimitiveTopology(i32),
+    OMSetStencilRef(u32),
+    OMSetBlendFactor([u32; 4]),
+    RSSetViewports(u32),
+    RSSetScissorRects(u32),
+    IASetIndexBuffer(Option<(u64, u32, i32)>),
+    DrawInstanced(u32, u32, u32, u32),
+    DrawIndexedInstanced(u32, u32, u32, i32, u32),
 }
 
 /// What a fake list was asked to do, and what went wrong.
@@ -235,6 +253,22 @@ unsafe extern "system" fn resource_barrier(
     );
 }
 
+unsafe extern "system" fn copy_texture_region(
+    this: *mut c_void,
+    _dst: *const windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION,
+    x: u32,
+    y: u32,
+    z: u32,
+    _src: *const windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION,
+    _region: *const windows::Win32::Graphics::Direct3D12::D3D12_BOX,
+) {
+    // SAFETY: COM calls this on a live fake. The locations are never retained.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::CopyTextureRegion([x, y, z]),
+    );
+}
+
 unsafe extern "system" fn copy_buffer_region(
     this: *mut c_void,
     _dst: *mut c_void,
@@ -254,6 +288,151 @@ unsafe extern "system" fn copy_buffer_region(
     );
 }
 
+unsafe extern "system" fn set_descriptor_heaps(
+    this: *mut c_void,
+    num_heaps: u32,
+    heaps: *const *mut c_void,
+) {
+    let mut pair = [0usize; 2];
+    if !heaps.is_null() {
+        let n = (num_heaps as usize).min(2);
+        // SAFETY: caller passed `num_heaps` COM pointers.
+        let slice = unsafe { std::slice::from_raw_parts(heaps, n) };
+        for (i, &p) in slice.iter().enumerate() {
+            pair[i] = p as usize;
+        }
+    }
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::SetDescriptorHeaps(num_heaps, pair),
+    );
+}
+
+unsafe extern "system" fn set_graphics_root_signature(this: *mut c_void, root: *mut c_void) {
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::SetGraphicsRootSignature(root as usize),
+    );
+}
+
+unsafe extern "system" fn set_compute_root_signature(this: *mut c_void, root: *mut c_void) {
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::SetComputeRootSignature(root as usize),
+    );
+}
+
+unsafe extern "system" fn set_pipeline_state(this: *mut c_void, pso: *mut c_void) {
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::SetPipelineState(pso as usize),
+    );
+}
+
+unsafe extern "system" fn ia_set_primitive_topology(
+    this: *mut c_void,
+    topo: D3D_PRIMITIVE_TOPOLOGY,
+) {
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::IASetPrimitiveTopology(topo.0),
+    );
+}
+
+unsafe extern "system" fn om_set_stencil_ref(this: *mut c_void, reference: u32) {
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::OMSetStencilRef(reference),
+    );
+}
+
+unsafe extern "system" fn om_set_blend_factor(this: *mut c_void, factor: *const [f32; 4]) {
+    let bits = if factor.is_null() {
+        [0; 4]
+    } else {
+        // SAFETY: caller passed a 4-float array.
+        (unsafe { *factor }).map(f32::to_bits)
+    };
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::OMSetBlendFactor(bits),
+    );
+}
+
+unsafe extern "system" fn rs_set_viewports(
+    this: *mut c_void,
+    count: u32,
+    _vps: *const D3D12_VIEWPORT,
+) {
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::RSSetViewports(count),
+    );
+}
+
+unsafe extern "system" fn rs_set_scissor_rects(this: *mut c_void, count: u32, _rects: *const RECT) {
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::RSSetScissorRects(count),
+    );
+}
+
+unsafe extern "system" fn ia_set_index_buffer(
+    this: *mut c_void,
+    view: *const D3D12_INDEX_BUFFER_VIEW,
+) {
+    let encoded = if view.is_null() {
+        None
+    } else {
+        // SAFETY: caller passed a valid view pointer.
+        let v = unsafe { &*view };
+        Some((v.BufferLocation, v.SizeInBytes, v.Format.0))
+    };
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::IASetIndexBuffer(encoded),
+    );
+}
+
+unsafe extern "system" fn draw_instanced(
+    this: *mut c_void,
+    vtx: u32,
+    inst: u32,
+    start_vtx: u32,
+    start_inst: u32,
+) {
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::DrawInstanced(vtx, inst, start_vtx, start_inst),
+    );
+}
+
+unsafe extern "system" fn draw_indexed_instanced(
+    this: *mut c_void,
+    idx: u32,
+    inst: u32,
+    start_idx: u32,
+    base_vtx: i32,
+    start_inst: u32,
+) {
+    // SAFETY: COM calls this on a live fake.
+    record(
+        &unsafe { fake(this) }.calls,
+        FakePixCall::DrawIndexedInstanced(idx, inst, start_idx, base_vtx, start_inst),
+    );
+}
+
 /// Every other slot. Returns 0 whatever the method's return type.
 unsafe extern "system" fn stray(this: *mut c_void) -> usize {
     STRAY_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -265,6 +444,15 @@ unsafe extern "system" fn stray(this: *mut c_void) -> usize {
         );
     }
     0
+}
+
+unsafe extern "system" fn enhanced_barrier(
+    this: *mut c_void,
+    groups: u32,
+    _barriers: *const windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_GROUP,
+) {
+    // SAFETY: the fake's method table owns this slot.
+    record(&unsafe { fake(this) }.calls, FakePixCall::Barrier(groups));
 }
 
 /// The fake's method table, shared by every fake list.
@@ -280,14 +468,108 @@ static METHODS: MethodTable = MethodTable({
     table[2] = fake_release as *const ();
     table[slot_of!(Close)] = close as *const ();
     table[slot_of!(Dispatch)] = dispatch as *const ();
+    table[slot_of!(CopyTextureRegion)] = copy_texture_region as *const ();
     table[slot_of!(CopyBufferRegion)] = copy_buffer_region as *const ();
+    table[offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>()] =
+        enhanced_barrier as *const ();
     table[slot_of!(ResourceBarrier)] = resource_barrier as *const ();
     table[slot_of!(OMSetRenderTargets)] = set_render_targets as *const ();
     table[slot_of!(SetMarker)] = set_marker as *const ();
     table[slot_of!(BeginEvent)] = begin_event as *const ();
     table[slot_of!(EndEvent)] = end_event as *const ();
+    table[slot_of!(SetDescriptorHeaps)] = set_descriptor_heaps as *const ();
+    table[slot_of!(SetGraphicsRootSignature)] = set_graphics_root_signature as *const ();
+    table[slot_of!(SetComputeRootSignature)] = set_compute_root_signature as *const ();
+    table[slot_of!(SetPipelineState)] = set_pipeline_state as *const ();
+    table[slot_of!(IASetPrimitiveTopology)] = ia_set_primitive_topology as *const ();
+    table[slot_of!(OMSetStencilRef)] = om_set_stencil_ref as *const ();
+    table[slot_of!(OMSetBlendFactor)] = om_set_blend_factor as *const ();
+    table[slot_of!(RSSetViewports)] = rs_set_viewports as *const ();
+    table[slot_of!(RSSetScissorRects)] = rs_set_scissor_rects as *const ();
+    table[slot_of!(IASetIndexBuffer)] = ia_set_index_buffer as *const ();
+    table[slot_of!(DrawInstanced)] = draw_instanced as *const ();
+    table[slot_of!(DrawIndexedInstanced)] = draw_indexed_instanced as *const ();
     table
 });
+
+/// Minimal refcounted fake COM object for unit tests passing distinct descriptor heaps,
+/// root signatures, and pipeline states through `CmdStream` and `DirectStateTracker`.
+#[repr(C)]
+struct FakeUnknownObj {
+    vtable: *const [*const (); 3],
+    refs: AtomicU32,
+}
+
+unsafe extern "system" fn fake_unk_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: live `FakeUnknownObj`.
+    unsafe { &*this.cast::<FakeUnknownObj>() }
+        .refs
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+}
+
+unsafe extern "system" fn fake_unk_release(this: *mut c_void) -> u32 {
+    // SAFETY: live `FakeUnknownObj`.
+    let left = unsafe { &*this.cast::<FakeUnknownObj>() }
+        .refs
+        .fetch_sub(1, Ordering::AcqRel)
+        - 1;
+    if left == 0 {
+        // SAFETY: last reference allocated via `Box::into_raw`.
+        drop(unsafe { Box::from_raw(this.cast::<FakeUnknownObj>()) });
+    }
+    left
+}
+
+unsafe extern "system" fn fake_unk_query_interface(
+    this: *mut c_void,
+    _iid: *const windows::core::GUID,
+    out: *mut *mut c_void,
+) -> windows::core::HRESULT {
+    if out.is_null() {
+        return windows::Win32::Foundation::E_POINTER;
+    }
+    // SAFETY: caller passed writable `out` and live `FakeUnknownObj`.
+    unsafe {
+        *out = this;
+        fake_unk_add_ref(this);
+    }
+    windows::Win32::Foundation::S_OK
+}
+
+#[repr(C)]
+struct UnknownTable([*const (); 3]);
+// SAFETY: immutable function pointers.
+unsafe impl Sync for UnknownTable {}
+
+static UNKNOWN_METHODS: UnknownTable = UnknownTable([
+    fake_unk_query_interface as *const (),
+    fake_unk_add_ref as *const (),
+    fake_unk_release as *const (),
+]);
+
+fn alloc_fake_com_raw() -> *mut c_void {
+    Box::into_raw(Box::new(FakeUnknownObj {
+        vtable: &raw const UNKNOWN_METHODS.0,
+        refs: AtomicU32::new(1),
+    }))
+    .cast()
+}
+
+pub(crate) fn make_fake_heap() -> ID3D12DescriptorHeap {
+    // SAFETY: refcounted `FakeUnknownObj` supporting `AddRef`/`Release` for tests.
+    unsafe { ID3D12DescriptorHeap::from_raw(alloc_fake_com_raw()) }
+}
+
+pub(crate) fn make_fake_root() -> ID3D12RootSignature {
+    // SAFETY: refcounted `FakeUnknownObj` supporting `AddRef`/`Release` for tests.
+    unsafe { ID3D12RootSignature::from_raw(alloc_fake_com_raw()) }
+}
+
+pub(crate) fn make_fake_pso() -> ID3D12PipelineState {
+    // SAFETY: refcounted `FakeUnknownObj` supporting `AddRef`/`Release` for tests.
+    unsafe { ID3D12PipelineState::from_raw(alloc_fake_com_raw()) }
+}
 
 /// A [`HostList`] on a fake command list, and the log of what was done to
 /// that list.

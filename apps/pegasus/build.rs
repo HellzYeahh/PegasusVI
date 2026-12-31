@@ -182,8 +182,8 @@ fn render_rc_script(icon_path: Option<&Path>) -> String {
     }
     script.push_str(
         r#"1 VERSIONINFO
-FILEVERSION 3,7,0,0
-PRODUCTVERSION 3,7,0,0
+FILEVERSION 4,1,0,0
+PRODUCTVERSION 4,1,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -195,12 +195,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "PegasusVI"
-            VALUE "FileDescription", "PegasusVI v3.7.0"
-            VALUE "FileVersion", "3.7.0.0"
+            VALUE "FileDescription", "PegasusVI v4.1.0"
+            VALUE "FileVersion", "4.1.0.0"
             VALUE "InternalName", "PegasusVI"
             VALUE "OriginalFilename", "pegasus.exe"
             VALUE "ProductName", "PegasusVI"
-            VALUE "ProductVersion", "3.7.0.0"
+            VALUE "ProductVersion", "4.1.0.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -307,15 +307,27 @@ fn locate_dxc_compiler() -> PathBuf {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
         let kits_bin = pf86.join(r"Windows Kits\10\bin");
-        let mut sdk_dxcs: Vec<PathBuf> = fs::read_dir(&kits_bin)
+        let mut with_dxil: Vec<PathBuf> = Vec::new();
+        let mut dxc_only: Vec<PathBuf> = Vec::new();
+        for candidate in fs::read_dir(&kits_bin)
             .into_iter()
             .flatten()
             .flatten()
             .map(|ver_dir| ver_dir.path().join("x64").join("dxc.exe"))
             .filter(|candidate| candidate.is_file())
-            .collect();
-        sdk_dxcs.sort();
-        if let Some(latest_dxc) = sdk_dxcs.pop() {
+        {
+            if candidate.with_file_name("dxil.dll").is_file() {
+                with_dxil.push(candidate);
+            } else {
+                dxc_only.push(candidate);
+            }
+        }
+        with_dxil.sort();
+        if let Some(latest_dxc) = with_dxil.pop() {
+            return latest_dxc;
+        }
+        dxc_only.sort();
+        if let Some(latest_dxc) = dxc_only.pop() {
             return latest_dxc;
         }
     }

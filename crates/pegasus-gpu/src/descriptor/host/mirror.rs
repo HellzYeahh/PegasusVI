@@ -111,6 +111,7 @@ impl HostHeap {
     /// Puts host slot `slot` back to the null it had before any view was
     /// made there: the null that matches the kind of view it last held.
     fn unmake(&self, slot: u32) {
+        self.invalidate_native_slot(slot);
         let Some(made) = self.records.made.get(slot as usize) else {
             return;
         };
@@ -159,6 +160,263 @@ impl HostHeap {
     /// so a buffer's host copy is made when something first reads it.
     pub(crate) fn mirror_by(&self, slot: u32, record: u64, by: MirrorCause) -> Option<View> {
         self.make_from(slot, record, by, false)
+    }
+
+    /// Stage `43B` hardware `CopyDescriptorsSimple` fast path for a planned contiguous
+    /// [`crate::native_desc::CopyRunKind::Direct`] subrange between two shader-visible heaps.
+    ///
+    /// Acquires source and destination stripe locks in strictly ascending `(heap_ptr, stripe_idx)`
+    /// global order (zero deadlock), verifies every slot under lock (re-checking `records.made`,
+    /// `NativeHeapMapping::is_slot_direct_copyable`, `entry_generation_matches`, and the copied
+    /// title record key), executes ONE hardware `CopyDescriptorsSimple` per verified contiguous
+    /// subrun from `src_host`'s CPU-only shadow heap (100% D3D12-legal on NV/AMD 32B & Intel Arc
+    /// 64B), synchronizes `records.made`, `records.null`, `kept`, `shifts`, `strides`, `buffers`,
+    /// `texevents`, and `NativeHeapMapping`, and falls back cleanly to `mirror_copy_batch` for
+    /// any slot that raced or failed verification under lock.
+    pub(in super::super) fn copy_direct_from(
+        &self,
+        src_host: &HostHeap,
+        src_first: u32,
+        dst_first: u32,
+        dst_first_record: u64,
+        count: u32,
+        step: u64,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            self.mirror_copy_batch(dst_first, dst_first_record, count, step);
+            return;
+        };
+        let (Some(src_map), Some(dst_map)) =
+            (src_host.native_map.as_deref(), self.native_map.as_deref())
+        else {
+            crate::native_desc::note_direct_copy_fallback(count);
+            self.mirror_copy_batch(dst_first, dst_first_record, count, step);
+            return;
+        };
+        if self.sampler != src_host.sampler
+            || !src_host.has_shadow_heap()
+            || !self.has_shadow_heap()
+        {
+            crate::native_desc::note_direct_copy_fallback(count);
+            self.mirror_copy_batch(dst_first, dst_first_record, count, step);
+            return;
+        }
+
+        let heap_type = if self.sampler {
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+        } else {
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        };
+        let src_ptr = std::ptr::from_ref(src_host) as usize;
+        let dst_ptr = std::ptr::from_ref(self) as usize;
+
+        const CHUNK: u32 = 32;
+        struct Verified {
+            src_key: u64,
+            class: crate::native_desc::ViewClass,
+            kept: Option<ID3D12Resource>,
+        }
+
+        let mut offset = 0u32;
+        while offset < count {
+            let chunk_len = (count - offset).min(CHUNK);
+            let src_base = src_first + offset;
+            let dst_base = dst_first + offset;
+            if src_base.saturating_add(chunk_len) > src_host.count
+                || dst_base.saturating_add(chunk_len) > self.count
+            {
+                crate::native_desc::note_direct_copy_fallback(chunk_len);
+                self.mirror_copy_batch(
+                    dst_base,
+                    dst_first_record + u64::from(offset) * step,
+                    chunk_len,
+                    step,
+                );
+                offset += chunk_len;
+                continue;
+            }
+
+            let lock_order = crate::native_desc::views::canonical_copy_stripes(
+                src_ptr,
+                src_base,
+                dst_ptr,
+                dst_base,
+                chunk_len,
+                super::STRIPES,
+            );
+            let mut guards = Vec::with_capacity(lock_order.len());
+            for &(h_ptr, sid) in &lock_order {
+                let target_heap = if h_ptr == src_ptr { src_host } else { self };
+                guards.push(
+                    target_heap.records.stripes[sid]
+                        .0
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                );
+            }
+
+            let mut verified: [Option<Verified>; CHUNK as usize] = std::array::from_fn(|_| None);
+            let mut fallback_indices = [0u32; CHUNK as usize];
+            let mut fallback_len = 0usize;
+
+            for k in 0..chunk_len {
+                let src_slot = src_base + k;
+                let dst_record = dst_first_record + u64::from(offset + k) * step;
+
+                let src_key = src_host.records.made[src_slot as usize].load(Acquire);
+                let ok_basic = src_key != 0
+                    && src_key != MOVED_ON
+                    && src_map.is_slot_direct_copyable(src_slot);
+                let src_class = if ok_basic {
+                    src_map.view_class(src_slot)
+                } else {
+                    crate::native_desc::ViewClass::Unset
+                };
+                let ok_class = !matches!(
+                    src_class,
+                    crate::native_desc::ViewClass::Unset | crate::native_desc::ViewClass::Null
+                );
+
+                let slot_verified = if ok_basic && ok_class {
+                    let [tag, idx, gen_word] = super::super::read_record::<3>(dst_record);
+                    let record_matches = tag == VIEW_TAG && key_of(idx, gen_word) == src_key;
+                    if !record_matches {
+                        None
+                    } else if self.sampler {
+                        Some(Verified {
+                            src_key,
+                            class: src_class,
+                            kept: None,
+                        })
+                    } else {
+                        let table_entry_ok = (gen_word >> super::super::KIND_SHIFT) == 0
+                            && crate::descriptor::entry_generation_matches(idx, gen_word);
+                        if table_entry_ok && let Some(res) = src_host.kept_clone(src_slot) {
+                            Some(Verified {
+                                src_key,
+                                class: src_class,
+                                kept: Some(res),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(v) = slot_verified {
+                    verified[k as usize] = Some(v);
+                } else {
+                    fallback_indices[fallback_len] = k;
+                    fallback_len += 1;
+                }
+            }
+
+            // Execute hardware `CopyDescriptorsSimple` across each contiguous verified subrun.
+            let mut k = 0u32;
+            while k < chunk_len {
+                if verified[k as usize].is_none() {
+                    k += 1;
+                    continue;
+                }
+                let run_start = k;
+                while k < chunk_len && verified[k as usize].is_some() {
+                    k += 1;
+                }
+                let run_len = k - run_start;
+                let src_run = src_base + run_start;
+                let dst_run = dst_base + run_start;
+
+                if let (Some(src_shadow), Some(dst_shadow)) =
+                    (src_host.shadow_cpu(src_run), self.shadow_cpu(dst_run))
+                {
+                    let dst_gpu_cpu = self.cpu(dst_run);
+                    for j in 0..run_len {
+                        let dst_slot = dst_run + j;
+                        self.records.made[dst_slot as usize].store(0, Release);
+                    }
+                    dst_map.invalidate_remade_range(dst_run, run_len);
+                    // SAFETY: `src_shadow` resides in a CPU-only (`FLAG_NONE`) heap;
+                    // `dst_shadow` and `dst_gpu_cpu` are in-bounds disjoint destination spans.
+                    unsafe {
+                        host.device
+                            .CopyDescriptorsSimple(run_len, dst_shadow, src_shadow, heap_type);
+                        host.device.CopyDescriptorsSimple(
+                            run_len,
+                            dst_gpu_cpu,
+                            src_shadow,
+                            heap_type,
+                        );
+                    }
+                    for j in 0..run_len {
+                        let slot_k = run_start + j;
+                        let dst_slot = dst_run + j;
+                        let dst_record = dst_first_record + u64::from(offset + slot_k) * step;
+                        let v = verified[slot_k as usize].take().unwrap();
+                        #[cfg(feature = "diagnostics")]
+                        super::DEVICE_WRITES[0].fetch_max(u64::from(dst_slot) + 1, Relaxed);
+                        self.records.null[dst_slot as usize].store(kind::NOT_NULL, Relaxed);
+                        if !self.sampler {
+                            crate::texevents::clear_freed_held_overwrite(dst_record);
+                            crate::texevents::not_shown(dst_record);
+                            self.set_shift(dst_slot, 0);
+                            self.note_buffer(dst_slot, None);
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                self.set_null_why(dst_slot, 0);
+                                crate::shows::wrote(
+                                    self.cpu(dst_slot),
+                                    v.kept.as_ref(),
+                                    "native_desc direct copy",
+                                );
+                            }
+                            self.keep(dst_slot, v.kept);
+                        }
+                        self.records.made[dst_slot as usize].store(v.src_key, Release);
+                        dst_map.mark_valid(dst_slot, v.class, true, false);
+                    }
+                    crate::native_desc::note_direct_copy(run_len);
+                } else {
+                    for j in run_start..run_start + run_len {
+                        verified[j as usize] = None;
+                        fallback_indices[fallback_len] = j;
+                        fallback_len += 1;
+                    }
+                }
+            }
+
+            drop(guards);
+
+            // Process any slots that failed verification under lock via the full fallback path.
+            if fallback_len > 0 {
+                let fb = &mut fallback_indices[..fallback_len];
+                fb.sort_unstable();
+                let mut i = 0usize;
+                while i < fb.len() {
+                    let start_k = fb[i];
+                    let mut run_len = 1u32;
+                    while i + (run_len as usize) < fb.len()
+                        && fb[i + (run_len as usize)] == start_k + run_len
+                    {
+                        run_len += 1;
+                    }
+                    crate::native_desc::note_direct_copy_fallback(run_len);
+                    self.mirror_copy_batch(
+                        dst_base + start_k,
+                        dst_first_record + u64::from(offset + start_k) * step,
+                        run_len,
+                        step,
+                    );
+                    i += run_len as usize;
+                }
+            }
+
+            offset += chunk_len;
+        }
     }
 
     /// Mirrors a contiguous `CopyDescriptorsSimple` destination range
@@ -286,6 +544,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.say_let_go(slot, record, MirrorCause::Write, false, before);
             made.store(0, Release);
+            self.invalidate_native_slot(slot);
             self.records.null[slot as usize].store(kind::PLAIN, Relaxed);
             self.set_shift(slot, 0);
             #[cfg(feature = "diagnostics")]
@@ -297,6 +556,23 @@ impl HostHeap {
         };
         if before == key {
             crate::texevents::record_as_made(record);
+            if before != 0
+                && before != MOVED_ON
+                && let Some(map) = self.native_map.as_deref()
+                && !map.is_slot_valid(slot)
+            {
+                let of_registry = crate::texevents::takes(&live);
+                let has_res = self.keeps(slot);
+                let cls = crate::native_desc::classify_view(&live, of_registry, has_res);
+                if !cls.is_buffer {
+                    let class = if !self.sampler && !has_res {
+                        crate::native_desc::ViewClass::Null
+                    } else {
+                        cls.class
+                    };
+                    map.ensure_valid(slot, class, cls.direct_copy_ok, false);
+                }
+            }
             return None;
         }
 
@@ -313,6 +589,7 @@ impl HostHeap {
                 }
                 self.note_buffer(slot, Some(&live));
                 made.store(0, Release);
+                self.invalidate_native_slot(slot);
                 let wanted = nulls::kind_for(&live);
                 let null_now = &self.records.null[slot as usize];
                 let same_null = crate::perf_flags::opt_view_mirror()
@@ -439,6 +716,23 @@ impl HostHeap {
             // The title wrote the slot's own view back, which ends any hold
             // that kept the slot for a different record.
             crate::texevents::record_as_made(record);
+            if before != 0
+                && before != MOVED_ON
+                && let Some(map) = self.native_map.as_deref()
+                && !map.is_slot_valid(slot)
+            {
+                let of_registry = crate::texevents::takes(&live);
+                let has_res = self.keeps(slot);
+                let cls = crate::native_desc::classify_view(&live, of_registry, has_res);
+                if !cls.is_buffer {
+                    let class = if !self.sampler && !has_res {
+                        crate::native_desc::ViewClass::Null
+                    } else {
+                        cls.class
+                    };
+                    map.ensure_valid(slot, class, cls.direct_copy_ok, false);
+                }
+            }
         }
         Some(live)
     }
@@ -465,6 +759,7 @@ impl HostHeap {
         #[cfg(not(feature = "diagnostics"))]
         let _ = again;
         self.records.made[slot as usize].store(0, Release);
+        self.invalidate_native_slot(slot);
         let null = if self.sampler {
             kind::NOT_NULL
         } else {
@@ -536,6 +831,7 @@ impl HostHeap {
         // Invalidate `made` BEFORE modifying the host slot so lock-free `Draw` readers fall
         // back to the stripe lock until descriptor, shift, and `keep` are all published below.
         made.store(0, Release);
+        self.invalidate_native_slot(slot);
         let mut publish_key = if later { 0 } else { key };
         #[cfg(feature = "diagnostics")]
         let _timed = drawing.then(|| {
@@ -554,6 +850,22 @@ impl HostHeap {
             });
         }
         let at = self.cpu(slot);
+        // Only direct-copy candidates (samplers and non-buffer, non-RTAS, non-registry,
+        // non-placed resource views) stage through the CPU-only shadow heap; buffers
+        // (including `byteviews::srv` failure paths), RTAS, registry textures, and placed
+        // textures write straight to `at` (`gpu_cpu`) with zero shadow copy overhead.
+        let shadow_at = if !later
+            && !of_registry
+            && !named.views_buffer()
+            && super::super::structure_address(named).is_none()
+            && !matches!(named, View::Placed(..))
+            && crate::native_desc::enabled()
+        {
+            self.shadow_cpu(slot)
+        } else {
+            None
+        };
+        let build_at = shadow_at.unwrap_or(at);
         // What the slot shows, with the bytes a raw buffer view begins early
         // by.
         let shown = if later {
@@ -563,7 +875,7 @@ impl HostHeap {
             // structure that lives at that address (`crate::rt`), for programs
             // that fetch it from the heap; the shift is the mark those
             // programs look for on exactly such slots.
-            crate::rt::show(record, title, at)
+            crate::rt::show(record, title, build_at)
                 .map(|top| (Some(top), pegasus_shader::emit::SHIFT_STRUCTURE))
         } else if let Some((making, found)) = judged {
             // A placed texture of the registry, judged above: the texture
@@ -571,7 +883,7 @@ impl HostHeap {
             // slot in the same step, so that a level handle's exchange or a
             // release after the judgement finds the slot and acts on it once
             // this making lets the lock go.
-            let event = super::make::make_event_found(at, found.take());
+            let event = super::make::make_event_found(build_at, found.take());
             if event.is_none() {
                 // The registry has no entry for it yet (or the texture cannot
                 // be shown): the slot reads null and is not counted as made,
@@ -584,8 +896,33 @@ impl HostHeap {
             }
             event.map(|(texture, _)| (texture, 0))
         } else {
-            make(named, at)
+            make(named, build_at)
         };
+        if let Some(src_shadow) = shadow_at
+            && let Some((ref shown_res, _)) = shown
+            && let Some(host_ctx) = crate::host::host()
+        {
+            let heap_type = if self.sampler {
+                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+            } else {
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            };
+            // SAFETY: `src_shadow` lies in this heap's CPU-only (`FLAG_NONE`) shadow heap
+            // and `at` lies in this heap's shader-visible heap.
+            unsafe {
+                host_ctx
+                    .device
+                    .CopyDescriptorsSimple(1, at, src_shadow, heap_type);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::shows::wrote(src_shadow, None, "native_desc shadow staging");
+                crate::shows::wrote(at, shown_res.as_ref(), "native_desc mirrored");
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = shown_res;
+        }
+        let shown_some = shown.is_some();
         // A slot with nothing to show gets the null that stands for its
         // view, unless it holds that null already (a slot made from nothing).
         let mut null_kept = false;
@@ -621,6 +958,7 @@ impl HostHeap {
             }
         }
         let (resource, shift) = shown.unwrap_or((None, 0));
+        let has_kept_resource = resource.is_some();
         self.set_shift(slot, shift);
         // A title slot keeps why it reads nothing for the draws that read it
         // later; a texture not copied yet is copied by then.
@@ -643,6 +981,19 @@ impl HostHeap {
             // Publish `key` strictly last with `Release` so lock-free `Draw` readers observe
             // the completed host descriptor, shift table, buffer bitmap, and held resource.
             made.store(publish_key, Release);
+            if let Some(map) = self.native_map.as_deref() {
+                let cls = crate::native_desc::classify_view(named, of_registry, has_kept_resource);
+                if shown_some {
+                    map.mark_valid(slot, cls.class, cls.direct_copy_ok, cls.is_buffer);
+                } else {
+                    map.mark_valid(
+                        slot,
+                        crate::native_desc::ViewClass::Null,
+                        false,
+                        cls.is_buffer,
+                    );
+                }
+            }
         }
     }
 

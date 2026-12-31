@@ -80,6 +80,9 @@ fn serve(index: usize, steady: usize) {
         }
         TALLY.making_by_kind[kind_slot].fetch_sub(1, Ordering::Relaxed);
         TALLY.busy.fetch_sub(1, Ordering::Relaxed);
+        if p.released_warm.load(Ordering::Relaxed) && !p.is_driver_warmed() {
+            super::predict::remember(&p);
+        }
         // Only the thread lowers itself again, before its next pipeline.
         known = gate.settle(known);
         TALLY

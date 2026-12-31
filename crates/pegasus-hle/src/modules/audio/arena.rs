@@ -4,9 +4,9 @@ use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering as MemOrder};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use super::{E_INVALIDARG, HR_E_OUTOFMEMORY, HRESULT, S_OK, acquire_unpoisoned};
+use super::{E_INVALIDARG, HR_E_OUTOFMEMORY, HRESULT, S_OK};
 
 pub(super) const APU_E_ALREADY_ALLOCATED: HRESULT = 0x8ACA_0001_u32 as i32;
 const APU_E_NOT_ALLOCATED: HRESULT = 0x8ACA_0002_u32 as i32;
@@ -132,13 +132,23 @@ pub(super) struct ApuArena {
     configured_bytes: [u32; 2],
 }
 
-pub(super) static APU_ARENA: Mutex<ApuArena> = Mutex::new(ApuArena {
+pub(super) static APU_ARENA: RwLock<ApuArena> = RwLock::new(ApuArena {
     by_host: BTreeMap::new(),
     by_device: BTreeMap::new(),
     free_spans: Vec::new(),
     initialized: false,
     configured_bytes: [0, 0],
 });
+
+#[inline]
+pub(super) fn read_arena() -> RwLockReadGuard<'static, ApuArena> {
+    APU_ARENA.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn write_arena() -> RwLockWriteGuard<'static, ApuArena> {
+    APU_ARENA.write().unwrap_or_else(|e| e.into_inner())
+}
 
 impl ApuArena {
     fn ensure_seeded(&mut self) {
@@ -251,34 +261,43 @@ pub(super) fn arena_alloc(
         return Err(AllocFailure::AddressSpaceExhausted { size, align });
     };
 
-    let mut arena = acquire_unpoisoned(&APU_ARENA);
-    let Some(dev_addr) = arena.reserve_device_span(len_u32, align_u32) else {
-        return Err(AllocFailure::AddressSpaceExhausted { size, align });
-    };
-
+    // Allocate, zero-fill, and optionally page-lock strictly OUTSIDE `APU_ARENA` so
+    // TIME_CRITICAL (+15) XMA audio workers calling `device_slice_mut` never stall on
+    // multi-megabyte allocations or `VirtualLock` working-set growth.
     // SAFETY: `layout.size() >= 1`.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
-        arena.release_device_span(dev_addr, dev_addr + len_u32);
         return Err(AllocFailure::HostOom {
             bytes: layout.size(),
         });
     }
-
     let locked = try_lock_pages(ptr, layout.size());
     let host_addr = ptr as usize;
-    arena.by_host.insert(
-        host_addr,
-        Allocation {
-            requested_size: size,
-            device_addr: dev_addr,
-            layout,
-            uncached,
-            locked,
-        },
-    );
-    arena.by_device.insert(dev_addr, host_addr);
-    drop(arena);
+
+    let dev_addr = {
+        let mut arena = write_arena();
+        let Some(dev_addr) = arena.reserve_device_span(len_u32, align_u32) else {
+            drop(arena);
+            if locked {
+                page_lock::unpin(ptr, layout.size());
+            }
+            // SAFETY: pointer and layout just originated from `alloc_zeroed`.
+            unsafe { std::alloc::dealloc(ptr, layout) };
+            return Err(AllocFailure::AddressSpaceExhausted { size, align });
+        };
+        arena.by_host.insert(
+            host_addr,
+            Allocation {
+                requested_size: size,
+                device_addr: dev_addr,
+                layout,
+                uncached,
+                locked,
+            },
+        );
+        arena.by_device.insert(dev_addr, host_addr);
+        dev_addr
+    };
 
     if size >= LARGE_ALLOC_LOG_THRESHOLD {
         tracing::info!(
@@ -291,16 +310,18 @@ pub(super) fn arena_alloc(
 }
 
 pub(super) fn arena_free(ptr: *mut u8) {
-    let mut arena = acquire_unpoisoned(&APU_ARENA);
-    let Some(entry) = arena.by_host.remove(&(ptr as usize)) else {
-        return;
+    let entry = {
+        let mut arena = write_arena();
+        let Some(entry) = arena.by_host.remove(&(ptr as usize)) else {
+            return;
+        };
+        arena.by_device.remove(&entry.device_addr);
+        arena.release_device_span(
+            entry.device_addr,
+            entry.device_addr + entry.layout.size() as u32,
+        );
+        entry
     };
-    arena.by_device.remove(&entry.device_addr);
-    arena.release_device_span(
-        entry.device_addr,
-        entry.device_addr + entry.layout.size() as u32,
-    );
-    drop(arena);
 
     if entry.locked {
         page_lock::unpin(ptr, entry.layout.size());
@@ -310,7 +331,7 @@ pub(super) fn arena_free(ptr: *mut u8) {
 }
 
 fn host_to_device(host_addr: usize) -> u32 {
-    let arena = acquire_unpoisoned(&APU_ARENA);
+    let arena = read_arena();
     let Some((&base, entry)) = arena.by_host.range(..=host_addr).next_back() else {
         return 0;
     };
@@ -323,7 +344,7 @@ fn host_to_device(host_addr: usize) -> u32 {
 }
 
 pub(super) fn device_to_host(dev_addr: u32) -> Option<*mut u8> {
-    let arena = acquire_unpoisoned(&APU_ARENA);
+    let arena = read_arena();
     let (&base_dev, &base_host) = arena.by_device.range(..=dev_addr).next_back()?;
     let entry = arena.by_host.get(&base_host)?;
     let span = u32::try_from(entry.requested_size.max(1)).ok()?;
@@ -333,7 +354,7 @@ pub(super) fn device_to_host(dev_addr: u32) -> Option<*mut u8> {
 
 /// Resolves a mutable slice inside a single live APU allocation.
 pub(super) fn device_slice_mut<'a>(dev_addr: u32, len: usize) -> Option<&'a mut [u8]> {
-    let arena = acquire_unpoisoned(&APU_ARENA);
+    let arena = read_arena();
     let (&base_dev, &base_host) = arena.by_device.range(..=dev_addr).next_back()?;
     let entry = arena.by_host.get(&base_host)?;
     let offset = (dev_addr - base_dev) as usize;
@@ -360,7 +381,7 @@ pub extern "system" fn ApuCreateHeap(cached_bytes: u32, uncached_bytes: u32) -> 
     if cached_bytes == 0 {
         return E_INVALIDARG;
     }
-    let mut arena = acquire_unpoisoned(&APU_ARENA);
+    let mut arena = write_arena();
     if arena.initialized {
         return APU_E_ALREADY_ALLOCATED;
     }
@@ -430,7 +451,7 @@ pub extern "system" fn ApuHeapGetState(out_state: *mut ApuHeapState, heap_flags:
     } else {
         return E_INVALIDARG;
     };
-    let arena = acquire_unpoisoned(&APU_ARENA);
+    let arena = read_arena();
     if !arena.initialized {
         return APU_E_NOT_ALLOCATED;
     }

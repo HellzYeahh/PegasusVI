@@ -522,11 +522,19 @@ pub(crate) fn tap_post_upscale_world(
     world_tex: &d3d12::ID3D12Resource,
     swap_fmt: dxgi::DXGI_FORMAT,
     src_state: Option<d3d12::D3D12_RESOURCE_STATES>,
+    on_fg_present_queue: bool,
 ) -> Option<(d3d12::ID3D12Resource, d3d12::ID3D12Resource)> {
     if !is_enabled() {
         return None;
     }
-    gpu::record_post_upscale_world(host, cmd, world_tex, swap_fmt, src_state)
+    gpu::record_post_upscale_world(
+        host,
+        cmd,
+        world_tex,
+        swap_fmt,
+        src_state,
+        on_fg_present_queue,
+    )
 }
 
 /// Releases Sentinel GPU ring resources ahead of swap-chain resize or teardown.

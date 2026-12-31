@@ -7,13 +7,44 @@ use super::*;
 use crate::crypto::{sha256_bytes, sha256_file};
 use crate::zip_extract::tests::build_test_zip;
 
-const TAG: &str = "v3.1.0";
-const SR: &str = "PegasusVI-v3.1.0-optional-dlss-sr-fg.zip";
-const RR: &str = "PegasusVI-v3.1.0-optional-dlss-rr.zip";
-const NR: &str = "PegasusVI-v3.1.0-optional-dlss-nr.zip";
-const FSR: &str = "PegasusVI-v3.1.0-optional-amd-fsr.zip";
-const XESS: &str = "PegasusVI-v3.1.0-optional-intel-xess.zip";
-const CORE: &str = "PegasusVI-v3.1.0-core-win64-portable.zip";
+fn current_major() -> u32 {
+    parse_semver(pegasus_core::VERSION)
+        .expect("pegasus_core::VERSION must be valid SemVer")
+        .major
+}
+
+fn test_tag() -> String {
+    format!("v{}.1.0", current_major())
+}
+
+fn pack_asset(suffix: &str) -> String {
+    format!("PegasusVI-{}-{suffix}", test_tag())
+}
+
+fn sr_zip() -> String {
+    pack_asset("optional-dlss-sr-fg.zip")
+}
+
+fn rr_zip() -> String {
+    pack_asset("optional-dlss-rr.zip")
+}
+
+fn nr_zip() -> String {
+    pack_asset("optional-dlss-nr.zip")
+}
+
+fn fsr_zip() -> String {
+    pack_asset("optional-amd-fsr.zip")
+}
+
+fn xess_zip() -> String {
+    pack_asset("optional-intel-xess.zip")
+}
+
+fn core_zip() -> String {
+    pack_asset("core-win64-portable.zip")
+}
+
 const README: &str = "bin/dlss/README.txt";
 
 struct Temp(PathBuf);
@@ -141,9 +172,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(assets: HashMap<&'static str, Vec<u8>>) -> Self {
-        let owned = assets.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
-        Self::for_tag(TAG, owned)
+    fn new(assets: HashMap<String, Vec<u8>>) -> Self {
+        Self::for_tag(&test_tag(), assets)
     }
 
     fn for_tag(tag: &str, mut assets: HashMap<String, Vec<u8>>) -> Self {
@@ -229,9 +259,9 @@ fn installs_exact_set_in_one_click_and_preserves_unrelated_files() {
     fs::create_dir(root.dest()).unwrap();
     fs::write(root.0.join(README), b"keep").unwrap();
     let mut fx = Fixture::new(HashMap::from([
-        (SR, pack(Pack::SrFg)),
-        (RR, pack(Pack::Rr)),
-        (NR, pack(Pack::Nr)),
+        (sr_zip(), pack(Pack::SrFg)),
+        (rr_zip(), pack(Pack::Rr)),
+        (nr_zip(), pack(Pack::Nr)),
     ]));
     let (report, _) = fx.run(&root, None, &mut |_, _| {}).unwrap();
     assert_eq!(
@@ -271,38 +301,36 @@ fn installs_exact_set_in_one_click_and_preserves_unrelated_files() {
 
 #[test]
 fn stable_same_major_exact_names_only_and_no_cross_release_mix() {
-    let legacy = release(
-        "v3.0.0",
-        &[
-            ("PegasusVI-v3.0.0-nvidia-dlss-sr-fg.zip", 100),
-            ("PegasusVI-v3.0.0-nvidia-dlss-rr.zip", 100),
-        ],
-    );
-    let newer_patch = "v3.0.1";
-    let nr_patch = "PegasusVI-v3.0.1-optional-dlss-nr.zip";
-    let mut items = vec![legacy, release(newer_patch, &[(nr_patch, 100)])];
+    let m = current_major();
+    let legacy_tag = format!("v{m}.0.0");
+    let legacy_sr = format!("PegasusVI-{legacy_tag}-nvidia-dlss-sr-fg.zip");
+    let legacy_rr = format!("PegasusVI-{legacy_tag}-nvidia-dlss-rr.zip");
+    let legacy = release(&legacy_tag, &[(&legacy_sr, 100), (&legacy_rr, 100)]);
+    let newer_patch = format!("v{m}.0.1");
+    let nr_patch = format!("PegasusVI-{newer_patch}-optional-dlss-nr.zip");
+    let mut items = vec![legacy, release(&newer_patch, &[(&nr_patch, 100)])];
     for tag in [
-        "v2.8.0",
-        "v4.0.0",
-        "v3.11.0-beta",
-        "v3.11.0+build",
-        "v3.13.0.0",
-        "v3.012.0",
+        format!("v{}.8.0", m.saturating_sub(1)),
+        format!("v{}.0.0", m + 1),
+        format!("v{m}.11.0-beta"),
+        format!("v{m}.11.0+build"),
+        format!("v{m}.13.0.0"),
+        format!("v{m}.012.0"),
     ] {
-        items.push(release(
-            tag,
-            &[(&format!("PegasusVI-{tag}-optional-dlss-rr.zip"), 100)],
-        ));
+        let asset = format!("PegasusVI-{tag}-optional-dlss-rr.zip");
+        items.push(release(&tag, &[(&asset, 100)]));
     }
-    let newer = release(
-        "v3.10.0",
-        &[("PegasusVI-v3.10.0-optional-dlss-rr.zip", 100)],
-    );
+    let newer_tag = format!("v{m}.10.0");
+    let newer_rr = format!("PegasusVI-{newer_tag}-optional-dlss-rr.zip");
+    let newer = release(&newer_tag, &[(&newer_rr, 100)]);
     items.push(newer.replace("draft\":false", "draft\":true"));
     items.push(newer.replace("prerelease\":false", "prerelease\":true"));
+    let wrong_tag = format!("v{m}.20.0");
+    let core = core_zip();
+    let rr = rr_zip();
     items.push(release(
-        "v3.20.0",
-        &[(CORE, 100), (RR, 100), ("other-dlss.zip", 1)],
+        &wrong_tag,
+        &[(&core, 100), (&rr, 100), ("other-dlss.zip", 1)],
     ));
     let list = parse_forgejo_releases(&format!("[{}]", items.join(","))).unwrap();
     assert!(list[0].dlss_srfg_asset().is_some() && list[0].dlss_rr_asset().is_some());
@@ -315,9 +343,10 @@ fn stable_same_major_exact_names_only_and_no_cross_release_mix() {
 #[test]
 fn single_pack_action_never_fetches_core_or_another_pack() {
     let root = Temp::new();
+    let sr = sr_zip();
     let mut fx = Fixture::new(HashMap::from([
-        (RR, pack(Pack::Rr)),
-        (SR, pack(Pack::SrFg)),
+        (rr_zip(), pack(Pack::Rr)),
+        (sr.clone(), pack(Pack::SrFg)),
     ]));
     let release = parse_forgejo_releases(&fx.api).unwrap().remove(0);
     let (report, info) = fx
@@ -326,7 +355,7 @@ fn single_pack_action_never_fetches_core_or_another_pack() {
     assert!(!report.sr_fg && report.rr && !report.nr);
     assert_eq!(info.files_extracted, 1);
     assert!(!info.self_updated && info.snapshot_id.is_none());
-    assert!(fx.assets.contains_key(SR));
+    assert!(fx.assets.contains_key(&sr));
     assert!(
         fx.run(&root, release.core_zip_asset(), &mut |_, _| {})
             .is_err()
@@ -336,18 +365,21 @@ fn single_pack_action_never_fetches_core_or_another_pack() {
 #[test]
 fn ambiguous_assets_and_invalid_sizes_fail_before_download() {
     let root = Temp::new();
-    let alias = "PegasusVI-v3.1.0-nvidia-dlss-rr.zip";
+    let tag = test_tag();
+    let rr = rr_zip();
+    let core = core_zip();
+    let alias = pack_asset("nvidia-dlss-rr.zip");
     for entries in [
-        vec![(RR, 1), (SUMS, 1), (SUMS, 2)],
-        vec![(RR, 1), (alias, 1), (SUMS, 1)],
-        vec![(RR, 0), (SUMS, 1)],
-        vec![(RR, MAX_PACK as usize + 1), (SUMS, 1)],
-        vec![(RR, 1), (SUMS, MAX_SUMS as usize + 1)],
-        vec![(CORE, 1), (SUMS, 1)],
+        vec![(rr.as_str(), 1), (SUMS, 1), (SUMS, 2)],
+        vec![(rr.as_str(), 1), (alias.as_str(), 1), (SUMS, 1)],
+        vec![(rr.as_str(), 0), (SUMS, 1)],
+        vec![(rr.as_str(), MAX_PACK as usize + 1), (SUMS, 1)],
+        vec![(rr.as_str(), 1), (SUMS, MAX_SUMS as usize + 1)],
+        vec![(core.as_str(), 1), (SUMS, 1)],
     ] {
         let mut fx = Fixture {
-            tag: TAG.to_owned(),
-            api: format!("[{}]", release(TAG, &entries)),
+            tag: tag.clone(),
+            api: format!("[{}]", release(&tag, &entries)),
             assets: HashMap::new(),
         };
         assert!(fx.run(&root, None, &mut |_, _| {}).is_err());
@@ -358,7 +390,9 @@ fn ambiguous_assets_and_invalid_sizes_fail_before_download() {
 #[test]
 fn rejects_noncanonical_urls_for_both_manifest_and_pack() {
     let root = Temp::new();
-    for name in [SUMS, RR] {
+    let tag = test_tag();
+    let rr = rr_zip();
+    for name in [SUMS, rr.as_str()] {
         for url in [
             "http://git.gtahub.st",
             "https://git.gtahub.st.evil.invalid",
@@ -367,11 +401,11 @@ fn rejects_noncanonical_urls_for_both_manifest_and_pack() {
             "https://git.gtahub.st/other/repo",
             "https://git.gtahub.st/%2e%2e",
         ] {
-            let mut fx = Fixture::new(HashMap::from([(RR, pack(Pack::Rr))]));
-            let canonical = format!("{}/download/{TAG}/{name}", download_root());
+            let mut fx = Fixture::new(HashMap::from([(rr.clone(), pack(Pack::Rr))]));
+            let canonical = format!("{}/download/{tag}/{name}", download_root());
             fx.api = fx
                 .api
-                .replace(&canonical, &format!("{url}/releases/download/{TAG}/{name}"));
+                .replace(&canonical, &format!("{url}/releases/download/{tag}/{name}"));
             assert!(fx.run(&root, None, &mut |_, _| {}).is_err());
             assert_eq!(fx.assets.len(), 2);
         }
@@ -382,21 +416,23 @@ fn rejects_noncanonical_urls_for_both_manifest_and_pack() {
 #[test]
 fn checksum_is_exact_unique_mandatory_and_cannot_come_from_release_notes() {
     let hash = "a".repeat(64);
+    let sr = sr_zip();
+    let rr = rr_zip();
     for line in [
-        format!("{hash}  folder/{SR}"),
-        format!("{hash}  {SR}.bak"),
-        format!("{hash}  {}", SR.to_ascii_lowercase()),
-        format!("{hash}  {SR}\n{hash}  {SR}"),
-        format!("{hash}0  {SR}"),
-        format!("{hash} {SR}"),
+        format!("{hash}  folder/{sr}"),
+        format!("{hash}  {sr}.bak"),
+        format!("{hash}  {}", sr.to_ascii_lowercase()),
+        format!("{hash}  {sr}\n{hash}  {sr}"),
+        format!("{hash}0  {sr}"),
+        format!("{hash} {sr}"),
     ] {
-        assert!(checksum(&line, SR).is_err());
+        assert!(checksum(&line, &sr).is_err());
     }
     let root = Temp::new();
-    let mut fx = Fixture::new(HashMap::from([(RR, pack(Pack::Rr))]));
+    let mut fx = Fixture::new(HashMap::from([(rr.clone(), pack(Pack::Rr))]));
     fx.api = fx.api.replace(SUMS, "other.txt").replace(
         "\"tag_name\"",
-        &format!(r#""body":"{hash}  {RR}","tag_name""#),
+        &format!(r#""body":"{hash}  {rr}","tag_name""#),
     );
     assert!(fx.run(&root, None, &mut |_, _| {}).is_err());
     assert_eq!(fx.assets.len(), 2);
@@ -405,11 +441,12 @@ fn checksum_is_exact_unique_mandatory_and_cannot_come_from_release_notes() {
 #[test]
 fn tampered_download_and_cancel_before_fetch_leave_nothing_installed() {
     let root = Temp::new();
+    let rr = rr_zip();
     let mut fx = Fixture::new(HashMap::from([
-        (SR, pack(Pack::SrFg)),
-        (RR, pack(Pack::Rr)),
+        (sr_zip(), pack(Pack::SrFg)),
+        (rr.clone(), pack(Pack::Rr)),
     ]));
-    fx.assets.get_mut(RR).unwrap()[30] ^= 1;
+    fx.assets.get_mut(&rr).unwrap()[30] ^= 1;
     let err = fx.run(&root, None, &mut |_, _| {}).unwrap_err();
     assert!(err.to_string().contains("SHA-256"));
     assert!(
@@ -432,8 +469,8 @@ fn staged_tamper_after_first_publish_rolls_back_overwrites_and_new_files() {
     let old = root.dest().join("nvngx_dlss.dll");
     fs::write(&old, b"original").unwrap();
     let mut fx = Fixture::new(HashMap::from([
-        (SR, pack(Pack::SrFg)),
-        (RR, pack(Pack::Rr)),
+        (sr_zip(), pack(Pack::SrFg)),
+        (rr_zip(), pack(Pack::Rr)),
     ]));
     let error = fx
         .run(&root, None, &mut |_, f| {
@@ -468,7 +505,7 @@ fn locked_second_dll_rolls_back_and_retry_succeeds() {
         .share_mode(1)
         .open(&fg)
         .unwrap();
-    let fixture = || Fixture::new(HashMap::from([(SR, pack(Pack::SrFg))]));
+    let fixture = || Fixture::new(HashMap::from([(sr_zip(), pack(Pack::SrFg))]));
     assert!(fixture().run(&root, None, &mut |_, _| {}).is_err());
     assert_eq!(fs::read(&sr).unwrap(), b"old sr");
     assert_eq!(fs::read(&fg).unwrap(), b"old fg");
@@ -541,7 +578,7 @@ fn destination_validation_is_case_insensitive_and_ignores_explorer_metadata() {
     fs::write(dest.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
     fs::write(dest.join("Thumbs.db"), b"thumbcache").unwrap();
 
-    let mut fx = Fixture::new(HashMap::from([(RR, pack(Pack::Rr))]));
+    let mut fx = Fixture::new(HashMap::from([(rr_zip(), pack(Pack::Rr))]));
     let (report, _) = fx.run(&root, None, &mut |_, _| {}).unwrap();
     assert!(report.rr);
     assert!(dest.join("nvngx_dlssd.dll").is_file());
@@ -552,11 +589,13 @@ fn destination_validation_is_case_insensitive_and_ignores_explorer_metadata() {
 #[test]
 fn falls_back_to_github_releases_when_gtahub_is_unavailable_and_reuses_prefetched() {
     let root = Temp::new();
+    let tag = test_tag();
+    let rr = rr_zip();
     let rr_bytes = pack(Pack::Rr);
-    let sums = format!("{}  {RR}\r\n", sha256_bytes(&rr_bytes).unwrap());
+    let sums = format!("{}  {rr}\r\n", sha256_bytes(&rr_bytes).unwrap());
     let gh_root = github_download_root();
     let gh_api = format!(
-        r#"[{{"tag_name":"{TAG}","draft":false,"prerelease":false,"assets":[{{"name":"{RR}","size":{},"browser_download_url":"{gh_root}/download/{TAG}/{RR}"}},{{"name":"{SUMS}","size":{},"browser_download_url":"{gh_root}/download/{TAG}/{SUMS}"}}]}}]"#,
+        r#"[{{"tag_name":"{tag}","draft":false,"prerelease":false,"assets":[{{"name":"{rr}","size":{},"browser_download_url":"{gh_root}/download/{tag}/{rr}"}},{{"name":"{SUMS}","size":{},"browser_download_url":"{gh_root}/download/{tag}/{SUMS}"}}]}}]"#,
         rr_bytes.len(),
         sums.len(),
     );
@@ -576,10 +615,10 @@ fn falls_back_to_github_releases_when_gtahub_is_unavailable_and_reuses_prefetche
                 github_tried = true;
                 return Ok(gh_api.as_bytes().to_vec());
             }
-            if url == format!("{gh_root}/download/{TAG}/{SUMS}") {
+            if url == format!("{gh_root}/download/{tag}/{SUMS}") {
                 return Ok(sums.as_bytes().to_vec());
             }
-            if url == format!("{gh_root}/download/{TAG}/{RR}") {
+            if url == format!("{gh_root}/download/{tag}/{rr}") {
                 cb(rr_bytes.len() as u64);
                 return Ok(rr_bytes.clone());
             }
@@ -601,10 +640,10 @@ fn falls_back_to_github_releases_when_gtahub_is_unavailable_and_reuses_prefetche
         &mut |url, _, cb| {
             assert_ne!(url, GTAHUB_API_RELEASES_URL);
             assert_ne!(url, GITHUB_API_RELEASES_URL);
-            if url == format!("{gh_root}/download/{TAG}/{SUMS}") {
+            if url == format!("{gh_root}/download/{tag}/{SUMS}") {
                 return Ok(sums.as_bytes().to_vec());
             }
-            if url == format!("{gh_root}/download/{TAG}/{RR}") {
+            if url == format!("{gh_root}/download/{tag}/{rr}") {
                 cb(rr_bytes.len() as u64);
                 return Ok(rr_bytes.clone());
             }
@@ -708,20 +747,22 @@ fn installs_amd_fsr_and_intel_xess_prefixed_and_flat_with_fail_closed_security()
 
     // 1. Prefixed bin/fsr/ and bin/xess/ install atomically into their exact directories.
     let root = Temp::new();
+    let fsr = fsr_zip();
+    let xess = xess_zip();
     let mut fx = Fixture::new(HashMap::from([
-        (FSR, pack(Pack::AmdFsr)),
-        (XESS, pack(Pack::IntelXess)),
+        (fsr.clone(), pack(Pack::AmdFsr)),
+        (xess.clone(), pack(Pack::IntelXess)),
     ]));
     let (rep_fsr, info_fsr) = fx
         .run_selection(&root, PackSelection::Kinds(&[Pack::AmdFsr]), &mut |_, _| {})
         .unwrap();
     assert!(rep_fsr.amd_fsr && !rep_fsr.intel_xess && !rep_fsr.sr_fg);
     assert_eq!(info_fsr.files_extracted, 3);
-    assert!(fx.assets.contains_key(XESS));
+    assert!(fx.assets.contains_key(&xess));
 
     let mut fx_xess = Fixture::new(HashMap::from([
-        (FSR, pack(Pack::AmdFsr)),
-        (XESS, pack(Pack::IntelXess)),
+        (fsr.clone(), pack(Pack::AmdFsr)),
+        (xess.clone(), pack(Pack::IntelXess)),
     ]));
     let (rep_xess, info_xess) = fx_xess
         .run_selection(
@@ -731,7 +772,7 @@ fn installs_amd_fsr_and_intel_xess_prefixed_and_flat_with_fail_closed_security()
         )
         .unwrap();
     assert!(rep_xess.intel_xess && !rep_xess.amd_fsr);
-    assert!(fx_xess.assets.contains_key(FSR));
+    assert!(fx_xess.assets.contains_key(&fsr));
     assert_eq!(info_xess.files_extracted, 3);
     assert_eq!(
         root.contents(),
@@ -752,8 +793,8 @@ fn installs_amd_fsr_and_intel_xess_prefixed_and_flat_with_fail_closed_security()
     for include_readme in [false, true] {
         let flat_root = Temp::new();
         let mut flat_fx = Fixture::new(HashMap::from([
-            (FSR, flat_pack(Pack::AmdFsr, include_readme)),
-            (XESS, flat_pack(Pack::IntelXess, include_readme)),
+            (fsr.clone(), flat_pack(Pack::AmdFsr, include_readme)),
+            (xess.clone(), flat_pack(Pack::IntelXess, include_readme)),
         ]));
         let (rep, _) = flat_fx
             .run_selection(
@@ -780,8 +821,8 @@ fn installs_amd_fsr_and_intel_xess_prefixed_and_flat_with_fail_closed_security()
 
     // 3. Tampered SHA-256 on FSR or XeSS leaves destination untouched.
     let bad_root = Temp::new();
-    let mut bad_fx = Fixture::new(HashMap::from([(FSR, pack(Pack::AmdFsr))]));
-    bad_fx.assets.get_mut(FSR).unwrap()[25] ^= 1;
+    let mut bad_fx = Fixture::new(HashMap::from([(fsr.clone(), pack(Pack::AmdFsr))]));
+    bad_fx.assets.get_mut(&fsr).unwrap()[25] ^= 1;
     let err = bad_fx
         .run_selection(
             &bad_root,
@@ -875,7 +916,7 @@ fn installs_amd_fsr_and_intel_xess_prefixed_and_flat_with_fail_closed_security()
 
     // 5. Rejects mismatched destination subdir (e.g. FSR asset targeted at bin/dlss).
     let mismatch_root = Temp::new();
-    let mut mismatch_fx = Fixture::new(HashMap::from([(FSR, pack(Pack::AmdFsr))]));
+    let mut mismatch_fx = Fixture::new(HashMap::from([(fsr, pack(Pack::AmdFsr))]));
     let parsed = parse_forgejo_releases(&mismatch_fx.api).unwrap();
     let fsr_asset = parsed[0].fsr_pack_asset().unwrap();
     let wrong_dest = mismatch_root.dest_dir(PackDir::Dlss);
@@ -941,31 +982,34 @@ fn recovers_interrupted_fsr_and_xess_transactions_atomically() {
 #[test]
 fn falls_back_to_github_when_gtahub_latest_release_omits_requested_pack() {
     let root = Temp::new();
-    let fsr_zip = pack(Pack::AmdFsr);
-    let xess_zip = pack(Pack::IntelXess);
-    let gtahub_sums = format!("{}  {FSR}\r\n", sha256_bytes(&fsr_zip).unwrap()).into_bytes();
+    let tag = test_tag();
+    let fsr = fsr_zip();
+    let xess = xess_zip();
+    let fsr_bytes = pack(Pack::AmdFsr);
+    let xess_bytes = pack(Pack::IntelXess);
+    let gtahub_sums = format!("{}  {fsr}\r\n", sha256_bytes(&fsr_bytes).unwrap()).into_bytes();
     let github_sums = format!(
-        "{}  {FSR}\r\n{}  {XESS}\r\n",
-        sha256_bytes(&fsr_zip).unwrap(),
-        sha256_bytes(&xess_zip).unwrap()
+        "{}  {fsr}\r\n{}  {xess}\r\n",
+        sha256_bytes(&fsr_bytes).unwrap(),
+        sha256_bytes(&xess_bytes).unwrap()
     )
     .into_bytes();
 
     // GTAHub release has AMD FSR only (missing Intel XeSS); GitHub release has both.
     let gtahub_api = format!(
         "[{}]",
-        release(TAG, &[(SUMS, gtahub_sums.len()), (FSR, fsr_zip.len())])
+        release(&tag, &[(SUMS, gtahub_sums.len()), (&fsr, fsr_bytes.len())])
     );
     let gh_root = github_download_root();
     let github_api = format!(
-        r#"[{{"tag_name":"{TAG}","draft":false,"prerelease":false,"assets":[
-          {{"name":"{SUMS}","size":{},"browser_download_url":"{gh_root}/download/{TAG}/{SUMS}"}},
-          {{"name":"{FSR}","size":{},"browser_download_url":"{gh_root}/download/{TAG}/{FSR}"}},
-          {{"name":"{XESS}","size":{},"browser_download_url":"{gh_root}/download/{TAG}/{XESS}"}}
+        r#"[{{"tag_name":"{tag}","draft":false,"prerelease":false,"assets":[
+          {{"name":"{SUMS}","size":{},"browser_download_url":"{gh_root}/download/{tag}/{SUMS}"}},
+          {{"name":"{fsr}","size":{},"browser_download_url":"{gh_root}/download/{tag}/{fsr}"}},
+          {{"name":"{xess}","size":{},"browser_download_url":"{gh_root}/download/{tag}/{xess}"}}
         ]}}]"#,
         github_sums.len(),
-        fsr_zip.len(),
-        xess_zip.len(),
+        fsr_bytes.len(),
+        xess_bytes.len(),
     );
 
     let mut github_api_hit = false;
@@ -983,15 +1027,15 @@ fn falls_back_to_github_when_gtahub_latest_release_omits_requested_pack() {
                 github_api_hit = true;
                 return Ok(github_api.as_bytes().to_vec());
             }
-            if url == format!("{gh_root}/download/{TAG}/{SUMS}") {
+            if url == format!("{gh_root}/download/{tag}/{SUMS}") {
                 assert_eq!(github_sums.len() as u64, limit);
                 cb(limit);
                 return Ok(github_sums.clone());
             }
-            if url == format!("{gh_root}/download/{TAG}/{XESS}") {
-                assert_eq!(xess_zip.len() as u64, limit);
+            if url == format!("{gh_root}/download/{tag}/{xess}") {
+                assert_eq!(xess_bytes.len() as u64, limit);
                 cb(limit);
-                return Ok(xess_zip.clone());
+                return Ok(xess_bytes.clone());
             }
             panic!("unexpected URL requested: {url}");
         },
@@ -1000,7 +1044,7 @@ fn falls_back_to_github_when_gtahub_latest_release_omits_requested_pack() {
 
     assert!(github_api_hit);
     assert!(report.intel_xess);
-    assert_eq!(applied.asset_name, XESS);
+    assert_eq!(applied.asset_name, xess);
     for dll in Pack::IntelXess.files() {
         assert!(root.dest_dir(PackDir::Xess).join(dll).is_file());
     }

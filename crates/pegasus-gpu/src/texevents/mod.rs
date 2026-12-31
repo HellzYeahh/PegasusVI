@@ -81,8 +81,9 @@ pub(crate) use self::registry::{
 pub(crate) use self::registry::{peek_ready, picked};
 pub(crate) use self::shape::{LevelShape, handle_shape};
 pub(crate) use self::slots::{
-    Hold, flips_took, freed_held, held_slots_due, hold, linger, linger_over, lingers_expired,
-    not_held, not_shown, record_as_made, slot_freed, slot_made, slot_returning, tried, unshown,
+    Hold, clear_freed_held_overwrite, flips_took, freed_held, held_slots_due, hold, linger,
+    linger_over, lingers_expired, not_held, not_shown, record_as_made, slot_freed, slot_made,
+    slot_returning, tried, unshown,
 };
 pub(crate) use self::tally::count_slot_nulled;
 // Types callers receive by value; kept nameable at their old paths.

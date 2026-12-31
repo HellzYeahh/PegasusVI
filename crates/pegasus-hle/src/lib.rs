@@ -58,7 +58,7 @@ pub use pegasus_gpu::tableslots;
 pub use pegasus_gpu::{
     bvh, cardmem, cardzones, clwb, console, copyback,
     descriptor::{translate_as_host, view_slot_freed, view_slot_freeing},
-    diag_snapshot, direct_tex, dlss, dlssfg, dlssnr, ffx, frame, fsr, heapfeed, mips,
+    diag_snapshot, direct_tex, dlss, dlssfg, dlssnr, ffx, frame, fsr, heapfeed, mips, native_book,
     note_title_wc_allocator, pager, pieces, reflex, resident, rootsize, rt_omm,
     settle_for_fence_if_ahead, sharpen, slotfree, stall_prof, static_shader_abi_hex, streamed,
     tablefill, texevents, wcdemand, wcheap,

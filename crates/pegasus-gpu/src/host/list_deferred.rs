@@ -29,9 +29,21 @@ fn refresh_of(copy: &Arc<Shadow>, address: usize, bytes: usize) -> (usize, usize
     (Arc::as_ptr(copy) as usize, address, bytes)
 }
 
+// A single keep batch may acquire deferred at most once. Only the
+// observing test thread enables this check, before any blocking lock.
+#[cfg(test)]
+thread_local! {
+    pub(super) static KEEP_LOCKS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 impl HostList {
     /// The list's deferred work, locked.
     pub(super) fn deferred(&self) -> MutexGuard<'_, Deferred> {
+        #[cfg(test)]
+        if let Some(n) = KEEP_LOCKS.get() {
+            assert_eq!(n, 0, "a keep batch tried to lock deferred twice");
+            KEEP_LOCKS.set(Some(n + 1));
+        }
         locked(&self.deferred)
     }
 

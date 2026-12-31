@@ -345,6 +345,13 @@ pub fn cards_own(card_written: &[(usize, usize)]) {
     feed::feed().card_only = normal;
 }
 
+/// Lock-free check for whether `[from, to)` overlaps any GPU-owned `cards_own`
+/// range inside the fed graphics heap (frame heaps 4 and 5).
+#[inline]
+pub(crate) fn touches_card_only(from: usize, to: usize) -> bool {
+    crate::bar_memory::direct_feed().touches_cards_own(from, to)
+}
+
 /// The heap's named parts are now `parts` (the frame heaps' buffers and
 /// the pools, as the hooks know them); the check reports differing bytes by
 /// part. The hooks report them at each frame flip.

@@ -261,6 +261,12 @@ pub(crate) fn taken_ranges_meeting(addr: usize, size: usize) -> Vec<(usize, usiz
     owned::OWNED.taken_ranges_meeting(addr, size)
 }
 
+/// All GPU-owned byte spans `[lo, hi)` (both alias pool and taken WC-heap buffers)
+/// sharing a byte with `[addr, addr + size)`, ascending.
+pub(crate) fn owned_ranges_meeting(addr: usize, size: usize) -> Vec<(usize, usize)> {
+    owned::OWNED.owned_ranges_meeting(addr, size)
+}
+
 /// The write-combined heap's buffer `[origin, origin + size)` is the GPU's
 /// from now on (`crate::wcheap`). False, with nothing changed, if any of it
 /// is the GPU's already.

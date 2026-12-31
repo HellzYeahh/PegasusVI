@@ -91,9 +91,19 @@ unsafe extern "C" {
 const WDDM_PRIORITY_NORMAL: u32 = 0x7800_0000;
 const WDDM_PRIORITY_HIGH: u32 = 0xA001_0000;
 
-/// Pool heap block granularity (64 MiB). Textures up to this size suballocate
-/// from pooled heaps; larger textures receive a dedicated heap.
+/// Pool heap block granularity on `>= 10 GiB` GPUs (64 MiB). Textures up to this size
+/// suballocate from pooled heaps; larger textures receive a dedicated heap.
 pub(crate) const BLOCK: u64 = 64 * 1024 * 1024;
+/// Halved pool heap block granularity on `< 10 GiB` GPUs (32 MiB) to cut stranded
+/// fragmentation slack in half and return emptied texture blocks to WDDM twice as fast.
+pub(crate) const BLOCK_LOW_VRAM: u64 = 32 * 1024 * 1024;
+
+/// Returns the D3D12MA pool block granularity for the active GPU VRAM tier (`32 MiB` on
+/// `< 10 GiB` survival GPUs, `64 MiB` unchanged on `>= 10 GiB` GPUs).
+#[inline]
+pub(crate) const fn block_bytes_for(low_vram: bool) -> u64 {
+    if low_vram { BLOCK_LOW_VRAM } else { BLOCK }
+}
 
 /// Maximum D3D12MA heaps sampled per occupancy scan (`512 * 64 MiB = 32 GiB` coverage).
 const MAX_SAMPLED_HEAPS: usize = 512;
@@ -127,8 +137,11 @@ impl PlacementOutcome {
     }
 }
 
-/// Process-lifetime handle owning the native D3D12MA pool wrapper.
-struct D3d12maPool(NonNull<c_void>);
+/// Process-lifetime handle owning the native D3D12MA pool wrapper and its block size.
+struct D3d12maPool {
+    raw: NonNull<c_void>,
+    block_bytes: u64,
+}
 
 // SAFETY: `D3D12MA::Allocator` and its pools synchronize internal mutations with mutexes.
 unsafe impl Send for D3d12maPool {}
@@ -137,6 +150,13 @@ unsafe impl Sync for D3d12maPool {}
 
 impl D3d12maPool {
     fn initialize(host: &crate::host::Host) -> Option<Self> {
+        let low_vram = crate::low_vram::is_active()
+            || crate::low_vram::evaluate_active(
+                crate::low_vram::env_policy(),
+                host.card_memory_bytes(),
+                crate::resident::is_active(),
+            );
+        let block_bytes = block_bytes_for(low_vram);
         let pool_made: windows::core::Result<NonNull<c_void>> = (|| {
             // SAFETY: Standard DXGI factory creation and LUID adapter lookup.
             let factory: IDXGIFactory4 =
@@ -156,7 +176,7 @@ impl D3d12maPool {
                 pegasus_d3d12ma_create(
                     raw_dev,
                     adapter.as_raw(),
-                    BLOCK,
+                    block_bytes,
                     initial_prio,
                     &mut raw_pool,
                 )
@@ -166,12 +186,13 @@ impl D3d12maPool {
         })();
 
         match pool_made {
-            Ok(ptr) => {
+            Ok(raw) => {
                 tracing::info!(
-                    block_mib = BLOCK >> 20,
+                    block_mib = block_bytes >> 20,
+                    low_vram,
                     "texheap: initialized D3D12MA suballocation pools for placed host textures"
                 );
-                Some(Self(ptr))
+                Some(Self { raw, block_bytes })
             }
             Err(err) => {
                 tracing::error!(
@@ -200,7 +221,7 @@ impl D3d12maPool {
         // SAFETY: Pool and D3D12 device are live for process lifetime; `res_desc` is caller-verified.
         let hr = unsafe {
             ffi_place_texture(
-                self.0.as_ptr(),
+                self.raw.as_ptr(),
                 raw_dev,
                 res_desc,
                 state_bits,
@@ -229,7 +250,7 @@ impl D3d12maPool {
     fn usage_bytes(&self) -> [u64; 2] {
         let (mut heap_total, mut suballoc_used) = (0u64, 0u64);
         // SAFETY: Live pool pointer and valid stack out-pointers.
-        unsafe { ffi_pool_bytes(self.0.as_ptr(), &mut heap_total, &mut suballoc_used) };
+        unsafe { ffi_pool_bytes(self.raw.as_ptr(), &mut heap_total, &mut suballoc_used) };
         [heap_total, suballoc_used]
     }
 
@@ -237,7 +258,7 @@ impl D3d12maPool {
         let (mut block_count, mut pooled_bytes) = (0u64, 0u64);
         let [total_bytes, _] = self.usage_bytes();
         // SAFETY: Live pool pointer and valid stack out-pointers.
-        unsafe { ffi_pool_blocks(self.0.as_ptr(), &mut block_count, &mut pooled_bytes) };
+        unsafe { ffi_pool_blocks(self.raw.as_ptr(), &mut block_count, &mut pooled_bytes) };
         [block_count, pooled_bytes, total_bytes]
     }
 
@@ -245,7 +266,7 @@ impl D3d12maPool {
         let mut raw = vec![RawHeapOccupancyEntry::default(); MAX_SAMPLED_HEAPS];
         // SAFETY: Live pool pointer and writable contiguous buffer of `MAX_SAMPLED_HEAPS` entries.
         let count =
-            unsafe { ffi_heap_occupancy(self.0.as_ptr(), raw.as_mut_ptr(), raw.len() as u32) }
+            unsafe { ffi_heap_occupancy(self.raw.as_ptr(), raw.as_mut_ptr(), raw.len() as u32) }
                 as usize;
         raw.truncate(count);
         raw.into_iter()
@@ -266,19 +287,27 @@ fn pool(host: &crate::host::Host) -> Option<&'static D3d12maPool> {
     POOL.get_or_init(|| D3d12maPool::initialize(host)).as_ref()
 }
 
+/// Active D3D12MA pool block size in bytes (`32 MiB` on `< 10 GiB` GPUs, `64 MiB` otherwise).
+pub(crate) fn active_block_bytes() -> u64 {
+    POOL.get().and_then(Option::as_ref).map_or_else(
+        || block_bytes_for(crate::low_vram::is_active()),
+        |p| p.block_bytes,
+    )
+}
+
 /// Name the rest of the crate allocates through (`texheap::texture`).
 pub(crate) use self::pooled_texture as texture;
 
-/// Allocates a host texture matching `res_desc` in initial state `init_state` from the
-/// D3D12MA texture pools, respecting [`crate::cardmem::may_grow`] budget policy.
-#[track_caller]
-pub(crate) fn pooled_texture(
+/// Allocates a host texture directly from the D3D12MA texture pools without
+/// querying the `mips::ahead` pre-creation pool (used by the background
+/// pre-creation worker itself to avoid recursion).
+pub(crate) fn place_texture_direct(
     host: &crate::host::Host,
     res_desc: *const D3D12_RESOURCE_DESC,
     init_state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let pool = pool(host)?;
-    let allow_grow = cardmem::may_grow(BLOCK);
+    let allow_grow = cardmem::may_grow(pool.block_bytes);
     match pool.place_texture(host, res_desc, init_state, allow_grow) {
         Ok((placed_res, alloc_bytes, outcome, saved_4k)) => {
             match outcome.heap_kind {
@@ -292,7 +321,7 @@ pub(crate) fn pooled_texture(
                 cardmem::add(cardmem::PLACED_SMALL_SAVED, saved_4k);
             }
             crate::made::at("placed host texture", alloc_bytes);
-            Some(placed_res)
+            Some((placed_res, alloc_bytes))
         }
         Err((hr, alloc_bytes)) => {
             static LOG_FAIL: LogOnce = LogOnce::new();
@@ -306,6 +335,27 @@ pub(crate) fn pooled_texture(
             None
         }
     }
+}
+
+/// Allocates a host texture matching `res_desc` in initial state `init_state`,
+/// checking the Phase 4C `mips::ahead` pre-created state-1 pool first before
+/// falling back to synchronous D3D12MA suballocation.
+#[track_caller]
+pub(crate) fn pooled_texture(
+    host: &crate::host::Host,
+    res_desc: *const D3D12_RESOURCE_DESC,
+    init_state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    if !res_desc.is_null() {
+        // SAFETY: Caller passes a valid `D3D12_RESOURCE_DESC` pointer.
+        let desc = unsafe { &*res_desc };
+        if let Some((precreated, _alloc_bytes)) =
+            crate::mips::ahead::take_or_prime(desc, init_state)
+        {
+            return Some(precreated);
+        }
+    }
+    place_texture_direct(host, res_desc, init_state).map(|(res, _)| res)
 }
 
 /// Returns `[total_heap_bytes, suballocated_used_bytes]` across all D3D12MA
@@ -347,7 +397,7 @@ pub(crate) fn sync_residency_priority(elevate: bool) {
     // SAFETY: Pool and host D3D12 device are live for process lifetime.
     let updated = unsafe {
         ffi_set_priority(
-            pool.0.as_ptr(),
+            pool.raw.as_ptr(),
             host.device.as_raw(),
             priority,
             new_heap_priority,
@@ -1187,17 +1237,20 @@ pub(crate) fn evaluate_compaction_under_pressure(
         return None;
     }
 
+    let live_candidates = {
+        let guard = COMPACT_EXECUTOR.lock().unwrap_or_else(|p| p.into_inner());
+        let exec = guard.as_ref()?;
+        let c = exec.candidates();
+        if c.is_empty() {
+            return None;
+        }
+        c
+    };
     let heaps = snapshot_heap_occupancy();
     if heaps.is_empty() {
         return None;
     }
     COMPACT_SCANS.fetch_add(1, Ordering::Relaxed);
-    let live_candidates = {
-        let guard = COMPACT_EXECUTOR.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .as_ref()
-            .map_or_else(Vec::new, CompactionExecutor::candidates)
-    };
     let plan = {
         let mut guard = COMPACT_PLANNER.lock().unwrap_or_else(|p| p.into_inner());
         let planner = guard.get_or_insert_with(CompactionPlanner::default);
@@ -1851,5 +1904,11 @@ mod tests {
         assert_eq!(due[0].old_resource, "tex1_heap1");
         assert_eq!(due[0].old_heap_id, 1);
         assert_eq!(exec.pending_retirements(), 0);
+    }
+
+    #[test]
+    fn block_granularity_halves_on_low_vram_and_stays_64mib_on_10gb_plus() {
+        assert_eq!(block_bytes_for(false), 64 * 1024 * 1024);
+        assert_eq!(block_bytes_for(true), 32 * 1024 * 1024);
     }
 }

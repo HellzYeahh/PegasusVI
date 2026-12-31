@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use pegasus_formats::xma;
 
 use super::acp::{ACP_VTABLE, AcpVtable, CMD_REGISTER_MESSAGES, MSG_COMMAND_COMPLETED, Message};
-use super::arena::{APU_ARENA, APU_E_ALREADY_ALLOCATED, device_to_host, parse_env_opt_in};
+use super::arena::{APU_E_ALREADY_ALLOCATED, device_to_host, parse_env_opt_in, read_arena};
 #[cfg(feature = "diagnostics")]
 use super::xma_engine::maybe_log_voice_positions;
 use super::xma_engine::{
@@ -220,7 +220,7 @@ fn apu_arena_coalesces_and_reuses_freed_device_ranges() {
     let (slab_b, dev_b) = alloc_apu_slab(0x1000, 0x1000, 1);
     ApuFree(slab_a);
     let (slab_c, dev_c) = alloc_apu_slab(0x800, 0x800, 1);
-    let freed_remainder = acquire_unpoisoned(&APU_ARENA)
+    let freed_remainder = read_arena()
         .free_spans
         .iter()
         .any(|s| s.start <= dev_a + 0x800 && dev_a + 0x1000 <= s.end);

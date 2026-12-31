@@ -780,19 +780,30 @@ impl Batch {
         } else {
             SubmitPhase::RefreshFew
         });
-        let ask_ahead = self.pending.len() > 1 && !crate::watch::snapshot_active();
-        if ask_ahead {
+        let mut prefetched = false;
+        if self.pending.len() > 1 && !crate::watch::snapshot_active() {
             let asked_at = Instant::now();
-            let spans: Vec<(usize, usize)> = self
-                .pending
-                .iter()
-                .filter_map(|p| {
-                    p.span()
-                        .filter(|_| !p.copy.unwatched() && !p.copy.clwb_covered())
-                })
-                .collect();
-            crate::watch::ask_ahead(&spans);
-            bump(&PREPARING[0], asked_at.elapsed().as_micros() as u64);
+            let mut spans = Vec::new();
+            for p in &self.pending {
+                if let Some((lo, hi)) = p
+                    .span()
+                    .filter(|_| !p.copy.unwatched() && !p.copy.clwb_covered())
+                {
+                    let pending = p.copy.writes_pending();
+                    if !pending && p.copy.skip_partial_prefetch(lo, hi) {
+                        continue;
+                    }
+                    // Exact-only and CLWB-only batches need no scratch allocation.
+                    if spans.is_empty() {
+                        spans.reserve(self.pending.len());
+                    }
+                    crate::direct_native::clip_watch_ask_span(lo, hi, !pending, &mut spans);
+                }
+            }
+            if !spans.is_empty() {
+                prefetched = crate::watch::ask_ahead(&spans);
+                bump(&PREPARING[0], asked_at.elapsed().as_micros() as u64);
+            }
         }
         if spread {
             self.flush_spread();
@@ -801,7 +812,7 @@ impl Batch {
                 entry.bring_up_to_date();
             }
         }
-        if ask_ahead {
+        if prefetched {
             crate::watch::ask_ahead_done();
         }
     }
@@ -871,6 +882,22 @@ impl Batch {
         self.pending.clear();
         self.place.clear();
     }
+}
+
+#[test]
+fn d47_watch_exact_batch_does_not_open_or_close_a_prefetch() {
+    use super::fake_resource::key_copy;
+
+    let a = key_copy(0x50_0000, 0x1_0000);
+    let b = key_copy(0x60_0000, 0x1_0000);
+    let mut batch = Batch::default();
+    let ask = Ask::sizeless(Who::Fill);
+    batch.add_exact(&a, 0x50_0000, 8, ask);
+    batch.add_exact(&b, 0x60_0000, 8, ask);
+    crate::watch::EXPECT_NO_WATCH_LOCKS.set(true);
+    batch.flush();
+    crate::watch::EXPECT_NO_WATCH_LOCKS.set(false);
+    assert!(!batch.has(&a) && !batch.has(&b));
 }
 
 impl Owed {

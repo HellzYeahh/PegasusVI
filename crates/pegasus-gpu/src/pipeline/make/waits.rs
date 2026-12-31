@@ -61,11 +61,6 @@ pub(super) fn within_frame_share(
             share.1 = share.1.saturating_sub(granted - used);
         }
     }
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
-        began.elapsed().as_micros() as u64,
-    );
 }
 
 /// Sleeps on the built signal until `p` is built or `limit` has passed.
@@ -80,7 +75,7 @@ pub(super) fn until_built_or(p: &Pending, limit: Duration) {
     loop {
         super::boost::raise_builder(p);
         let guard = lock(signal_lock);
-        if p.built.get().is_some() {
+        if p.attempt_finished() {
             return;
         }
         let left = limit.saturating_sub(began.elapsed());
@@ -189,11 +184,13 @@ pub(super) fn start_feeding() {
     });
 }
 
-/// Waits for `p` however long it takes, feeding the watchdog meanwhile.
-/// Built here when no compile thread has it, compute included: once, a
-/// waiting thread kept the title from issuing its next dispatch, so one
-/// compute pipeline was built at a time with 7 of 8 threads idle; built
-/// here, the title's next need gets a compiler of its own.
+fn handoff(p: &Pending, threads: u64, busy: u64) -> bool {
+    threads > busy && p.place.load(Ordering::Relaxed) == lanes::ASKED
+}
+
+/// Give an idle compiler a short opportunity to claim the ask. If all are
+/// occupied or the wakeup fails, a title thread can still make progress.
+/// Only the handoff is timed. An active driver call is always waited out.
 pub(super) fn until_built(p: &Arc<Pending>, frame: u64) {
     let _zone = pegasus_tracy::zone!("pipeline: wait until built");
     start_feeding();
@@ -201,6 +198,13 @@ pub(super) fn until_built(p: &Arc<Pending>, frame: u64) {
         episodes::open(frame);
     }
     let began = Instant::now();
+    if handoff(
+        p,
+        TALLY.threads.load(Ordering::Relaxed),
+        TALLY.busy.load(Ordering::Relaxed),
+    ) {
+        until_built_or(p, Duration::from_millis(1));
+    }
     if lanes::take_here(p) {
         let _note = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         build_here(p);
@@ -212,12 +216,12 @@ pub(super) fn until_built(p: &Arc<Pending>, frame: u64) {
         let (signal_lock, signal) = &super::BUILT;
         let mut guard = lock(signal_lock);
         let mut warn_after = Duration::from_secs(60);
-        while p.built.get().is_none() {
+        while !p.attempt_finished() {
             guard = signal
                 .wait_timeout(guard, Duration::from_secs(1))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
-            if p.built.get().is_none()
+            if !p.attempt_finished()
                 && let Some(h) = crate::host::host_if_made()
                 // SAFETY: plain device-removal status query.
                 && unsafe { h.device.GetDeviceRemovedReason() }.is_err()
@@ -375,6 +379,18 @@ pub(super) use episodes::BRIEF as SHORT_EPISODES;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn give_idle_worker_first_claim_but_never_reclaim_an_active_driver_call() {
+        let p = super::super::test_support::one_shader("mesh", "queued", 8);
+        p.place.store(lanes::ASKED, Ordering::Relaxed);
+        assert!(handoff(&p, 3, 1));
+        assert!(!handoff(&p, 3, 3));
+        assert!(!handoff(&p, 0, 0));
+        p.place.store(lanes::TAKEN, Ordering::Relaxed);
+        assert!(!handoff(&p, 3, 1));
+        assert!(!lanes::take_here(&p));
+    }
 
     #[test]
     fn until_built_waits_unconditionally_even_without_watchdog_heartbeat() {

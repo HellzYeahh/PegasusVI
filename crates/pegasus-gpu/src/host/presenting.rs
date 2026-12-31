@@ -814,6 +814,9 @@ impl Host {
                 }
                 presenter.present_fences.clear();
                 presenter.meter.frame(presenter.window);
+                self.on_native_book_frame_present();
+                crate::cardmem::poll_on_present();
+                crate::rt::poll_omm_summaries_on_present();
                 crate::sentinel::on_frame_presented(self, frame);
                 crate::inquisitor_bridge::on_frame_presented(frame);
                 if let Some(entered) = fg_entered {
@@ -1009,7 +1012,14 @@ impl Host {
             let sentinel_world_kept = if crate::sentinel::is_enabled()
                 && let Some(world_src) = world_source
             {
-                crate::sentinel::tap_post_upscale_world(self, list, world_src, world_src_fmt, None)
+                crate::sentinel::tap_post_upscale_world(
+                    self,
+                    list,
+                    world_src,
+                    world_src_fmt,
+                    None,
+                    false,
+                )
             } else {
                 None
             };
@@ -1377,6 +1387,9 @@ impl Host {
             }
             let meter_started = timed(hitch_lines);
             presenter.meter.frame(presenter.window);
+            self.on_native_book_frame_present();
+            crate::cardmem::poll_on_present();
+            crate::rt::poll_omm_summaries_on_present();
             crate::sentinel::on_frame_presented(self, frame);
             crate::inquisitor_bridge::on_frame_presented(frame);
             if let Some(micros) = micros_since(meter_started) {

@@ -459,46 +459,127 @@ impl KeepBatch<'_> {
 
 #[cfg(test)]
 mod keep_slice_tests {
+    use super::super::fake_resource::stand_in;
+    use super::super::list_deferred::KEEP_LOCKS;
+    use super::super::pix_test_support::mock_host_list;
+    use super::{HELD_LATELY, HostList, Interface, Relaxed};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    // Run only one slice or batch at a time. No guard escapes the closure.
+    fn lock_count(keep: impl FnOnce()) -> usize {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                KEEP_LOCKS.set(None);
+            }
+        }
+
+        let _reset = Reset;
+        KEEP_LOCKS.set(Some(0));
+        keep();
+        KEEP_LOCKS.get().unwrap()
+    }
+
+    fn held_counts(list: &HostList) -> (usize, usize) {
+        let work = list.deferred();
+        (work.kept_ids.len(), work.objects.len())
+    }
+
     #[test]
     fn host_list_keep_slice_and_keep_batch_dedup_and_fast_skip() {
-        let (mock, journal) = super::super::pix_test_support::mock_host_list();
-        let r0 = super::super::fake_resource::stand_in(0x1000);
-        let r1 = super::super::fake_resource::stand_in(0x2000);
-        let r2 = super::super::fake_resource::stand_in(0x3000);
-        let r3 = super::super::fake_resource::stand_in(0x4000);
+        let (mock, journal) = mock_host_list();
+        let r0 = stand_in(0x1000);
+        let r1 = stand_in(0x2000);
+        let r2 = stand_in(0x3000);
+        let r3 = stand_in(0x4000);
+        let fast = crate::perf_flags::opt_fast_indirect();
 
-        mock.keep_slice(&[r0.clone(), r1.clone(), r0.clone()]);
+        let locks = lock_count(|| mock.keep_slice(&[r0.clone(), r1.clone(), r0.clone()]));
+        assert_eq!(locks, 1);
         assert!(mock.kept_for_test(&r0));
         assert!(mock.kept_for_test(&r1));
         assert!(!mock.kept_for_test(&r2));
-        assert_eq!(mock.deferred().kept_ids.len(), 2);
+        assert_eq!(held_counts(&mock), (2, 2));
 
-        // When `opt_fast_indirect()` is active, re-keeping already-cached items via
-        // `keep_slice` / `keep_batch` hits `kept_lately` and does not acquire `deferred()`.
-        if crate::perf_flags::opt_fast_indirect() {
-            let _hold = mock.deferred();
-            mock.keep_slice(&[r0.clone(), r1.clone()]);
+        // Only the last key is guaranteed resident, even if r0 and r1 collide.
+        let hits = [r0.clone(), r0.clone()];
+        let locks = lock_count(|| mock.keep_slice(&hits));
+        assert_eq!(locks, usize::from(!fast));
+        let mut skipped = false;
+        let locks = lock_count(|| {
             let mut batch = mock.keep_batch();
-            batch.keep_slice(&[r0.clone(), r1.clone()]);
-            assert!(batch.work.is_none(), "cached slice must not lock deferred");
-        }
+            batch.keep_slice(&hits);
+            batch.keep_slice(&hits);
+            skipped = batch.work.is_none();
+        });
+        assert_eq!(skipped, fast);
+        assert_eq!(locks, usize::from(!fast));
+        assert_eq!(held_counts(&mock), (2, 2));
 
-        {
+        let locks = lock_count(|| {
             let mut batch = mock.keep_batch();
             batch.keep_slice(&[r1.clone(), r2.clone()]);
             batch.keep_slice(std::slice::from_ref(&r3));
-        }
+        });
+        assert_eq!(locks, 1);
         assert!(mock.kept_for_test(&r2));
         assert!(mock.kept_for_test(&r3));
-        assert_eq!(mock.deferred().kept_ids.len(), 4);
+        assert_eq!(held_counts(&mock), (4, 4));
 
         mock.forget_recording();
         assert!(!mock.kept_for_test(&r0));
         assert!(!mock.kept_for_test(&r3));
+        assert_eq!(held_counts(&mock), (0, 0));
         mock.keep_slice(std::slice::from_ref(&r0));
         assert!(mock.kept_for_test(&r0));
-        assert_eq!(mock.deferred().kept_ids.len(), 1);
+        assert_eq!(held_counts(&mock), (1, 1));
 
+        let _ = mock.coalesce.claim_close();
+        journal.assert_clean();
+    }
+
+    #[test]
+    fn colliding_keep_keys_evict_hints_without_duplicating_holds() {
+        let (mock, journal) = mock_host_list();
+        // Hash the real COM pointers. More live resources than slots guarantee
+        // a collision regardless of allocator alignment or address reuse.
+        let resources: Vec<_> = (0..=HELD_LATELY)
+            .map(|i| stand_in(0x1000 + i as u64))
+            .collect();
+        let mut slots = [None; HELD_LATELY];
+        let (slot, a, b) = resources
+            .iter()
+            .find_map(|item| {
+                let slot = (item.as_raw() as usize >> 6) % HELD_LATELY;
+                slots[slot].replace(item).map(|prior| (slot, prior, item))
+            })
+            .unwrap();
+        assert_ne!(a.as_raw(), b.as_raw());
+
+        // Exercise the actual cache even in the opt-out test process.
+        // Only this local batch is overridden. The wrapper above uses the real flag.
+        let keep = |items: &[ID3D12Resource]| {
+            lock_count(|| {
+                let mut batch = mock.keep_batch();
+                batch.fast = true;
+                batch.keep_slice(items);
+            })
+        };
+        assert_eq!(keep(&[a.clone(), b.clone(), a.clone()]), 1);
+        assert_eq!(mock.kept_lately[slot].load(Relaxed), a.as_raw() as usize);
+        assert_eq!(keep(std::slice::from_ref(a)), 0);
+        assert_eq!(keep(&[a.clone(), b.clone()]), 1);
+        assert_eq!(mock.kept_lately[slot].load(Relaxed), b.as_raw() as usize);
+        assert_eq!(keep(std::slice::from_ref(b)), 0);
+        assert_eq!(keep(std::slice::from_ref(a)), 1);
+        assert!(mock.kept_for_test(a));
+        assert!(mock.kept_for_test(b));
+        assert_eq!(held_counts(&mock), (2, 2));
+
+        mock.forget_recording();
+        assert_eq!(mock.kept_lately[slot].load(Relaxed), 0);
+        assert_eq!(keep(std::slice::from_ref(a)), 1);
+        assert_eq!(held_counts(&mock), (1, 1));
         let _ = mock.coalesce.claim_close();
         journal.assert_clean();
     }

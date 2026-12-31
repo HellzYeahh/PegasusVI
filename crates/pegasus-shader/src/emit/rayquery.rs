@@ -87,9 +87,18 @@ struct SingleShotResult {
     cap_flag: V,
 }
 
+/// Resolved TLAS source for a ray-query trace site.
+enum RayTlas {
+    /// Static root SRV TLAS (`t<SLOT_RTAS + idx>, space1`).
+    Root(V),
+    /// Dynamic descriptor-heap TLAS (`ResourceDescriptorHeap[NonUniformResourceIndex(slot)]`),
+    /// guarded by `valid = (slot != 0) && (slot < limit) && ((t253[slot] & SHIFT_STRUCTURE) != 0)`.
+    Heap { slot: V, valid: V },
+}
+
 /// Decoded TLAS handle and ray inputs read at the trace entry site.
 struct RayDescriptor {
-    tlas: V,
+    tlas: RayTlas,
     origin: [V; 3],
     direction: [V; 3],
     t_min: V,
@@ -99,10 +108,10 @@ struct RayDescriptor {
 }
 
 impl RayDescriptor {
-    fn trace_args(&self, rq_handle: V, flags: V, inst_mask: V) -> [V; 12] {
+    fn trace_args(&self, rq_handle: V, tlas_handle: V, flags: V, inst_mask: V) -> [V; 12] {
         [
             rq_handle,
-            self.tlas,
+            tlas_handle,
             flags,
             inst_mask,
             self.origin[0],
@@ -533,7 +542,7 @@ impl<'a> Lower<'a> {
                     });
                     self.s.m.select(cur_blk, res.did_hit, picked, prev)
                 }
-                sites::Meaning::T | sites::Meaning::Const(_) => {
+                sites::Meaning::T | sites::Meaning::Const(_) | sites::Meaning::CommittedHitKind => {
                     return Err("unsupported output kind for opaque ray query");
                 }
             };
@@ -600,7 +609,11 @@ impl<'a> Lower<'a> {
             dxil_rq::ALLOCATE_RAY_QUERY,
             &[alloc_flags],
         );
-        let trace_args = ray.trace_args(rq_handle, trace_flags, mask_val);
+        let tlas_handle = match ray.tlas {
+            RayTlas::Root(h) => h,
+            RayTlas::Heap { slot, .. } => self.s.heap_rtas_handle(trace_blk, slot, true),
+        };
+        let trace_args = ray.trace_args(rq_handle, tlas_handle, trace_flags, mask_val);
         self.s.op(
             trace_blk,
             "rayQuery_TraceRayInline",
@@ -884,26 +897,32 @@ impl<'a> Lower<'a> {
         syn: Synthetic,
         meta: &sites::Site,
     ) -> Result<RayDescriptor, Why> {
-        let view_idx = self.site_view_slot(syn.site)?;
-        let view = self.resolve_tlas_table_slot(meta.view)?;
-        if let Some(active) = self.x.p.ray_sites.as_deref()
-            && !active.view_bindings.is_empty()
-        {
-            let i = active
-                .distinct_views
-                .iter()
-                .position(|&off| off == meta.view)
-                .ok_or("missing audited TLAS view")?;
-            if active.view_bindings.get(i) != Some(&(view, view_idx)) {
-                return Err("TLAS descriptor identity changed after substitution");
+        let tlas = if meta.heap_tlas {
+            let (slot, valid) = self.resolve_heap_tlas_slot(meta.view)?;
+            self.uses_heap_rtas = true;
+            RayTlas::Heap { slot, valid }
+        } else {
+            let view_idx = self.site_view_slot(syn.site)?;
+            let view = self.resolve_tlas_table_slot(meta.view)?;
+            if let Some(active) = self.x.p.ray_sites.as_deref()
+                && !active.view_bindings.is_empty()
+            {
+                let i = active
+                    .distinct_views
+                    .iter()
+                    .position(|&off| off == meta.view)
+                    .ok_or("missing audited TLAS view")?;
+                if active.view_bindings.get(i) != Some(&(view, view_idx)) {
+                    return Err("TLAS descriptor identity changed after substitution");
+                }
             }
-        }
-        self.host_word(
-            native::RootType::Other(USER_RTAS + view_idx),
-            view.base.slot,
-            view.dword,
-        );
-        let tlas = self.s.rtas_handle(SLOT_RTAS + view_idx as u8);
+            self.host_word(
+                native::RootType::Other(USER_RTAS + view_idx),
+                view.base.slot,
+                view.dword,
+            );
+            RayTlas::Root(self.s.rtas_handle(SLOT_RTAS + view_idx as u8))
+        };
 
         let mut raw = Vec::with_capacity(8);
         for &vreg in &meta.ray {
@@ -932,15 +951,91 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Emits finite/ordered range check: `t_min <= t_max` and no NaN in origin/dir.
+    /// Emits finite/ordered range check: `t_min <= t_max`, no NaN in origin/dir,
+    /// and (for heap TLAS sites) validated `SHIFT_STRUCTURE` slot membership.
     fn build_ray_validity(&mut self, ray: &RayDescriptor) -> V {
         let target_blk = self.cur;
         let mut ok = self.s.m.cmp(target_blk, pred::OLE, ray.t_min, ray.t_max);
+        if let RayTlas::Heap { valid, .. } = ray.tlas {
+            ok = self.s.m.bin(target_blk, Bin::And, ok, valid);
+        }
         for comp in ray.origin.into_iter().chain(ray.direction) {
             let not_nan = self.s.m.cmp(target_blk, pred::ORD, comp, comp);
             ok = self.s.m.bin(target_blk, Bin::And, ok, not_nan);
         }
         ok
+    }
+
+    /// Resolves a dynamic `RootType::ResourceHeap` TLAS descriptor load (`s_load_dwordx4`)
+    /// into `(slot, valid)` where `slot` is the unclamped 32-byte descriptor index and
+    /// `valid` verifies `0 < slot < title_limit && (SLOT_SHIFTS[slot] & SHIFT_STRUCTURE) != 0`.
+    fn resolve_heap_tlas_slot(&mut self, load_offset: usize) -> Result<(V, V), Why> {
+        let load_site = self
+            .x
+            .p
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b_idx, block)| {
+                block
+                    .insts
+                    .iter()
+                    .position(|inst| inst.machine.offset == load_offset)
+                    .map(|i_idx| (b_idx, i_idx))
+            })
+            .ok_or("heap TLAS descriptor load instruction missing")?;
+
+        let (root, load_inst) = self.heap_load(load_site)?;
+        if root != native::RootType::ResourceHeap {
+            return Err("heap TLAS descriptor load is not from ResourceHeap");
+        }
+        const LOAD: Why = "heap TLAS descriptor load";
+        let (reg, offset, soffset) = match &load_inst.fields {
+            crate::gfx10::Fields::Smem {
+                base: crate::gfx10::Operand::Scalar { code, .. },
+                offset,
+                soffset,
+                ..
+            } => (Reg::S(*code), *offset, soffset),
+            _ => return Err(LOAD),
+        };
+        let base = self.register_word(load_inst, reg, LOAD)?;
+        let fixed = self.byte_displacement(base, offset as u32);
+        let address = if matches!(
+            soffset,
+            crate::gfx10::Operand::Scalar {
+                code: crate::gfx10::NULL,
+                ..
+            }
+        ) {
+            fixed
+        } else {
+            let extra = self.operand(load_inst, soffset)?;
+            self.s.m.bin(self.cur, Bin::Add, fixed, extra)
+        };
+        let blk = self.cur;
+        let desc_shift = self.s.m.i32(5);
+        let slot = self.s.m.bin(blk, Bin::LShr, address, desc_shift);
+
+        let title_limit = super::super::shader::view_title_limit();
+        let bound = if title_limit != 0 {
+            title_limit.min(super::super::shader::SLOT_STRIDES_COUNT)
+        } else {
+            super::super::shader::SLOT_STRIDES_COUNT
+        };
+        let zero = self.s.m.i32(0);
+        let limit_v = self.s.m.i32(bound);
+        let non_zero = self.s.m.cmp(blk, pred::NE, slot, zero);
+        let in_range = self.s.m.cmp(blk, pred::IULT, slot, limit_v);
+        let range_ok = self.s.m.bin(blk, Bin::And, non_zero, in_range);
+
+        let shift_word = self.shift_at(slot);
+        let blk_after = self.cur;
+        let struct_bit = self.s.m.i32(super::super::shader::SHIFT_STRUCTURE);
+        let masked = self.s.m.bin(blk_after, Bin::And, shift_word, struct_bit);
+        let is_rtas = self.s.m.cmp(blk_after, pred::NE, masked, zero);
+        let valid = self.s.m.bin(blk_after, Bin::And, range_ok, is_rtas);
+        Ok((slot, valid))
     }
 
     fn resolve_tlas_table_slot(
@@ -1005,7 +1100,11 @@ impl<'a> Lower<'a> {
             .m
             .terminate(cur_blk, Term::CondBr(active_lane, trace_blk, after_blk));
 
-        let trace_args = ray.trace_args(rq_handle, trace_flags, mask_val);
+        let tlas_handle = match ray.tlas {
+            RayTlas::Root(h) => h,
+            RayTlas::Heap { slot, .. } => self.s.heap_rtas_handle(trace_blk, slot, true),
+        };
+        let trace_args = ray.trace_args(rq_handle, tlas_handle, trace_flags, mask_val);
         self.s.op(
             trace_blk,
             "rayQuery_TraceRayInline",
@@ -1268,12 +1367,54 @@ impl<'a> Lower<'a> {
         let bary = want_bary
             .then(|| self.fetch_barycentrics(body_blk, rq_handle, QueryPhase::CandidateStep));
 
+        let want_comm_hk = cand_list
+            .iter()
+            .any(|&(_, m)| m == sites::Meaning::CommittedHitKind);
+        let (body_blk, comm_hk) = if want_comm_hk {
+            let status = self.s.op(
+                body_blk,
+                "rayQuery_StateScalar.i32",
+                Attr::ReadOnly,
+                self.s.t.i32,
+                dxil_rq::COMMITTED_STATUS,
+                &[rq_handle],
+            );
+            let one = self.s.m.i32(dxil_rq::COMMITTED_TRIANGLE_HIT);
+            let is_hit = self.s.m.cmp(body_blk, pred::EQ, status, one);
+            let hit_blk = self.s.m.new_block();
+            let join_blk = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(body_blk, Term::CondBr(is_hit, hit_blk, join_blk));
+            let comm_front = self.s.op(
+                hit_blk,
+                "rayQuery_StateScalar.i1",
+                Attr::ReadOnly,
+                self.s.t.i1,
+                dxil_rq::COMMITTED_FRONT_FACE,
+                &[rq_handle],
+            );
+            let hk_hit = self.encode_hit_kind(hit_blk, comm_front);
+            self.s.m.terminate(hit_blk, Term::Br(join_blk));
+            let hk_phi = self.s.m.phi(join_blk, self.s.t.i32);
+            self.s
+                .m
+                .set_phi(hk_phi, vec![(hk_hit, hit_blk), (zero, body_blk)]);
+            self.cur = join_blk;
+            (join_blk, Some(hk_phi))
+        } else {
+            (body_blk, None)
+        };
+
         let mut dst_regs = Vec::new();
         let mut guarded_pairs = Vec::new();
         for &(reg, meaning) in cand_list {
             let val = match meaning {
                 sites::Meaning::T => self.as_int(cand_t),
                 sites::Meaning::HitKind => self.encode_hit_kind(body_blk, cand_front),
+                sites::Meaning::CommittedHitKind => {
+                    comm_hk.ok_or("committed hit-kind unavailable")?
+                }
                 sites::Meaning::Hit | sites::Meaning::Instance => self.s.m.i32(1),
                 sites::Meaning::BaryI | sites::Meaning::BaryJ => {
                     let [u, v] = bary.ok_or("candidate barycentrics unavailable")?;
@@ -1520,7 +1661,7 @@ impl<'a> Lower<'a> {
                     let picked = bary_bits[usize::from(meaning == sites::Meaning::BaryJ)];
                     self.s.m.select(join_blk, hit, picked, prev)
                 }
-                sites::Meaning::T | sites::Meaning::Const(_) => {
+                sites::Meaning::T | sites::Meaning::Const(_) | sites::Meaning::CommittedHitKind => {
                     return Err("candidate-only meaning in committed op");
                 }
             };
@@ -1963,5 +2104,147 @@ mod tests {
         v.validate(&mut dxil).unwrap_or_else(|e| {
             panic!("dxil.dll rejected dynamic flags/mask + rayQuery_Abort shader: {e:?}")
         });
+    }
+
+    #[test]
+    fn heap_rtas_handle_guarded_by_shift_structure_validates_on_1m_and_2m_heaps() {
+        let val_path = crate::emit::validator::Validator::default_path()
+            .expect("dxil.dll default_path must resolve");
+        let mut validator =
+            crate::emit::validator::Validator::load(Some(&val_path)).expect("dxil.dll must load");
+
+        for (heap_limit, title_limit) in [(999_999u32, 999_996u32), (2_097_151u32, 2_097_148u32)] {
+            crate::emit::set_view_heap_limit(heap_limit);
+            crate::emit::set_view_title_limit(title_limit);
+
+            let mut sh = Shader::new(false);
+            sh.threads = Some([32, 1, 1]);
+            let entry_blk = sh.entry;
+            let i1_ty = sh.t.i1;
+            let i32_ty = sh.t.i32;
+            let void_ty = sh.t.void;
+
+            let k0 = sh.m.i32(0);
+            let k2 = sh.m.i32(2);
+            let k_lim = sh.m.i32(title_limit);
+            let k_shift_struct = sh.m.i32(crate::emit::SHIFT_STRUCTURE);
+            let tid_x = sh.op(
+                entry_blk,
+                "threadIdInGroup.i32",
+                Attr::ReadNone,
+                i32_ty,
+                95,
+                &[k0],
+            );
+            let non_zero = sh.m.cmp(entry_blk, pred::NE, tid_x, k0);
+            let in_range = sh.m.cmp(entry_blk, pred::IULT, tid_x, k_lim);
+            let range_ok = sh.m.bin(entry_blk, Bin::And, non_zero, in_range);
+
+            let shifts_srv = sh.root_srv_handle(crate::emit::SLOT_SHIFTS);
+            let k_max = sh.m.i32(crate::emit::SLOT_STRIDES_COUNT - 1);
+            let k_mask1 = sh.m.i8(1);
+            let k_align4 = sh.m.i32(4);
+            let clamped = sh.op(
+                entry_blk,
+                "binary.i32",
+                Attr::ReadNone,
+                i32_ty,
+                40,
+                &[tid_x, k_max],
+            );
+            let byte_off = sh.m.bin(entry_blk, Bin::Shl, clamped, k2);
+            let undef = sh.m.undef(i32_ty);
+            let shift_res = sh.op(
+                entry_blk,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                sh.t.res_ret,
+                139,
+                &[shifts_srv, byte_off, undef, k_mask1, k_align4],
+            );
+            let shift_f = sh.m.extract(entry_blk, shift_res, 0);
+            let shift_word = sh.m.cast(entry_blk, Cast::Bitcast, shift_f, i32_ty);
+            let masked = sh.m.bin(entry_blk, Bin::And, shift_word, k_shift_struct);
+            let is_rtas = sh.m.cmp(entry_blk, pred::NE, masked, k0);
+            let valid = sh.m.bin(entry_blk, Bin::And, range_ok, is_rtas);
+
+            let trace_blk = sh.m.new_block();
+            let proceed_blk = sh.m.new_block();
+            let resolve_blk = sh.m.new_block();
+            let merge_blk = sh.m.new_block();
+            sh.m.terminate(entry_blk, Term::CondBr(valid, trace_blk, merge_blk));
+
+            let flags = sh.m.i32(dxil_rq::FLAG_SKIP_PROCEDURAL | 0x14);
+            let mask = sh.m.i32(0xD5);
+            let zero_f = sh.m.f32(0);
+            let one_f = sh.m.f32(1.0f32.to_bits());
+            let tmax_f = sh.m.f32(100.0f32.to_bits());
+
+            let rq = sh.op(
+                trace_blk,
+                "allocateRayQuery",
+                Attr::NoUnwind,
+                i32_ty,
+                dxil_rq::ALLOCATE_RAY_QUERY,
+                &[flags],
+            );
+            let tlas = sh.heap_rtas_handle(trace_blk, tid_x, true);
+            sh.op(
+                trace_blk,
+                "rayQuery_TraceRayInline",
+                Attr::NoUnwind,
+                void_ty,
+                dxil_rq::TRACE_RAY_INLINE,
+                &[
+                    rq, tlas, flags, mask, zero_f, zero_f, zero_f, zero_f, zero_f, zero_f, one_f,
+                    tmax_f,
+                ],
+            );
+            sh.m.terminate(trace_blk, Term::Br(proceed_blk));
+
+            let more = sh.op(
+                proceed_blk,
+                "rayQuery_Proceed.i1",
+                Attr::NoUnwind,
+                i1_ty,
+                dxil_rq::PROCEED,
+                &[rq],
+            );
+            sh.m.terminate(proceed_blk, Term::CondBr(more, proceed_blk, resolve_blk));
+
+            let status = sh.op(
+                resolve_blk,
+                "rayQuery_StateScalar.i32",
+                Attr::ReadOnly,
+                i32_ty,
+                dxil_rq::COMMITTED_STATUS,
+                &[rq],
+            );
+            sh.m.terminate(resolve_blk, Term::Br(merge_blk));
+
+            let out_phi = sh.m.phi(merge_blk, i32_ty);
+            sh.m.set_phi(out_phi, vec![(status, resolve_blk), (k0, entry_blk)]);
+
+            let uav = sh.root_uav_handle(0);
+            sh.op(
+                merge_blk,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void_ty,
+                dxil_rq::RAW_BUFFER_STORE,
+                &[
+                    uav, k0, undef, out_phi, undef, undef, undef, k_mask1, k_align4,
+                ],
+            );
+            sh.m.terminate(merge_blk, Term::Ret);
+
+            let (mut dxil, srvs) = sh.finish_with_root_srvs();
+            assert!(srvs.contains(&crate::emit::SLOT_SHIFTS));
+            validator.validate(&mut dxil).unwrap_or_else(|e| {
+                panic!("dxil.dll rejected heap RTAS shader (limit={heap_limit}): {e:?}")
+            });
+        }
+        crate::emit::set_view_heap_limit(0);
+        crate::emit::set_view_title_limit(0);
     }
 }

@@ -27,6 +27,7 @@ pub(super) use count;
 pub(super) static SAID_FULL: Once = Once::new();
 pub(super) static SAID_NO_MEMORY: Once = Once::new();
 pub(super) static SAID_NO_STAGING: Once = Once::new();
+pub(super) static SAID_REFILL_DEFERRED: Once = Once::new();
 
 /// Logs `text` as a warning the first time `once` is reached.
 pub(super) fn warn_once(once: &'static Once, text: &'static str) {
@@ -64,6 +65,7 @@ pub(super) struct Tally {
     pub(super) fills: AtomicU64,
     pub(super) fill_bytes: AtomicU64,
     pub(super) fills_unmatched: AtomicU64,
+    pub(super) refill_failures: AtomicU64,
     pub(super) refilled_after_bind: AtomicU64,
     /// Upload memory refused; system bytes that could not all be read;
     /// makings that waited for upload room, and waits that gave up.
@@ -380,7 +382,7 @@ pub(super) fn report(n_frames: f64) {
          {:.2} (ends without a piece {:.2}), by remaking {:.2}; space freed after its submissions {:.2}; makings over \
          a live piece's bytes {:.2} ({:.3} MB); large buffers opened {:.3}, own buffers opened {:.3} | now {} pieces \
          ({} MB), {} large and {} own buffers, {} spaces waiting, {:.1} MB queued up | refused {} (no slot {}, no \
-         memory {}), upload memory refused {}, short reads {}, upload waits {:.2} (gave up after 1 s {:.2})",
+         memory {}), upload memory refused {}, short reads {}, refill failures {}, upload waits {:.2} (gave up after 1 s {:.2})",
         rate(&t.made[0]),
         rate(&t.made[1]),
         rate(&t.made[2]),
@@ -411,6 +413,7 @@ pub(super) fn report(n_frames: f64) {
         drain(&t.no_store),
         drain(&t.no_staging),
         drain(&t.unreadable),
+        drain(&t.refill_failures),
         rate(&t.waits),
         rate(&t.waits_given_up),
     );

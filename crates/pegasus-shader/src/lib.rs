@@ -49,6 +49,10 @@ macro_rules! register_compiler_sources {
 /// `pegasus-gpu` (`shader_cache`). Static per-program rule tables under
 /// `emit/by_hash/` and `emit/sites/table.rs` are excluded because each
 /// translated shader hashes only the rules matched by [`emit::rules_for`].
+/// Explicit serialized shader-cache ABI schema version (`PSH6` / Compiler 6.0).
+/// Folded into `COMPILER_SOURCES` so stale pre-Compiler-6.0 caches invalidate cleanly.
+pub const SHADER_CACHE_SCHEMA_VERSION: u32 = 6;
+
 const COMPILER_SOURCES: &[&str] = register_compiler_sources![
     "bvh.rs",
     "dxbc.rs",
@@ -58,6 +62,9 @@ const COMPILER_SOURCES: &[&str] = register_compiler_sources![
     "emit/bitcode/compiler4.rs",
     "emit/bitcode/compiler41.rs",
     "emit/bitcode/compiler5.rs",
+    "emit/bitcode/compiler6.rs",
+    "emit/bitcode/compiler61.rs",
+    "emit/bitcode/driver_guards.rs",
     "emit/bitcode/opt.rs",
     "emit/bitcode/pairs.rs",
     "emit/bitcode/pegasus_opt.rs",
@@ -85,6 +92,14 @@ const COMPILER_SOURCES: &[&str] = register_compiler_sources![
     "emit/shader.rs",
     "emit/sites.rs",
     "emit/threading.rs",
+    "emit/tunings/corrections.rs",
+    "emit/tunings/hair_search.rs",
+    "emit/tunings/hair_shapes.rs",
+    "emit/tunings/micro_passes.rs",
+    "emit/tunings/mod.rs",
+    "emit/tunings/ray_jobs.rs",
+    "emit/tunings/step_reads.rs",
+    "emit/tunings/sun_march.rs",
     "emit/validator.rs",
     "emit/wave.rs",
     "gfx10/fields.rs",
@@ -113,6 +128,12 @@ pub const SWITCHES: &[&str] = &[
     "PEGASUS_C41_OPT",
     "PEGASUS_C4_OPT",
     "PEGASUS_C5_OPT",
+    "PEGASUS_C61_MASK",
+    "PEGASUS_C6_OPT",
+    "PEGASUS_C6_TABLES",
+    "PEGASUS_CORRECTIONS_MASK",
+    "PEGASUS_DG_NUMBERS_FULL",
+    "PEGASUS_DRIVER_GUARDS",
     "PEGASUS_HOST_RADV",
     "PEGASUS_LOOP_REPORT",
     "PEGASUS_MESH_EDGE_FLAGS",
@@ -123,6 +144,7 @@ pub const SWITCHES: &[&str] = &[
     "PEGASUS_SHADER_LOOP_LIMIT",
     "PEGASUS_SHADER_OPT",
     "PEGASUS_SPACE2",
+    "PEGASUS_TUNING_MASK",
 ];
 
 pub(crate) fn env_var(key: &str) -> Result<String, std::env::VarError> {

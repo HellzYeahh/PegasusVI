@@ -40,6 +40,7 @@ pub(crate) fn changed(low: u64, high: u64) {
         }
         change_log.push_back((count, low, high));
     }
+    crate::native_desc::on_stage_changed(low, high);
     // Everything below runs after the count, so a making that misses this
     // pass finds the change in the log instead.
     clear_entries(

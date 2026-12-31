@@ -631,6 +631,7 @@ pub fn level_image(id: u64, level: u32) -> Option<PlainLevel> {
     let handle = id;
     enum Answer {
         Ready(PlainLevel),
+        FromGpuUpload(LevelCopy, ID3D12Resource, Vec<(u32, Footprint)>),
         FromCard(LevelCopy, Arc<RegistryTexture>),
     }
     let source = with_layer(|layer| {
@@ -692,6 +693,9 @@ pub fn level_image(id: u64, level: u32) -> Option<PlainLevel> {
             };
             placed.push((sub, fp));
         }
+        if queued.mapping.is_null() {
+            return Some(Answer::FromGpuUpload(plan, queued._keep.clone(), placed));
+        }
         // SAFETY: the mapping holds every footprint, and the buffer is kept
         // alive under the lock held here.
         let bytes = unsafe { gather(queued.mapping, &placed, plan.row_count, plan.row_len) };
@@ -700,6 +704,40 @@ pub fn level_image(id: u64, level: u32) -> Option<PlainLevel> {
     })?;
     let (hosted, plan) = match source {
         Answer::Ready(image) => return Some(image),
+        Answer::FromGpuUpload(plan, gpu_buf, mut placed) => {
+            let min_off = placed.iter().map(|(_, fp)| fp.Offset).min().unwrap_or(0);
+            let max_end = placed
+                .iter()
+                .map(|(_, fp)| {
+                    let rows = u64::from(fp.Footprint.Depth) * u64::from(plan.row_count);
+                    let span = rows
+                        .saturating_sub(1)
+                        .saturating_mul(u64::from(fp.Footprint.RowPitch))
+                        .saturating_add(u64::from(plan.row_len));
+                    fp.Offset.saturating_add(span)
+                })
+                .max()
+                .unwrap_or(min_off);
+            let span_len = max_end.saturating_sub(min_off);
+            let started = std::time::Instant::now();
+            let read = super::gpu_detile::readback_gpu_upload(&gpu_buf, min_off, span_len);
+            tally(Tally::WaitMicros, started.elapsed().as_micros() as u64);
+            let Some(back) = read else {
+                doubt(Doubt::NotRead, || {
+                    format!(
+                        "level {level} of loaded handle {handle:#x} could not be read back from GPU detile buffer"
+                    )
+                });
+                return None;
+            };
+            for (_, fp) in &mut placed {
+                fp.Offset -= min_off;
+            }
+            tally(Tally::ImagesFromCard, 1);
+            // SAFETY: `back` holds every rebased footprint in `placed`.
+            let bytes = unsafe { gather(back.as_ptr(), &placed, plan.row_count, plan.row_len) };
+            return Some(plan.image(bytes));
+        }
         Answer::FromCard(plan, hosted) => (hosted, plan),
     };
     let started = std::time::Instant::now();
@@ -809,7 +847,6 @@ pub fn memory_start(id: u64, len: usize) -> Option<Vec<u8>> {
 /// its handle lives and when it lies inside one chunk and the arena. The
 /// thread's notes are cleared either way.
 pub(crate) fn placed_pages(placed_chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    const PAGE: usize = 4096;
     let from_here = PLACED_HERE.with(|placed| std::mem::take(&mut *placed.borrow_mut()));
     if from_here.is_empty() {
         return Vec::new();
@@ -825,41 +862,46 @@ pub(crate) fn placed_pages(placed_chunks: &[(usize, usize)]) -> Vec<(usize, usiz
             })
             .collect()
     });
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(from_here.len());
+    let mut live_textures: Vec<(usize, usize)> = Vec::with_capacity(from_here.len());
     for (&(_, at, len), alive) in from_here.iter().zip(alive) {
         if !crate::pager::in_arena(at, usize::max(len, 1)) {
             tally(Tally::OutsideArena, 1);
             tally(Tally::OutsideBytes, len as u64);
             continue;
         }
-        let in_chunk = placed_chunks
-            .iter()
-            .any(|&(start, size)| at >= start && at + len <= start + size);
+        let in_chunk = placed_chunks.iter().any(|&(start, size)| {
+            at >= start && at.checked_add(len).is_some_and(|e| e <= start + size)
+        });
         if !alive || !in_chunk {
             tally(Tally::NotesUnused, 1);
             continue;
         }
-        spans.push((at, at + len));
+        live_textures.push((at, len));
     }
-    spans.sort_unstable();
-    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
-        match joined.last_mut() {
-            Some(last) if start <= last.1 => last.1 = end.max(last.1),
-            _ => joined.push((start, end)),
+    let plan = super::decommit::plan_post_place_reclaim(
+        super::decommit::is_enabled(),
+        &live_textures,
+        placed_chunks,
+    );
+    tally(Tally::SharedBytes, plan.shared_boundary_bytes);
+
+    let mut fallback = plan.fallback_runs;
+    if !plan.decommit_runs.is_empty() {
+        // SAFETY: `plan.decommit_runs` contains only strictly interior 4 KiB-aligned
+        // whole pages inside exclusively-owned `>= 61,442 B` arena buddy blocks whose
+        // loaded textures are already detiled; `MEM_DECOMMIT` preserves `MEM_RESERVE`.
+        let (decommitted, failed) =
+            unsafe { super::decommit::execute_decommit_runs(&plan.decommit_runs) };
+        if decommitted != 0 {
+            RETURNED.fetch_add(decommitted, Relaxed);
+            tally(Tally::DiscardedBytes, decommitted);
+        }
+        if !failed.is_empty() {
+            fallback.extend(failed);
+            fallback.sort_unstable();
         }
     }
-    let covered: usize = joined.iter().map(|&(a, b)| b - a).sum();
-    let mut pages = Vec::with_capacity(joined.len());
-    for (start, end) in joined {
-        let (first, last) = (start.next_multiple_of(PAGE), end - end % PAGE);
-        if first < last {
-            pages.push((first, last));
-        }
-    }
-    let whole: usize = pages.iter().map(|&(a, b)| b - a).sum();
-    tally(Tally::SharedBytes, (covered - whole) as u64);
-    pages
+    fallback
 }
 
 /// Bytes of loaded textures' pages given back since the start, every build.

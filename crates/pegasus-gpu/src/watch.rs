@@ -64,6 +64,45 @@ pub(crate) static VIEW_CALLS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12
 /// Live count of mapped xmem views.
 pub(crate) static VIEWS_ALIVE: AtomicU64 = AtomicU64::new(0);
 
+// Process totals. Count an answer only at consumption, never when planning
+// a prefetch (multiple candidates may become one kernel call).
+static PARTIAL_COPIES: AtomicU64 = AtomicU64::new(0);
+static CLEAN_GUARDS: AtomicU64 = AtomicU64::new(0);
+static PREFETCH_HITS: AtomicU64 = AtomicU64::new(0);
+static BATCH_PROBES: AtomicU64 = AtomicU64::new(0);
+static DIRECT_PROBES: AtomicU64 = AtomicU64::new(0);
+static GUARD_RECHECKS: AtomicU64 = AtomicU64::new(0);
+static FAILED_PROBES: AtomicU64 = AtomicU64::new(0);
+static NO_WATCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_partial_copy() {
+    PARTIAL_COPIES.fetch_add(1, Ordering::Relaxed);
+    crate::direct_native::note_watch_query_elided();
+    crate::native_book::note_watch_bypassed();
+}
+
+pub(crate) fn report_paths() {
+    let partial = PARTIAL_COPIES.load(Ordering::Relaxed);
+    let clean = CLEAN_GUARDS.load(Ordering::Relaxed);
+    let prefetched = PREFETCH_HITS.load(Ordering::Relaxed);
+    let batch = BATCH_PROBES.load(Ordering::Relaxed);
+    let direct = DIRECT_PROBES.load(Ordering::Relaxed);
+    let recheck = GUARD_RECHECKS.load(Ordering::Relaxed);
+    let failed = FAILED_PROBES.load(Ordering::Relaxed);
+    let unavailable = NO_WATCH.load(Ordering::Relaxed);
+    tracing::info!(
+        partial,
+        clean,
+        prefetched,
+        batch,
+        direct,
+        recheck,
+        failed,
+        unavailable,
+        "watch totals: partial={partial} clean={clean} prefetched={prefetched} batch={batch} direct={direct} recheck={recheck} failed={failed} unavailable={unavailable}"
+    );
+}
+
 static SUBMISSION_WIDE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WRITE_VEH_READY: AtomicBool = AtomicBool::new(false);
 static REMAP_BOUNDS: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
@@ -136,6 +175,19 @@ impl PageSpanSet {
                 self.spans.drain(first_touch + 1..stop);
             }
         }
+    }
+
+    /// First uncovered half-open run, querying the merged set afresh
+    /// after each successful insert so overlapping snapshots aren't reset.
+    fn next_gap(&self, mut lo: usize, hi: usize) -> Option<PageRun> {
+        let i = self.spans.partition_point(|&(_, end)| end <= lo);
+        for &(start, end) in &self.spans[i..] {
+            if lo >= hi || start > lo {
+                return (lo < hi).then_some((lo, hi.min(start)));
+            }
+            lo = end;
+        }
+        (lo < hi).then_some((lo, hi))
     }
 
     #[inline]
@@ -626,7 +678,15 @@ impl GuardTable {
 
 static GUARD_TABLE: Mutex<GuardTable> = Mutex::new(GuardTable::empty());
 
+// Test only the calling thread. Other tests may use the same journal concurrently.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXPECT_NO_WATCH_LOCKS: Cell<bool> = const { Cell::new(false) };
+}
+
 fn acquire_guards() -> MutexGuard<'static, GuardTable> {
+    #[cfg(test)]
+    assert!(!EXPECT_NO_WATCH_LOCKS.get(), "unexpected guard lock");
     let guard = match GUARD_TABLE.try_lock() {
         Ok(g) => g,
         Err(TryLockError::Poisoned(p)) => p.into_inner(),
@@ -667,6 +727,11 @@ fn acquire_journal_read() -> RwLockReadGuard<'static, DirtyJournal> {
 }
 
 fn acquire_journal_write() -> RwLockWriteGuard<'static, DirtyJournal> {
+    #[cfg(test)]
+    assert!(
+        !EXPECT_NO_WATCH_LOCKS.get(),
+        "unexpected journal write lock"
+    );
     let lock_guard = match JOURNAL.try_write() {
         Ok(guard) => guard,
         Err(TryLockError::Poisoned(err)) => err.into_inner(),
@@ -715,6 +780,7 @@ fn query_kernel_write_watch(j: &mut DirtyJournal, lo_page: usize, hi_page: usize
     #[cfg(feature = "diagnostics")]
     let t0 = Instant::now();
 
+    BATCH_PROBES.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `j.kernel_scratch` holds at least `entry_cap` pointer-sized entries.
     let status = vmcalls::timed(
         || unsafe {
@@ -739,6 +805,7 @@ fn query_kernel_write_watch(j: &mut DirtyJournal, lo_page: usize, hi_page: usize
     #[cfg(feature = "diagnostics")]
     calls::note(0, lo_page, hi_page, failed);
     if failed {
+        FAILED_PROBES.fetch_add(1, Ordering::Relaxed);
         return false;
     }
 
@@ -778,16 +845,30 @@ fn query_clustered_slice(j: &mut DirtyJournal, slice: &[(usize, usize)]) {
 }
 
 /// Coalesces and prefetches write-watch dirty bits for `ranges` before parallel refresh.
-pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
-    if snapshot_active() {
-        return;
+/// Returns true if a local batch must retire its coverage after the refresh.
+pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) -> bool {
+    if ranges.is_empty() || snapshot_active() {
+        return false;
     }
     let _zone = pegasus_tracy::zone!("watch: ask_ahead");
     let mut page_spans = Vec::new();
+    let mut clipped = Vec::new();
     for &(lo, hi) in ranges {
         if lo < hi {
-            page_spans.push((lo / PAGE, hi.div_ceil(PAGE)));
+            clipped.clear();
+            let was_clipped =
+                crate::direct_native::clip_watch_ask_span(lo, hi, false, &mut clipped);
+            if was_clipped && clipped.is_empty() {
+                vmcalls::watch_call_spared();
+                continue;
+            }
+            for &(sub_lo, sub_hi) in &clipped {
+                page_spans.push((sub_lo / PAGE, sub_hi.div_ceil(PAGE)));
+            }
         }
+    }
+    if page_spans.len() < 2 {
+        return false;
     }
     let before = page_spans.len();
     {
@@ -798,13 +879,13 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         vmcalls::watch_call_spared();
     }
     if page_spans.len() < 2 {
-        return;
+        return false;
     }
     page_spans.sort_unstable();
 
     let mut journal = acquire_journal_write();
     if journal.submission_locked {
-        return;
+        return false;
     }
     journal.epoch += 1;
     journal.prefetch_epoch = journal.epoch;
@@ -834,6 +915,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     #[cfg(feature = "diagnostics")]
     calls::covering(&journal.prefetched.spans, ranges);
     journal.prefetched.normalize();
+    !journal.prefetched.is_empty()
 }
 
 /// Clears a non-submission-locked `ask_ahead` batch once refreshes finish.
@@ -857,18 +939,28 @@ fn prefetch_remaining_uncovered(
     mut query_span: impl FnMut(usize, usize) -> bool,
 ) -> Vec<PageRun> {
     let mut queried = Vec::new();
+    let mut clipped = Vec::new();
     for &(lo_byte, hi_byte) in byte_ranges {
-        if lo_byte >= hi_byte {
+        if lo_byte >= hi_byte || spans.covers(lo_byte / PAGE, hi_byte.div_ceil(PAGE)) {
             continue;
         }
-        let lo_pg = lo_byte / PAGE;
-        let hi_pg = hi_byte.div_ceil(PAGE);
-        if spans.covers(lo_pg, hi_pg) || skip_view(lo_pg) {
+        clipped.clear();
+        let was_clipped =
+            crate::direct_native::clip_watch_ask_span(lo_byte, hi_byte, false, &mut clipped);
+        if was_clipped && clipped.is_empty() {
+            vmcalls::watch_call_spared();
             continue;
         }
-        if query_span(lo_pg, hi_pg) {
-            queried.push((lo_pg, hi_pg));
-            spans.insert_merged(lo_pg, hi_pg);
+        for &(sub_lo, sub_hi) in &clipped {
+            let mut cursor = sub_lo / PAGE;
+            let end = sub_hi.div_ceil(PAGE);
+            while let Some((lo_pg, hi_pg)) = spans.next_gap(cursor, end) {
+                cursor = hi_pg;
+                if !skip_view(lo_pg) && query_span(lo_pg, hi_pg) {
+                    queried.push((lo_pg, hi_pg));
+                    spans.insert_merged(lo_pg, hi_pg);
+                }
+            }
         }
     }
     queried
@@ -878,7 +970,11 @@ fn prefetch_remaining_uncovered(
 /// `ranges` so multi-group flushes avoid repeated `GetWriteWatch` syscalls.
 pub(crate) fn ask_once(byte_ranges: &[(usize, usize)]) {
     let _zone = pegasus_tracy::zone!("watch: ask_once");
+    // The previous snapshot still expires when its replacement is empty.
     ask_once_end();
+    if byte_ranges.is_empty() {
+        return;
+    }
     ask_ahead(byte_ranges);
 
     let mut journal = acquire_journal_write();
@@ -951,20 +1047,57 @@ pub(crate) fn wrote(base: usize, size: usize) {
 /// without issuing any syscall if an active `ask_ahead` / `ask_once` snapshot
 /// already covers it.
 pub(crate) fn asked_into(from: usize, to: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    cached_into(from, to, out, false)
+}
+
+// The submission's in-flight check needs a snapshot. A refresh can also
+// consume current guarded stamps, but must recheck coverage on every call.
+fn cached_into(
+    from: usize,
+    to: usize,
+    out: &mut Vec<(usize, u64)>,
+    allow_guards: bool,
+) -> Option<u64> {
     out.clear();
     let lo_pg = from / PAGE;
     let hi_pg = to.div_ceil(PAGE);
     let journal = acquire_journal_read();
-    if !journal.prefetched.covers(lo_pg, hi_pg) {
-        return None;
-    }
+    let epoch = if journal.prefetched.covers(lo_pg, hi_pg) {
+        if allow_guards {
+            PREFETCH_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        journal.prefetch_epoch
+    } else {
+        if !allow_guards
+            || lo_pg >= hi_pg
+            || !crate::direct_native::watch_diet_active()
+            || !WRITE_VEH_READY.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        // Same lock order as guard_view_range. An alias map can clear
+        // clean without opening the owner. A known view alone proves nothing.
+        let table = acquire_guards();
+        if table.clean.first_gap(lo_pg, hi_pg) != hi_pg
+            || table.guarded.first_gap(lo_pg, hi_pg) != hi_pg
+        {
+            return None;
+        }
+        drop(table);
+        CLEAN_GUARDS.fetch_add(1, Ordering::Relaxed);
+        vmcalls::watch_call_spared();
+        crate::native_book::note_watch_bypassed();
+        journal.epoch
+    };
+    // Another mirror may have rearmed a page after a write. Even a clean
+    // guard must return the last write stamp to every lagging mirror.
     out.extend(
         journal
             .page_epochs
             .range(lo_pg..hi_pg)
             .map(|(&pg, &ep)| (pg, ep)),
     );
-    Some(journal.prefetch_epoch)
+    Some(epoch)
 }
 
 /// Reads dirty page stamps for `[start, end)` from the journal without issuing any syscall
@@ -980,17 +1113,35 @@ pub(crate) fn asked(from: usize, to: usize) -> Option<(u64, Vec<(usize, u64)>)> 
 /// via prefetched journal, kernel `GetWriteWatch`, or read-only physical-view
 /// page guards.
 pub(crate) fn writes_into(from: usize, to: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    writes_into_counted(from, to, out, crate::direct_native::note_watch_query_elided)
+}
+
+fn writes_into_counted(
+    from: usize,
+    to: usize,
+    out: &mut Vec<(usize, u64)>,
+    note_elision: impl FnOnce(),
+) -> Option<u64> {
     let _zone = pegasus_tracy::zone_fine!("watch: writes");
     out.clear();
+    if crate::direct_native::watch_exempt(from, to) {
+        vmcalls::watch_call_spared();
+        note_elision();
+        crate::native_book::note_watch_bypassed();
+        return Some(acquire_journal_read().epoch);
+    }
     let lo_pg = from / PAGE;
     let hi_pg = to.div_ceil(PAGE);
 
-    if let Some(epoch) = asked_into(from, to, out) {
+    if let Some(epoch) = cached_into(from, to, out, true) {
+        note_elision();
         return Some(epoch);
     }
 
     let mut journal = acquire_journal_write();
     if journal.prefetched.covers(lo_pg, hi_pg) {
+        PREFETCH_HITS.fetch_add(1, Ordering::Relaxed);
+        note_elision();
         out.extend(
             journal
                 .page_epochs
@@ -1010,7 +1161,10 @@ pub(crate) fn writes_into(from: usize, to: usize, out: &mut Vec<(usize, u64)>) -
 
     let already_view = acquire_guards().is_tracked_view(lo_pg);
     if already_view {
+        GUARD_RECHECKS.fetch_add(1, Ordering::Relaxed);
         vmcalls::watch_call_spared();
+    } else {
+        DIRECT_PROBES.fetch_add(1, Ordering::Relaxed);
     }
 
     // GetWriteWatch returns zero on success; a known view is never asked.
@@ -1044,6 +1198,9 @@ pub(crate) fn writes_into(from: usize, to: usize, out: &mut Vec<(usize, u64)>) -
     }
 
     let view_dirty_pages = if watch_failed {
+        if !already_view {
+            FAILED_PROBES.fetch_add(1, Ordering::Relaxed);
+        }
         entry_cap = 0;
         #[cfg(feature = "diagnostics")]
         let guard_t0 = Instant::now();
@@ -1053,7 +1210,10 @@ pub(crate) fn writes_into(from: usize, to: usize, out: &mut Vec<(usize, u64)>) -
             crate::copystat::C::GuardUs,
             guard_t0.elapsed().as_micros() as u64,
         );
-        pages?
+        pages.or_else(|| {
+            NO_WATCH.fetch_add(1, Ordering::Relaxed);
+            None
+        })?
     } else {
         Vec::new()
     };
@@ -1159,6 +1319,9 @@ fn guard_view_range(start: usize, end: usize) -> Option<Vec<usize>> {
         marked_view = table.known_views.contains(&lo_blk);
     }
 
+    if !WRITE_VEH_READY.load(Ordering::Acquire) {
+        return None;
+    }
     if !marked_view {
         table.known_views.insert_range(lo_blk, hi_blk);
     }
@@ -1190,6 +1353,30 @@ fn guard_known_view_locked(table: &mut GuardTable, lo_blk: usize, hi_blk: usize)
             }
 
             if is_live {
+                match crate::direct_native::classify_live_veh_block(
+                    blk * GUARD_BLOCK_BYTES,
+                    GUARD_BLOCK_BYTES,
+                ) {
+                    crate::direct_native::VehBlockAction::SkipGpuOwned => {
+                        crate::direct_native::note_veh_guard_elided();
+                        crate::native_book::note_watch_bypassed();
+                        if let Some(batch_lo) = protect_batch_start.take() {
+                            protect_block_span(table, batch_lo, blk);
+                        }
+                        continue;
+                    }
+                    crate::direct_native::VehBlockAction::SkipFinalGuardOnly => {
+                        crate::direct_native::note_veh_guard_elided();
+                        let pg_lo = blk * (GUARD_BLOCK_BYTES / PAGE);
+                        let pg_hi = (blk + 1) * (GUARD_BLOCK_BYTES / PAGE);
+                        dirty_pages.extend(pg_lo..pg_hi);
+                        if let Some(batch_lo) = protect_batch_start.take() {
+                            protect_block_span(table, batch_lo, blk);
+                        }
+                        continue;
+                    }
+                    crate::direct_native::VehBlockAction::GuardNormally => {}
+                }
                 let pg_lo = blk * (GUARD_BLOCK_BYTES / PAGE);
                 let pg_hi = (blk + 1) * (GUARD_BLOCK_BYTES / PAGE);
                 dirty_pages.extend(pg_lo..pg_hi);
@@ -1337,6 +1524,9 @@ fn guard_aliases_for(table: &mut GuardTable, lo_blk: usize, hi_blk: usize) {
         }
         let alias_addrs = crate::titleviews::aliases_of_block(owner * GUARD_BLOCK_BYTES);
         if alias_addrs.len() >= MANY_VIEWS {
+            // An unprotected alias can write without faulting. Revisit
+            // this owner as dirty on every query until protection succeeds.
+            table.clean.remove(&owner);
             ALIASES[2].fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -1348,6 +1538,7 @@ fn guard_aliases_for(table: &mut GuardTable, lo_blk: usize, hi_blk: usize) {
             let already_ro = table.guarded.contains(&alias_blk)
                 || table.alias_to_owners.contains_key(&alias_blk);
             if !already_ro && !vprotect_blocks(alias_blk, alias_blk + 1, PAGE_READONLY) {
+                table.clean.remove(&owner);
                 continue;
             }
             table
@@ -1392,11 +1583,20 @@ pub(crate) fn views_mapped(base: usize, size: usize) {
         return;
     }
     let mut table = acquire_guards();
+    if crate::direct_native::watch_diet_active() {
+        // XMem reports these section views after MapViewOfFile3 and commit.
+        // Fully mapped blocks cannot answer GetWriteWatch. Route them to
+        // guards from the first ask, without treating registration as clean.
+        let first = base.div_ceil(GUARD_BLOCK_BYTES);
+        let end = base.saturating_add(size) / GUARD_BLOCK_BYTES;
+        table.known_views.insert_range(first, end);
+    }
     if table.clean.is_empty() {
         return;
     }
     let table_ref = &mut *table;
-    crate::titleviews::aliases_of_range(base, size, MANY_VIEWS, |alias_va| {
+    // The installation cap must never suppress invalidation of prior owners.
+    crate::titleviews::aliases_of_range(base, size, usize::MAX, |alias_va| {
         let blk = alias_va / GUARD_BLOCK_BYTES;
         if table_ref.guarded.contains(&blk) && table_ref.clean.remove(&blk) {
             ALIASES[1].fetch_add(1, Ordering::Relaxed);
@@ -2021,10 +2221,8 @@ fn ensure_write_veh() {
     static WRITE_ONCE: Once = Once::new();
     WRITE_ONCE.call_once(|| {
         // SAFETY: installs first-chance VEH unlocking our guarded view blocks.
-        unsafe {
-            AddVectoredExceptionHandler(1, Some(handle_write_guard_fault));
-        }
-        WRITE_VEH_READY.store(true, Ordering::Release);
+        let handler = unsafe { AddVectoredExceptionHandler(1, Some(handle_write_guard_fault)) };
+        WRITE_VEH_READY.store(!handler.is_null(), Ordering::Release);
     });
 }
 
@@ -2252,6 +2450,100 @@ pub(crate) mod calls {
 mod watch_unit_tests {
     use super::*;
 
+    #[test]
+    fn d47_watch_guarded_stamps_survive_reuse_but_alias_writes_rearm() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            UnmapViewOfFile,
+        };
+
+        struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+        impl Drop for View {
+            fn drop(&mut self) {
+                let base = self.0.Value as usize;
+                clear_guards_for_remap(base, PAGE);
+                acquire_journal_write().page_epochs.remove(&(base / PAGE));
+                // SAFETY: each View owns one successful mapping.
+                unsafe { UnmapViewOfFile(self.0) };
+            }
+        }
+
+        // SAFETY: two distinct views of one private page-file backed section.
+        let (first, second) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let first = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE);
+            let second = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE);
+            CloseHandle(section);
+            assert!(!first.Value.is_null() && !second.Value.is_null());
+            (View(first), View(second))
+        };
+        let base = first.0.Value as usize;
+        let alias = second.0.Value as usize;
+        crate::titleviews::title_view_mapped(base, PAGE, base, 0);
+        let enabled = crate::direct_native::watch_diet_active();
+        {
+            let table = acquire_guards();
+            assert_eq!(table.is_tracked_view(base / PAGE), enabled);
+            assert!(!table.clean.contains(&(base / PAGE)));
+        }
+        let mut stamps = Vec::new();
+        let mut hits = 0;
+        let query = |out: &mut Vec<_>, hits: &mut usize| {
+            writes_into_counted(base, base + PAGE, out, || *hits += 1).unwrap()
+        };
+        let initial = query(&mut stamps, &mut hits);
+        assert_eq!(hits, 0);
+        query(&mut stamps, &mut hits);
+        assert_eq!(hits, usize::from(enabled));
+        assert_eq!(stamps, [(base / PAGE, initial)]);
+        assert_eq!(asked_into(base, base + PAGE, &mut stamps), None);
+
+        // Mapping a new writable alias breaks the clean proof even before a write.
+        crate::titleviews::title_view_mapped(alias, PAGE, base, 0);
+        let mapped = query(&mut stamps, &mut hits);
+        assert_eq!(hits, usize::from(enabled));
+        assert!(mapped > initial);
+        {
+            let _write = writing(alias, 1);
+            // SAFETY: the write scope opened the second writable view.
+            unsafe { second.0.Value.cast::<u8>().write_volatile(42) };
+        }
+        let written = query(&mut stamps, &mut hits);
+        assert!(written > mapped);
+        assert_eq!(hits, usize::from(enabled));
+        query(&mut stamps, &mut hits);
+        assert_eq!(hits, 2 * usize::from(enabled));
+        assert_eq!(stamps, [(base / PAGE, written)]);
+
+        // A direct CPU store through the alias must also trip the real VEH.
+        // SAFETY: both writable mappings remain live through this scope.
+        unsafe { second.0.Value.cast::<u8>().write_volatile(99) };
+        let cpu = query(&mut stamps, &mut hits);
+        assert!(cpu > written);
+        assert_eq!(stamps, [(base / PAGE, cpu)]);
+        assert_eq!(hits, 2 * usize::from(enabled));
+        clear_guards_for_remap(base, PAGE);
+        assert!(!acquire_guards().is_tracked_view(base / PAGE));
+        eprintln!(
+            "watch totals: partial={} clean={} direct={} recheck={} failed={} unavailable={}",
+            PARTIAL_COPIES.load(Ordering::Relaxed),
+            CLEAN_GUARDS.load(Ordering::Relaxed),
+            DIRECT_PROBES.load(Ordering::Relaxed),
+            GUARD_RECHECKS.load(Ordering::Relaxed),
+            FAILED_PROBES.load(Ordering::Relaxed),
+            NO_WATCH.load(Ordering::Relaxed),
+        );
+    }
+
     /// Small xorshift generator so the randomized cases repeat exactly.
     fn xorshift(seed: u64) -> impl FnMut() -> u64 {
         let mut bits = seed;
@@ -2396,6 +2688,28 @@ mod watch_unit_tests {
     }
 
     #[test]
+    fn d47_prefetch_queries_only_uncovered_gaps_and_keeps_failures_uncovered() {
+        let mut spans = PageSpanSet::empty();
+        spans.insert_merged(12, 14);
+        spans.insert_merged(16, 18);
+        let mut calls = Vec::new();
+        let added = prefetch_remaining_uncovered(
+            &mut spans,
+            &[(10 * PAGE, 20 * PAGE)],
+            |_| false,
+            |lo, hi| {
+                calls.push((lo, hi));
+                lo != 14
+            },
+        );
+        assert_eq!(calls, [(10, 12), (14, 16), (18, 20)]);
+        assert_eq!(added, [(10, 12), (18, 20)]);
+        assert!(!spans.covers(14, 16));
+        assert!(spans.covers(10, 14));
+        assert!(spans.covers(16, 20));
+    }
+
+    #[test]
     fn prefetch_asks_only_for_pages_not_yet_covered() {
         // Touching kernel_asks merge at once, so the third range costs nothing.
         let mut spans = PageSpanSet::empty();
@@ -2411,7 +2725,7 @@ mod watch_unit_tests {
             prefetch_pages(&mut spans, &[(10, 22), (18, 30), (12, 28)], None, None);
         assert_eq!(spans.spans, [(10, 30)]);
         assert_eq!(kernel_asks, 2);
-        assert_eq!(added, [(10, 22), (18, 30)]);
+        assert_eq!(added, [(10, 22), (22, 30)]);
 
         // Empty, reversed, nested, out of order, already covered, a known view and
         // a failing kernel ask, on top of an existing run (100, 110).
@@ -2727,8 +3041,92 @@ mod watch_unit_tests {
         assert_eq!(scratch.as_ptr(), initial_ptr);
         assert_eq!(scratch.capacity(), initial_cap);
 
+        // A local prefetch owns only its batch. Coalescing preserves the
+        // dirty stamps and teardown must leave no coverage behind.
+        let spans = [(base, base + PAGE), (base + PAGE, end)];
+        assert!(ask_ahead(&spans));
+        assert_eq!(asked(base, end).unwrap().1, via_wrapper);
+        ask_ahead_done();
+        assert_eq!(asked(base, end), None);
+
+        ask_once(&[(base, end)]);
+        assert!(!ask_ahead(&spans));
+        assert!(!ask_ahead(&[]));
+        let mut skipped = 0;
+        let prefetched = writes_into_counted(base, end, &mut scratch, || skipped += 1);
+        assert!(snapshot_active());
+        // Empty replacement must release the previous submission snapshot.
+        ask_once(&[]);
+        assert!(!snapshot_active());
+        assert_eq!(asked(base, end), None);
+        assert!(prefetched.is_some());
+        assert_eq!(scratch, via_wrapper);
+        assert_eq!(skipped, 1);
+
+        EXPECT_NO_WATCH_LOCKS.set(true);
+        ask_once(&[]);
+        assert!(!ask_ahead(&spans[..1]));
+        EXPECT_NO_WATCH_LOCKS.set(false);
+
+        // The first CPU write after replacement must not hit stale coverage.
+        // SAFETY: the last page is still committed and writable.
+        unsafe { raw.cast::<u8>().add(3 * PAGE).write(0xDD) };
+        let next = writes_into(base, end, &mut scratch).unwrap();
+        assert!(next > prefetched.unwrap());
+        assert_eq!(scratch.last(), Some(&(p0 + 3, next)));
+
         // SAFETY: frees the region allocated above.
         unsafe { VirtualFree(raw, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn prefetch_remaining_uncovered_clips_gpu_owned_and_host_shelf_while_keeping_writable_subranges()
+     {
+        // High synthetic VA range isolated from real mappings and sibling tests.
+        const BASE: usize = 0x0000_743C_5000_0000;
+        const SPAN_LEN: usize = 6 * PAGE; // 6 x 64 KiB pages
+        const OWNED_LO: usize = BASE + PAGE; // page 1..2 (GPU-owned taken buffer)
+        const SHELF_LO: usize = BASE + 3 * PAGE; // page 3..4 (host readback shelf)
+        const P0: usize = BASE / PAGE;
+
+        assert!(crate::regions::take(OWNED_LO, PAGE));
+        let h_shelf = crate::native_book::register_texture_readback(
+            SHELF_LO as u64,
+            PAGE as u64,
+            "test::watch_p43c_shelf",
+        );
+        assert!(h_shelf.is_valid());
+
+        let mut spans = PageSpanSet::default();
+        let mut queried: Vec<(usize, usize)> = Vec::new();
+        let runs = prefetch_remaining_uncovered(
+            &mut spans,
+            &[(BASE, BASE + SPAN_LEN)],
+            |_| false,
+            |lo_pg, hi_pg| {
+                queried.push((lo_pg, hi_pg));
+                true
+            },
+        );
+
+        // GPU-owned page 1 and host-shelf page 3 MUST be clipped out; genuinely writable
+        // pages 0, 2, and 4..6 MUST retain full watch coverage!
+        let expected = vec![(P0, P0 + 1), (P0 + 2, P0 + 3), (P0 + 4, P0 + 6)];
+        assert_eq!(queried, expected);
+        assert_eq!(runs, expected);
+        assert!(spans.covers(P0, P0 + 1));
+        assert!(spans.covers(P0 + 2, P0 + 3));
+        assert!(spans.covers(P0 + 4, P0 + 6));
+        assert!(!spans.covers(P0 + 1, P0 + 2));
+        assert!(!spans.covers(P0 + 3, P0 + 4));
+
+        // Cleanup global state cleanly.
+        assert!(crate::native_book::global_book().retire_handle(
+            h_shelf,
+            crate::native_book::FenceTicket::EMPTY,
+            crate::native_book::global_retire_ring(),
+        ));
+        assert!(crate::regions::untake(OWNED_LO));
     }
 
     #[test]

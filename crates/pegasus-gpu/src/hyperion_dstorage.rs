@@ -76,6 +76,8 @@ pub mod abi {
     pub const E_PENDING: HRESULT = -0x7FFF_FFF6; // 0x8000_000A
     pub const E_NOINTERFACE: HRESULT = -0x7FFF_BFFE; // 0x8000_4002
     pub const E_INVALIDARG: HRESULT = -0x7FF8_FFA9; // 0x8007_0057
+    /// `E_DSTORAGE_STAGING_BUFFER_LOCKED` (`0x8924_0010`).
+    pub const E_DSTORAGE_STAGING_BUFFER_LOCKED: HRESULT = -0x76DB_FFF0;
 
     /// Standard 32 MiB DirectStorage staging buffer size (`DSTORAGE_STAGING_BUFFER_SIZE_32MB`).
     pub const DSTORAGE_STAGING_BUFFER_SIZE_32MB: u32 = 32 * 1024 * 1024;
@@ -785,6 +787,16 @@ struct HyperionCounters {
 }
 
 /// Maps a `.pgtx` entry codec to the Windows `DSTORAGE_COMPRESSION_FORMAT` discriminant.
+/// Maps a `.pgpc` geometry piece codec to the Windows `DSTORAGE_COMPRESSION_FORMAT` discriminant.
+#[must_use]
+pub const fn dstorage_compression_for_pgpc_codec(codec: pegasus_hyperion::PgpcCodec) -> u8 {
+    match codec {
+        pegasus_hyperion::PgpcCodec::Raw => DSTORAGE_COMPRESSION_FORMAT_NONE,
+        pegasus_hyperion::PgpcCodec::GDeflate => DSTORAGE_COMPRESSION_FORMAT_GDEFLATE,
+        pegasus_hyperion::PgpcCodec::Zstd => DSTORAGE_COMPRESSION_FORMAT_ZSTD,
+    }
+}
+
 /// Returns `None` for codecs (`Zlib`) that DirectStorage does not natively decompress.
 #[must_use]
 pub const fn dstorage_compression_for_codec(codec: PgtxCodec) -> Option<u8> {
@@ -1059,15 +1071,54 @@ fn load_dstorage_dll() -> Option<DynamicDStorageModule> {
     None
 }
 
+/// Process-wide cached `dstorage.dll` loader so texture streaming (`hyperion_dstorage`)
+/// and optional geometry pieces (`hyperion_pieces`) share the exact same loaded DLL and
+/// singleton `IDStorageFactory` without loading `dstorage.dll` twice.
+static SHARED_DSTORAGE_MODULE: OnceLock<Option<Arc<DynamicDStorageModule>>> = OnceLock::new();
+/// Tracks whether `IDStorageFactory::SetStagingBufferSize` has already been invoked on the
+/// process-wide singleton `IDStorageFactory` (subsequent calls after queue creation return
+/// `E_DSTORAGE_STAGING_BUFFER_LOCKED`).
+static STAGING_BUFFER_CONFIGURED: AtomicBool = AtomicBool::new(false);
+
+fn load_shared_dstorage_dll() -> Option<Arc<DynamicDStorageModule>> {
+    // Allow explicit test override via `PEGASUS_DSTORAGE_DLL` even if an earlier test probed
+    // without the env var set; otherwise cache the loaded module process-wide.
+    if let Some(cached) = SHARED_DSTORAGE_MODULE.get()
+        && let Some(module) = cached
+    {
+        return Some(Arc::clone(module));
+    }
+    if let Some(loaded) = load_dstorage_dll() {
+        let arc = Arc::new(loaded);
+        return match SHARED_DSTORAGE_MODULE.set(Some(Arc::clone(&arc))) {
+            Ok(()) => Some(arc),
+            Err(_) => SHARED_DSTORAGE_MODULE
+                .get()
+                .and_then(|o| o.as_ref().map(Arc::clone))
+                .or(Some(arc)),
+        };
+    }
+    None
+}
+
+/// Bookkeeping entry for an in-flight asynchronous DirectStorage batch carrying an
+/// `IDStorageStatusArray` completion slot.
+#[derive(Debug, Clone, Copy)]
+struct PendingAsyncStatus {
+    slot: u32,
+    is_zstd: bool,
+    fence_value: u64,
+}
+
 /// Probes whether `dstorage.dll` exporting `DStorageGetFactory` is loadable on this PC.
 #[must_use]
 pub fn probe_dstorage_dll_available() -> bool {
-    load_dstorage_dll().is_some()
+    load_shared_dstorage_dll().is_some()
 }
 
 /// Safe RAII wrapper around live Windows PC DirectStorage COM objects (1.0–1.4.0).
 pub struct DirectStorageRuntime {
-    _module: Option<DynamicDStorageModule>,
+    _module: Option<Arc<DynamicDStorageModule>>,
     factory: *mut IDStorageFactory,
     queue: *mut IDStorageQueue1,
     queue2: *mut IDStorageQueue2,
@@ -1076,6 +1127,7 @@ pub struct DirectStorageRuntime {
     status_array: *mut IDStorageStatusArray,
     status_capacity: u32,
     status_slot_mask: AtomicU64,
+    pending_async_status: Mutex<Vec<PendingAsyncStatus>>,
     staging_buffer_bytes: u32,
     gdeflate: GDeflateSupport,
     zstd: GDeflateSupport,
@@ -1099,7 +1151,25 @@ impl DirectStorageRuntime {
         queue_capacity: u16,
         staging_bytes: u32,
     ) -> anyhow::Result<Self> {
-        let module = load_dstorage_dll()
+        Self::try_create_named(
+            device,
+            queue_capacity,
+            staging_bytes,
+            c"PegasusVI-Hyperion-GPU",
+            c"PegasusVI-Hyperion-Zstd",
+        )
+    }
+
+    /// Initializes a dedicated DirectStorage runtime reusing the process-wide loaded
+    /// `dstorage.dll` factory with custom debug queue labels (used by `hyperion_pieces`).
+    pub(crate) fn try_create_named(
+        device: &ID3D12Device,
+        queue_capacity: u16,
+        staging_bytes: u32,
+        queue_name: &CStr,
+        zstd_queue_name: &CStr,
+    ) -> anyhow::Result<Self> {
+        let module = load_shared_dstorage_dll()
             .ok_or_else(|| anyhow::anyhow!("dstorage.dll not found on system"))?;
         let get_factory = module.get_factory;
         // SAFETY: `device` is a live D3D12 device creating unsignaled fences (one per queue).
@@ -1108,7 +1178,7 @@ impl DirectStorageRuntime {
             unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok();
         // SAFETY: `device.as_raw()` is a live COM `ID3D12Device*` kept valid by host D3D12.
         unsafe {
-            Self::from_factory_fn(
+            Self::from_factory_fn_named(
                 Some(module),
                 get_factory,
                 device.as_raw(),
@@ -1116,6 +1186,8 @@ impl DirectStorageRuntime {
                 zstd_fence,
                 queue_capacity,
                 staging_bytes,
+                queue_name,
+                zstd_queue_name,
             )
         }
     }
@@ -1125,14 +1197,43 @@ impl DirectStorageRuntime {
     /// # Safety
     /// `get_factory` must return a valid COM `IDStorageFactory`, and `d3d12_device_raw`
     /// must be either a valid `ID3D12Device*` or a mock pointer accepted by a test factory.
+    #[cfg_attr(not(test), allow(dead_code))]
     unsafe fn from_factory_fn(
-        module: Option<DynamicDStorageModule>,
+        module: Option<Arc<DynamicDStorageModule>>,
         get_factory: FnDStorageGetFactory,
         d3d12_device_raw: *mut c_void,
         fence: Option<ID3D12Fence>,
         zstd_fence: Option<ID3D12Fence>,
         queue_capacity: u16,
         staging_bytes: u32,
+    ) -> anyhow::Result<Self> {
+        // SAFETY: Delegates directly to `from_factory_fn_named` with default labels.
+        unsafe {
+            Self::from_factory_fn_named(
+                module,
+                get_factory,
+                d3d12_device_raw,
+                fence,
+                zstd_fence,
+                queue_capacity,
+                staging_bytes,
+                c"PegasusVI-Hyperion-GPU",
+                c"PegasusVI-Hyperion-Zstd",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn from_factory_fn_named(
+        module: Option<Arc<DynamicDStorageModule>>,
+        get_factory: FnDStorageGetFactory,
+        d3d12_device_raw: *mut c_void,
+        fence: Option<ID3D12Fence>,
+        zstd_fence: Option<ID3D12Fence>,
+        queue_capacity: u16,
+        staging_bytes: u32,
+        queue_name: &CStr,
+        zstd_name: &CStr,
     ) -> anyhow::Result<Self> {
         let mut factory_raw: *mut c_void = ptr::null_mut();
         // SAFETY: Caller promises valid `get_factory`.
@@ -1143,20 +1244,39 @@ impl DirectStorageRuntime {
         let factory = factory_raw.cast::<IDStorageFactory>();
 
         let clamped_staging = staging_bytes.max(1 << 20);
-        // SAFETY: Live `IDStorageFactory` pointer with valid vtable.
-        let stage_hr =
-            unsafe { ((*(*factory).vtbl).set_staging_buffer_size)(factory, clamped_staging) };
-        if stage_hr < 0 {
-            tracing::warn!(
-                hr = format_args!("{stage_hr:#010x}"),
-                staging_mb = clamped_staging >> 20,
-                "hyperion: IDStorageFactory::SetStagingBufferSize returned non-OK HRESULT"
-            );
+        // Real `dstorage.dll` shares one process-wide singleton `IDStorageFactory`; configure the
+        // staging buffer size once so mounting both `.pgtx` and `.pgpc` never emits a spurious
+        // `E_DSTORAGE_STAGING_BUFFER_LOCKED` warning. Mock unit-test factories (`module.is_none()`)
+        // always receive the call so mock assertions stay deterministic.
+        let should_configure_staging = module.is_none()
+            || STAGING_BUFFER_CONFIGURED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        if should_configure_staging {
+            // SAFETY: Live `IDStorageFactory` pointer with valid vtable.
+            let stage_hr =
+                unsafe { ((*(*factory).vtbl).set_staging_buffer_size)(factory, clamped_staging) };
+            if stage_hr < 0 {
+                if stage_hr == E_DSTORAGE_STAGING_BUFFER_LOCKED {
+                    tracing::debug!(
+                        staging_mb = clamped_staging >> 20,
+                        "hyperion: DirectStorage factory staging buffer already configured"
+                    );
+                } else {
+                    if module.is_some() {
+                        STAGING_BUFFER_CONFIGURED.store(false, Ordering::Release);
+                    }
+                    tracing::warn!(
+                        hr = format_args!("{stage_hr:#010x}"),
+                        staging_mb = clamped_staging >> 20,
+                        "hyperion: IDStorageFactory::SetStagingBufferSize returned non-OK HRESULT"
+                    );
+                }
+            }
         }
 
         let clamped_cap =
             queue_capacity.clamp(DSTORAGE_MIN_QUEUE_CAPACITY, DSTORAGE_MAX_QUEUE_CAPACITY);
-        let queue_name = c"PegasusVI-Hyperion-GPU";
         let qdesc = DStorageQueueDesc {
             source_type: DSTORAGE_REQUEST_SOURCE_FILE,
             capacity: clamped_cap,
@@ -1228,7 +1348,6 @@ impl DirectStorageRuntime {
         };
         if f1_hr >= 0 && !factory1_raw.is_null() {
             let factory1 = factory1_raw.cast::<IDStorageFactory1>();
-            let zstd_name = c"PegasusVI-Hyperion-Zstd";
             let qdesc1 = DStorageQueueDesc1 {
                 source_type: DSTORAGE_REQUEST_SOURCE_FILE,
                 capacity: clamped_cap,
@@ -1307,6 +1426,7 @@ impl DirectStorageRuntime {
             status_array,
             status_capacity,
             status_slot_mask: AtomicU64::new(0),
+            pending_async_status: Mutex::new(Vec::new()),
             staging_buffer_bytes: clamped_staging,
             gdeflate,
             zstd,
@@ -1347,6 +1467,23 @@ impl DirectStorageRuntime {
     #[must_use]
     pub const fn has_live_fence(&self) -> bool {
         self.fence.is_some()
+    }
+
+    /// Returns independent `(submitted, completed)` fence watermarks for both
+    /// the primary and optional Zstd DirectStorage queues (never summed).
+    pub(crate) fn fence_watermarks(&self) -> DirectStorageFenceWatermarks {
+        let mut out = DirectStorageFenceWatermarks::default();
+        if let Some(fence) = self.fence.as_ref() {
+            out.primary_submitted = self.fence_seq.load(Ordering::Acquire);
+            // SAFETY: Plain read of live primary DirectStorage completion fence.
+            out.primary_completed = unsafe { fence.GetCompletedValue() };
+        }
+        if let Some(zfence) = self.zstd_fence.as_ref() {
+            out.zstd_submitted = self.zstd_fence_seq.load(Ordering::Acquire);
+            // SAFETY: Plain read of live Zstd DirectStorage completion fence.
+            out.zstd_completed = unsafe { zfence.GetCompletedValue() };
+        }
+        out
     }
 
     /// Selects the DirectStorage queue handling `codec`, or `None` if unsupported on GPU queues.
@@ -1510,23 +1647,42 @@ impl DirectStorageRuntime {
 
         // SAFETY: Plain query on live D3D12 fence.
         if unsafe { fence.GetCompletedValue() } < fence_val {
-            // SAFETY: Create unnamed auto-reset Win32 event for fence wait.
-            let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+            struct ThreadLocalFenceEvent(windows_sys::Win32::Foundation::HANDLE);
+            impl Drop for ThreadLocalFenceEvent {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        // SAFETY: Owned Win32 auto-reset event handle closed once on thread exit.
+                        unsafe { CloseHandle(self.0) };
+                    }
+                }
+            }
+            thread_local! {
+                static DS_FENCE_EVENT: std::cell::RefCell<Option<ThreadLocalFenceEvent>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let event = DS_FENCE_EVENT.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if let Some(existing) = guard.as_ref() {
+                    return existing.0;
+                }
+                // SAFETY: Create unnamed auto-reset Win32 event once per worker thread.
+                let created = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+                if !created.is_null() {
+                    *guard = Some(ThreadLocalFenceEvent(created));
+                }
+                created
+            });
             if event.is_null() {
                 anyhow::bail!("CreateEventW failed for DirectStorage fence wait");
             }
             let win_handle = windows::Win32::Foundation::HANDLE(event);
-            // SAFETY: Live fence and valid Win32 event handle.
+            // SAFETY: Live fence and valid reusable Win32 event handle.
             let set_res = unsafe { fence.SetEventOnCompletion(fence_val, win_handle) };
             if set_res.is_ok() {
                 // SAFETY: Wait until GPU DirectStorage queue signals `fence_val`.
                 unsafe {
                     WaitForSingleObject(event, INFINITE);
                 }
-            }
-            // SAFETY: Close owned Win32 event handle.
-            unsafe {
-                CloseHandle(event);
             }
             set_res
                 .map_err(|e| anyhow::anyhow!("ID3D12Fence::SetEventOnCompletion failed: {e}"))?;
@@ -1601,6 +1757,325 @@ impl DirectStorageRuntime {
         }
 
         Ok(())
+    }
+
+    /// Submits a single `DSTORAGE_REQUEST_DESTINATION_BUFFER` request from `pack_path` into
+    /// `(dest_buffer, dest_offset, raw_size)` on the appropriate queue (`primary` for `Raw`/`GDeflate`,
+    /// `zstd_queue` for `Zstd`), waits for monotonic fence completion, checks `IDStorageStatusArray`,
+    /// and returns the signaled fence value.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_buffer_dma_and_wait(
+        &self,
+        pack_path: &Path,
+        payload_offset: u64,
+        stored_size: u32,
+        raw_size: u32,
+        codec: pegasus_hyperion::PgpcCodec,
+        dest_buffer: &ID3D12Resource,
+        dest_offset: u64,
+        cancellation_tag: u64,
+    ) -> anyhow::Result<u64> {
+        let target_queue = match codec {
+            pegasus_hyperion::PgpcCodec::Raw | pegasus_hyperion::PgpcCodec::GDeflate => {
+                if self.fence.is_none() {
+                    anyhow::bail!("DirectStorageRuntime has no primary D3D12 fence");
+                }
+                self.queue
+            }
+            pegasus_hyperion::PgpcCodec::Zstd => {
+                if self.zstd_queue.is_null() || self.zstd_fence.is_none() {
+                    anyhow::bail!("DirectStorageRuntime has no DirectStorage 1.4.0 Zstd queue");
+                }
+                self.zstd_queue
+            }
+        };
+        let comp_fmt = dstorage_compression_for_pgpc_codec(codec);
+        let file = self.open_pack_file(pack_path)?;
+        let req = build_buffer_request(
+            file,
+            payload_offset,
+            stored_size,
+            raw_size,
+            comp_fmt,
+            dest_buffer.as_raw(),
+            dest_offset,
+            cancellation_tag,
+            ptr::null(),
+        );
+        // SAFETY: `file` is cached inside `self.open_files` and `dest_buffer` stays live throughout
+        // the synchronous fence wait inside `submit_requests_and_wait`.
+        unsafe { self.submit_requests_and_wait(target_queue, &[req])? };
+        let signaled = if !self.zstd_queue.is_null() && target_queue == self.zstd_queue {
+            self.zstd_fence_seq.load(Ordering::Acquire)
+        } else {
+            self.fence_seq.load(Ordering::Acquire)
+        };
+        Ok(signaled)
+    }
+
+    /// Returns `true` when every queue/fence required by `(needs_primary, needs_zstd)` is live.
+    #[must_use]
+    pub(crate) fn can_submit_batch(&self, needs_primary: bool, needs_zstd: bool) -> bool {
+        (!needs_primary || self.fence.is_some())
+            && (!needs_zstd || (!self.zstd_queue.is_null() && self.zstd_fence.is_some()))
+    }
+
+    /// Reads and clears any signaled `DSTORAGE_ERROR_RECORD` on `target_queue`.
+    /// Returns `Some((first_hr, failure_count, command_type))` when an error event was signaled.
+    fn retrieve_signaled_error_locked(
+        target_queue: *mut IDStorageQueue1,
+    ) -> Option<(HRESULT, u32, i32)> {
+        if target_queue.is_null() {
+            return None;
+        }
+        // SAFETY: Live queue pointer guarded by caller's `submit_lock`.
+        let err_event = unsafe { ((*(*target_queue).vtbl).get_error_event)(target_queue) };
+        if err_event.is_null() || unsafe { WaitForSingleObject(err_event, 0) } != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut record = std::mem::MaybeUninit::<DStorageErrorRecord>::zeroed();
+        // SAFETY: Live queue and properly sized/aligned `DStorageErrorRecord`.
+        unsafe {
+            ((*(*target_queue).vtbl).retrieve_error_record)(target_queue, record.as_mut_ptr());
+        }
+        // SAFETY: `RetrieveErrorRecord` populated the error record.
+        let rec = unsafe { record.assume_init() };
+        Some((
+            rec.first_failure.hresult,
+            rec.failure_count,
+            rec.first_failure.command_type,
+        ))
+    }
+
+    /// Polls all completed asynchronous `IDStorageStatusArray` slots and queue error events,
+    /// releasing completed slots back to the free bitmask and returning the number of observed
+    /// DirectStorage batch/queue failures.
+    pub(crate) fn poll_completed_status_errors(&self) -> u64 {
+        let mut errors = 0u64;
+        let completed_primary = self
+            .fence
+            .as_ref()
+            .map_or(0, |f| unsafe { f.GetCompletedValue() });
+        let completed_zstd = self
+            .zstd_fence
+            .as_ref()
+            .map_or(0, |f| unsafe { f.GetCompletedValue() });
+
+        let mut ready_slots = Vec::new();
+        {
+            let mut pending = self
+                .pending_async_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < pending.len() {
+                let entry = pending[i];
+                let fence_done = if entry.is_zstd {
+                    completed_zstd >= entry.fence_value
+                } else {
+                    completed_primary >= entry.fence_value
+                };
+                let status_done = !self.status_array.is_null()
+                    && unsafe {
+                        ((*(*self.status_array).vtbl).is_complete)(self.status_array, entry.slot)
+                    };
+                if fence_done && status_done {
+                    ready_slots.push(pending.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        let mut inspect_primary_err = false;
+        let mut inspect_zstd_err = false;
+        for entry in ready_slots {
+            // SAFETY: Live `status_array` and exclusively owned `entry.slot`.
+            let hr = unsafe {
+                ((*(*self.status_array).vtbl).get_hresult)(self.status_array, entry.slot)
+            };
+            self.release_status_slot(entry.slot);
+            if hr < 0 {
+                errors = errors.saturating_add(1);
+                if entry.is_zstd {
+                    inspect_zstd_err = true;
+                } else {
+                    inspect_primary_err = true;
+                }
+                tracing::warn!(
+                    hr = format_args!("{hr:#010x}"),
+                    slot = entry.slot,
+                    is_zstd = entry.is_zstd,
+                    fence_value = entry.fence_value,
+                    "hyperion: async DirectStorage status array slot reported failure"
+                );
+            }
+        }
+
+        // Always inspect `GetErrorEvent()` on both queues so even slot-exhausted batches never
+        // drop a DirectStorage failure silently.
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((first_hr, count, cmd_type)) = Self::retrieve_signaled_error_locked(self.queue)
+        {
+            if !inspect_primary_err {
+                errors = errors.saturating_add(u64::from(count.max(1)));
+            }
+            tracing::warn!(
+                first_hr = format_args!("{first_hr:#010x}"),
+                failure_count = count,
+                command_type = cmd_type,
+                queue = "primary",
+                "hyperion: DirectStorage queue error record retrieved"
+            );
+        }
+        if !self.zstd_queue.is_null()
+            && let Some((first_hr, count, cmd_type)) =
+                Self::retrieve_signaled_error_locked(self.zstd_queue)
+        {
+            if !inspect_zstd_err {
+                errors = errors.saturating_add(u64::from(count.max(1)));
+            }
+            tracing::warn!(
+                first_hr = format_args!("{first_hr:#010x}"),
+                failure_count = count,
+                command_type = cmd_type,
+                queue = "zstd",
+                "hyperion: DirectStorage queue error record retrieved"
+            );
+        }
+
+        errors
+    }
+
+    /// Submits a batch of `DSTORAGE_REQUEST_DESTINATION_BUFFER` requests asynchronously onto
+    /// the primary and/or Zstd DirectStorage queues, attaches `IDStorageStatusArray` completion
+    /// tracking, and signals their monotonic `ID3D12Fence`s, returning cloned fence handles +
+    /// target values for GPU-side `ID3D12CommandQueue::Wait`.
+    ///
+    /// Validates BOTH queues and fences BEFORE calling `Submit()` on either queue so partial
+    /// submits / double-routing can never occur.
+    ///
+    /// # Safety
+    /// Every destination `ID3D12Resource` referenced by `requests` must remain live until
+    /// the returned `(fence, value)` completes on the GPU.
+    pub(crate) unsafe fn submit_buffer_batch_async(
+        &self,
+        primary_reqs: &[DStorageRequest],
+        zstd_reqs: &[DStorageRequest],
+    ) -> anyhow::Result<DirectStorageSubmittedBatch> {
+        let mut out = DirectStorageSubmittedBatch::default();
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Pre-validate BOTH queues and fences BEFORE enqueueing or submitting anything!
+        let primary_fence = if !primary_reqs.is_empty() {
+            Some(
+                self.fence
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("DirectStorageRuntime has no primary fence"))?,
+            )
+        } else {
+            None
+        };
+        let zstd_fence = if !zstd_reqs.is_empty() {
+            if self.zstd_queue.is_null() {
+                anyhow::bail!("DirectStorageRuntime has no Zstd queue");
+            }
+            Some(
+                self.zstd_fence
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("DirectStorageRuntime has no Zstd fence"))?,
+            )
+        } else {
+            None
+        };
+
+        let mut new_status = Vec::with_capacity(2);
+
+        if let Some(fence) = primary_fence {
+            for req in primary_reqs {
+                // SAFETY: Live queue and caller-validated buffer requests.
+                unsafe {
+                    ((*(*self.queue).vtbl).enqueue_request)(self.queue, req);
+                }
+            }
+            let slot = self.acquire_status_slot();
+            if let Some(idx) = slot {
+                // SAFETY: Live queue, live status_array, and exclusively acquired slot.
+                unsafe {
+                    ((*(*self.queue).vtbl).enqueue_status)(self.queue, self.status_array, idx);
+                }
+            }
+            let val = self.fence_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            // SAFETY: Live queue and fence.
+            unsafe {
+                ((*(*self.queue).vtbl).enqueue_signal)(self.queue, fence.as_raw(), val);
+                ((*(*self.queue).vtbl).submit)(self.queue);
+            }
+            if let Some(idx) = slot {
+                new_status.push(PendingAsyncStatus {
+                    slot: idx,
+                    is_zstd: false,
+                    fence_value: val,
+                });
+            }
+            out.primary = Some((fence.clone(), val));
+        }
+
+        if let Some(zfence) = zstd_fence {
+            for req in zstd_reqs {
+                // SAFETY: Live Zstd queue and caller-validated buffer requests.
+                unsafe {
+                    ((*(*self.zstd_queue).vtbl).enqueue_request)(self.zstd_queue, req);
+                }
+            }
+            let slot = self.acquire_status_slot();
+            if let Some(idx) = slot {
+                // SAFETY: Live Zstd queue, live status_array, and exclusively acquired slot.
+                unsafe {
+                    ((*(*self.zstd_queue).vtbl).enqueue_status)(
+                        self.zstd_queue,
+                        self.status_array,
+                        idx,
+                    );
+                }
+            }
+            let val = self.zstd_fence_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            // SAFETY: Live Zstd queue and fence.
+            unsafe {
+                ((*(*self.zstd_queue).vtbl).enqueue_signal)(self.zstd_queue, zfence.as_raw(), val);
+                ((*(*self.zstd_queue).vtbl).submit)(self.zstd_queue);
+            }
+            if let Some(idx) = slot {
+                new_status.push(PendingAsyncStatus {
+                    slot: idx,
+                    is_zstd: true,
+                    fence_value: val,
+                });
+            }
+            out.zstd = Some((zfence.clone(), val));
+        }
+
+        if !new_status.is_empty() {
+            self.pending_async_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(new_status);
+        }
+
+        Ok(out)
+    }
+
+    /// Returns `true` when this runtime can handle `codec` directly on a GPU DirectStorage queue.
+    #[must_use]
+    pub(crate) fn supports_pgpc_codec(&self, codec: pegasus_hyperion::PgpcCodec) -> bool {
+        match codec {
+            pegasus_hyperion::PgpcCodec::Raw | pegasus_hyperion::PgpcCodec::GDeflate => {
+                self.fence.is_some()
+            }
+            pegasus_hyperion::PgpcCodec::Zstd => {
+                !self.zstd_queue.is_null() && self.zstd_fence.is_some()
+            }
+        }
     }
 
     /// Enqueues a texture region transfer directly from `.pgtx` pack `pack_path` into
@@ -1872,15 +2347,22 @@ impl Drop for DirectStorageRuntime {
 // Fast Async Win32 Overlapped-I/O + ReBAR `GPU_UPLOAD` Fallback
 // ---------------------------------------------------------------------------
 
+/// Fences and monotonic signal values produced by [`DirectStorageRuntime::submit_buffer_batch_async`].
+#[derive(Default)]
+pub(crate) struct DirectStorageSubmittedBatch {
+    pub(crate) primary: Option<(ID3D12Fence, u64)>,
+    pub(crate) zstd: Option<(ID3D12Fence, u64)>,
+}
+
 /// Owned Win32 file handle opened with `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`.
-struct OverlappedFileHandle(HANDLE);
+pub(crate) struct OverlappedFileHandle(HANDLE);
 
 // SAFETY: Win32 overlapped file handles support concurrent positioned reads using distinct OVERLAPPED structs.
 unsafe impl Send for OverlappedFileHandle {}
 unsafe impl Sync for OverlappedFileHandle {}
 
 impl OverlappedFileHandle {
-    fn open(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
         let wide = to_wide_nul(path.as_os_str());
         // SAFETY: NUL-terminated UTF-16 path; read-only shared access with overlapped I/O.
         let handle = unsafe {
@@ -1901,7 +2383,7 @@ impl OverlappedFileHandle {
     }
 
     /// Executes a positioned Win32 overlapped read of `dst.len()` bytes starting at `offset`.
-    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+    pub(crate) fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
         if dst.is_empty() {
             return Ok(());
         }
@@ -2483,6 +2965,35 @@ static GLOBAL_ENGINE: OnceLock<Option<GlobalHyperion>> = OnceLock::new();
 #[must_use]
 pub fn is_global_active() -> bool {
     HYPERION_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Independent submitted & completed fence watermarks for the primary and
+/// Zstd DirectStorage queues (never summed, so primary advancement cannot mask
+/// a lagging Zstd fence).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DirectStorageFenceWatermarks {
+    pub primary_submitted: u64,
+    pub primary_completed: u64,
+    pub zstd_submitted: u64,
+    pub zstd_completed: u64,
+}
+
+/// Returns independent primary & Zstd DirectStorage fence watermarks for the global
+/// Hyperion runtime (all zeros with zero lock/overhead when unbaked or inactive).
+#[inline]
+#[must_use]
+pub(crate) fn fence_watermarks() -> DirectStorageFenceWatermarks {
+    if !is_global_active() {
+        return DirectStorageFenceWatermarks::default();
+    }
+    GLOBAL_ENGINE
+        .get()
+        .and_then(Option::as_ref)
+        .and_then(|g| g.engine.dstorage.as_ref())
+        .map_or_else(
+            DirectStorageFenceWatermarks::default,
+            DirectStorageRuntime::fence_watermarks,
+        )
 }
 
 /// Returns `true` when `PEGASUS_HYPERION_CHECK=1` is active (verifies BLAKE3 parity

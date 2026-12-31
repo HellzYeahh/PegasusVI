@@ -123,6 +123,22 @@ fn mb(bytes: u64) -> u64 {
 /// The memory line every build logs: at the first report and then once a
 /// minute.
 pub(crate) fn log_memory_line() {
+    crate::watch::report_paths();
+    let clwb = super::clwb::stats_snapshot();
+    tracing::info!(
+        "clwb totals: announced_calls={} announced_bytes={} tier2_hits={} tier2_bytes={} \
+         shadows_promoted={} shadows_demoted={} drain_zero_skips={} drain_copied_bytes={} \
+         verify_mismatches={}",
+        clwb.announced_calls,
+        clwb.announced_bytes,
+        clwb.tier2_hits,
+        clwb.tier2_bytes,
+        clwb.shadows_promoted,
+        clwb.shadows_demoted,
+        clwb.drain_zero_skips,
+        clwb.drain_copied_bytes,
+        clwb.verify_mismatches,
+    );
     static NEXT: AtomicU64 = AtomicU64::new(0);
     if !due(&NEXT, crate::host::now_ms(), 60_000) {
         return;

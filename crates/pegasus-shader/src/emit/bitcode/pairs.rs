@@ -540,7 +540,7 @@ impl Module {
         Ok((prefix, [lane_lo, lane_hi], [flat_lo, flat_hi]))
     }
 
-    pub(super) fn declare_dx_op(
+    pub(in crate::emit) fn declare_dx_op(
         &mut self,
         suffix: &str,
         attr: Attr,

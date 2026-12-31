@@ -135,28 +135,27 @@ fn drawn_retention_is_on_unless_refused_and_has_a_commit_floor() {
 }
 
 #[test]
-fn the_wait_budget_defaults_to_1ms_and_supports_unbounded_opt_out() {
-    // Default (unset, empty, or invalid): 1 ms per-frame cold PSO wait budget.
-    for default_case in [None, Some(""), Some(" "), Some("-5"), Some("invalid")] {
-        assert_eq!(
-            wait_budget_from(default_case),
-            Some(Duration::from_millis(DEFAULT_WAIT_BUDGET_MS)),
-            "{default_case:?}"
-        );
-    }
-    // Explicit opt-out restores unbounded blocking wait.
-    for off in [
-        "0",
-        " 0 ",
-        "off",
-        "OFF",
-        "false",
-        "no",
-        "unbounded",
-        "infinite",
+fn the_wait_budget_defaults_to_unbounded_and_supports_opt_in_ms() {
+    // Default (unset, empty, invalid, or explicit off-words): unconditional blocking wait
+    // (None) so zero draws are dropped on cold pipelines by default.
+    for unbounded in [
+        None,
+        Some(""),
+        Some(" "),
+        Some("-5"),
+        Some("invalid"),
+        Some("0"),
+        Some(" 0 "),
+        Some("off"),
+        Some("OFF"),
+        Some("false"),
+        Some("no"),
+        Some("unbounded"),
+        Some("infinite"),
     ] {
-        assert_eq!(wait_budget_from(Some(off)), None, "{off:?}");
+        assert_eq!(wait_budget_from(unbounded), None, "{unbounded:?}");
     }
+    // Explicit positive millisecond override opts into a bounded per-frame wait.
     assert_eq!(wait_budget_from(Some("1")), Some(Duration::from_millis(1)));
     assert_eq!(wait_budget_from(Some("8")), Some(Duration::from_millis(8)));
     assert_eq!(

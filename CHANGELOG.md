@@ -4,6 +4,24 @@ All notable changes to **PegasusVI** are documented in this file.
 
 ---
 
+## [v4.1.0] — 2026-12-31
+
+### Native Engine Architecture & Stutter-Free Open-World Streaming
+- **Next-Generation Native D3D12 Engine Core:** Introduced clean-room native resource tracking, direct hardware descriptor copies across `1M` (`NVIDIA` / `Intel Arc`) and `2M` (`AMD`) heaps, zero-replay direct command recording on heavy draw lists, pooled GPU upload staging, and asynchronous off-thread host memory reclamation — slashing CPU frame preparation overhead, eliminating drive-time upload stalls, and keeping frametimes rock-solid at high speed.
+- **Adaptive Predictive Pipeline Warmer:** Rebuilt background pipeline warming to run silently and adaptively across all target framerates (`PS5 Pro`, `High`, `Ultra`, and `4K`), warming cached pipelines ahead of open-world driving with zero dropped draws, zero shader-compiler contention, and dramatically smoother highway & city traversal.
+- **Zero-Bake GPU Compute Texture Detiling (`0 GB` Extra Disk):** Added cross-vendor GPU compute texture unscrambling out of the box so every player — NVIDIA, AMD, Intel Arc, and Steam Deck/Proton — enjoys crisp streaming with zero extra disk usage, while preserving optional DirectStorage `1.4.0` pre-baked texture and geometry packs for maximum NVMe-to-VRAM speed.
+
+### `Compiler 6.1`, Native RT Shaders & Opt-In Multi-Bounce RT Overdrive
+- **`Compiler 6.1` Clean-Room Shader Optimizer:** Upgraded the dual-heap (`1M` Wave32 + `2M` Wave64) shader compiler with tighter code generation, cross-vendor driver safety guards, and 100% native translation of the remaining standalone ray-traced local-shadow shaders — cutting active GPU frame time cleanly across NVIDIA, AMD, and Intel GPUs.
+- **Opt-In Multi-Bounce RT Overdrive (`F1 → Lighting / Ray Tracing`):** Added an optional clean-room multi-bounce ray-traced diffuse global illumination mode (`Off` by default, zero cost when disabled) with spatiotemporal stabilization that feeds directly into the title's native temporal resolver and Ray Reconstruction.
+
+### CPU Acceleration, 8 GB VRAM Survival & High-FPS Polish
+- **Portable Runtime-Dispatched CPU SIMD & Hybrid Scheduling:** Added clean-room runtime-probed `AVX-512` / `AVX2` / scalar CPU offloads for heavy visibility and ray-tracing gather workloads, unlocked non-hyperthreaded hybrid CPUs (Intel Core Ultra `225F`/`245K`/`265K`/`285K` — credit **`@MAlexC`**), eliminated hot-path thread spin/lock storms across frame pacing, audio, input, and storage, and added high-FPS title stability fixes + expanded runtime crash shields.
+- **8 GB VRAM Survival v2 & `D3D12_DEBUG=1` Zero-Error Hardening:** Overhauled low-VRAM (`< 10 GiB`) block sizing, warm slab retention, kept-mip floor hysteresis, and pressure-transition safety (eliminating 8 GB VRAM thrash and transition stalls while preserving full texture detail), fixed ray-tracing Opacity Micromap lifetime & summary polling, and verified **zero D3D12 Debug Layer errors** across `Series X`, `PS5 Pro`, and `AnvilSim 8 GB`.
+- **Golden Hour Launcher Safety & Native Prepare Polish:** Added free-disk-space guards on **Native Render Bake** confirmation, live geometry pack readiness detection, integrity verification exit checks, and full 7-language localization across all new `v4.1.0` controls.
+
+---
+
 ## [v3.7.0] — 2026-12-28
 
 ### Golden Hour Launcher Edition

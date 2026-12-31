@@ -130,3 +130,98 @@ impl DrawnLog {
         Ok(())
     }
 }
+
+/// Maximum raw lines kept in `used.log` before compacting to unique MRU entries.
+const USED_LOG_COMPACT_LINES: usize = 256_000;
+/// Maximum unique keys retained when `used.log` compacts.
+const USED_LOG_KEEP_UNIQUE: usize = 65_536;
+
+/// Parses an append-only `used.log` byte buffer into unique pipeline keys ordered
+/// **most-recently-drawn first** (the last occurrence of a key in the file wins, and
+/// any truncated trailing hex fragment is ignored safely).
+pub(super) fn parse_used_mru(bytes: &[u8]) -> Vec<String> {
+    let last_line = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let tail = &bytes[last_line..];
+    let cut_key = (1..KEY_DIGITS).contains(&tail.len()) && tail.iter().all(u8::is_ascii_hexdigit);
+    let kept = if cut_key { last_line } else { bytes.len() };
+    let mut seen = HashSet::new();
+    let mut mru = Vec::new();
+    for line in bytes[..kept].rsplit(|&b| b == b'\n') {
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let key = text.trim();
+        if !key.is_empty() && seen.insert(key) {
+            mru.push(key.to_owned());
+        }
+    }
+    mru
+}
+
+/// Reads `used.log` from `dir` in most-recently-drawn-first order (empty if absent).
+pub(super) fn read_used_mru(dir: &Path, name: &str) -> Vec<String> {
+    let Ok(bytes) = fs::read(dir.join(name)) else {
+        return Vec::new();
+    };
+    parse_used_mru(&bytes)
+}
+
+/// Appends chronologically drawn `keys` to `path` (`used.log`) so the tail always holds
+/// the most-recently-drawn keys; compacts atomically if the file exceeds `USED_LOG_COMPACT_LINES`.
+pub(super) fn append_used(path: &Path, keys: &[String]) -> io::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let existing = unless_missing(fs::read(path))?.unwrap_or_default();
+    let existing_lines = existing.iter().filter(|&&b| b == b'\n').count();
+    if existing_lines + keys.len() > USED_LOG_COMPACT_LINES {
+        let mut combined = existing;
+        if combined.last().is_some_and(|&b| b != b'\n') {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(as_lines(keys).as_bytes());
+        let mut mru = parse_used_mru(&combined);
+        mru.truncate(USED_LOG_KEEP_UNIQUE);
+        mru.reverse(); // oldest -> newest on disk so tail stays most-recent.
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&tmp, as_lines(&mru).as_bytes())?;
+        return fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        });
+    }
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)?;
+    let mut text = String::new();
+    if existing.last().is_some_and(|&b| b != b'\n') {
+        text.push('\n');
+    }
+    text.push_str(&as_lines(keys));
+    file.write_all(text.as_bytes())
+}
+
+#[cfg(test)]
+mod used_log_tests {
+    use super::*;
+
+    #[test]
+    fn parse_used_mru_orders_most_recently_drawn_first_and_ignores_cut_tail() {
+        let raw = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+                    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\
+                    cccccccccccccccccccccccccccccccc\n\
+                    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+                    deadbeef";
+        assert_eq!(
+            parse_used_mru(raw),
+            vec![
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "cccccccccccccccccccccccccccccccc",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ]
+        );
+    }
+}

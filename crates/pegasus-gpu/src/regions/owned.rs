@@ -662,6 +662,46 @@ impl Owned {
         }
     }
 
+    /// All GPU-owned byte spans `[lo, hi)` (both alias pool and taken WC-heap buffers)
+    /// sharing a byte with `[at, at + len)`, ascending.
+    pub(super) fn owned_ranges_meeting(&self, at: usize, len: usize) -> Vec<(usize, usize)> {
+        let end = stretch(at, len);
+        let mut out = Vec::new();
+        if let Some([pool, taken]) = self.spans.look() {
+            let pool_v = pool.verdict(pool.crosses(at, end));
+            let taken_v = taken.verdict(taken.crosses(at, end));
+            if pool_v == Verdict::No && taken_v == Verdict::No {
+                return out;
+            }
+            let pool_ranges = match pool_v {
+                Verdict::No => Some(Vec::new()),
+                Verdict::Yes => Some(vec![(pool.lo, pool.hi)]),
+                Verdict::Look => self.pool_seq.crossing_ranges_asc(at, end),
+            };
+            let taken_ranges = match taken_v {
+                Verdict::No => Some(Vec::new()),
+                Verdict::Yes => Some(vec![(taken.lo, taken.hi)]),
+                Verdict::Look => self.taken_seq.crossing_ranges_asc(at, end),
+            };
+            if let (Some(mut p), Some(mut t)) = (pool_ranges, taken_ranges) {
+                if p.is_empty() {
+                    return t;
+                }
+                if t.is_empty() {
+                    return p;
+                }
+                p.append(&mut t);
+                p.sort_unstable_by_key(|&(lo, _)| lo);
+                return p;
+            }
+        }
+        let book = self.book();
+        out.extend(book.pool_crossing(at, end));
+        out.extend(book.taken_crossing(at, end).map(|(lo, buf)| (lo, buf.end)));
+        out.sort_unstable_by_key(|&(lo, _)| lo);
+        out
+    }
+
     pub(super) fn pool_ranges(&self) -> Vec<(usize, usize)> {
         match self.judged(|p, _| (p, p.verdict(true))) {
             Some((_, Verdict::No)) => Vec::new(),

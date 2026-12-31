@@ -1083,6 +1083,11 @@ fn parse_setting_value(spec: &SettingDef, raw: &str) -> Option<ChoicePick> {
                 return choice_index_by_val(spec, id).map(Some);
             }
         }
+        SettingTarget::SolariusGi => {
+            if let Some(mode) = pegasus_gpu::rt_solarius::SolariusMode::parse(trimmed) {
+                return choice_index_by_val(spec, f64::from(mode.as_u8())).map(Some);
+            }
+        }
         _ => {}
     }
 
@@ -1255,6 +1260,9 @@ fn parse_env_value(spec: &SettingDef, var_name: &str, trimmed: &str) -> Option<f
             "2" | "quality" | "high" => Some(2.0),
             _ => None,
         },
+        SettingTarget::SolariusGi => {
+            pegasus_gpu::rt_solarius::SolariusMode::parse(trimmed).map(|m| f64::from(m.as_u8()))
+        }
         SettingTarget::HdrToneMapper => match trimmed.to_ascii_lowercase().as_str() {
             "0" | "game" | "stock" => Some(0.0),
             "1" | "neutral" | "pbr" => Some(1.0),
@@ -1665,6 +1673,12 @@ pub(super) fn apply_layer_target(dest: SettingTarget, value: Option<f64>) {
             );
             pegasus_gpu::rt_rtao::set_quality(q);
         }
+        SettingTarget::SolariusGi => {
+            let mode = pegasus_gpu::rt_solarius::SolariusMode::from_u8(
+                value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u8),
+            );
+            pegasus_gpu::rt_solarius::set_mode(mode);
+        }
         SettingTarget::HdrToneMapper => {
             let tm = pegasus_gpu::hdr::HdrToneMapper::from_u8(
                 value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u8),
@@ -1832,6 +1846,7 @@ pub(super) fn status_of(spec: &SettingDef) -> String {
         SettingTarget::RtaoEnabled | SettingTarget::RtaoQuality => {
             pegasus_gpu::rt_rtao::status_text()
         }
+        SettingTarget::SolariusGi => pegasus_gpu::rt_solarius::status_text(),
         SettingTarget::Hdr10
         | SettingTarget::HdrPaperWhite
         | SettingTarget::HdrPeakNits
@@ -1962,6 +1977,12 @@ pub(super) fn display_choice(target: SettingTarget, text: &str) -> String {
             "performance" => String::from("Performance (1 rpp)"),
             "balanced" => String::from("Balanced (2 rpp)"),
             "quality" => String::from("Quality (4 rpp)"),
+            _ => String::from(text),
+        },
+        SettingTarget::SolariusGi => match text {
+            "off" => String::from("Off"),
+            "high" => String::from("High (2-Bounce)"),
+            "overdrive" => String::from("Overdrive (4-Bounce)"),
             _ => String::from(text),
         },
         SettingTarget::HdrToneMapper => match text {
@@ -2118,6 +2139,7 @@ pub const RESTART_STRIPPED_ENV_VARS: &[&str] = &[
     "PEGASUS_GI_PROBE_LATCH",
     "PEGASUS_RTAO",
     "PEGASUS_RTAO_QUALITY",
+    "PEGASUS_SOLARIUS_GI",
     "PEGASUS_HDR_TONEMAPPER",
 ];
 
@@ -5305,6 +5327,116 @@ tc_rt_bvh_distance = default\n";
         super::load(ini.clone());
         assert_eq!(super::requested_resolution(), Some((3840, 2160)));
 
+        *super::lock_runtime() = None;
+        let _ = std::fs::remove_file(&ini);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn solarius_setting_defaults_off_and_roundtrips_ini() {
+        use pegasus_gpu::rt_solarius::{self, SolariusMode};
+
+        let _serial = super::TEST_STATE_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let spec = SETTING_DEFS
+            .iter()
+            .find(|s| s.key == "solarius_gi")
+            .expect("missing solarius_gi setting");
+
+        assert_eq!(spec.target.layer_default(), Some("off"));
+        assert_eq!(spec.when, super::SettingWhen::Now);
+        assert_eq!(spec.env, Some("PEGASUS_SOLARIUS_GI"));
+        assert!(
+            super::RESTART_STRIPPED_ENV_VARS.contains(&"PEGASUS_SOLARIUS_GI"),
+            "missing PEGASUS_SOLARIUS_GI in RESTART_STRIPPED_ENV_VARS"
+        );
+        assert_eq!(spec.choices.len(), 3);
+        assert_eq!(spec.choices[0].value, 0.0);
+        assert_eq!(spec.choices[1].value, 1.0);
+        assert_eq!(spec.choices[2].value, 2.0);
+
+        for (raw, expected_val) in [
+            ("off", 0.0),
+            ("OFF", 0.0),
+            ("high", 1.0),
+            ("HIGH", 1.0),
+            ("2bounce", 1.0),
+            ("2-bounce", 1.0),
+            ("overdrive", 2.0),
+            ("OverDrive", 2.0),
+            ("4bounce", 2.0),
+            ("4-bounce", 2.0),
+        ] {
+            let parsed = super::parse_setting_value(spec, raw)
+                .flatten()
+                .map(|i| spec.choices[i].value);
+            assert_eq!(parsed, Some(expected_val), "setting raw={raw}");
+            assert_eq!(
+                super::parse_env_value(spec, "PEGASUS_SOLARIUS_GI", raw),
+                Some(expected_val),
+                "env raw={raw}"
+            );
+        }
+        assert_eq!(super::parse_setting_value(spec, "invalid"), None);
+        assert_eq!(
+            super::parse_env_value(spec, "PEGASUS_SOLARIUS_GI", "invalid"),
+            None
+        );
+
+        assert_eq!(super::display_choice(spec.target, "off"), "Off");
+        assert_eq!(
+            super::display_choice(spec.target, "high"),
+            "High (2-Bounce)"
+        );
+        assert_eq!(
+            super::display_choice(spec.target, "overdrive"),
+            "Overdrive (4-Bounce)"
+        );
+
+        let dir = std::env::temp_dir().join(format!("pegasus_solarius_ini_{}", std::process::id()));
+        ensure_test_dir(&dir);
+        let ini = dir.join("settings.ini");
+
+        // 1. Absent from INI -> defaults to Off and resets global atomic.
+        rt_solarius::set_mode(SolariusMode::Overdrive);
+        std::fs::write(&ini, "[graphics]\n").unwrap();
+        super::load(ini.clone());
+        assert_eq!(rt_solarius::mode(), SolariusMode::Off);
+        assert!(!rt_solarius::is_active());
+
+        // 2. INI roundtrip for high, overdrive, and off.
+        for (token, expected) in [
+            ("high", SolariusMode::High),
+            ("overdrive", SolariusMode::Overdrive),
+            ("off", SolariusMode::Off),
+        ] {
+            std::fs::write(&ini, format!("[graphics]\nsolarius_gi = {token}\n")).unwrap();
+            super::load(ini.clone());
+            assert_eq!(rt_solarius::mode(), expected, "load token={token}");
+            let guard = super::lock_runtime();
+            let rt = guard.as_ref().unwrap();
+            let slot = rt
+                .slots
+                .iter()
+                .find(|s| s.spec.key == "solarius_gi")
+                .unwrap();
+            assert_eq!(
+                slot.override_value(None),
+                Some(f64::from(expected.as_u8())),
+                "slot value token={token}"
+            );
+            assert_eq!(
+                slot.spec.choices[expected.as_u8() as usize].text,
+                token,
+                "canonical INI choice text"
+            );
+        }
+
+        // 3. Reset runtime cleanly back to Off.
+        std::fs::write(&ini, "[graphics]\n").unwrap();
+        super::load(ini.clone());
+        assert_eq!(rt_solarius::mode(), SolariusMode::Off);
         *super::lock_runtime() = None;
         let _ = std::fs::remove_file(&ini);
         let _ = std::fs::remove_dir(&dir);

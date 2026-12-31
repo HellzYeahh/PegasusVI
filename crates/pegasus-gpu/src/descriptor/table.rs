@@ -411,6 +411,42 @@ fn next_generation(generation: u32) -> u32 {
     }
 }
 
+/// Lock-free paged mirror of each global `VIEWS` table entry's current generation
+/// (`4096` entries per page, up to `4,194,304` entries). Written exclusively under
+/// the `VIEWS` mutex so `native_desc` direct copies can verify table-entry liveness
+/// in one `AtomicU32::load(Acquire)` with zero lock contention.
+const LIVE_GEN_PAGE_LEN: usize = 4096;
+const LIVE_GEN_PAGES: usize = 1024;
+static LIVE_GEN: [OnceLock<Box<[AtomicU32]>>; LIVE_GEN_PAGES] =
+    [const { OnceLock::new() }; LIVE_GEN_PAGES];
+
+#[inline]
+fn set_live_gen(entry: u32, generation: u32) {
+    let idx = entry as usize;
+    let Some(slot) = LIVE_GEN.get(idx / LIVE_GEN_PAGE_LEN) else {
+        return;
+    };
+    let page = slot.get_or_init(|| (0..LIVE_GEN_PAGE_LEN).map(|_| AtomicU32::new(0)).collect());
+    page[idx & (LIVE_GEN_PAGE_LEN - 1)].store(generation, Ordering::Release);
+}
+
+/// Lock-free check that global view-table entry `index` still holds `generation_word`
+/// (never ended by `forget` or ownerless eviction).
+#[inline]
+pub(crate) fn entry_generation_matches(index: u32, generation_word: u32) -> bool {
+    if generation_word == 0 || (generation_word >> KIND_SHIFT) != 0 {
+        return false;
+    }
+    let idx = index as usize;
+    let Some(page) = LIVE_GEN
+        .get(idx / LIVE_GEN_PAGE_LEN)
+        .and_then(OnceLock::get)
+    else {
+        return false;
+    };
+    page[idx & (LIVE_GEN_PAGE_LEN - 1)].load(Ordering::Acquire) == generation_word
+}
+
 impl Views {
     /// The number of `shape`, numbered now if it has none; `None` when the
     /// numbers are used up (the view is a table entry then).
@@ -439,22 +475,30 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (new, or one
     /// freed, when the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
-        self.entry_kept(view, ownerless_limit())
+        self.entry_kept_with(view, ownerless_limit(), true)
     }
 
     /// [`Views::entry`], keeping at most `cap` entries of views with no
     /// resource (0: all of them).
+    #[cfg(test)]
     pub(super) fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        self.entry_kept_with(view, cap, false)
+    }
+
+    fn entry_kept_with(&mut self, view: View, cap: usize, sync_global: bool) -> [u32; 2] {
         let no_owner =
             matches!(view, View::Constant(..) | View::Placed(..)) && view.resources() == [0; 2];
         let new = !self.index.contains_key(&view);
         let words = self.find_or_add(view);
+        if sync_global {
+            set_live_gen(words[0], words[1]);
+        }
         if no_owner && new {
             let [entry, generation] = words;
             self.ownerless.push_back((entry, generation));
             while cap > 0 && self.ownerless.len() > cap {
                 if let Some((oldest, generation)) = self.ownerless.pop_front() {
-                    self.let_go(oldest, generation);
+                    self.let_go(oldest, generation, sync_global);
                 }
             }
         }
@@ -464,7 +508,7 @@ impl Views {
     /// Frees entry `i` if it still holds the view it held at `generation`
     /// (it may have been freed and given to another view since). A record
     /// naming that generation reads as no view from here on.
-    fn let_go(&mut self, entry: u32, generation: u32) {
+    fn let_go(&mut self, entry: u32, generation: u32, sync_global: bool) {
         let Some((view, now)) = self.list.get(entry as usize) else {
             return;
         };
@@ -473,7 +517,11 @@ impl Views {
         }
         let gone = view.clone();
         self.index.remove(&gone);
-        self.list[entry as usize].1 = next_generation(generation);
+        let next = next_generation(generation);
+        self.list[entry as usize].1 = next;
+        if sync_global {
+            set_live_gen(entry, 0);
+        }
         self.free.push(entry);
     }
 
@@ -661,6 +709,7 @@ pub(crate) fn forget(resource: usize) {
     let mut ended_log = ENDED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut any_ended = false;
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // An entry freed through the view's other resource may hold another
@@ -671,7 +720,10 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         // (A generation below the bits that mark a record as no entry.)
-        views.list[i as usize].1 = next_generation(generation);
+        let next = next_generation(generation);
+        views.list[i as usize].1 = next;
+        set_live_gen(i, 0);
+        any_ended = true;
         // The view's other resource (a counter) keeps a stale entry, which
         // its own release skips.
         views.free.push(i);
@@ -684,5 +736,58 @@ pub(crate) fn forget(resource: usize) {
         // Under the lock: a staged view made of the entry after this asks for
         // its generation and finds the new one.
         super::stage::forgot(i, generation);
+    }
+    if any_ended {
+        crate::native_desc::on_views_forgotten();
+    }
+}
+
+#[cfg(test)]
+mod live_gen_tests {
+    use super::*;
+
+    fn live_gen_raw(index: u32) -> u32 {
+        let idx = index as usize;
+        LIVE_GEN
+            .get(idx / LIVE_GEN_PAGE_LEN)
+            .and_then(OnceLock::get)
+            .map_or(0, |page| {
+                page[idx & (LIVE_GEN_PAGE_LEN - 1)].load(Ordering::Acquire)
+            })
+    }
+
+    #[test]
+    fn entry_generation_matches_tracks_live_and_forgotten_resource_views() {
+        const FAKE_RES: usize = 0x0000_743B_0000_1234;
+        const FAKE_RES_NEXT: usize = 0x0000_743B_0000_5678;
+        let view = View::Shader(FAKE_RES, None);
+        let [idx, gen_word] = words_for(view);
+        assert_eq!(gen_word >> KIND_SHIFT, 0);
+        assert_eq!(live_gen_raw(idx), gen_word);
+        assert!(entry_generation_matches(idx, gen_word));
+        assert!(!entry_generation_matches(idx, gen_word + 1));
+        assert!(!entry_generation_matches(idx, 0));
+
+        forget(FAKE_RES);
+        assert_eq!(
+            live_gen_raw(idx),
+            0,
+            "forget() must immediately zero LIVE_GEN so freed slots read inactive"
+        );
+        assert!(
+            !entry_generation_matches(idx, gen_word),
+            "forget() must immediately invalidate lock-free LIVE_GEN"
+        );
+        assert!(!entry_generation_matches(idx, next_generation(gen_word)));
+
+        // Re-allocating a fresh view must publish its non-zero generation into LIVE_GEN.
+        let [idx2, gen2] = words_for(View::Shader(FAKE_RES_NEXT, None));
+        assert_eq!(live_gen_raw(idx2), gen2);
+        assert!(entry_generation_matches(idx2, gen2));
+        if idx2 == idx {
+            assert_ne!(gen2, gen_word);
+        }
+        forget(FAKE_RES_NEXT);
+        assert_eq!(live_gen_raw(idx2), 0);
     }
 }

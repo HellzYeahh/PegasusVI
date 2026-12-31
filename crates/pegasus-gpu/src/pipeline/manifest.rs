@@ -27,10 +27,10 @@ use std::{
 
 const MANIFEST_FILENAME: &str = "warm-manifest-pegasus-v1.bin";
 const MANIFEST_MAGIC: [u8; 8] = *b"PEGMAN02";
-const FORMAT_SALT: &[u8] = b"pegasus-warm-manifest-v2";
-const SHADER_ABI_SALT: &[u8] = b"pegasus-shader-abi-v1";
+const FORMAT_SALT: &[u8] = b"pegasus-warm-manifest-v3";
+const SHADER_ABI_SALT: &[u8] = b"pegasus-shader-abi-v2";
 /// Explicit schema version bumped ONLY when pipeline descriptor/root-signature/blob layout changes.
-const PIPELINE_DESC_SCHEMA_VERSION: u32 = 2;
+const PIPELINE_DESC_SCHEMA_VERSION: u32 = 3;
 const DIGEST_LEN: usize = 32;
 /// Header layout (`PEGMAN02`): 8-byte magic + 32-byte full env digest + 32-byte static shader ABI.
 const HEADER_LEN: usize = 8 + DIGEST_LEN + DIGEST_LEN;
@@ -132,6 +132,10 @@ const RUNTIME_ONLY_KNOBS: &[&str] = &[
     "PHASE78_OPT",
     "EARLY_REPLAY",
     "BIND_OPT",
+    "SPACE2_COST",
+    "FG_MEGA_BASELINE",
+    "MESH_INDIRECT_BASELINE",
+    "ZERO_REPLAY",
     "CLWB_LEDGER",
     "CLWB_VERIFY",
     "DIRECT_TEX_HANDLES",
@@ -147,6 +151,7 @@ const RUNTIME_ONLY_KNOBS: &[&str] = &[
     "CPU_TURBO",
     "XBL_STUB",
     "LPT_PRIORITY_BOOST",
+    "BENCH_DRIVE",
 ];
 
 /// Families of such variables, by what follows `PEGASUS_`.
@@ -1254,6 +1259,40 @@ mod tests {
     }
 
     #[test]
+    fn d47_cost_controls_preserve_warm_manifest_exactly() {
+        let keys = [
+            "PEGASUS_SPACE2_COST",
+            "PEGASUS_FG_MEGA_BASELINE",
+            "PEGASUS_MESH_INDIRECT_BASELINE",
+            "PEGASUS_ZERO_REPLAY",
+        ];
+        let digest = |value: Option<&str>| {
+            let mut inputs = baseline_inputs();
+            inputs.sensitive_env = collect_blob_affecting_env(
+                std::iter::once(("PEGASUS_SPACE2".into(), "all".into())).chain(
+                    value
+                        .into_iter()
+                        .flat_map(|v| keys.map(|k| (k.into(), v.into()))),
+                ),
+            );
+            inputs.compute_digest()
+        };
+        for value in ["0", "1", "control", "control-compute"] {
+            assert_eq!(digest(None), digest(Some(value)));
+        }
+        for key in keys {
+            assert!(runtime_only(key));
+            assert!(!env_key_affects_pso_blobs(OsStr::new(
+                &key.to_ascii_lowercase()
+            )));
+            assert!(env_key_affects_pso_blobs(OsStr::new(&format!(
+                "{key}_EXTRA"
+            ))));
+        }
+        assert!(env_key_affects_pso_blobs(OsStr::new("PEGASUS_SPACE2")));
+    }
+
+    #[test]
     fn pass29c1_runtime_knobs_never_invalidate_manifest() {
         for var in [
             "PEGASUS_CLWB_LEDGER",
@@ -1280,5 +1319,57 @@ mod tests {
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         );
         assert_eq!(base_env, with_p29c1);
+    }
+
+    #[test]
+    fn compiler6_schema_bump_rejects_v370_manifest_and_keys_on_c6_switches() {
+        // Reconstruct a v3.7.0 (`v1` ABI salt, `PIPELINE_DESC_SCHEMA_VERSION = 2`) static ABI digest.
+        let mut old_abi = blake3::Hasher::default();
+        let push = |h: &mut blake3::Hasher, data: &[u8]| {
+            h.update(&(data.len() as u64).to_le_bytes());
+            h.update(data);
+        };
+        push(&mut old_abi, b"pegasus-shader-abi-v1");
+        for src in pegasus_shader::sources()
+            .iter()
+            .copied()
+            .chain(std::iter::once(include_str!("../shader_cache.rs")))
+        {
+            push(&mut old_abi, src.as_bytes());
+        }
+        push(&mut old_abi, env!("CARGO_PKG_VERSION").as_bytes());
+        push(&mut old_abi, &2u32.to_le_bytes());
+        push(
+            &mut old_abi,
+            &super::super::samplers::canonical_table_digest(),
+        );
+        push(&mut old_abi, &[u8::from(cfg!(feature = "diagnostics"))]);
+        let stale_abi = *old_abi.finalize().as_bytes();
+
+        let cur_abi = static_shader_abi_digest();
+        assert_ne!(
+            stale_abi, cur_abi,
+            "Compiler 6.0 schema bump (v2 salt + schema v3) must invalidate stale v3.7.0 ABI digests"
+        );
+
+        let cur_env = baseline_inputs().compute_digest();
+        let stale_manifest = encode_manifest(&cur_env, &stale_abi, vec![([1u8; 16], [2u8; 16])]);
+        assert!(
+            decode_manifest(&stale_manifest, &cur_env, &cur_abi).is_none(),
+            "stale v3.7.0 PEGMAN02 manifest bytes must fail decode_manifest cleanly"
+        );
+
+        // `PEGASUS_C6_OPT` and `PEGASUS_C6_TABLES` alter emitted DXIL/root sigs and MUST perturb manifest digest.
+        for var in ["PEGASUS_C6_OPT", "PEGASUS_C6_TABLES"] {
+            assert!(
+                pegasus_shader::SWITCHES.contains(&var),
+                "{var} must be registered in pegasus_shader::SWITCHES"
+            );
+            assert!(
+                env_key_affects_pso_blobs(OsStr::new(var)),
+                "{var} must perturb warm pipeline manifest digest"
+            );
+        }
+        assert_eq!(pegasus_shader::SHADER_CACHE_SCHEMA_VERSION, 6);
     }
 }

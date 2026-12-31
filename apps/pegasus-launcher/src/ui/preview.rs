@@ -339,11 +339,25 @@ pub(super) mod tests {
     pub(super) fn check_modal_hits(state: &LauncherState, hits: &[HitBox], w: u32, h: u32) {
         assert!(state.launch_shortcut(hits).is_none());
         if state.hyperion.native_bake_prompt.is_some() {
-            assert_eq!(hits.len(), 2);
+            assert_eq!(hits.len(), 4);
             assert!(
                 hits.iter()
                     .any(|hit| hit.enabled && hit.action == ActionId::CancelNativeRenderBake)
             );
+            assert!(hits.iter().any(|hit| {
+                hit.enabled
+                    && hit.action
+                        == ActionId::HyperionSetBakeMode(
+                            crate::hyperion::HyperionBakeMode::TexturesOnly,
+                        )
+            }));
+            assert!(hits.iter().any(|hit| {
+                hit.enabled
+                    && hit.action
+                        == ActionId::HyperionSetBakeMode(
+                            crate::hyperion::HyperionBakeMode::TexturesAndPieces,
+                        )
+            }));
             assert_eq!(
                 hits.iter()
                     .any(|hit| hit.enabled && hit.action == ActionId::ConfirmNativeRenderBake),
@@ -1159,6 +1173,7 @@ pub(super) mod tests {
             );
             assert!(state.max_scroll_y[Tab::Shaders.index()] > 0.0);
             for expected in [
+                ActionId::HyperionSetLearning(true),
                 ActionId::HyperionSetCodec(PgtxCodec::GDeflate),
                 ActionId::HyperionSetCodec(PgtxCodec::Zstd),
                 ActionId::HyperionSetCodec(PgtxCodec::Zlib),
@@ -1166,6 +1181,8 @@ pub(super) mod tests {
                 ActionId::HyperionSetScope(BakeScope::All),
                 ActionId::HyperionSetScope(BakeScope::CityCore),
                 ActionId::HyperionSetScope(BakeScope::HotDriving),
+                ActionId::HyperionSetBakeMode(crate::hyperion::HyperionBakeMode::TexturesOnly),
+                ActionId::HyperionSetBakeMode(crate::hyperion::HyperionBakeMode::TexturesAndPieces),
                 ActionId::HyperionPickFolder,
                 ActionId::HyperionResetFolder,
                 ActionId::HyperionOpenFolder,
@@ -1177,7 +1194,8 @@ pub(super) mod tests {
             ] {
                 let selected = expected
                     == ActionId::HyperionSetCodec(state.hyperion.selected_codec)
-                    || expected == ActionId::HyperionSetScope(state.hyperion.selected_scope);
+                    || expected == ActionId::HyperionSetScope(state.hyperion.selected_scope)
+                    || expected == ActionId::HyperionSetBakeMode(state.hyperion.bake_mode);
                 assert_eq!(
                     hits.contains(&expected),
                     !selected,
@@ -1524,6 +1542,17 @@ pub(super) mod tests {
                     "{page:?} missing {key:?}"
                 );
                 assert!(hits.contains(&key), "missing option {key:?}");
+                if page == QuickPage::Graphics {
+                    use crate::settings_io::SolariusGiMode;
+                    assert!(
+                        hits.contains(&SetSolariusGi(SolariusGiMode::High)),
+                        "QuickPage::Graphics missing SetSolariusGi(High)"
+                    );
+                    assert!(
+                        hits.contains(&SetSolariusGi(SolariusGiMode::Overdrive)),
+                        "QuickPage::Graphics missing SetSolariusGi(Overdrive)"
+                    );
+                }
                 if page != QuickPage::All {
                     assert!(hits.contains(&QuickOptions(QuickPage::All)));
                     continue;
@@ -1701,12 +1730,25 @@ pub(super) mod tests {
             codec: PgtxCodec::Zstd,
             scope: BakeScope::All,
             level: CompressionLevel::Default,
+            bake_mode: crate::hyperion::HyperionBakeMode::TexturesOnly,
             total_archives: 57,
             remaining_archives: 57,
             estimated_bytes: state.hyperion.status.disk.estimated_required_bytes, // ~55.62 GiB
             available_disk_bytes: Some(216_251_606_630),                          // ~201.40 GiB
             sufficient_space: true,
             packs_dir: PathBuf::from(r"<runtime>\cache\hyperion\packs"),
+            pieces_dir: PathBuf::from(r"<runtime>\cache\hyperion\pieces"),
+            pieces_pack_count: 0,
+            pieces_entry_count: 0,
+            pieces_existing_bytes: 0,
+            pieces_corrupt_packs: 0,
+            pieces_staged_files: 0,
+            pieces_additional_bytes: state
+                .hyperion
+                .status
+                .pieces
+                .estimate
+                .additional_bytes_needed,
             dstorage_gpu: true,
         };
 
@@ -1786,9 +1828,15 @@ pub(super) mod tests {
                 Some(&mut confirm_frame),
             )
             .unwrap();
-            assert_eq!(confirm_frame.hits.len(), 2);
+            assert_eq!(confirm_frame.hits.len(), 4);
             assert!(confirm_frame.enabled(ActionId::ConfirmNativeRenderBake));
             assert!(confirm_frame.enabled(ActionId::CancelNativeRenderBake));
+            assert!(confirm_frame.enabled(ActionId::HyperionSetBakeMode(
+                crate::hyperion::HyperionBakeMode::TexturesOnly
+            )));
+            assert!(confirm_frame.enabled(ActionId::HyperionSetBakeMode(
+                crate::hyperion::HyperionBakeMode::TexturesAndPieces
+            )));
 
             if w == 1280
                 && h == 800
@@ -1809,12 +1857,144 @@ pub(super) mod tests {
             }
         }
 
-        // 4. Low disk space + all-already-built prompt variants also render cleanly without overlap.
+        // 4. All textures ready with no geometry input. Keep Play and opt-in available.
+        state = ready_sample(&dir);
+        state.hyperion.status.partial_or_pending_archives = 0;
+        state.hyperion.status.disk.remaining_source_bytes = 0;
+        state.hyperion.status.disk.existing_pack_bytes = 54 << 30;
+        state.hyperion.status.reestimate_disk(PgtxCodec::Zstd);
+        state.hyperion.status.badge = crate::hyperion::PackBadge::Ready;
+        state.hyperion.status.scope = BakeScope::All;
+        state.hyperion.status.ready_archives = 57;
+        state.hyperion.status.total_archives = 57;
+        state.hyperion.status.pieces.entry_count = 0;
+        state.hyperion.status.pieces.pack_count = 0;
+        state.hyperion.status.pieces.corrupt_packs = 0;
+        state.hyperion.status.pieces.staged_capture_files = 0;
+        state
+            .hyperion
+            .status
+            .pieces
+            .estimate
+            .additional_bytes_needed = 0;
+        assert_eq!(state.hyperion.status.native_label(), "Textures ready");
+        assert_eq!(
+            state.hyperion.status.pieces.summary(),
+            "No geometry captured"
+        );
+        state.hyperion.status_line = state.hyperion.status.native_summary();
+        state.set_toast(ToastTone::Success, state.hyperion.status_line.clone());
+        let mut done_frame = Frame::new();
+        let done_files = render_tabs(
+            &dir.join("play_full_native_ready"),
+            &mut state,
+            1280,
+            800,
+            96.0,
+            &[Tab::Play],
+            Some(&mut done_frame),
+        )
+        .unwrap();
+        let play_hit = done_frame
+            .hits
+            .iter()
+            .find(|h| h.action == ActionId::LaunchGame)
+            .expect("Play button must stay present");
+        let native_hit = done_frame
+            .hits
+            .iter()
+            .find(|h| h.action == ActionId::PromptNativeRenderBake)
+            .expect("Texture status must remain visible below Play");
+        assert!(
+            native_hit.enabled,
+            "The player can opt into learning even with all textures ready"
+        );
+        assert!(
+            native_hit.rect.top > play_hit.rect.bottom,
+            "Full Native Prepare must sit directly below Play"
+        );
+        if let Some(ref dst) = export_dir {
+            fs::copy(
+                &done_files[0],
+                dst.join("preview_play_full_native_ready.png"),
+            )
+            .unwrap();
+        }
+        state.open_setup();
+        let mut setup_frame = Frame::new();
+        let files = render_tabs(
+            &dir.join("setup_ready"),
+            &mut state,
+            960,
+            648,
+            96.0,
+            &[Tab::Play],
+            Some(&mut setup_frame),
+        )
+        .unwrap();
+        assert!(setup_frame.enabled(ActionId::PromptNativeRenderBake));
+        if let Some(ref dst) = export_dir {
+            fs::copy(&files[0], dst.join("setup_ready.png")).unwrap();
+        }
         state.setup = Default::default();
+        for (name, enabled, entries, w, h) in [
+            ("narrow", false, 0, 960, 648),
+            ("waiting", true, 0, 1280, 800),
+            ("installed", true, 23, 1280, 800),
+        ] {
+            let pieces = &mut state.hyperion.status.pieces;
+            pieces.learning_enabled = enabled;
+            pieces.pack_count = usize::from(entries > 0);
+            pieces.entry_count = entries;
+            pieces.existing_bytes = entries * 4096;
+            state.hyperion.status_line = state.hyperion.status.native_summary();
+            state.set_toast(ToastTone::Info, state.hyperion.status_line.clone());
+            let mut frame = Frame::new();
+            let files = render_tabs(
+                &dir.join(name),
+                &mut state,
+                w,
+                h,
+                96.0,
+                &[Tab::Play],
+                Some(&mut frame),
+            )
+            .unwrap();
+            assert!(frame.enabled(ActionId::LaunchGame));
+            assert_eq!(frame.enabled(ActionId::PromptNativeRenderBake), !enabled);
+            if let Some(ref dst) = export_dir {
+                fs::copy(&files[0], dst.join(format!("play_{name}.png"))).unwrap();
+            }
+        }
+        state.scroll_y[Tab::Shaders.index()] = super::super::render::HYPERION_CARD_SCROLL_Y;
+        let mut frame = Frame::new();
+        let files = render_tabs(
+            &dir.join("learning"),
+            &mut state,
+            1280,
+            800,
+            96.0,
+            &[Tab::Shaders],
+            Some(&mut frame),
+        )
+        .unwrap();
+        assert!(frame.enabled(ActionId::HyperionSetLearning(false)));
+        if let Some(ref dst) = export_dir {
+            fs::copy(&files[0], dst.join("prepare_learning.png")).unwrap();
+        }
+        state = native_sample(&dir);
+
+        // 5. Low disk space, opt-in Geometry Pieces mode, and all-already-built prompt variants render cleanly without overlap.
         for variant in [
             NativeBakePrompt {
                 available_disk_bytes: Some(12u64 << 30),
                 sufficient_space: false,
+                ..prompt.clone()
+            },
+            NativeBakePrompt {
+                bake_mode: crate::hyperion::HyperionBakeMode::TexturesAndPieces,
+                remaining_archives: 0,
+                estimated_bytes: 0,
                 ..prompt.clone()
             },
             NativeBakePrompt {
@@ -1823,11 +2003,15 @@ pub(super) mod tests {
                 ..prompt
             },
         ] {
+            let learning = variant.bake_mode.include_pieces();
             state.hyperion.native_bake_prompt = Some(variant);
             let files = render_all_tab_previews(&dir.join("variants"), &mut state, 1280, 800, 96.0)
                 .unwrap();
             assert_eq!(files.len(), 1);
             assert!(fs::metadata(&files[0]).unwrap().len() > 8_000);
+            if learning && let Some(ref dst) = export_dir {
+                fs::copy(&files[0], dst.join("confirm_learning.png")).unwrap();
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);

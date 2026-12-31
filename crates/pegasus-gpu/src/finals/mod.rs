@@ -101,6 +101,26 @@ pub(crate) fn in_class(kind: FinalKind, addr: usize) -> bool {
     INDEX.in_class(kind, addr)
 }
 
+/// Live final-range `(lo, hi)` spans sharing a byte with `[lo, hi)`, ascending.
+/// Takes zero locks when `[lo, hi)` does not meet the published extent envelope.
+#[inline]
+pub(crate) fn live_spans_meeting(lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    if !touches(lo, hi) {
+        return Vec::new();
+    }
+    INDEX.read().meeting_spans(lo, hi)
+}
+
+/// Returns `true` iff live final ranges cover 100% of `[lo, hi)` with zero gaps.
+/// Takes zero locks when `[lo, hi)` does not meet the published extent envelope.
+#[inline]
+pub(crate) fn covers_whole_span(lo: usize, hi: usize) -> bool {
+    if lo >= hi || !touches(lo, hi) {
+        return false;
+    }
+    INDEX.read().covers_whole(lo, hi)
+}
+
 /// Final ranges with a byte in `[from, to)`, lowest first (diagnostics:
 /// the write-combined heap sorts its refreshes by them).
 #[cfg(feature = "diagnostics")]
@@ -142,6 +162,11 @@ pub(crate) const END_KINDS: usize = 8;
 /// Books the ranges in `dropped` as ended for `reason` (diagnostics only;
 /// a release build does nothing here).
 fn note_gone(dropped: &[Arc<FinalRange>], reason: EndReason) {
+    for range in dropped {
+        if range.class == FinalKind::WriteCombined {
+            crate::uma_reclaim::invalidate_bg_range(range.lo, range.hi.saturating_sub(range.lo));
+        }
+    }
     #[cfg(feature = "diagnostics")]
     {
         let by_us = matches!(reason, EndReason::ShaderOutputBack | EndReason::OurWrite);
@@ -154,7 +179,7 @@ fn note_gone(dropped: &[Arc<FinalRange>], reason: EndReason) {
         }
     }
     #[cfg(not(feature = "diagnostics"))]
-    let _ = (dropped, reason);
+    let _ = reason;
 }
 
 /// Ends every final range sharing a byte with `[from, to)`, booked under

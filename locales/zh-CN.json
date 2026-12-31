@@ -328,6 +328,8 @@
     "setting.fg_rt_lights.about": "实时升级自适应光追局部光与 1/2 RPP 太阳阴影（需开启光追局部阴影）。",
     "setting.fg_rt_water.label": "纯光追水面反射",
     "setting.fg_rt_water.about": "强制纯 DXR 1.2 水面反射，禁用 SSR 回退与预算裁剪，实时生效。",
+    "setting.solarius_gi.label": "Solarius 多反弹光追",
+    "setting.solarius_gi.about": "可选的多反弹光追漫反射光照（2-4 次反弹），原生接入时序解析与 DLSS-RR。默认关闭，需开启光线追踪。",
     "setting.reflection_quality.label": "环境反射立方图",
     "setting.reflection_quality.about": "世界环境反射贴图分辨率（低：128px / 7 级，高：256px / 8 级）。",
     "setting.mirror_quality.label": "镜面反射",
@@ -556,6 +558,18 @@
     "status.fg_rt_lights_armed": "已就绪：等待光追阴影渲染阶段。",
     "status.fg_rt_lights_active": "已生效：已升级 {0} 个光追阴影阶段。",
     "status.fg_rt_water_armed": "已就绪：等待光追水面渲染阶段。",
-    "status.fg_rt_water_active": "已生效：已升级 {0} 个光追水面阶段。"
+    "status.fg_rt_water_active": "已生效：已升级 {0} 个光追水面阶段。",
+
+    "hyperion.bake_mode.label": "烘焙模式",
+    "hyperion.bake_mode.textures_only": "仅纹理",
+    "hyperion.bake_mode.textures_and_pieces": "纹理 + 几何数据块（可选）",
+    "hyperion.bake_mode.textures_only_hint": "默认：仅转换纹理。未烘焙时仍保持零烘焙即开即玩（0 B）。",
+    "hyperion.bake_mode.textures_and_pieces_hint": "可选：在纹理之外额外启用已校验的 DirectStorage 几何加速包（预计 {0}）。",
+    "hyperion.pieces.label": "几何数据块（可选）",
+    "hyperion.pieces.status_zero_bake": "零烘焙默认生效（0 个数据包，磁盘占用 0 B）。",
+    "hyperion.pieces.status_ready": "{0} 个几何数据包已就绪（{1} 项，磁盘占用 {2}）。",
+    "hyperion.pieces.status_corrupt": "{0} 个几何数据包校验失败，需要重建。",
+    "hyperion.pieces.estimate": "预计几何包磁盘空间：{0}",
+    "hyperion.pieces.confirm_note": "几何加速完全可选，原始游戏文件绝不会被修改。"
   }
 }

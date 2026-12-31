@@ -328,6 +328,8 @@
     "setting.fg_rt_lights.about": "Yerel RT ışıkları ve 1/2 RPP güneş gölgelerini canlı yükseltir (RT Yerel Gölgeler gerekir).",
     "setting.fg_rt_water.label": "Saf RT Su Yansıması",
     "setting.fg_rt_water.about": "SSR yedeği veya bütçe kırpması olmadan tam DXR 1.2 su yansıması. Canlı.",
+    "setting.solarius_gi.label": "Solarius RT Overdrive",
+    "setting.solarius_gi.about": "İsteğe bağlı çok sekmeli RT aydınlatma (2-4 sekme), zamansal çözüm ve DLSS-RR ile. Varsayılan kapalı; RT gerekir.",
     "setting.reflection_quality.label": "Yansıma Küp Haritası",
     "setting.reflection_quality.about": "Çevre küp haritası çözünürlüğü (Düşük: 128 px / 7 mip, Yüksek: 256 px / 8 mip).",
     "setting.mirror_quality.label": "Ayna Yansımaları",
@@ -556,6 +558,18 @@
     "status.fg_rt_lights_armed": "Hazır: RT gölge aşamaları bekleniyor.",
     "status.fg_rt_lights_active": "Etkin: {0} RT gölge aşaması yükseltildi.",
     "status.fg_rt_water_armed": "Hazır: RT su aşamaları bekleniyor.",
-    "status.fg_rt_water_active": "Etkin: {0} RT su aşaması yükseltildi."
+    "status.fg_rt_water_active": "Etkin: {0} RT su aşaması yükseltildi.",
+
+    "hyperion.bake_mode.label": "Hazırlama Modu",
+    "hyperion.bake_mode.textures_only": "Yalnızca Dokular",
+    "hyperion.bake_mode.textures_and_pieces": "Dokular + Geometri Paketleri (İsteğe Bağlı)",
+    "hyperion.bake_mode.textures_only_hint": "Varsayılan: yalnızca dokuları dönüştürür. Hazırlamasız anında oyun etkin kalır (0 B).",
+    "hyperion.bake_mode.textures_and_pieces_hint": "İsteğe bağlı: dokuların yanında doğrulanmış DirectStorage geometri paketleri ekler (yaklaşık {0}).",
+    "hyperion.pieces.label": "Geometri Paketleri (İsteğe Bağlı)",
+    "hyperion.pieces.status_zero_bake": "Hazırlamasız varsayılan etkin (0 paket, diskte 0 B).",
+    "hyperion.pieces.status_ready": "{0} geometri paketi hazır ({1} kayıt, diskte {2}).",
+    "hyperion.pieces.status_corrupt": "{0} geometri paketi doğrulamadan geçemedi ve yeniden oluşturulmalı.",
+    "hyperion.pieces.estimate": "Tahmini geometri alanı: {0}",
+    "hyperion.pieces.confirm_note": "Geometri hızlandırması tamamen isteğe bağlıdır. Orijinal oyun dosyaları asla değiştirilmez."
   }
 }

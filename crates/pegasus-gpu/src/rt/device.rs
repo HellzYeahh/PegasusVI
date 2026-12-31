@@ -273,6 +273,17 @@ pub(crate) fn status_info() -> (bool, u64) {
     )
 }
 
+/// Full RT readiness snapshot for downstream feature gates (e.g. `rt::solarius`):
+/// `(rt_live, user_disabled, setup_attempted, tier)`.
+pub(super) fn status_probe() -> (bool, bool, bool, u64) {
+    (
+        made().is_some(),
+        is_user_disabled(),
+        SETUP.get().is_some(),
+        TIER.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// The pool's card address ([`SLOT_POOL`]); `None` before [`Setup`].
 #[rustfmt::skip]
 pub(crate) fn pool() -> Option<u64> { made().map(|setup| setup.copies.pool.gpu) }

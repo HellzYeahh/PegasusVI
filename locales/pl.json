@@ -328,6 +328,8 @@
     "setting.fg_rt_lights.about": "Podnosi jakość świateł RT i cieni słońca 1/2 RPP na żywo (wymaga Cieni lokalnych RT).",
     "setting.fg_rt_water.label": "Czysta woda RT",
     "setting.fg_rt_water.about": "Wymusza pełne odbicia wody DXR 1.2 bez SSR ani redukcji budżetu. Na żywo.",
+    "setting.solarius_gi.label": "Solarius RT Overdrive",
+    "setting.solarius_gi.about": "Opcjonalne wielokrotne odbicia GI RT (2-4 odbicia) z filtracją czasową i DLSS-RR. Domyślnie wyłączone; wymaga RT.",
     "setting.reflection_quality.label": "Cubemapy odbić",
     "setting.reflection_quality.about": "Rozdzielczość map sześciennych świata (Niska: 128 px, Wysoka: 256 px).",
     "setting.mirror_quality.label": "Odbicia w lustrach",
@@ -556,6 +558,18 @@
     "status.fg_rt_lights_armed": "Gotowe: czeka na etapy cieni RT.",
     "status.fg_rt_lights_active": "Aktywne: ulepszono {0} etapów cieni RT.",
     "status.fg_rt_water_armed": "Gotowe: czeka na etapy wody RT.",
-    "status.fg_rt_water_active": "Aktywne: ulepszono {0} etapów wody RT."
+    "status.fg_rt_water_active": "Aktywne: ulepszono {0} etapów wody RT.",
+
+    "hyperion.bake_mode.label": "Tryb wypiekania",
+    "hyperion.bake_mode.textures_only": "Tylko tekstury",
+    "hyperion.bake_mode.textures_and_pieces": "Tekstury + Geometria (Opcjonalnie)",
+    "hyperion.bake_mode.textures_only_hint": "Domyślnie: konwertuje tylko tekstury. Natychmiastowe uruchomienie bez wypiekania pozostaje aktywne (0 B).",
+    "hyperion.bake_mode.textures_and_pieces_hint": "Opcjonalnie: dodaje zweryfikowane pakiety geometrii DirectStorage obok tekstur (ok. {0}).",
+    "hyperion.pieces.label": "Pakiety geometrii (Opcjonalnie)",
+    "hyperion.pieces.status_zero_bake": "Domyślny tryb bez wypiekania aktywny (0 pakietów, 0 B na dysku).",
+    "hyperion.pieces.status_ready": "Gotowe pakiety geometrii: {0} ({1} wpisów, {2} na dysku).",
+    "hyperion.pieces.status_corrupt": "Błąd weryfikacji {0} pakietów geometrii — wymagana odbudowa.",
+    "hyperion.pieces.estimate": "Szacowany rozmiar geometrii: {0}",
+    "hyperion.pieces.confirm_note": "Akceleracja geometrii jest w pełni opcjonalna. Oryginalne pliki gry nigdy nie są modyfikowane."
   }
 }

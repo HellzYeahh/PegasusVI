@@ -874,6 +874,7 @@ fn read_hit_record_safe(table_ptr: u64, count: u16, idx: u32) -> Option<HitGeomM
 
 /// Pure TLAS observation merger over raw 64-byte `D3D12_RAYTRACING_INSTANCE_DESC` records
 /// (factored out for deterministic unit testing).
+#[cfg(test)]
 pub(super) fn merge_tlas_observations<F>(
     raw_instances: &[u8],
     shapes: &HashMap<u64, BlasShape>,
@@ -929,98 +930,117 @@ where
         if !all_ok {
             continue;
         }
-
-        let entry = observed.entry(blas).or_insert_with(|| ObservedBlasMeta {
-            geoms: geoms.clone(),
-            multi_material: false,
-            shadow_masked: shadow_here,
-            needs_plain_revert: false,
-            static_upgrade_queued: false,
-            dynamic_upgrade_tried: false,
-            skips_counted: false,
-            refit_count: Arc::new(AtomicU32::new(0)),
-        });
-
-        let prev_multi = entry.multi_material;
-        let prev_shadow = entry.shadow_masked;
-        entry.shadow_masked |= shadow_here;
-        if entry.geoms.len() != geoms.len() {
-            entry.multi_material = true;
-        } else {
-            for (old_m, new_m) in entry.geoms.iter_mut().zip(geoms.iter()) {
-                old_m.shadow_masked |= shadow_here;
-                if !old_m.material_eq(new_m) {
-                    old_m.multi_material = true;
-                    entry.multi_material = true;
-                }
-            }
-        }
-        if entry.multi_material {
-            for m in &mut entry.geoms {
-                m.multi_material = true;
-            }
-            if !prev_multi {
-                OMM_SKIPPED_MULTIMAT.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        // Count skipped non-opaque geometries once per newly observed BLAS so telemetry captures
-        // all glass/water/decal/shadow-card surfaces filtered out before upgrade queueing.
-        if !entry.skips_counted {
-            entry.skips_counted = true;
-            for (g_idx, m) in entry.geoms.iter().enumerate() {
-                let was_non_opaque = if g_idx < 64 {
-                    (shape.non_opaque_mask & (1u64 << g_idx)) != 0
-                } else {
-                    true
-                };
-                if !was_non_opaque {
-                    continue;
-                }
-                match check_eligibility(m, false) {
-                    Eligibility::SkipSpecialSurface | Eligibility::SkipNonAlpha => {
-                        OMM_SKIPPED_NONALPHA.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Eligibility::SkipShadowCard => {
-                        OMM_SKIPPED_SHADOWCARD.fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // If an already OMM/ForceOpaque BLAS becomes multi-material, changes eligible material
-        // after `BlasVault` checkout, OR becomes shadow-masked with a non-class-3 non-opaque
-        // geometry (whose shadow parity requires `forbid_opaque`), trigger a clean revert!
-        let obs_sig = eligible_material_sig(&entry.geoms, shape.non_opaque_mask);
-        let parked_mat_mismatch = shape.material_sig != 0 && obs_sig != shape.material_sig;
-        let shadow_conflict = !prev_shadow
-            && entry.shadow_masked
-            && entry.geoms.iter().enumerate().any(|(g_idx, m)| {
-                let non_opaq = g_idx >= 64 || (shape.non_opaque_mask & (1u64 << g_idx)) != 0;
-                non_opaq && (m.flags0 & CLASS_MASK) != CLASS_SHADOW_UNCONDITIONAL
-            });
-        if shape.omm_or_forced
-            && ((entry.multi_material && !prev_multi) || shadow_conflict || parked_mat_mismatch)
-        {
-            if !entry.needs_plain_revert {
-                entry.needs_plain_revert = true;
-                to_revert.push(blas);
-            }
-        } else if shape.is_static
-            && !shape.omm_or_forced
-            && !entry.multi_material
-            && !entry.static_upgrade_queued
-            && entry.geoms.iter().enumerate().any(|(g_idx, m)| {
-                let non_opaq = g_idx >= 64 || (shape.non_opaque_mask & (1u64 << g_idx)) != 0;
-                non_opaq && matches!(check_eligibility(m, false), Eligibility::Eligible { .. })
-            })
-        {
-            entry.static_upgrade_queued = true;
-            to_upgrade.push(blas);
-        }
+        merge_one_observed_blas(
+            blas,
+            shape,
+            shadow_here,
+            geoms,
+            observed,
+            &mut to_upgrade,
+            &mut to_revert,
+        );
     }
 
     (to_upgrade, to_revert)
+}
+
+fn merge_one_observed_blas(
+    blas: u64,
+    shape: BlasShape,
+    shadow_here: bool,
+    geoms: Vec<HitGeomMeta>,
+    observed: &mut HashMap<u64, ObservedBlasMeta>,
+    to_upgrade: &mut Vec<u64>,
+    to_revert: &mut Vec<u64>,
+) {
+    let entry = observed.entry(blas).or_insert_with(|| ObservedBlasMeta {
+        geoms: geoms.clone(),
+        multi_material: false,
+        shadow_masked: shadow_here,
+        needs_plain_revert: false,
+        static_upgrade_queued: false,
+        dynamic_upgrade_tried: false,
+        skips_counted: false,
+        refit_count: Arc::new(AtomicU32::new(0)),
+    });
+
+    let prev_multi = entry.multi_material;
+    let prev_shadow = entry.shadow_masked;
+    entry.shadow_masked |= shadow_here;
+    if entry.geoms.len() != geoms.len() {
+        entry.multi_material = true;
+    } else {
+        for (old_m, new_m) in entry.geoms.iter_mut().zip(geoms.iter()) {
+            old_m.shadow_masked |= shadow_here;
+            if !old_m.material_eq(new_m) {
+                old_m.multi_material = true;
+                entry.multi_material = true;
+            }
+        }
+    }
+    if entry.multi_material {
+        for m in &mut entry.geoms {
+            m.multi_material = true;
+        }
+        if !prev_multi {
+            OMM_SKIPPED_MULTIMAT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // Count skipped non-opaque geometries once per newly observed BLAS so telemetry captures
+    // all glass/water/decal/shadow-card surfaces filtered out before upgrade queueing.
+    if !entry.skips_counted {
+        entry.skips_counted = true;
+        for (g_idx, m) in entry.geoms.iter().enumerate() {
+            let was_non_opaque = if g_idx < 64 {
+                (shape.non_opaque_mask & (1u64 << g_idx)) != 0
+            } else {
+                true
+            };
+            if !was_non_opaque {
+                continue;
+            }
+            match check_eligibility(m, false) {
+                Eligibility::SkipSpecialSurface | Eligibility::SkipNonAlpha => {
+                    OMM_SKIPPED_NONALPHA.fetch_add(1, Ordering::Relaxed);
+                }
+                Eligibility::SkipShadowCard => {
+                    OMM_SKIPPED_SHADOWCARD.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // If an already OMM/ForceOpaque BLAS becomes multi-material, changes eligible material
+    // after `BlasVault` checkout, OR becomes shadow-masked with a non-class-3 non-opaque
+    // geometry (whose shadow parity requires `forbid_opaque`), trigger a clean revert!
+    let obs_sig = eligible_material_sig(&entry.geoms, shape.non_opaque_mask);
+    let parked_mat_mismatch = shape.material_sig != 0 && obs_sig != shape.material_sig;
+    let shadow_conflict = !prev_shadow
+        && entry.shadow_masked
+        && entry.geoms.iter().enumerate().any(|(g_idx, m)| {
+            let non_opaq = g_idx >= 64 || (shape.non_opaque_mask & (1u64 << g_idx)) != 0;
+            non_opaq && (m.flags0 & CLASS_MASK) != CLASS_SHADOW_UNCONDITIONAL
+        });
+    if shape.omm_or_forced
+        && ((entry.multi_material && !prev_multi) || shadow_conflict || parked_mat_mismatch)
+    {
+        if !entry.needs_plain_revert {
+            entry.needs_plain_revert = true;
+            to_revert.push(blas);
+        }
+    } else if shape.is_static
+        && !shape.omm_or_forced
+        && !entry.multi_material
+        && !entry.static_upgrade_queued
+        && entry.geoms.iter().enumerate().any(|(g_idx, m)| {
+            let non_opaq = g_idx >= 64 || (shape.non_opaque_mask & (1u64 << g_idx)) != 0;
+            non_opaq && matches!(check_eligibility(m, false), Eligibility::Eligible { .. })
+        })
+    {
+        entry.static_upgrade_queued = true;
+        to_upgrade.push(blas);
+    }
 }
 
 /// Secondary TLAS-observed material verification & static BLAS upgrade discovery.
@@ -1077,16 +1097,75 @@ pub(super) fn observe_tlas(title_descs_addr: u64, count: u32) {
         if !crate::safecopy::copy_known(title_descs_addr as *const u8, buf.as_mut_ptr(), byte_len) {
             return None;
         }
-        let shapes_guard = BLAS_SHAPES.read().unwrap_or_else(|e| e.into_inner());
-        let shapes = shapes_guard.as_ref()?;
+        // Perform all title-memory SEH reads (`read_hit_record_safe`) outside `BLAS_OBSERVED.write()`
+        // so concurrent RT workers calling `lookup_observed_geoms` never stall behind a TLAS scan.
+        let mut batch: Vec<(u64, BlasShape, bool, Vec<HitGeomMeta>)> = Vec::new();
+        {
+            let shapes_guard = BLAS_SHAPES.read().unwrap_or_else(|e| e.into_inner());
+            let shapes = shapes_guard.as_ref()?;
+            let mut seen_this_tlas: HashMap<u64, (u32, u8)> = HashMap::new();
+            for chunk in buf[..byte_len].chunks_exact(64) {
+                let blas = u64::from_le_bytes(chunk[56..64].try_into().unwrap());
+                if blas == 0 {
+                    continue;
+                }
+                let Some(&shape) = shapes.get(&blas) else {
+                    continue;
+                };
+                if shape.geom_count == 0 || !shape.has_non_opaque {
+                    continue;
+                }
+                let mask = chunk[51];
+                let contrib = u32::from_le_bytes(chunk[52..56].try_into().unwrap()) & 0x3FFF;
+                let shadow_here = (mask & SHADOW_INSTANCE_MASK) != 0;
+                if let Some((prev_contrib, prev_mask)) = seen_this_tlas.get_mut(&blas) {
+                    let new_mask = *prev_mask | mask;
+                    if *prev_contrib == contrib
+                        && (new_mask & SHADOW_INSTANCE_MASK) == (*prev_mask & SHADOW_INSTANCE_MASK)
+                    {
+                        continue;
+                    }
+                    *prev_mask = new_mask;
+                } else {
+                    seen_this_tlas.insert(blas, (contrib, mask));
+                }
+                let gc = usize::from(shape.geom_count);
+                let mut geoms = Vec::with_capacity(gc);
+                let mut all_ok = true;
+                for g in 0..gc {
+                    let Some(mut m) =
+                        read_hit_record_safe(table_ptr, rec_count, contrib + g as u32)
+                    else {
+                        all_ok = false;
+                        break;
+                    };
+                    m.shadow_masked = shadow_here;
+                    geoms.push(m);
+                }
+                if all_ok {
+                    batch.push((blas, shape, shadow_here, geoms));
+                }
+            }
+        }
+        if batch.is_empty() {
+            return Some((Vec::new(), Vec::new()));
+        }
         let mut obs_guard = BLAS_OBSERVED.write().unwrap_or_else(|e| e.into_inner());
         let observed = obs_guard.get_or_insert_with(|| HashMap::with_capacity(4096));
-        Some(merge_tlas_observations(
-            &buf[..byte_len],
-            shapes,
-            observed,
-            |idx| read_hit_record_safe(table_ptr, rec_count, idx),
-        ))
+        let mut to_upgrade = Vec::new();
+        let mut to_revert = Vec::new();
+        for (blas, shape, shadow_here, geoms) in batch {
+            merge_one_observed_blas(
+                blas,
+                shape,
+                shadow_here,
+                geoms,
+                observed,
+                &mut to_upgrade,
+                &mut to_revert,
+            );
+        }
+        Some((to_upgrade, to_revert))
     });
 
     if let Some((to_upgrade, to_revert)) = copied {
@@ -1165,13 +1244,57 @@ pub(super) const DECISION_FORCE_OPAQUE: u8 = 2;
 pub(super) const DECISION_PLAIN: u8 = 3;
 pub(super) const DECISION_PENDING_CLASSIFY: u8 = 4;
 
+/// Bounded ring of newly baked OMM entries awaiting non-blocking summary poll on `Present`
+/// so unique static `0x14` BLASes never leak `OmmSummaryBatch` readback buffers.
+static PENDING_OMM_POLL: Mutex<VecDeque<std::sync::Weak<OmmEntry>>> = Mutex::new(VecDeque::new());
+
+/// Drains up to 16 pending OMM bake summaries once per frame at `Present`, releasing
+/// completed `OmmSummaryBatch` readback buffers for static BLASes without stalling GPU work.
+pub(crate) fn poll_summaries_on_present() {
+    const MAX_POLLS_PER_FRAME: usize = 16;
+    let mut to_requeue = Vec::new();
+    let mut polled = 0usize;
+    loop {
+        if polled >= MAX_POLLS_PER_FRAME {
+            break;
+        }
+        let next = {
+            let mut q = PENDING_OMM_POLL.lock().unwrap_or_else(|e| e.into_inner());
+            q.pop_front()
+        };
+        let Some(weak) = next else {
+            break;
+        };
+        let Some(entry) = weak.upgrade() else {
+            continue;
+        };
+        polled += 1;
+        let dec = entry.poll_decision();
+        if dec == DECISION_PENDING_OMM || dec == DECISION_PENDING_CLASSIFY {
+            to_requeue.push(weak);
+        }
+    }
+    if !to_requeue.is_empty() {
+        let mut q = PENDING_OMM_POLL.lock().unwrap_or_else(|e| e.into_inner());
+        for w in to_requeue {
+            if q.len() < 4096 {
+                q.push_back(w);
+            }
+        }
+    }
+}
+
 /// One baked (or classified) geometry's OMM artifacts + zero-stall summary decision.
+///
+/// `array_lease` and `index_buf` are strictly IMMUTABLE for the lifetime of `OmmEntry` so
+/// any live static BLAS, `BlasVault`-parked BLAS, or in-flight TLAS referencing `array_gpu`
+/// keeps its VRAM slab pinned until the last referencing `Arc<OmmEntry>` drops (zero GPU UAF).
 pub(super) struct OmmEntry {
     pub(super) cache_key: OmmCacheKey,
     /// Built `OPACITY_MICROMAP_ARRAY` living in a 256 B-aligned `SlabLease` (`None` if classify-only).
-    pub(super) array_lease: Mutex<Option<Arc<SlabLease>>>,
+    pub(super) array_lease: Option<Arc<SlabLease>>,
     /// Persistent `i32` per-triangle `OpacityMicromapIndexBuffer` (permanently in `NON_PIXEL_SHADER_RESOURCE`).
-    pub(super) index_buf: Mutex<Option<(ID3D12Resource, u64)>>,
+    pub(super) index_buf: Option<(ID3D12Resource, u64)>,
     pub(super) array_gpu: u64,
     pub(super) index_gpu: u64,
     pub(super) subdiv_level: u32,
@@ -1237,12 +1360,11 @@ impl OmmEntry {
             DECISION_FORCE_OPAQUE
         } else if cur == DECISION_PENDING_CLASSIFY {
             DECISION_PLAIN
-        } else if sp_opaque == 0
-            && sp_trans == 0
-            && total_micro > 0
-            && unk_micro.saturating_mul(100) >= total_micro.saturating_mul(92)
+        } else if total_micro > 0 && unk_micro.saturating_mul(100) >= total_micro.saturating_mul(92)
         {
-            // >= 92% unknown fallback: OMM gives no traversal win; free OMM array cleanly.
+            // >= 92% unknown fallback: OMM gives no traversal win; record 0-VRAM decision so
+            // future BLASes skip OMM while any live/vaulted BLAS keeps `array_lease` pinned
+            // safely until its last `Arc<OmmEntry>` drops.
             DECISION_PLAIN
         } else {
             DECISION_KEEP_OMM
@@ -1251,16 +1373,10 @@ impl OmmEntry {
         self.decision.store(next, Ordering::Release);
         *self.summary.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
-        // Release GPU OMM memory immediately when promoted to Tier-0 FORCE_OPAQUE or downgraded,
-        // move the 0-VRAM decision into `OMM_DECISION_CACHE` (never evicted by VRAM pressure),
-        // and remove this key from `OMM_CACHE` so its old byte weight is reclaimed immediately.
+        // Move the 0-VRAM decision into `OMM_DECISION_CACHE` and evict this key from `OMM_CACHE`
+        // so new BLAS builds bypass OMM, WITHOUT dropping `array_lease`/`index_buf` while any
+        // live static BLAS, `BlasVault` entry, or in-flight TLAS still references `array_gpu`!
         if next == DECISION_FORCE_OPAQUE || next == DECISION_PLAIN {
-            let freed = self.vram_bytes.swap(0, Ordering::AcqRel);
-            if freed > 0 {
-                OMM_VRAM_BYTES.fetch_sub(freed, Ordering::Relaxed);
-            }
-            *self.array_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.index_buf.lock().unwrap_or_else(|e| e.into_inner()) = None;
             record_zero_vram_decision(self.cache_key, next);
         }
         next
@@ -1272,30 +1388,16 @@ impl OmmEntry {
         (d == DECISION_PENDING_OMM || d == DECISION_KEEP_OMM)
             && self.array_gpu != 0
             && self.index_gpu != 0
-            && self
-                .array_lease
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some()
+            && self.array_lease.is_some()
     }
 
     /// Keeps the entry's GPU resources alive on `hl` until command-list execution finishes.
     pub(super) fn keep_on(&self, hl: &HostList) {
-        if let Some(lease) = self
-            .array_lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+        if let Some(lease) = self.array_lease.as_ref() {
             hl.keep(&lease.resource);
             hl.hold(Box::new(Arc::clone(lease)));
         }
-        if let Some((buf, _)) = self
-            .index_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+        if let Some((buf, _)) = self.index_buf.as_ref() {
             hl.keep(buf);
         }
     }
@@ -2183,8 +2285,8 @@ pub(super) fn execute_bake_batch(
 
         let entry = Arc::new(OmmEntry {
             cache_key: req.cache_key,
-            array_lease: Mutex::new(array_lease),
-            index_buf: Mutex::new(index_pair),
+            array_lease,
+            index_buf: index_pair,
             array_gpu,
             index_gpu,
             subdiv_level: req.subdiv_level,
@@ -2200,6 +2302,12 @@ pub(super) fn execute_bake_batch(
             forbid_opaque: req.forbid_opaque,
         });
         cache_put(req.cache_key, Arc::clone(&entry), budget_bytes);
+        {
+            let mut q = PENDING_OMM_POLL.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() < 4096 {
+                q.push_back(Arc::downgrade(&entry));
+            }
+        }
         results.push((req.task_index, req.geom_index, entry));
     }
 

@@ -208,6 +208,11 @@ fn scan_and_trim_mapped_caches() -> TrimReport {
                 let len = chars.min(name_buf.len());
                 let mapped_path = String::from_utf16_lossy(&name_buf[..len]);
                 if is_cold_shader_cache_path(&mapped_path) {
+                    // New demand can arrive after the renderer signalled idle.
+                    // Yield the remaining sweep instead of paging out its inputs.
+                    if super::make::waiting() != 0 || super::make::builds_running() != 0 {
+                        break;
+                    }
                     // SAFETY: calling `VirtualUnlock` on an unlocked committed `MEM_MAPPED`
                     // region is documented on Windows to evict its resident pages from the
                     // process working set without unmapping or invalidating driver pointers.
@@ -240,6 +245,10 @@ fn scan_and_trim_mapped_caches() -> TrimReport {
 #[cfg(not(windows))]
 fn scan_and_trim_mapped_caches() -> TrimReport {
     TrimReport::default()
+}
+
+pub(super) fn in_progress() -> bool {
+    TRIM_IN_PROGRESS.load(Ordering::Acquire)
 }
 
 /// Scans process `MEM_MAPPED` views and trims cold driver shader-cache sections

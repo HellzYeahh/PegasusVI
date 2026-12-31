@@ -14,11 +14,11 @@ use crate::crash_doctor::DiagnosisSeverity;
 use crate::diagnostics::DossierKind;
 use crate::hardware::{GpuVendor, VramTier};
 use crate::health::{HealthStatus, XessFiles};
-use crate::hyperion::{DiskSpaceEstimate, PackBadge};
+use crate::hyperion::{DiskSpaceEstimate, HyperionBakeMode, PackBadge};
 use crate::runtime::format_bytes;
 use crate::settings_io::{
     ConsoleProfile, FrameGenPreset, HudMode, InquisitorSensitivity, MENU_TRANSPARENCIES, Provider,
-    SCALE_PRESETS,
+    SCALE_PRESETS, SolariusGiMode,
 };
 use crate::shaders::CacheFreshness;
 use crate::shaders::prepare::{Control, Outcome};
@@ -601,9 +601,9 @@ fn draw_header(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32) {
     );
 }
 
-fn play_actions(width: f32, y: f32) -> [D2D_RECT_F; 4] {
-    let mut x = width - 22.0 - 506.0;
-    [100.0, 128.0, 110.0, 150.0].map(|w| {
+fn play_actions(width: f32, y: f32) -> [D2D_RECT_F; 3] {
+    let mut x = width - 22.0 - 350.0;
+    [100.0, 128.0, 110.0].map(|w| {
         let r = rect_wh(x, y + 7.0, w, 32.0);
         x += w + 6.0;
         r
@@ -642,7 +642,7 @@ fn draw_toast_bar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, heig
     ctx.line(0.0, top + 0.5, width, top + 0.5, theme::BORDER_SUBTLE, 1.0);
     let mut right = width - 22.0;
     if state.play_home() {
-        let [locate, folder, edit, bake] = play_actions(width, top);
+        let [locate, folder, edit] = play_actions(width, top);
         right = locate.left - 16.0;
         if !state.display_has_title() {
             ctx.draw_accent_button(locate, "Locate Game", ActionId::LocateGame, true);
@@ -662,12 +662,6 @@ fn draw_toast_bar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, heig
             ActionId::OpenSettingsIni,
             true,
             false,
-        );
-        ctx.draw_accent_button(
-            bake,
-            "Native Render Bake",
-            ActionId::PromptNativeRenderBake,
-            true,
         );
     } else {
         let folder = rect_wh(right - 132.0, top + 7.0, 132.0, 32.0);
@@ -720,7 +714,7 @@ fn draw_toast_bar(ctx: &mut DrawCtx<'_>, state: &LauncherState, width: f32, heig
         .and_then(|h| match h.action {
             ActionId::QuickOptions(p) => Some(p.hint()),
             ActionId::PromptNativeRenderBake => {
-                Some("Optional PC texture packs. Review disk space before starting.")
+                Some("Open bake options to build textures or learn static geometry during play.")
             }
             ActionId::OpenRuntimeFolder => Some("Open the PegasusVI folder in File Explorer."),
             ActionId::OpenSettingsIni => Some("Edit advanced game options in settings.ini."),
@@ -764,6 +758,10 @@ fn console_profile_items(selected: ConsoleProfile) -> [(&'static str, ActionId, 
 
 pub(super) const HYPERION_CARD_SCROLL_Y: f32 = resources::BAKE_OFFSET;
 
+// Keep in step with SESSION_LIMIT, INSTALLED_LIMIT and DISK_RESERVE in the runtime recorder.
+const LEARNING_LIMITS: &str =
+    "Up to 256 MiB uncompressed per session, 4 GiB installed. Keeps 8 GiB free.";
+
 fn draw_native_bake_prompt(
     ctx: &mut DrawCtx<'_>,
     state: &LauncherState,
@@ -772,7 +770,7 @@ fn draw_native_bake_prompt(
     height: f32,
 ) {
     let w = (width - 48.0).min(680.0);
-    let h = (height - 40.0).min(474.0);
+    let h = (height - 40.0).min(536.0);
     let x = ((width - w) / 2.0).round();
     let y = ((height - h) / 2.0).round();
     let left = x + 28.0;
@@ -791,7 +789,7 @@ fn draw_native_bake_prompt(
         theme::GOLD_BRIGHT,
     );
     ctx.draw_text(
-        "Native Render Bake",
+        "Full Native Prepare",
         rect_wh(
             heading_x,
             y + 36.0,
@@ -811,22 +809,93 @@ fn draw_native_bake_prompt(
 
     ctx.line(left, y + 79.5, right, y + 79.5, theme::BORDER_SUBTLE, 1.0);
 
+    let intro_text = if prompt.bake_mode.include_pieces() {
+        "Bake any staged captures. Learn eligible static geometry during play and save it in the runtime cache. Stop learning in Prepare Game."
+    } else {
+        "Build texture packs only. To record static geometry during play, choose Textures + Geometry. Existing learning settings stay unchanged."
+    };
     ctx.draw_text(
-        "You are about to start Native Render Bake. This converts retail Xbox texture archives into native PC format using recommended default settings.",
-        rect_wh(left, y + 92.0, iw, 40.0),
+        intro_text,
+        rect_wh(left, y + 88.0, iw, 36.0),
         &ctx.text.body_wrap,
         theme::TEXT_PRIMARY,
     );
 
+    // Opt-in Bake Mode segmented selector: Mode 1 (Default: Textures Only) vs Mode 2 (Opt-In: + Geometry Pieces)
+    let mode_y = y + 130.0;
+    let mode_h = 34.0;
+    let mode_gap = 10.0;
+    let mode_w = ((iw - mode_gap) * 0.5).floor();
+    let tex_only_r = rect_wh(left, mode_y, mode_w, mode_h);
+    let with_pieces_r = rect_wh(
+        left + mode_w + mode_gap,
+        mode_y,
+        right - (left + mode_w + mode_gap),
+        mode_h,
+    );
+    let tex_est_short = DiskSpaceEstimate::format_bytes(prompt.estimated_bytes);
+    let tex_only_lbl = format!(
+        "{} (~{tex_est_short})",
+        HyperionBakeMode::TexturesOnly.label()
+    );
+    let with_pieces_lbl = HyperionBakeMode::TexturesAndPieces.label();
+
+    if prompt.bake_mode == HyperionBakeMode::TexturesOnly {
+        ctx.draw_accent_button(
+            tex_only_r,
+            &tex_only_lbl,
+            ActionId::HyperionSetBakeMode(HyperionBakeMode::TexturesOnly),
+            true,
+        );
+        ctx.draw_button(
+            with_pieces_r,
+            with_pieces_lbl,
+            ActionId::HyperionSetBakeMode(HyperionBakeMode::TexturesAndPieces),
+            true,
+            false,
+        );
+    } else {
+        ctx.draw_button(
+            tex_only_r,
+            &tex_only_lbl,
+            ActionId::HyperionSetBakeMode(HyperionBakeMode::TexturesOnly),
+            true,
+            false,
+        );
+        ctx.draw_accent_button(
+            with_pieces_r,
+            with_pieces_lbl,
+            ActionId::HyperionSetBakeMode(HyperionBakeMode::TexturesAndPieces),
+            true,
+        );
+    }
+
     // Summary inset card (4 rows)
-    let box_y = y + 140.0;
+    let box_y = mode_y + mode_h + 12.0;
     let row_h = 44.0;
     let box_h = row_h * 4.0 + 12.0;
     let summary_r = rect_wh(left, box_y, iw, box_h);
     ctx.fill_rounded(summary_r, 8.0, theme::CARD_INSET);
     ctx.stroke_rounded(summary_r, 8.0, theme::BORDER_SUBTLE, 1.0);
 
-    let size_text = if prompt.total_archives == 0 {
+    let total_est = prompt.total_estimated_bytes();
+    let size_text = if prompt.bake_mode.include_pieces() {
+        if prompt.pieces_staged_files == 0 && prompt.pieces_additional_bytes == 0 {
+            format!(
+                "{} now · {} geometry entries · Learning uses extra space",
+                DiskSpaceEstimate::format_bytes(total_est),
+                prompt.pieces_entry_count,
+            )
+        } else {
+            format!(
+                "{} ({} textures + {} geometry · {} .pgpc installed)",
+                DiskSpaceEstimate::format_bytes(total_est),
+                DiskSpaceEstimate::format_bytes(prompt.estimated_bytes),
+                DiskSpaceEstimate::format_bytes(prompt.pieces_additional_bytes),
+                prompt.pieces_pack_count,
+            )
+        }
+    } else if prompt.total_archives == 0 {
         "0 B (no texture archives found in game folder)".to_owned()
     } else if prompt.remaining_archives == 0 {
         format!(
@@ -841,7 +910,7 @@ fn draw_native_bake_prompt(
             prompt.total_archives
         )
     };
-    let size_col = if prompt.total_archives > 0 && prompt.remaining_archives == 0 {
+    let size_col = if total_est == 0 && prompt.total_archives > 0 {
         theme::EMERALD
     } else {
         theme::GOLD_BRIGHT
@@ -880,7 +949,11 @@ fn draw_native_bake_prompt(
         CompressionLevel::Default => "Default",
         CompressionLevel::BestRatio => "Best Ratio",
     };
-    let settings_text = format!("{scope_lbl} · {codec_lbl} · {level_lbl}");
+    let settings_text = if prompt.bake_mode.include_pieces() {
+        format!("{scope_lbl} · {codec_lbl} · {level_lbl} · + Geometry (.pgpc)")
+    } else {
+        format!("{scope_lbl} · {codec_lbl} · {level_lbl}")
+    };
 
     let label_x = left + 16.0;
     let label_w = 170.0;
@@ -898,7 +971,7 @@ fn draw_native_bake_prompt(
             theme::TEXT_PRIMARY,
             false,
         ),
-        ("OUTPUT FOLDER", folder_text, theme::TEXT_SECONDARY, true),
+        ("TEXTURE FOLDER", folder_text, theme::TEXT_SECONDARY, true),
     ];
 
     for (i, (label, val, col, is_mono)) in summary_rows.into_iter().enumerate() {
@@ -929,9 +1002,15 @@ fn draw_native_bake_prompt(
     let (dot_col, note_text, note_col) = if !prompt.sufficient_space {
         (
             theme::AMBER,
-            "Low disk space. Free space or change the pack folder in Prepare game. Your original files stay intact.",
+            if prompt.bake_mode.include_pieces() {
+                "Low disk space. Learning allows 256 MiB uncompressed per session, up to 4 GiB installed, and keeps 8 GiB free."
+            } else {
+                "Low disk space. Free space or change the pack folder in Prepare Game."
+            },
             theme::AMBER,
         )
+    } else if prompt.bake_mode.include_pieces() {
+        (theme::EMERALD, LEARNING_LIMITS, theme::TEXT_SECONDARY)
     } else {
         (
             theme::EMERALD,
@@ -977,10 +1056,16 @@ fn draw_native_bake_prompt(
         &ctx.text.caption_center,
         theme::TEXT_MUTED,
     );
-    let can_confirm = !state.game_running && state.display_has_title();
+    let can_confirm = state.display_allows(&ActionId::ConfirmNativeRenderBake);
     ctx.draw_gold_button(
         continue_r,
-        "Continue",
+        if !prompt.bake_mode.include_pieces() {
+            "Continue"
+        } else if prompt.remaining_archives == 0 && prompt.pieces_staged_files == 0 {
+            "Enable learning"
+        } else {
+            "Bake + learn"
+        },
         ActionId::ConfirmNativeRenderBake,
         can_confirm,
         false,
@@ -1100,6 +1185,7 @@ struct PlayLayout {
     strip: D2D_RECT_F,
     cells: [D2D_RECT_F; 4],
     cta: D2D_RECT_F,
+    native_cta: D2D_RECT_F,
     scale: f32,
     top: f32,
 }
@@ -1117,13 +1203,14 @@ fn play_layout(area: D2D_RECT_F) -> PlayLayout {
     let sky = rect(area.left, area.top, area.right, strip.top - 12.0);
     let height = sky.bottom - sky.top;
     let scale = (w / 1024.0).min(height / 334.0).clamp(0.75, 1.55);
-    let top = sky.top + (height - 260.0 * scale) * 0.48;
-    let cta = rect_wh(
-        area.left + (w * 0.032).round(),
-        top + 184.0 * scale,
-        186.0 * scale,
-        50.0 * scale,
-    );
+    let top = (sky.top + (height - 296.0 * scale) * 0.45).max(sky.top + 8.0);
+    let cta_x = area.left + (w * 0.032).round();
+    let cta_w = 186.0 * scale;
+    let cta_h = 50.0 * scale;
+    let cta = rect_wh(cta_x, top + 178.0 * scale, cta_w, cta_h);
+    let native_h = (cta_h * 0.5).clamp(24.0, 32.0).round();
+    let native_gap = (8.0 * scale).clamp(6.0, 10.0).round();
+    let native_cta = rect_wh(cta.left, cta.bottom + native_gap, cta_w, native_h);
     let edge = |i| strip.left + ((strip.right - strip.left) * i as f32 / 4.0).round();
     let cells = std::array::from_fn(|i| rect(edge(i), strip.top, edge(i + 1), strip.bottom));
     PlayLayout {
@@ -1131,6 +1218,7 @@ fn play_layout(area: D2D_RECT_F) -> PlayLayout {
         strip,
         cells,
         cta,
+        native_cta,
         scale,
         top,
     }
@@ -1165,6 +1253,7 @@ fn draw_play_tab(
         strip,
         cells,
         cta,
+        native_cta,
         scale,
         top,
     } = play_layout(area);
@@ -1198,6 +1287,7 @@ fn draw_play_tab(
 
     let play = state.prefer_play();
     let missing = !state.display_has_title();
+    let hs = &state.hyperion.status;
     if state.game_running || state.prewarm.running {
         ctx.draw_button(cta, "Playing", ActionId::LaunchGame, false, false);
     } else if state.prepare.active() || (!play && !missing) {
@@ -1205,6 +1295,26 @@ fn draw_play_tab(
     } else {
         ctx.draw_gold_button(cta, "Play", ActionId::LaunchGame, !missing, true);
     }
+
+    let native_enabled = !missing && state.display_allows(&ActionId::PromptNativeRenderBake);
+    if hs.can_offer_learning() {
+        // A quiet entry to the opt-in dialog. No automatic rebake.
+        ctx.draw_button(
+            native_cta,
+            "Learn geometry…",
+            ActionId::PromptNativeRenderBake,
+            native_enabled,
+            false,
+        );
+    } else {
+        ctx.draw_native_prepare_button(
+            native_cta,
+            hs.native_label(),
+            ActionId::PromptNativeRenderBake,
+            native_enabled,
+        );
+    }
+
     let (status, col) = if state.hyperion.is_busy() {
         (
             "Texture pack job in progress · See Prepare game".to_owned(),
@@ -1213,7 +1323,12 @@ fn draw_play_tab(
     } else if state.prepare.active() {
         if let Some(fraction) = state.prepare.progress.and_then(|p| p.fraction()) {
             ctx.draw_progress_bar(
-                rect(x, cta.bottom + 4.0, cta.right, cta.bottom + 8.0),
+                rect(
+                    x,
+                    native_cta.bottom + 4.0,
+                    native_cta.right,
+                    native_cta.bottom + 8.0,
+                ),
                 fraction,
             );
         }
@@ -1226,21 +1341,32 @@ fn draw_play_tab(
             theme::AMBER,
         )
     } else if play {
-        let message = if state.prepare.outcome == Some(Outcome::Ready) {
-            "Shaders ready"
+        let message = if hs.textures_ready() {
+            let geometry = hs.pieces.summary();
+            if state.prepare.outcome == Some(Outcome::Ready) && cta.right - x >= 230.0 {
+                format!("Shaders ready · {geometry}")
+            } else {
+                geometry.to_owned()
+            }
+        } else if state.prepare.outcome == Some(Outcome::Ready) {
+            "Shaders ready".to_owned()
         } else {
-            "Shader cache found"
+            "Shader cache found".to_owned()
         };
-        (message.into(), theme::TEXT_PRIMARY)
+        (message, theme::TEXT_PRIMARY)
     } else {
         let color = match state.prepare.outcome {
             Some(Outcome::Partial(_)) => theme::AMBER,
             Some(Outcome::Failed(_)) => theme::CRIMSON,
             _ => theme::TEXT_SECONDARY,
         };
-        (state.prepare_status(), color)
+        let mut status = state.prepare_status();
+        if hs.textures_ready() && !state.game_running && !state.prewarm.running {
+            status.push_str(&format!(" · {}", hs.pieces.summary()));
+        }
+        (status, color)
     };
-    let sy = cta.bottom + if state.prepare.active() { 12.0 } else { 4.0 };
+    let sy = native_cta.bottom + if state.prepare.active() { 11.0 } else { 4.0 };
     if play && state.display_allows(&ActionId::LaunchGame) {
         ctx.draw_text(
             &status,
@@ -1448,6 +1574,20 @@ fn draw_options(
             );
             ctx.draw_lock_icon(r.left + 22.0, r.top + 17.0, theme::AMBER);
         }
+
+        let solarius_items = SolariusGiMode::ALL.map(|mode| {
+            (
+                mode.label(),
+                ActionId::SetSolariusGi(mode),
+                qs.solarius_gi == mode,
+            )
+        });
+        let r = row(
+            ctx,
+            "Solarius RT Overdrive",
+            "Opt-in multi-bounce ray-traced diffuse lighting (2-4 bounces). Off by default; needs RT.",
+        );
+        picker(ctx, r, &solarius_items);
     }
 
     if page != QuickPage::All {
@@ -1619,7 +1759,7 @@ fn draw_options(
     let pack_summary = if packs.is_busy() {
         texture_summary(state)
     } else {
-        packs.status.badge.summary().to_owned()
+        packs.status.native_summary()
     };
     let r = row(ctx, "Optional texture packs", &pack_summary);
     ctx.draw_button(
@@ -1837,6 +1977,51 @@ mod tests {
     }
 
     #[test]
+    fn solarius_gi_row_and_labels_fit_graphics_page() {
+        use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS;
+        let factory = super::super::widgets::create_dwrite_factory().unwrap();
+        let styles = TextStyles::new(&factory).unwrap();
+        let help = "Opt-in multi-bounce ray-traced diffuse lighting (2-4 bounces). Off by default; needs RT.";
+        for w in [960.0, 1080.0, 1280.0, 1920.0] {
+            let width = w - 2.0 * theme::CONTENT_PAD - 182.0 - 18.0;
+            let text: Vec<_> = help.encode_utf16().collect();
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            // SAFETY: Measure with the same DirectWrite style and width as `setting_row`.
+            unsafe {
+                factory
+                    .CreateTextLayout(&text, &styles.caption_wrap, width, 256.0)
+                    .unwrap()
+                    .GetMetrics(&mut metrics)
+                    .unwrap();
+            }
+            assert!(
+                metrics.height <= 31.0,
+                "Solarius help copy at {w} needs {} DIPs",
+                metrics.height
+            );
+        }
+        let picker_inner_w = 182.0 - 14.0 - 26.0;
+        for mode in SolariusGiMode::ALL {
+            let text: Vec<_> = mode.label().encode_utf16().collect();
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            // SAFETY: Measure picker label with the same DirectWrite style and unconstrained width.
+            unsafe {
+                factory
+                    .CreateTextLayout(&text, &styles.body_semi, 512.0, 34.0)
+                    .unwrap()
+                    .GetMetrics(&mut metrics)
+                    .unwrap();
+            }
+            assert!(
+                metrics.widthIncludingTrailingWhitespace <= picker_inner_w,
+                "Solarius picker label {:?} needs {} DIPs > {picker_inner_w}",
+                mode.label(),
+                metrics.widthIncludingTrailingWhitespace
+            );
+        }
+    }
+
+    #[test]
     fn rail_edges_move_independently_between_crisp_tab_bounds() {
         for width in [960.0, 1080.0, 1280.0, 1920.0] {
             for tab in Tab::ALL {
@@ -1896,10 +2081,17 @@ mod tests {
                 let footer = h - theme::TOAST_H - 12.0;
                 let layout = play_layout(rect(0.0, HEADER_H, w, footer));
                 assert!(layout.top > HEADER_H);
-                assert!(layout.cta.bottom + 46.0 <= layout.sky.bottom);
+                assert!(layout.native_cta.top > layout.cta.bottom);
+                assert!(layout.native_cta.bottom + 20.0 <= layout.sky.bottom);
+                let cta_h = layout.cta.bottom - layout.cta.top;
+                let native_h = layout.native_cta.bottom - layout.native_cta.top;
+                assert!(
+                    native_h >= 24.0 && native_h <= (cta_h * 0.65).max(24.0),
+                    "native_cta height {native_h} should stay ~50% of Play cta height {cta_h}"
+                );
                 assert!(layout.sky.bottom <= layout.strip.top && layout.strip.bottom < footer);
                 let actions = play_actions(w, footer);
-                assert!(actions[0].left >= 400.0 && actions[3].right <= w - 20.0);
+                assert!(actions[0].left >= 400.0 && actions[2].right <= w - 20.0);
                 let mut hits = Vec::new();
                 for tab in Tab::ALL {
                     hits.push(HitBox {
@@ -1919,7 +2111,6 @@ mod tests {
                     ActionId::LocateGame,
                     ActionId::OpenRuntimeFolder,
                     ActionId::OpenSettingsIni,
-                    ActionId::PromptNativeRenderBake,
                 ]) {
                     hits.push(HitBox {
                         rect: r,
@@ -1930,6 +2121,11 @@ mod tests {
                 hits.push(HitBox {
                     rect: layout.cta,
                     action: ActionId::LaunchGame,
+                    enabled: true,
+                });
+                hits.push(HitBox {
+                    rect: layout.native_cta,
+                    action: ActionId::PromptNativeRenderBake,
                     enabled: true,
                 });
                 for (i, hit) in hits.iter().enumerate() {

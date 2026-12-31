@@ -337,13 +337,13 @@ enum OpFeatureTag {
 }
 
 /// Optimizer view of the same forward CFG used for loop normalization.
-pub(super) struct Tree {
-    pub(super) order: Vec<usize>,
-    pub(super) children: Vec<Vec<usize>>,
+pub(in crate::emit) struct Tree {
+    pub(in crate::emit) order: Vec<usize>,
+    pub(in crate::emit) children: Vec<Vec<usize>>,
     /// Parallel edges count separately when establishing branch facts.
-    pub(super) preds: Vec<Vec<usize>>,
+    pub(in crate::emit) preds: Vec<Vec<usize>>,
     /// Immediate dominator of each block (`usize::MAX` if unreachable, 0 for entry).
-    pub(super) idom: Vec<usize>,
+    pub(in crate::emit) idom: Vec<usize>,
 }
 
 // Use LLVM's fcmp bit assignments for all four comparison outcomes. Integer
@@ -645,7 +645,7 @@ impl Replacements {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Effect {
+pub(in crate::emit) enum Effect {
     /// Depends only on operands and shader-invariant state.
     Pure,
     /// May change after a write.
@@ -692,6 +692,8 @@ impl Module {
                 let c4_round = self.c4_optimise_round(passes);
                 let c41_round = self.c41_optimise_round(passes);
                 let c5_round = self.c5_optimise_round(passes);
+                let c6_round = self.c6_optimise_round(passes);
+                let c61_round = self.c61_optimise_round(passes);
                 let pruned = passes & FOLD != 0 && self.prune();
                 let cfg_simp = passes & FOLD != 0 && self.c4_simplify_cfg();
                 if !(merged
@@ -699,6 +701,8 @@ impl Module {
                     || c4_round
                     || c41_round
                     || c5_round
+                    || c6_round
+                    || c61_round
                     || pruned
                     || cfg_simp)
                 {
@@ -744,9 +748,11 @@ impl Module {
                 self.drop_dead(&reachable_ws);
             }
             let reachable = self.reached();
-            // Mask shrinking, C4-2 live-range compression, and sinking preserve CFG edges.
+            // Mask shrinking, C4-2 live-range compression, C6 post-DCE coalescing/mask cleanup, and sinking preserve CFG edges.
             let mut needs_dce = self.pegasus_optimise_post_dce(passes);
             needs_dce |= self.c4_optimise_post_dce(passes);
+            needs_dce |= self.c6_optimise_post_dce(passes);
+            needs_dce |= self.c61_optimise_post_dce(passes);
             if needs_dce {
                 debug_assert_eq!(reachable, self.reached());
                 self.drop_dead(&reachable);
@@ -760,7 +766,7 @@ impl Module {
         }
     }
 
-    pub(super) fn effects(&self) -> Vec<Effect> {
+    pub(in crate::emit) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(Func::effect).collect()
     }
 
@@ -782,7 +788,7 @@ impl Module {
         reached
     }
 
-    pub(super) fn dominator_tree(&self) -> Tree {
+    pub(in crate::emit) fn dominator_tree(&self) -> Tree {
         let cfg = self.forward_cfg();
         let mut children = vec![Vec::new(); self.blocks.len()];
         // RPO insertion order fixes both DFS order and the first available
@@ -1136,7 +1142,7 @@ impl Module {
 
     /// Pairing classifies individual callees on demand. Liveness and value
     /// numbering pass their cached declaration table through the same rules.
-    pub(super) fn class(&self, id: u32, call: impl FnOnce(usize) -> Effect) -> Effect {
+    pub(in crate::emit) fn class(&self, id: u32, call: impl FnOnce(usize) -> Effect) -> Effect {
         match self.insts[id as usize].op {
             Op::Call(callee, _) => call(callee as usize),
             Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Store(..) => Effect::Writes,
